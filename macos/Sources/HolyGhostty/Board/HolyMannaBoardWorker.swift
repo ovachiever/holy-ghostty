@@ -272,8 +272,10 @@ struct HolyMannaWorkerDispatch: Equatable {
         Establish agent-do coord focus and path claims before editing. Preserve other workers' changes.
         Implement the handoff's acceptance requirements and keep the tree buildable.
         Run focused test suites only, using the repository's canonical validation commands.
-        No app launches, installs, screenshots, or live session spawning mid-lane.
-        App-hosted tests may be built, but must not launch the app. Coordinate the live/visual acceptance pass at close.
+        Execute them: the receipt is an executed run (xcodebuild test), never build-for-testing alone.
+        App-hosted test targets start their test host when executed; that is expected and is not an app launch.
+        No launches of the installed app, installs, screenshots, or live session spawning mid-lane.
+        Coordinate the live/visual acceptance pass at close.
         Commit the verified change with a Conventional Commit and this exact trailer:
         Manna: \(item.id)
         Never push or create a pull request.
