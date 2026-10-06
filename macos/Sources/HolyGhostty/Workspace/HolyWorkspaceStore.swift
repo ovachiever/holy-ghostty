@@ -2816,10 +2816,11 @@ final class HolyWorkspaceStore: ObservableObject {
         if let envelope = session.agentStateEnvelope,
            envelope.lifecycle == .finished
             || envelope.lifecycle == .needsUser
-            || envelope.lifecycle == .failed {
+            || envelope.lifecycle == .failed
+            || HolyAgentNotificationPolicy.isWorkingLeaseExpired(envelope, at: date) {
             handledEvents.append((
-                envelope.eventIdentity,
-                HolyAgentNotificationPolicy.committedAtMilliseconds(
+                HolyAgentNotificationPolicy.eventID(for: envelope),
+                HolyAgentNotificationPolicy.alertOccurredAtMilliseconds(
                     envelope: envelope,
                     observedAt: session.agentStateObservedAt ?? date
                 )
@@ -2952,10 +2953,17 @@ final class HolyWorkspaceStore: ObservableObject {
         }
 
         if markSeen {
-            // Acknowledgement names the newest producer event actually on
-            // screen. This is stronger than comparing viewer clocks and lets
-            // every machine consume the same tmux-hosted watermark.
-            if let eventAtMilliseconds = metadata.latestAuthoritativeEventAtMilliseconds,
+            // Share the newest observed producer event or derived lease
+            // deadline. Reading before expiry cannot acknowledge a later stall.
+            var eventAtMilliseconds = metadata.latestAuthoritativeEventAtMilliseconds
+            if let envelope = session.agentStateEnvelope,
+               HolyAgentNotificationPolicy.isWorkingLeaseExpired(envelope, at: date) {
+                eventAtMilliseconds = max(
+                    eventAtMilliseconds ?? 0,
+                    HolyAgentNotificationPolicy.alertOccurredAtMilliseconds(envelope: envelope, observedAt: date)
+                )
+            }
+            if let eventAtMilliseconds,
                metadata.sharedSeenState?.acknowledges(
                    eventAtMilliseconds: eventAtMilliseconds
                ) != true,
@@ -3017,7 +3025,9 @@ final class HolyWorkspaceStore: ObservableObject {
             .joined(separator: " · ")
             .nilIfEmpty
         let eventOccurredAt = envelope?.occurredAt
-        let lifecycleOccurredAt = envelope.map { min($0.occurredAt, observedAt ?? .now) }
+        let lifecycleOccurredAt = envelope.map {
+            $0.lifecycle == .working ? $0.occurredAt : min($0.occurredAt, observedAt ?? .now)
+        }
         // Unknown human use earns no blue. Freshly re-attaching a historical
         // tmux session must not turn the local row-creation time into a prompt.
         let lastUsedAt = metadata?.lastUsedAt ?? .distantPast
@@ -3091,6 +3101,17 @@ final class HolyWorkspaceStore: ObservableObject {
             // questions (an ordered list awaiting your pick). A failed turn
             // demands the same attention but must not wear that face.
             let agentFailed = envelope?.lifecycle == .failed
+            if let envelope, envelope.lifecycle == .working {
+                return .init(
+                    kind: .needsUser,
+                    symbolName: "exclamationmark.bubble.fill",
+                    title: "Agent may be stalled",
+                    detail: [HolyAgentNotificationPolicy.workingLeaseEvidenceDetail(for: envelope), deliveryIssueDetail]
+                        .compactMap(\.self).joined(separator: " · "),
+                    isProminent: true,
+                    becameAvailableAt: HolyAgentNotificationPolicy.workingLeaseExpiresAt(for: envelope)
+                )
+            }
             return .init(
                 kind: .needsUser,
                 symbolName: agentFailed ? "exclamationmark.bubble.fill" : "questionmark.bubble.fill",
@@ -3452,10 +3473,9 @@ final class HolyWorkspaceStore: ObservableObject {
                 attentionEvidenceChanged = true
             }
 
-            // Cross the lease boundary on the first poll after a lost finish
-            // even when process and pane-output facts remain unchanged. This
-            // makes the stale wire yield to the scrape phase within one poll,
-            // rather than waiting for the minute-level presentation clock.
+            // Cross the lease boundary on the first poll even when process
+            // and pane-output facts remain unchanged. Screen redraws cannot
+            // suppress the expired-claim warning.
             if let envelope = session.agentStateEnvelope,
                envelope.lifecycle == .working {
                 let leaseExpiresAt = envelope.occurredAt.addingTimeInterval(
@@ -3470,6 +3490,7 @@ final class HolyWorkspaceStore: ObservableObject {
             // Notification retry is independent of whether metadata changed on
             // this poll. That is what lets a failed offline-finish delivery be
             // retried after the finish register has already been incorporated.
+            retireSupersededWorkingLeaseNotification(for: session)
             let notificationCandidate = [
                 observation.lastFinishedEnvelope,
                 observation.envelope,
@@ -3479,6 +3500,7 @@ final class HolyWorkspaceStore: ObservableObject {
                     envelope.lifecycle == .finished
                         || envelope.lifecycle == .needsUser
                         || envelope.lifecycle == .failed
+                        || HolyAgentNotificationPolicy.isWorkingLeaseExpired(envelope, at: observation.observedAt)
                 }
                 .max { lhs, rhs in rhs.isNewer(than: lhs) }
             if let notificationCandidate {
@@ -4502,22 +4524,33 @@ final class HolyWorkspaceStore: ObservableObject {
         envelope explicitEnvelope: HolyAgentStateEnvelope? = nil,
         observedAt explicitObservedAt: Date? = nil
     ) {
+        retireSupersededWorkingLeaseNotification(for: session)
         guard let envelope = explicitEnvelope ?? session.agentStateEnvelope,
               envelope.lifecycle == .finished
                 || envelope.lifecycle == .needsUser
-                || envelope.lifecycle == .failed,
+                || envelope.lifecycle == .failed
+                || HolyAgentNotificationPolicy.isWorkingLeaseExpired(envelope, at: .now),
               var metadata = attentionMetadataBySessionID[session.id] else {
             return
         }
 
-        let eventID = envelope.eventIdentity
+        // An expired claim is actionable only while it is still the latest
+        // unambiguous hook. A delayed retry must not resurrect a resolved stall.
+        if envelope.lifecycle == .working {
+            guard session.agentStateEnvelope?.eventIdentity == envelope.eventIdentity,
+                  agentStateConflictBySessionID[session.id] == nil,
+                  producerProcessAliveBySessionID[session.id] != false,
+                  !session.surfaceView.processProvablyExited else { return }
+        }
+
+        let eventID = HolyAgentNotificationPolicy.eventID(for: envelope)
         let sessionID = session.id
 
         // Cross-host seen truth suppresses or retracts finish/failure alerts on
         // this viewer too. Questions and permissions remain demanding because
         // a read acknowledgement does not resolve their producer lifecycle.
-        if metadata.sharedSeenState?.acknowledgesNotification(for: envelope) == true {
-            let committedAtMilliseconds = HolyAgentNotificationPolicy.committedAtMilliseconds(
+        if HolyAgentNotificationPolicy.sharedSeenAcknowledges(envelope, state: metadata.sharedSeenState) {
+            let committedAtMilliseconds = HolyAgentNotificationPolicy.alertOccurredAtMilliseconds(
                 envelope: envelope,
                 observedAt: explicitObservedAt ?? session.agentStateObservedAt ?? .now
             )
@@ -4571,14 +4604,15 @@ final class HolyWorkspaceStore: ObservableObject {
             lastNotifiedEventID: metadata.lastNotifiedAuthoritativeEventID,
             lastNotifiedOccurredAtMilliseconds: metadata.lastNotifiedEventAtMilliseconds,
             processExited: session.surfaceView.processProvablyExited,
+            producerProcessAlive: producerProcessAliveBySessionID[session.id],
             now: .now
         )) else {
-            let committedAtMilliseconds = HolyAgentNotificationPolicy.committedAtMilliseconds(
+            let committedAtMilliseconds = HolyAgentNotificationPolicy.alertOccurredAtMilliseconds(
                 envelope: envelope,
                 observedAt: observedAt
             )
             guard metadata.acknowledgeAuthoritativeNotification(
-                eventID: envelope.eventIdentity,
+                eventID: eventID,
                 occurredAtMilliseconds: committedAtMilliseconds,
                 at: .now
             ) else {
@@ -4605,7 +4639,10 @@ final class HolyWorkspaceStore: ObservableObject {
         case .needsUser:
             title = "Agent needs you"
             requestAttention = true
-        case .working, .idle, .ended:
+        case .working:
+            title = "Agent may be stalled"
+            requestAttention = true
+        case .idle, .ended:
             return
         }
 
@@ -4619,7 +4656,8 @@ final class HolyWorkspaceStore: ObservableObject {
         )
         session.surfaceView.showUserNotification(
             title: "\(title): \(session.title)",
-            body: [session.displayTitle, envelope.reasonCode]
+            body: [session.displayTitle, envelope.lifecycle == .working
+                ? HolyAgentNotificationPolicy.workingLeaseEvidenceDetail(for: envelope) : envelope.reasonCode]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
                 .joined(separator: " · "),
             requireFocus: false,
@@ -4644,7 +4682,8 @@ final class HolyWorkspaceStore: ObservableObject {
         envelope: HolyAgentStateEnvelope,
         observedAt: Date
     ) {
-        if pendingAgentNotificationEventIDs[sessionID] == envelope.eventIdentity {
+        let eventID = HolyAgentNotificationPolicy.eventID(for: envelope)
+        if pendingAgentNotificationEventIDs[sessionID] == eventID {
             pendingAgentNotificationEventIDs.removeValue(forKey: sessionID)
         }
         let identifier = HolyAgentNotificationPolicy.requestIdentifier(
@@ -4659,7 +4698,7 @@ final class HolyWorkspaceStore: ObservableObject {
         case .failure:
             agentNotificationLedger.noteNotPosted(identifier)
         }
-        guard agentNotificationRetryEventIDs[sessionID] == envelope.eventIdentity else {
+        guard agentNotificationRetryEventIDs[sessionID] == eventID else {
             if case .success = result {
                 // Focus can acknowledge and remove a request while the system
                 // is still accepting it. Remove it again after that late add.
@@ -4673,8 +4712,8 @@ final class HolyWorkspaceStore: ObservableObject {
             guard var metadata = attentionMetadataBySessionID[sessionID] else { return }
             metadata.notificationTrackingVersion = HolySessionAttentionMetadata.currentNotificationTrackingVersion
             _ = metadata.acknowledgeAuthoritativeNotification(
-                eventID: envelope.eventIdentity,
-                occurredAtMilliseconds: HolyAgentNotificationPolicy.committedAtMilliseconds(
+                eventID: eventID,
+                occurredAtMilliseconds: HolyAgentNotificationPolicy.alertOccurredAtMilliseconds(
                     envelope: envelope,
                     observedAt: observedAt
                 ),
@@ -4717,7 +4756,7 @@ final class HolyWorkspaceStore: ObservableObject {
                     return
                 }
                 guard let self,
-                      self.agentNotificationRetryEventIDs[sessionID] == envelope.eventIdentity,
+                      self.agentNotificationRetryEventIDs[sessionID] == eventID,
                       let session = self.session(withID: sessionID) else { return }
                 self.agentNotificationRetryTasks.removeValue(forKey: sessionID)
                 self.scheduleAuthoritativeAgentNotificationIfNeeded(
@@ -4725,6 +4764,31 @@ final class HolyWorkspaceStore: ObservableObject {
                     envelope: envelope,
                     observedAt: observedAt
                 )
+            }
+        }
+    }
+
+    private func retireSupersededWorkingLeaseNotification(for session: HolySession) {
+        let currentEventID = session.agentStateEnvelope.map(HolyAgentNotificationPolicy.eventID(for:))
+        let workingClaimStillValid = producerProcessAliveBySessionID[session.id] != false
+            && !session.surfaceView.processProvablyExited
+            && agentStateConflictBySessionID[session.id] == nil
+        let previousEventIDs = [
+            attentionMetadataBySessionID[session.id]?.lastNotifiedAuthoritativeEventID,
+            pendingAgentNotificationEventIDs[session.id],
+            agentNotificationRetryEventIDs[session.id],
+        ].compactMap(\.self)
+        for eventID in Set(previousEventIDs) where HolyAgentNotificationPolicy.isWorkingLeaseEventID(eventID)
+            && (eventID != currentEventID || !workingClaimStillValid) {
+            agentNotificationLedger.retract([
+                HolyAgentNotificationPolicy.requestIdentifier(sessionID: session.id, eventID: eventID),
+            ])
+            if pendingAgentNotificationEventIDs[session.id] == eventID {
+                pendingAgentNotificationEventIDs.removeValue(forKey: session.id)
+            }
+            if agentNotificationRetryEventIDs[session.id] == eventID {
+                clearAgentNotificationRetryState(for: session.id)
+                notificationIssuesBySessionID.removeValue(forKey: session.id)
             }
         }
     }

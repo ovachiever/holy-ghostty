@@ -450,8 +450,7 @@ struct HolySessionIndicatorEvidence: Equatable {
     /// (quiet for you, but alive) from sleeping (dormant on every axis).
     /// nil degrades to `lastUsedAt`.
     var lastActivityAt: Date? = nil
-    /// Screen-derived phase used only after an authoritative working claim's
-    /// hook lease expires. It cannot override fresh wire truth.
+    /// Diagnostic only. Screen redraws cannot renew an expired hook lease.
     let scrapePhase: HolySessionPhase?
     let now: Date
 }
@@ -490,10 +489,8 @@ enum HolySessionIndicatorPolicy {
                 }
             case .working:
                 // A process may invalidate a claim, but only a newer hook event
-                // can renew its lease. Claude can sit at an idle prompt while
-                // its process and window remain active, so neither fact is
-                // proof of continuing work. After lease expiry, use the current
-                // scrape verdict until fresh wire truth arrives.
+                // can renew its lease. Neither process/window activity nor a
+                // screen-derived working phase proves continuing progress.
                 if evidence.producerProcessAlive != false,
                    let occurredAt = evidence.lifecycleOccurredAt {
                     let age = evidence.now.timeIntervalSince(occurredAt)
@@ -502,13 +499,11 @@ enum HolySessionIndicatorPolicy {
                     }
 
                     if age >= workingLease {
-                        switch evidence.scrapePhase {
-                        case .working:
-                            return .working
-                        case .waitingInput, .failed:
+                        let deadline = occurredAt.addingTimeInterval(workingLease)
+                        let acknowledgedAt = evidence.lastSeenAuthoritativeEventAt
+                            ?? evidence.lastSeenAt ?? .distantPast
+                        if acknowledgedAt < deadline {
                             return .needsUser
-                        case .active, .completed, nil:
-                            break
                         }
                     }
                 }
@@ -550,6 +545,7 @@ struct HolyAgentNotificationEvidence {
     let lastNotifiedEventID: String?
     let lastNotifiedOccurredAtMilliseconds: Int64?
     let processExited: Bool
+    var producerProcessAlive: Bool?
     let now: Date
 }
 
@@ -563,7 +559,55 @@ enum HolyAgentNotificationPolicy {
         sessionID: UUID,
         envelope: HolyAgentStateEnvelope
     ) -> String {
-        requestIdentifier(sessionID: sessionID, eventID: envelope.eventIdentity)
+        requestIdentifier(sessionID: sessionID, eventID: eventID(for: envelope))
+    }
+
+    /// A derived deadline is not a fabricated producer lifecycle. Keep the
+    /// original hook identity and give its one expiry alert a separate key.
+    static func eventID(for envelope: HolyAgentStateEnvelope) -> String {
+        envelope.lifecycle == .working
+            ? "\(envelope.eventIdentity)|working-lease-expired"
+            : envelope.eventIdentity
+    }
+
+    static func isWorkingLeaseEventID(_ eventID: String) -> Bool {
+        eventID.split(separator: "|").count == 3 && eventID.hasSuffix("|working-lease-expired")
+    }
+
+    static func workingLeaseExpiresAt(for envelope: HolyAgentStateEnvelope) -> Date {
+        envelope.occurredAt.addingTimeInterval(HolySessionIndicatorPolicy.workingLease)
+    }
+
+    static func isWorkingLeaseExpired(_ envelope: HolyAgentStateEnvelope, at date: Date) -> Bool {
+        envelope.lifecycle == .working && date >= workingLeaseExpiresAt(for: envelope)
+    }
+
+    static func alertOccurredAtMilliseconds(
+        envelope: HolyAgentStateEnvelope,
+        observedAt: Date
+    ) -> Int64 {
+        if envelope.lifecycle == .working {
+            return timestampMilliseconds(for: workingLeaseExpiresAt(for: envelope))
+        }
+        return committedAtMilliseconds(envelope: envelope, observedAt: observedAt)
+    }
+
+    static func sharedSeenAcknowledges(
+        _ envelope: HolyAgentStateEnvelope,
+        state: HolyAgentSeenState?
+    ) -> Bool {
+        guard let state else { return false }
+        if envelope.lifecycle == .working {
+            return state.acknowledges(eventAtMilliseconds: timestampMilliseconds(
+                for: workingLeaseExpiresAt(for: envelope)
+            ))
+        }
+        return state.acknowledgesNotification(for: envelope)
+    }
+
+    static func workingLeaseEvidenceDetail(for envelope: HolyAgentStateEnvelope) -> String {
+        "Working hook \(envelope.eventIdentity) at \(envelope.occurredAt.ISO8601Format()); "
+            + "lease expired \(workingLeaseExpiresAt(for: envelope).ISO8601Format()) without a newer hook"
     }
 
     static func requestIdentifier(
@@ -574,14 +618,14 @@ enum HolyAgentNotificationPolicy {
     }
 
     static func shouldNotify(for evidence: HolyAgentNotificationEvidence) -> Bool {
-        let committedAtMilliseconds = committedAtMilliseconds(
+        let committedAtMilliseconds = alertOccurredAtMilliseconds(
             envelope: evidence.envelope,
             observedAt: evidence.observedAt
         )
         let trackingStartedAtMilliseconds = timestampMilliseconds(for: evidence.trackingStartedAt)
         guard committedAtMilliseconds >= trackingStartedAtMilliseconds,
               isAfterAcknowledgement(
-                eventID: evidence.envelope.eventIdentity,
+                eventID: eventID(for: evidence.envelope),
                 occurredAtMilliseconds: committedAtMilliseconds,
                 lastEventID: evidence.lastNotifiedEventID,
                 lastOccurredAtMilliseconds: evidence.lastNotifiedOccurredAtMilliseconds
@@ -597,7 +641,11 @@ enum HolyAgentNotificationPolicy {
                 Date(timeIntervalSince1970: TimeInterval(committedAtMilliseconds) / 1_000)
             )
             return age >= 0 && age < HolySessionIndicatorPolicy.needsUserLease
-        case .working, .idle, .ended:
+        case .working:
+            return !evidence.processExited
+                && evidence.producerProcessAlive != false
+                && isWorkingLeaseExpired(evidence.envelope, at: evidence.now)
+        case .idle, .ended:
             return false
         }
     }

@@ -30,7 +30,7 @@ struct HolySessionIndicatorPolicyTests {
 
     @Test func workingLeaseExpiresFailClosed() {
         #expect(kind(lifecycle: .working, occurredAgo: 29 * 60) == .working)
-        #expect(kind(lifecycle: .working, occurredAgo: 30 * 60) == .usedToday)
+        #expect(kind(lifecycle: .working, occurredAgo: 30 * 60) == .needsUser)
     }
 
     @Test func needsUserLeaseAlsoExpiresFailClosed() {
@@ -608,32 +608,32 @@ struct HolySessionIndicatorPolicyTests {
             producerProcessAlive: true,
             producerOutputAgo: 30,
             scrapePhase: .active
-        ) == .usedToday)
+        ) == .needsUser)
         #expect(kind(
             lifecycle: .working,
             occurredAgo: 31 * 60,
             producerProcessAlive: true,
             producerOutputAgo: 10 * 60,
             scrapePhase: .active
-        ) == .usedToday)
-        #expect(kind(lifecycle: .working, occurredAgo: 31 * 60, producerProcessAlive: true) == .usedToday)
+        ) == .needsUser)
+        #expect(kind(lifecycle: .working, occurredAgo: 31 * 60, producerProcessAlive: true) == .needsUser)
         #expect(kind(
             lifecycle: .working,
             occurredAgo: 31 * 60,
             producerProcessAlive: nil,
             producerOutputAgo: 30
-        ) == .usedToday)
+        ) == .needsUser)
         #expect(kind(lifecycle: .working, occurredAgo: 31 * 60, producerProcessAlive: false) == .usedToday)
     }
 
-    @Test func expiredWorkingLeaseFallsBackToCurrentScrapeVerdict() {
+    @Test func screenVerdictsCannotHideAnExpiredWorkingClaim() {
         #expect(kind(
             lifecycle: .working,
             occurredAgo: 31 * 60,
             producerProcessAlive: true,
             producerOutputAgo: 1,
             scrapePhase: .working
-        ) == .working)
+        ) == .needsUser)
         #expect(kind(
             lifecycle: .working,
             occurredAgo: 31 * 60,
@@ -647,7 +647,23 @@ struct HolySessionIndicatorPolicyTests {
             producerProcessAlive: true,
             producerOutputAgo: 1,
             scrapePhase: .active
+        ) == .needsUser)
+    }
+
+    @Test func readingBeforeExpiryDoesNotAcknowledgeTheLaterStall() {
+        let deadline = now.addingTimeInterval(-60)
+        #expect(kind(
+            lifecycle: .working, occurredAgo: HolySessionIndicatorPolicy.workingLease + 60,
+            lastSeenAt: deadline.addingTimeInterval(-1)
+        ) == .needsUser)
+        #expect(kind(
+            lifecycle: .working, occurredAgo: HolySessionIndicatorPolicy.workingLease + 60,
+            lastSeenAuthoritativeEventAt: deadline
         ) == .usedToday)
+        #expect(kind(
+            lifecycle: .working, occurredAgo: 60,
+            lastSeenAuthoritativeEventAt: deadline
+        ) == .working)
     }
 
     @Test func processEvidenceNeverCreatesOrExtendsOtherStates() {
