@@ -1616,6 +1616,12 @@ struct HolySessionOwnership: Equatable {
 struct HolySessionLaunchSpec: Codable, Equatable {
     var runtime: HolySessionRuntime
     var title: String
+    /// Explicit title edits use the same cross-host newer-edit law as notes.
+    /// Missing stamps keep older saved launch specs decodable.
+    var titleUpdatedAtMilliseconds: Int64?
+    /// The roster position travels with the archived record, through the
+    /// existing launch-spec JSON, so discovery order cannot reorder readoption.
+    var rosterOrder: Int?
     var objective: String?
     var note: String?
     /// Millisecond epoch for the last local or merged note edit. A non-nil
@@ -1623,6 +1629,7 @@ struct HolySessionLaunchSpec: Codable, Equatable {
     var noteUpdatedAtMilliseconds: Int64?
     /// User-pinned "focus / today" flag. Optional so existing persisted
     /// launch-spec JSON (without this key) still decodes; nil == not focused.
+    /// It remains pinned until explicitly unpinned, including across midnight.
     var isFocused: Bool? = nil
     /// Millisecond epoch for the last Today-pin edit. The flag may be nil while
     /// this stamp remains present, which represents an authoritative unpin.
@@ -1689,6 +1696,7 @@ struct HolySessionLaunchSpec: Codable, Equatable {
     init(
         runtime: HolySessionRuntime = .shell,
         title: String,
+        titleUpdatedAtMilliseconds: Int64? = nil,
         objective: String? = nil,
         note: String? = nil,
         noteUpdatedAtMilliseconds: Int64? = nil,
@@ -1707,6 +1715,7 @@ struct HolySessionLaunchSpec: Codable, Equatable {
     ) {
         self.runtime = runtime
         self.title = title
+        self.titleUpdatedAtMilliseconds = titleUpdatedAtMilliseconds
         self.objective = objective
         self.note = note
         self.noteUpdatedAtMilliseconds = noteUpdatedAtMilliseconds
@@ -1760,6 +1769,8 @@ struct HolySessionLaunchSpec: Codable, Equatable {
     var normalizedForTemplate: Self {
         var copy = self
         copy.note = nil
+        copy.titleUpdatedAtMilliseconds = nil
+        copy.rosterOrder = nil
         copy.noteUpdatedAtMilliseconds = nil
         copy.providerSessionID = nil
         copy.isFocused = nil

@@ -1690,6 +1690,9 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     func persistSessionOrder() {
+        for (order, session) in sessions.enumerated() {
+            session.setRosterOrder(order)
+        }
         persist()
     }
 
@@ -1712,17 +1715,6 @@ final class HolyWorkspaceStore: ObservableObject {
     func rename(_ session: HolySession, to newTitle: String) {
         session.rename(to: newTitle)
         persist()
-
-        guard let command = HolyTmuxSessionTitleUpdateCommand.command(
-            for: session.record.launchSpec,
-            title: newTitle
-        ) else {
-            return
-        }
-
-        Task.detached(priority: .utility) {
-            _ = command.run()
-        }
     }
 
     func setNote(_ session: HolySession, to note: String?) {
@@ -3788,6 +3780,12 @@ final class HolyWorkspaceStore: ObservableObject {
         synchronizedMetadata: HolyTmuxSessionMetadataSnapshot
     ) -> HolySessionLaunchSpec {
         var launchSpec = launchSpec
+        if let title = synchronizedMetadata.title,
+           title.isValid,
+           let stamp = title.updatedAtMilliseconds {
+            launchSpec.title = title.value
+            launchSpec.titleUpdatedAtMilliseconds = stamp
+        }
         if let note = synchronizedMetadata.note,
            note.isValid,
            let updatedAtMilliseconds = note.updatedAtMilliseconds {
@@ -3807,33 +3805,7 @@ final class HolyWorkspaceStore: ObservableObject {
         into launchSpec: HolySessionLaunchSpec,
         from synchronizedMetadata: HolyTmuxSessionMetadataSnapshot
     ) -> HolySessionLaunchSpec {
-        var launchSpec = launchSpec
-        let localNote = HolyTmuxSessionMetadataField<String?>(
-            value: launchSpec.note,
-            updatedAtMilliseconds: launchSpec.noteUpdatedAtMilliseconds,
-            isPresent: launchSpec.note != nil || launchSpec.noteUpdatedAtMilliseconds != nil
-        )
-        if case let .applyRemote(value, updatedAtMilliseconds) = HolyTmuxSessionMetadataMerge.action(
-            local: localNote,
-            remote: synchronizedMetadata.note
-        ) {
-            launchSpec.note = value
-            launchSpec.noteUpdatedAtMilliseconds = updatedAtMilliseconds
-        }
-
-        let localTodayPin = HolyTmuxSessionMetadataField(
-            value: launchSpec.isFocused ?? false,
-            updatedAtMilliseconds: launchSpec.todayPinUpdatedAtMilliseconds,
-            isPresent: launchSpec.isFocused == true || launchSpec.todayPinUpdatedAtMilliseconds != nil
-        )
-        if case let .applyRemote(value, updatedAtMilliseconds) = HolyTmuxSessionMetadataMerge.action(
-            local: localTodayPin,
-            remote: synchronizedMetadata.todayPin
-        ) {
-            launchSpec.isFocused = value ? true : nil
-            launchSpec.todayPinUpdatedAtMilliseconds = updatedAtMilliseconds
-        }
-        return launchSpec
+        HolyTmuxSessionMetadataMerge.resolve(launchSpec, from: synchronizedMetadata).launchSpec
     }
 
     private func applyDiscoveredLocalSessionMetadata(_ discoveredSessions: [HolyDiscoveredTmuxSession]) -> Bool {
@@ -5029,7 +5001,7 @@ private struct HolyDraftLaunchAssessment {
     let ownershipPreview: HolySessionOwnership?
 }
 
-private struct HolyLocalTmuxSessionKey: Equatable {
+struct HolyLocalTmuxSessionKey: Equatable {
     let tmuxSocketName: String?
     let tmuxSessionName: String
 
@@ -5045,7 +5017,7 @@ private struct HolyLocalTmuxSessionKey: Equatable {
     }
 }
 
-private struct HolyRemoteTmuxSessionKey: Equatable {
+struct HolyRemoteTmuxSessionKey: Equatable {
     let sshDestination: String
     let tmuxSocketName: String?
     let tmuxSessionName: String
@@ -5065,7 +5037,7 @@ private struct HolyRemoteTmuxSessionKey: Equatable {
     }
 }
 
-private enum HolyTmuxSessionKey: Equatable {
+enum HolyTmuxSessionKey: Equatable {
     case local(HolyLocalTmuxSessionKey)
     case remote(HolyRemoteTmuxSessionKey)
 

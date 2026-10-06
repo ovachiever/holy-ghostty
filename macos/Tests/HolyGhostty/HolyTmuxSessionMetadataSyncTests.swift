@@ -17,6 +17,7 @@ private let holyTmuxAvailableForSessionMetadataTests: Bool = {
     }
 }()
 
+@Suite(.serialized)
 struct HolyTmuxSessionMetadataSyncTests {
     @Test func multilineEmojiNoteEncodingRoundTripsByteExactly() throws {
         let note = "First line\nSecond line 👻\nCompass: 🧭"
@@ -86,8 +87,8 @@ struct HolyTmuxSessionMetadataSyncTests {
             isPresent: true
         )
 
-        #expect(HolyTmuxSessionMetadataMerge.action(local: local, remote: equalRemote) == .keepLocal)
-        #expect(HolyTmuxSessionMetadataMerge.action(local: local, remote: timestampLessRemote) == .keepLocal)
+        #expect(HolyTmuxSessionMetadataMerge.action(local: local, remote: equalRemote) == .conflict)
+        #expect(HolyTmuxSessionMetadataMerge.action(local: local, remote: timestampLessRemote) == .conflict)
     }
 
     @Test func absentRemoteSelfHealsLocalButDoesNotManufactureBlankState() {
@@ -225,8 +226,10 @@ struct HolyTmuxSessionMetadataSyncTests {
         #expect(localScript.contains("'display-message' '-p' '-t' 'metadata-session' '#{session_id}'"))
         #expect(localScript.contains("[ \"$holy_session_name\" = 'metadata-session' ]"))
         #expect(localScript.contains("'-t' \"$holy_session_id\""))
-        #expect(localScript.contains("'@holy_note_v1'"))
-        #expect(localScript.contains("'@holy_note_updated_at_v1' '800'"))
+        #expect(localScript.contains("if-shell -F"))
+        #expect(localScript.contains("@holy_note_v1"))
+        #expect(localScript.contains("@holy_note_updated_at_v1 800"))
+        #expect(localScript.contains("HOLY_METADATA_CONFLICT"))
 
         let sharedSeen = try #require(HolyAgentSeenState.seen(
             acknowledgingEventAtMilliseconds: 799,
@@ -275,7 +278,10 @@ struct HolyTmuxSessionMetadataSyncTests {
                     + "-s \(actualName) 'sleep 30'"
             ) == 0
         )
-        defer { _ = runShell("tmux -L \(socketName) kill-server >/dev/null 2>&1 || true") }
+        defer {
+            _ = runShell("tmux -L \(socketName) kill-server >/dev/null 2>&1 || true")
+            try? FileManager.default.removeItem(atPath: "/tmp/tmux-\(getuid())/\(socketName)")
+        }
 
         var launchSpec = HolySessionLaunchSpec.interactiveTmuxShell()
         launchSpec.note = "must not land on a prefix match"
@@ -300,6 +306,17 @@ struct HolyTmuxSessionMetadataSyncTests {
 
     @Test(.enabled(if: holyTmuxAvailableForSessionMetadataTests))
     func realTmuxPTYRoundTripsVersionedNoteAndPinThroughDiscovery() async throws {
+        let previousDatabase = getenv("HOLY_HOST_STATE_DATABASE").map { String(cString: $0) }
+        let database = FileManager.default.temporaryDirectory.appendingPathComponent("holy-metadata-\(UUID()).sqlite3")
+        setenv("HOLY_HOST_STATE_DATABASE", database.path, 1)
+        defer {
+            if let previousDatabase {
+                setenv("HOLY_HOST_STATE_DATABASE", previousDatabase, 1)
+            } else {
+                unsetenv("HOLY_HOST_STATE_DATABASE")
+            }
+            for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: database.path + suffix) }
+        }
         let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let socketName = "hms-\(suffix.prefix(12))"
         let sessionName = "metadata-\(suffix.prefix(12))"
@@ -313,7 +330,10 @@ struct HolyTmuxSessionMetadataSyncTests {
                     + "tmux -L \(socketName) -f /dev/null new-session -d -s \(sessionName) 'sleep 30'"
             ) == 0
         )
-        defer { _ = runShell("tmux -L \(socketName) kill-server >/dev/null 2>&1 || true") }
+        defer {
+            _ = runShell("tmux -L \(socketName) kill-server >/dev/null 2>&1 || true")
+            try? FileManager.default.removeItem(atPath: "/tmp/tmux-\(getuid())/\(socketName)")
+        }
 
         let attach = Process()
         attach.executableURL = URL(fileURLWithPath: "/usr/bin/script")
@@ -343,6 +363,7 @@ struct HolyTmuxSessionMetadataSyncTests {
 
         let note = "Cross-host line one\nline two 👻🧭"
         var launchSpec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Metadata Roundtrip")
+        launchSpec.titleUpdatedAtMilliseconds = 1_784_555_000_125
         launchSpec.note = note
         launchSpec.noteUpdatedAtMilliseconds = 1_784_555_000_123
         launchSpec.isFocused = true
@@ -408,10 +429,29 @@ struct HolyTmuxSessionMetadataSyncTests {
             )
         let discovered = try #require(sessions.first)
         #expect(discovered.sessionName == sessionName)
+        #expect(discovered.synchronizedMetadata.title?.value == "Metadata Roundtrip")
+        #expect(discovered.synchronizedMetadata.title?.updatedAtMilliseconds == 1_784_555_000_125)
         #expect(discovered.synchronizedMetadata.note?.value == note)
         #expect(discovered.synchronizedMetadata.note?.updatedAtMilliseconds == 1_784_555_000_123)
         #expect(discovered.synchronizedMetadata.todayPin?.value == true)
         #expect(discovered.synchronizedMetadata.todayPin?.updatedAtMilliseconds == 1_784_555_000_124)
+
+        // A delayed client must not undo the edit that reached the host first.
+        var stale = launchSpec
+        stale.note = "stale row"
+        stale.noteUpdatedAtMilliseconds = launchSpec.noteUpdatedAtMilliseconds! - 1
+        let stalePayload = try #require(HolyTmuxSessionMetadataPayload(launchSpec: stale))
+        let staleCommand = try #require(HolyTmuxSessionMetadataUpdateCommand.command(for: stale, payload: stalePayload))
+        let staleSucceeded = staleCommand.run()
+        #expect(!staleSucceeded)
+        #expect(runShellOutput("tmux -L \(socketName) show-options -qv -t '\(sessionName)' @holy_note_v1")
+            == HolyTmuxSessionMetadataCodec.encodeNote(note))
+
+        stale.noteUpdatedAtMilliseconds = launchSpec.noteUpdatedAtMilliseconds
+        let conflictPayload = try #require(HolyTmuxSessionMetadataPayload(launchSpec: stale))
+        let conflictCommand = try #require(HolyTmuxSessionMetadataUpdateCommand.command(for: stale, payload: conflictPayload))
+        let conflictSucceeded = conflictCommand.run()
+        #expect(!conflictSucceeded)
 
         _ = runShell("tmux -L \(socketName) kill-server >/dev/null 2>&1 || true")
         #expect(try waitUntil(timeout: 3) { !attach.isRunning })

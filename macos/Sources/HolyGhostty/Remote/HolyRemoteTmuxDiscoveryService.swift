@@ -963,6 +963,8 @@ actor HolyRemoteTmuxDiscoveryService {
           note_updated_at_v1=$(option_value "$session_name" @holy_note_updated_at_v1)
           today_pin_v1=$(option_value "$session_name" @holy_today_pin_v1)
           today_pin_updated_at_v1=$(option_value "$session_name" @holy_today_pin_updated_at_v1)
+          title_v1=$(option_value "$session_name" @holy_title_v1)
+          title_updated_at_v1=$(option_value "$session_name" @holy_title_updated_at_v1)
           [[ -n "$command$task_title$task_source$note_v1$note_updated_at_v1$today_pin_v1$today_pin_updated_at_v1" ]] && holy_session_options=1
           git_fields=$(git_metadata "$working_directory")
 
@@ -978,12 +980,14 @@ actor HolyRemoteTmuxDiscoveryService {
             "$(sanitize "$task_title")" "$sep" \
             "$(sanitize "$task_source")" "$sep" \
             "$git_fields"
-          printf '%s%s%s%s%s%s%s%s%s%s\\n' \
+          printf '%s%s%s%s%s%s%s%s%s%s%s%s%s%s\\n' \
             "$sep" "$(sanitize "$note_v1")" \
             "$sep" "$(sanitize "$note_updated_at_v1")" \
             "$sep" "$(sanitize "$today_pin_v1")" \
             "$sep" "$(sanitize "$today_pin_updated_at_v1")" \
-            "$sep" "$holy_session_options"
+            "$sep" "$holy_session_options" \
+            "$sep" "$(sanitize "$title_v1")" \
+            "$sep" "$(sanitize "$title_updated_at_v1")"
         done <<<"$inventory"
         """
     }
@@ -1106,7 +1110,9 @@ private extension HolyRemoteTmuxDiscoveryService {
             encodedNote: fields[19],
             noteUpdatedAt: fields[20],
             todayPin: fields[21],
-            todayPinUpdatedAt: fields[22]
+            todayPinUpdatedAt: fields[22],
+            encodedTitle: fields.count > 24 ? fields[24] : "",
+            titleUpdatedAt: fields.count > 25 ? fields[25] : ""
         )
     }
 

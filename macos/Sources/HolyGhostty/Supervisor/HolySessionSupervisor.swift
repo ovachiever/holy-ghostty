@@ -244,7 +244,7 @@ final class HolySessionSupervisor {
             )
         }
 
-        let restoredSessions = presentRecords.map { record in
+        let restoredSessions = Self.inRosterOrder(presentRecords).map { record in
             HolySession(record: record, app: app)
         }
         let retainedArchivedSessions = snapshot.archivedSessions
@@ -534,11 +534,12 @@ final class HolySessionSupervisor {
             changed = true
         }
 
-        if let title = stableTitle(metadata.title),
+        if launchSpec.titleUpdatedAtMilliseconds == nil,
+           let title = stableTitle(metadata.title),
            launchSpec.title.holyTrimmed != title {
             launchSpec.title = title
             changed = true
-        } else if isLiveAgentStatusTitle(launchSpec.title) {
+        } else if launchSpec.titleUpdatedAtMilliseconds == nil, isLiveAgentStatusTitle(launchSpec.title) {
             launchSpec.title = launchSpec.runtime.displayName
             changed = true
         }
@@ -724,11 +725,28 @@ final class HolySessionSupervisor {
         relaunchedFrom archivedSession: HolyArchivedSession? = nil
     ) -> HolySessionCreationResult? {
         guard let app = ghostty.app else { return nil }
-        let realizedLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
-        let session = HolySession(record: .init(launchSpec: realizedLaunchSpec), app: app)
+        var realizedLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
+        let record: HolySessionRecord
+        if let archivedSession {
+            guard !state.sessions.contains(where: { $0.id == archivedSession.sourceSessionID }) else { return nil }
+            record = Self.readoptedRecord(archivedSession, launchSpec: realizedLaunchSpec, updatedAt: .now)
+        } else {
+            let orders = state.sessions.compactMap { $0.record.launchSpec.rosterOrder }
+                + state.archivedSessions.compactMap { $0.record.launchSpec.rosterOrder }
+            realizedLaunchSpec.rosterOrder = (orders.max() ?? (state.sessions.count - 1)) + 1
+            record = .init(launchSpec: realizedLaunchSpec)
+        }
+        let session = HolySession(record: record, app: app)
 
         var nextState = state
         nextState.sessions.append(session)
+        Self.sortRoster(&nextState.sessions)
+        if let archivedSession {
+            nextState.archivedSessions.removeAll { $0.sourceSessionID == archivedSession.sourceSessionID }
+            if nextState.selectedArchivedSessionID == archivedSession.id {
+                nextState.selectedArchivedSessionID = nextState.archivedSessions.first?.id
+            }
+        }
         nextState.selectedSessionID = session.id
 
         let pendingEvents: [HolySessionEventDraft]
@@ -764,7 +782,12 @@ final class HolySessionSupervisor {
         in state: HolySessionStoreState
     ) -> HolySessionCreationResult? {
         guard let app = ghostty.app,
-              !state.sessions.contains(where: { $0.id == archivedSession.sourceSessionID }) else {
+              !state.sessions.contains(where: {
+                  $0.id == archivedSession.sourceSessionID || (
+                      HolyTmuxSessionKey(launchSpec: launchSpec) != nil
+                          && HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == HolyTmuxSessionKey(launchSpec: launchSpec)
+                  )
+              }) else {
             return nil
         }
 
@@ -775,11 +798,12 @@ final class HolySessionSupervisor {
         )
         let session = HolySession(record: record, app: app)
         var nextState = state
-        nextState.archivedSessions.removeAll { $0.id == archivedSession.id }
+        nextState.archivedSessions.removeAll { $0.sourceSessionID == archivedSession.sourceSessionID }
         if nextState.selectedArchivedSessionID == archivedSession.id {
             nextState.selectedArchivedSessionID = nextState.archivedSessions.first?.id
         }
         nextState.sessions.append(session)
+        Self.sortRoster(&nextState.sessions)
 
         return .init(
             state: nextState,
@@ -796,18 +820,39 @@ final class HolySessionSupervisor {
         updatedAt: Date
     ) -> HolySessionRecord {
         var restoredLaunchSpec = launchSpec
-        // Notes and focus pins are user-owned roster metadata. Discovery can
-        // refresh how Holy reaches a tmux session, but it must never erase the
-        // user's annotations when that stable session identity is re-adopted.
-        restoredLaunchSpec.note = archivedSession.record.launchSpec.note
-        restoredLaunchSpec.isFocused = archivedSession.record.launchSpec.isFocused
+        let metadata = HolyTmuxSessionMetadataMerge.resolve(
+            archivedSession.record.launchSpec,
+            from: .stored(in: launchSpec)
+        ).launchSpec
+        restoredLaunchSpec.title = metadata.title
+        restoredLaunchSpec.titleUpdatedAtMilliseconds = metadata.titleUpdatedAtMilliseconds
+        restoredLaunchSpec.note = metadata.note
+        restoredLaunchSpec.noteUpdatedAtMilliseconds = metadata.noteUpdatedAtMilliseconds
+        restoredLaunchSpec.isFocused = metadata.isFocused
+        restoredLaunchSpec.todayPinUpdatedAtMilliseconds = metadata.todayPinUpdatedAtMilliseconds
+        restoredLaunchSpec.rosterOrder = archivedSession.record.launchSpec.rosterOrder
 
         return HolySessionRecord(
             id: archivedSession.sourceSessionID,
             launchSpec: restoredLaunchSpec,
+            harnessSessionID: archivedSession.record.effectiveHarnessSessionID,
             createdAt: archivedSession.record.createdAt,
             updatedAt: updatedAt
         )
+    }
+
+    nonisolated static func inRosterOrder(_ records: [HolySessionRecord]) -> [HolySessionRecord] {
+        records.enumerated().sorted {
+            let left = $0.element.launchSpec.rosterOrder ?? $0.offset
+            let right = $1.element.launchSpec.rosterOrder ?? $1.offset
+            return left == right ? $0.offset < $1.offset : left < right
+        }.map(\.element)
+    }
+
+    private static func sortRoster(_ sessions: inout [HolySession]) {
+        let records = inRosterOrder(sessions.map(\.record))
+        let byID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+        sessions = records.compactMap { byID[$0.id] }
     }
 
     func reattach(_ session: HolySession, in state: HolySessionStoreState) -> HolySessionStoreMutationResult? {
@@ -826,6 +871,9 @@ final class HolySessionSupervisor {
     }
 
     func archive(_ session: HolySession, in state: HolySessionStoreState) -> HolySessionArchiveResult {
+        if let order = state.sessions.firstIndex(where: { $0.id == session.id }) {
+            session.setRosterOrder(order)
+        }
         let archivedSession = session.archiveSnapshot()
         var nextState = state
         nextState.archivedSessions.removeAll { $0.sourceSessionID == session.id }

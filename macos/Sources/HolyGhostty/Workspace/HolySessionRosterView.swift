@@ -978,6 +978,14 @@ private struct HolyRosterRow: View {
                     .help(killError)
             }
 
+            if let issue = session.metadataSyncIssue {
+                Label(issue, systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 9))
+                    .foregroundStyle(HolyGhosttyTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(issue)
+            }
+
             if let paneLabel, !isEditingNote {
                 Text(paneLabel)
                     .font(.system(size: 8, weight: .semibold, design: .rounded))

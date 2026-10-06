@@ -29,7 +29,9 @@ enum HolyTmuxSessionMetadataCodec {
         encodedNote: String,
         noteUpdatedAt: String,
         todayPin: String,
-        todayPinUpdatedAt: String
+        todayPinUpdatedAt: String,
+        encodedTitle: String = "",
+        titleUpdatedAt: String = ""
     ) -> HolyTmuxSessionMetadataSnapshot {
         let noteWasPresent = !encodedNote.isEmpty || !noteUpdatedAt.isEmpty
         let note: HolyTmuxSessionMetadataField<String?>?
@@ -81,7 +83,19 @@ enum HolyTmuxSessionMetadataCodec {
             decodedTodayPin = nil
         }
 
-        return .init(note: note, todayPin: decodedTodayPin)
+        var snapshot = HolyTmuxSessionMetadataSnapshot(note: note, todayPin: decodedTodayPin)
+        if !encodedTitle.isEmpty || !titleUpdatedAt.isEmpty {
+            if case let .value(title) = decodeNote(encodedTitle), let title {
+                snapshot.title = .init(
+                    value: title,
+                    updatedAtMilliseconds: timestamp(from: titleUpdatedAt),
+                    isPresent: true
+                )
+            } else {
+                snapshot.title = .init(value: "", updatedAtMilliseconds: nil, isPresent: true, isValid: false)
+            }
+        }
+        return snapshot
     }
 
     private static func timestamp(from rawValue: String) -> Int64? {
@@ -113,17 +127,85 @@ struct HolyTmuxSessionMetadataField<Value: Equatable & Sendable>: Equatable, Sen
 struct HolyTmuxSessionMetadataSnapshot: Equatable, Sendable {
     var note: HolyTmuxSessionMetadataField<String?>?
     var todayPin: HolyTmuxSessionMetadataField<Bool>?
+    var title: HolyTmuxSessionMetadataField<String>?
 
     static let empty = Self()
+
+    static func stored(in spec: HolySessionLaunchSpec) -> Self {
+        .init(
+            note: spec.note != nil || spec.noteUpdatedAtMilliseconds != nil
+                ? .init(value: spec.note, updatedAtMilliseconds: spec.noteUpdatedAtMilliseconds, isPresent: true) : nil,
+            todayPin: spec.isFocused == true || spec.todayPinUpdatedAtMilliseconds != nil
+                ? .init(value: spec.isFocused ?? false, updatedAtMilliseconds: spec.todayPinUpdatedAtMilliseconds, isPresent: true) : nil,
+            title: spec.titleUpdatedAtMilliseconds.map {
+                .init(value: spec.title, updatedAtMilliseconds: $0, isPresent: true)
+            }
+        )
+    }
 }
 
 enum HolyTmuxSessionMetadataMergeAction<Value: Equatable & Sendable>: Equatable, Sendable {
     case keepLocal
     case applyRemote(value: Value, updatedAtMilliseconds: Int64)
     case publishLocal
+    case conflict
 }
 
 enum HolyTmuxSessionMetadataMerge {
+    enum Field: String, CaseIterable, Sendable {
+        case title = "title"
+        case note = "note"
+        case todayPin = "Today pin"
+    }
+
+    struct Resolution {
+        var launchSpec: HolySessionLaunchSpec
+        var fieldsToPublish: Set<Field> = []
+        var conflicts: Set<Field> = []
+    }
+
+    /// One merge law for live discovery, archive readoption and relaunch.
+    /// Values always travel with their own timestamps, including tombstones.
+    static func resolve(
+        _ launchSpec: HolySessionLaunchSpec,
+        from remote: HolyTmuxSessionMetadataSnapshot
+    ) -> Resolution {
+        var result = Resolution(launchSpec: launchSpec)
+        func field<Value: Equatable & Sendable>(
+            _ field: Field, value: inout Value, timestamp: inout Int64?, present: Bool,
+            remote: HolyTmuxSessionMetadataField<Value>?
+        ) {
+            let local = HolyTmuxSessionMetadataField(value: value, updatedAtMilliseconds: timestamp, isPresent: present)
+            switch action(local: local, remote: remote) {
+            case .keepLocal: break
+            case let .applyRemote(newValue, newTimestamp):
+                value = newValue
+                timestamp = newTimestamp
+            case .publishLocal: result.fieldsToPublish.insert(field)
+            case .conflict: result.conflicts.insert(field)
+            }
+        }
+        var title = launchSpec.title
+        var titleStamp = launchSpec.titleUpdatedAtMilliseconds
+        field(.title, value: &title, timestamp: &titleStamp,
+              present: !title.isEmpty, remote: remote.title)
+        var note = launchSpec.note
+        var noteStamp = launchSpec.noteUpdatedAtMilliseconds
+        field(.note, value: &note, timestamp: &noteStamp,
+              present: note != nil || noteStamp != nil, remote: remote.note)
+        var pinned = launchSpec.isFocused ?? false
+        var pinStamp = launchSpec.todayPinUpdatedAtMilliseconds
+        field(.todayPin, value: &pinned, timestamp: &pinStamp,
+              present: pinned || pinStamp != nil, remote: remote.todayPin)
+        result.launchSpec.title = title
+        result.launchSpec.titleUpdatedAtMilliseconds = titleStamp
+        result.launchSpec.note = note
+        result.launchSpec.noteUpdatedAtMilliseconds = noteStamp
+        result.launchSpec.isFocused = pinned ? true : nil
+        result.launchSpec.todayPinUpdatedAtMilliseconds = pinStamp
+        return result
+    }
+
     static func action<Value: Equatable & Sendable>(
         local: HolyTmuxSessionMetadataField<Value>,
         remote: HolyTmuxSessionMetadataField<Value>?
@@ -133,7 +215,7 @@ enum HolyTmuxSessionMetadataMerge {
         }
         guard remote.isValid,
               let remoteUpdatedAt = remote.updatedAtMilliseconds else {
-            return .keepLocal
+            return remote.isValid && local.value == remote.value ? .keepLocal : .conflict
         }
 
         guard let localUpdatedAt = local.updatedAtMilliseconds else {
@@ -143,7 +225,7 @@ enum HolyTmuxSessionMetadataMerge {
                     updatedAtMilliseconds: remoteUpdatedAt
                 )
             }
-            return .keepLocal
+            return .conflict
         }
 
         if remoteUpdatedAt > localUpdatedAt {
@@ -155,7 +237,7 @@ enum HolyTmuxSessionMetadataMerge {
         if remoteUpdatedAt < localUpdatedAt {
             return .publishLocal
         }
-        return .keepLocal
+        return local.value == remote.value ? .keepLocal : .conflict
     }
 }
 
@@ -173,6 +255,8 @@ enum HolyTmuxSessionMetadataClock {
 }
 
 struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
+    let encodedTitle: String?
+    let titleUpdatedAtMilliseconds: Int64?
     let encodedNote: String?
     let noteUpdatedAtMilliseconds: Int64?
     let todayPin: Bool?
@@ -182,7 +266,8 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     init?(
         launchSpec: HolySessionLaunchSpec,
         includeNote: Bool = true,
-        includeTodayPin: Bool = true
+        includeTodayPin: Bool = true,
+        includeTitle: Bool = true
     ) {
         var encodedNote: String?
         var noteUpdatedAtMilliseconds: Int64?
@@ -204,9 +289,14 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
             todayPinUpdatedAtMilliseconds = nil
         }
 
-        guard noteUpdatedAtMilliseconds != nil || todayPinUpdatedAtMilliseconds != nil else {
+        let encodedTitle = includeTitle && launchSpec.titleUpdatedAtMilliseconds != nil
+            ? HolyTmuxSessionMetadataCodec.encodeNote(launchSpec.title) : nil
+        let titleStamp = encodedTitle == nil ? nil : launchSpec.titleUpdatedAtMilliseconds
+        guard noteUpdatedAtMilliseconds != nil || todayPinUpdatedAtMilliseconds != nil || titleStamp != nil else {
             return nil
         }
+        self.encodedTitle = encodedTitle
+        self.titleUpdatedAtMilliseconds = titleStamp
         self.encodedNote = encodedNote
         self.noteUpdatedAtMilliseconds = noteUpdatedAtMilliseconds
         self.todayPin = todayPin
@@ -215,6 +305,8 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     }
 
     init(seenState: HolyAgentSeenState) {
+        encodedTitle = nil
+        titleUpdatedAtMilliseconds = nil
         encodedNote = nil
         noteUpdatedAtMilliseconds = nil
         todayPin = nil
@@ -223,12 +315,16 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     }
 
     private init(
+        encodedTitle: String?,
+        titleUpdatedAtMilliseconds: Int64?,
         encodedNote: String?,
         noteUpdatedAtMilliseconds: Int64?,
         todayPin: Bool?,
         todayPinUpdatedAtMilliseconds: Int64?,
         seenStateWireValue: String?
     ) {
+        self.encodedTitle = encodedTitle
+        self.titleUpdatedAtMilliseconds = titleUpdatedAtMilliseconds
         self.encodedNote = encodedNote
         self.noteUpdatedAtMilliseconds = noteUpdatedAtMilliseconds
         self.todayPin = todayPin
@@ -237,10 +333,13 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     }
 
     func merging(_ newer: Self) -> Self {
+        let hasNewerTitle = newer.titleUpdatedAtMilliseconds != nil
         let hasNewerNote = newer.noteUpdatedAtMilliseconds != nil
         let hasNewerTodayPin = newer.todayPinUpdatedAtMilliseconds != nil
         let hasNewerSeenState = newer.seenStateWireValue != nil
         return .init(
+            encodedTitle: hasNewerTitle ? newer.encodedTitle : encodedTitle,
+            titleUpdatedAtMilliseconds: hasNewerTitle ? newer.titleUpdatedAtMilliseconds : titleUpdatedAtMilliseconds,
             encodedNote: hasNewerNote ? newer.encodedNote : encodedNote,
             noteUpdatedAtMilliseconds: hasNewerNote
                 ? newer.noteUpdatedAtMilliseconds
@@ -282,27 +381,29 @@ struct HolyTmuxSessionMetadataUpdateCommand: Sendable, Equatable {
         ])
         let resolveSessionNameSuffix = shellCommand(["#{session_name}"])
         var commands: [String] = []
-        if let encodedNote = payload.encodedNote,
-           let updatedAt = payload.noteUpdatedAtMilliseconds {
-            commands.append(
-                "\(tmuxCommandPrefix) 'set-option' '-q' '-t' \"$holy_session_id\" "
-                    + "'@holy_note_v1' \(posixQuote(encodedNote))"
-            )
-            commands.append(
-                "\(tmuxCommandPrefix) 'set-option' '-q' '-t' \"$holy_session_id\" "
-                    + "'@holy_note_updated_at_v1' '\(updatedAt)'"
-            )
+        if let encodedTitle = payload.encodedTitle, let stamp = payload.titleUpdatedAtMilliseconds {
+            let legacyTitle: String?
+            if case let .value(title) = HolyTmuxSessionMetadataCodec.decodeNote(encodedTitle) {
+                legacyTitle = title
+            } else {
+                legacyTitle = nil
+            }
+            commands.append(versionedWrite(
+                prefix: tmuxCommandPrefix, option: "@holy_title_v1", stampOption: "@holy_title_updated_at_v1",
+                value: encodedTitle, stamp: stamp, legacyTitle: legacyTitle
+            ))
         }
-        if let todayPin = payload.todayPin,
-           let updatedAt = payload.todayPinUpdatedAtMilliseconds {
-            commands.append(
-                "\(tmuxCommandPrefix) 'set-option' '-q' '-t' \"$holy_session_id\" "
-                    + "'@holy_today_pin_v1' '\(todayPin ? "1" : "0")'"
-            )
-            commands.append(
-                "\(tmuxCommandPrefix) 'set-option' '-q' '-t' \"$holy_session_id\" "
-                    + "'@holy_today_pin_updated_at_v1' '\(updatedAt)'"
-            )
+        if let encodedNote = payload.encodedNote, let stamp = payload.noteUpdatedAtMilliseconds {
+            commands.append(versionedWrite(
+                prefix: tmuxCommandPrefix, option: "@holy_note_v1", stampOption: "@holy_note_updated_at_v1",
+                value: encodedNote, stamp: stamp
+            ))
+        }
+        if let pin = payload.todayPin, let stamp = payload.todayPinUpdatedAtMilliseconds {
+            commands.append(versionedWrite(
+                prefix: tmuxCommandPrefix, option: "@holy_today_pin_v1", stampOption: "@holy_today_pin_updated_at_v1",
+                value: pin ? "1" : "0", stamp: stamp
+            ))
         }
         if let seenStateWireValue = payload.seenStateWireValue {
             commands.append(
@@ -368,12 +469,41 @@ struct HolyTmuxSessionMetadataUpdateCommand: Sendable, Equatable {
         )
     }
 
+    /// Compare and write inside tmux's server command queue. A delayed client
+    /// cannot overwrite a newer host value, and equal-stamp disagreements
+    /// become an explicit refusal. -F executes no shell between the comparison
+    /// and the adjacent value/stamp writes.
+    private static func versionedWrite(
+        prefix: String, option: String, stampOption: String,
+        value: String, stamp: Int64, legacyTitle: String? = nil
+    ) -> String {
+        let remoteStamp = "#{\(stampOption)}"
+        let remoteValue = "#{\(option)}"
+        let sameValue = "#{==:\(remoteValue),\(value)}"
+        let absent = "#{&&:#{==:\(remoteStamp),},#{||:#{==:\(remoteValue),},\(sameValue)}}"
+        let newer = "#{&&:#{m/r:^[0-9]+$,\(remoteStamp)},#{e|<:\(remoteStamp),\(stamp)}}"
+        let identical = "#{&&:#{==:\(remoteStamp),\(stamp)},\(sameValue)}"
+        let condition = "#{||:\(absent),#{||:\(newer),\(identical)}}"
+        // The immutable tmux id is expanded by the outer shell, then single
+        // quoted for tmux's command parser. User strings are always quoted.
+        let target = "\"'$holy_session_id'\""
+        let write = posixQuote("set-option -t ") + target
+            + posixQuote(" \(option) \(posixQuote(value)); set-option -t ") + target
+            + posixQuote(" \(stampOption) \(stamp)")
+        let legacy = legacyTitle.map {
+            posixQuote("; set-option -t ") + target + posixQuote(" @holy_title \(posixQuote($0))")
+        } ?? ""
+        return "\(prefix) if-shell -F -t \"${holy_session_id}:\" \(posixQuote(condition)) \(write)\(legacy) "
+            + posixQuote("display-message -p HOLY_METADATA_CONFLICT")
+    }
+
     @discardableResult
     func run(timeout: TimeInterval = 10) -> Bool {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
-        process.standardOutput = Pipe()
+        let output = Pipe()
+        process.standardOutput = output
         process.standardError = Pipe()
 
         do {
@@ -393,7 +523,8 @@ struct HolyTmuxSessionMetadataUpdateCommand: Sendable, Equatable {
                 }
                 return false
             }
-            return process.terminationStatus == 0
+            let receipt = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return process.terminationStatus == 0 && !receipt.contains("HOLY_METADATA_CONFLICT")
         } catch {
             return false
         }

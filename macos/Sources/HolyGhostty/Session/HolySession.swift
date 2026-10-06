@@ -173,6 +173,9 @@ final class HolySession: ObservableObject, Identifiable {
     /// exists on its host. Observed state only: the launch spec keeps the
     /// directory Holy recorded at creation.
     @Published private(set) var observedWorkingDirectory: String?
+    @Published private(set) var metadataSyncIssue: String?
+    private var metadataConflicts: Set<HolyTmuxSessionMetadataMerge.Field> = []
+    private var discoveredMetadata: HolyTmuxSessionMetadataSnapshot = .empty
     /// Shared identity used by roster, board/coord joins, archive, and restore.
     var harnessSessionID: String? { record.effectiveHarnessSessionID }
     /// Live count of Claude Code background shells, read from the input-box
@@ -557,23 +560,33 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     func rename(to title: String) {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
         record.launchSpec.title = title
+        record.launchSpec.titleUpdatedAtMilliseconds = nextMetadataStamp(
+            local: record.launchSpec.titleUpdatedAtMilliseconds,
+            remote: discoveredMetadata.title?.updatedAtMilliseconds
+        )
+        clearMetadataConflict(.title)
         markUpdated()
         objectWillChange.send()
+        requestTmuxSessionMetadataSync(includeTitle: true)
     }
 
     func setNote(_ note: String?) {
         let normalizedNote = Self.normalizedMetadataString(note)
         guard record.launchSpec.note != normalizedNote
-                || record.launchSpec.noteUpdatedAtMilliseconds == nil else {
+                || record.launchSpec.noteUpdatedAtMilliseconds == nil
+                || metadataConflicts.contains(.note) else {
             return
         }
         let now = Date()
         record.launchSpec.note = normalizedNote
-        record.launchSpec.noteUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(
-            after: record.launchSpec.noteUpdatedAtMilliseconds,
-            now: now
+        record.launchSpec.noteUpdatedAtMilliseconds = nextMetadataStamp(
+            local: record.launchSpec.noteUpdatedAtMilliseconds,
+            remote: discoveredMetadata.note?.updatedAtMilliseconds
         )
+        clearMetadataConflict(.note)
         markUpdated(at: now)
         objectWillChange.send()
         requestTmuxSessionMetadataSync(includeNote: true)
@@ -581,16 +594,18 @@ final class HolySession: ObservableObject, Identifiable {
 
     func setFocused(_ focused: Bool) {
         guard isFocused != focused
-                || record.launchSpec.todayPinUpdatedAtMilliseconds == nil else {
+                || record.launchSpec.todayPinUpdatedAtMilliseconds == nil
+                || metadataConflicts.contains(.todayPin) else {
             return
         }
         let now = Date()
         // Store nil when unfocused so launch specs stay clean / template-safe.
         record.launchSpec.isFocused = focused ? true : nil
-        record.launchSpec.todayPinUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(
-            after: record.launchSpec.todayPinUpdatedAtMilliseconds,
-            now: now
+        record.launchSpec.todayPinUpdatedAtMilliseconds = nextMetadataStamp(
+            local: record.launchSpec.todayPinUpdatedAtMilliseconds,
+            remote: discoveredMetadata.todayPin?.updatedAtMilliseconds
         )
+        clearMetadataConflict(.todayPin)
         markUpdated(at: now)
         objectWillChange.send()
         requestTmuxSessionMetadataSync(includeTodayPin: true)
@@ -680,7 +695,7 @@ final class HolySession: ObservableObject, Identifiable {
     ) -> Bool {
         let discoveredLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
         var changed = false
-        var synchronizedMetadataToPublish = (note: false, todayPin: false)
+        var synchronizedMetadataToPublish: Set<HolyTmuxSessionMetadataMerge.Field> = []
 
         if record.launchSpec.runtime == .shell,
            discoveredLaunchSpec.runtime != .shell {
@@ -728,10 +743,11 @@ final class HolySession: ObservableObject, Identifiable {
         }
 
         guard changed else {
-            if synchronizedMetadataToPublish.note || synchronizedMetadataToPublish.todayPin {
+            if !synchronizedMetadataToPublish.isEmpty {
                 requestTmuxSessionMetadataSync(
-                    includeNote: synchronizedMetadataToPublish.note,
-                    includeTodayPin: synchronizedMetadataToPublish.todayPin
+                    includeNote: synchronizedMetadataToPublish.contains(.note),
+                    includeTodayPin: synchronizedMetadataToPublish.contains(.todayPin),
+                    includeTitle: synchronizedMetadataToPublish.contains(.title)
                 )
             }
             return false
@@ -742,10 +758,11 @@ final class HolySession: ObservableObject, Identifiable {
             refreshGitSnapshotIfNeeded(force: true)
         }
         objectWillChange.send()
-        if synchronizedMetadataToPublish.note || synchronizedMetadataToPublish.todayPin {
+        if !synchronizedMetadataToPublish.isEmpty {
             requestTmuxSessionMetadataSync(
-                includeNote: synchronizedMetadataToPublish.note,
-                includeTodayPin: synchronizedMetadataToPublish.todayPin
+                includeNote: synchronizedMetadataToPublish.contains(.note),
+                includeTodayPin: synchronizedMetadataToPublish.contains(.todayPin),
+                includeTitle: synchronizedMetadataToPublish.contains(.title)
             )
         }
         return true
@@ -753,54 +770,69 @@ final class HolySession: ObservableObject, Identifiable {
 
     private func applyDiscoveredSynchronizedMetadata(
         _ metadata: HolyTmuxSessionMetadataSnapshot
-    ) -> (changed: Bool, fieldsToPublish: (note: Bool, todayPin: Bool)) {
-        var changed = false
-        var fieldsToPublish = (note: false, todayPin: false)
-
-        let localNote = HolyTmuxSessionMetadataField<String?>(
-            value: note,
-            updatedAtMilliseconds: record.launchSpec.noteUpdatedAtMilliseconds,
-            isPresent: note != nil || record.launchSpec.noteUpdatedAtMilliseconds != nil
-        )
-        switch HolyTmuxSessionMetadataMerge.action(local: localNote, remote: metadata.note) {
-        case .keepLocal:
-            break
-        case let .applyRemote(value, updatedAtMilliseconds):
-            record.launchSpec.note = Self.normalizedMetadataString(value)
-            record.launchSpec.noteUpdatedAtMilliseconds = updatedAtMilliseconds
-            changed = true
-        case .publishLocal:
-            if record.launchSpec.noteUpdatedAtMilliseconds == nil {
-                record.launchSpec.noteUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
-                changed = true
+    ) -> (changed: Bool, fieldsToPublish: Set<HolyTmuxSessionMetadataMerge.Field>) {
+        discoveredMetadata = metadata
+        let resolved = HolyTmuxSessionMetadataMerge.resolve(record.launchSpec, from: metadata)
+        var spec = resolved.launchSpec
+        var fieldsToPublish = resolved.fieldsToPublish
+        // Discovery can overtake a queued write. Replace that stale desired
+        // field with the adopted host value so its retry cannot run forever.
+        if tmuxSessionMetadataDelivery.desired != tmuxSessionMetadataDelivery.delivered {
+            if spec.titleUpdatedAtMilliseconds != record.launchSpec.titleUpdatedAtMilliseconds {
+                fieldsToPublish.insert(.title)
             }
-            fieldsToPublish.note = true
-        }
-
-        let localTodayPin = HolyTmuxSessionMetadataField(
-            value: isFocused,
-            updatedAtMilliseconds: record.launchSpec.todayPinUpdatedAtMilliseconds,
-            isPresent: isFocused || record.launchSpec.todayPinUpdatedAtMilliseconds != nil
-        )
-        switch HolyTmuxSessionMetadataMerge.action(local: localTodayPin, remote: metadata.todayPin) {
-        case .keepLocal:
-            break
-        case let .applyRemote(value, updatedAtMilliseconds):
-            record.launchSpec.isFocused = value ? true : nil
-            record.launchSpec.todayPinUpdatedAtMilliseconds = updatedAtMilliseconds
-            changed = true
-        case .publishLocal:
-            if record.launchSpec.todayPinUpdatedAtMilliseconds == nil {
-                record.launchSpec.todayPinUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
-                changed = true
+            if spec.noteUpdatedAtMilliseconds != record.launchSpec.noteUpdatedAtMilliseconds {
+                fieldsToPublish.insert(.note)
             }
-            fieldsToPublish.todayPin = true
+            if spec.todayPinUpdatedAtMilliseconds != record.launchSpec.todayPinUpdatedAtMilliseconds {
+                fieldsToPublish.insert(.todayPin)
+            }
         }
-
+        for field in resolved.fieldsToPublish {
+            switch field {
+            case .title:
+                if spec.titleUpdatedAtMilliseconds == nil {
+                    spec.titleUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
+                }
+            case .note:
+                if spec.noteUpdatedAtMilliseconds == nil {
+                    spec.noteUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
+                }
+            case .todayPin:
+                if spec.todayPinUpdatedAtMilliseconds == nil {
+                    spec.todayPinUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
+                }
+            }
+        }
+        let changed = record.launchSpec != spec || metadataConflicts != resolved.conflicts
+        if record.launchSpec != spec { record.launchSpec = spec }
+        metadataConflicts = resolved.conflicts
+        refreshMetadataConflictMessage()
         return (changed, fieldsToPublish)
     }
 
+    private func nextMetadataStamp(local: Int64?, remote: Int64?) -> Int64 {
+        HolyTmuxSessionMetadataClock.next(after: [local, remote].compactMap { $0 }.max())
+    }
+
+    private func clearMetadataConflict(_ field: HolyTmuxSessionMetadataMerge.Field) {
+        metadataConflicts.remove(field)
+        refreshMetadataConflictMessage()
+    }
+
+    private func refreshMetadataConflictMessage() {
+        let fields = metadataConflicts.map(\.rawValue).sorted().joined(separator: ", ")
+        metadataSyncIssue = fields.isEmpty ? nil
+            : "Conflicting \(fields) edits. Local values kept. Edit these fields to resolve."
+    }
+
+    func setRosterOrder(_ order: Int) {
+        guard record.launchSpec.rosterOrder != order else { return }
+        record.launchSpec.rosterOrder = order
+    }
+
     private func shouldApplyDiscoveredTitle(_ discoveredTitle: String) -> Bool {
+        guard record.launchSpec.titleUpdatedAtMilliseconds == nil else { return false }
         guard Self.normalizedMetadataString(record.launchSpec.title) != discoveredTitle else {
             return false
         }
@@ -1072,7 +1104,8 @@ final class HolySession: ObservableObject, Identifiable {
 
     private func requestTmuxSessionMetadataSync(
         includeNote: Bool = false,
-        includeTodayPin: Bool = false
+        includeTodayPin: Bool = false,
+        includeTitle: Bool = false
     ) {
         // Invalid or over-cap notes produce no note payload, and incomplete
         // identity produces no command. Both fail closed without redirecting
@@ -1080,12 +1113,14 @@ final class HolySession: ObservableObject, Identifiable {
         guard let payload = HolyTmuxSessionMetadataPayload(
                   launchSpec: record.launchSpec,
                   includeNote: includeNote,
-                  includeTodayPin: includeTodayPin
+                  includeTodayPin: includeTodayPin,
+                  includeTitle: includeTitle
               ),
               HolyTmuxSessionMetadataUpdateCommand.command(
                   for: record.launchSpec,
                   payload: payload
               ) != nil else {
+            metadataSyncIssue = "Metadata could not be sent. Local edits are saved; check the session identity and field size."
             return
         }
 
@@ -1136,8 +1171,10 @@ final class HolySession: ObservableObject, Identifiable {
             self.tmuxSessionMetadataSyncTask = nil
             self.tmuxSessionMetadataDelivery.complete(attempt, succeeded: succeeded)
             if succeeded {
+                self.refreshMetadataConflictMessage()
                 self.startTmuxSessionMetadataSyncIfNeeded()
             } else {
+                self.metadataSyncIssue = "Metadata sync was refused or unavailable. Local edits are saved. Run Sync to inspect the host values."
                 self.scheduleTmuxSessionMetadataRetryIfNeeded()
             }
         }
