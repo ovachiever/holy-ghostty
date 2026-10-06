@@ -235,6 +235,7 @@ final class HolyWorkspaceStore: ObservableObject {
     private var draftLaunchGuardrailTask: Task<Void, Never>?
     private var selectedSessionReadTask: Task<Void, Never>?
     private var selectedSessionReadTaskKey: String?
+    private var selectedSessionAttentionDwell = HolySessionAttentionDwell()
     private var pendingAgentNotificationEventIDs: [UUID: String] = [:]
     private var agentNotificationRetryEventIDs: [UUID: String] = [:]
     private var agentNotificationRetryAttempts: [UUID: Int] = [:]
@@ -260,6 +261,15 @@ final class HolyWorkspaceStore: ObservableObject {
         self.tmuxSessionKiller = tmuxSessionKiller
         self.restoreStateDirectory = restoreStateDirectory
         self.agentNotificationLedger = agentNotificationLedger ?? HolyAgentNotificationLedger()
+        for notification in [
+            NSApplication.didResignActiveNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.didMiniaturizeNotification,
+        ] {
+            NotificationCenter.default.publisher(for: notification)
+                .sink { [weak self] _ in self?.cancelSelectedSessionSeenMark() }
+                .store(in: &cancellables)
+        }
     }
 
     convenience init(ghostty: Ghostty.App, seedDefaultSession: Bool = true) {
@@ -479,6 +489,10 @@ final class HolyWorkspaceStore: ObservableObject {
     /// it in an active, visible key window.
     func sessionSurfaceDidReceiveUserFocus(_ sessionID: UUID) {
         clearUnreadAttentionIfNeeded(for: sessionID)
+    }
+
+    func sessionSurfaceDidLoseUserFocus() {
+        cancelSelectedSessionSeenMark()
     }
 
     func handleRosterSelect(_ sessionID: UUID) {
@@ -2761,25 +2775,30 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func clearUnreadAttentionIfNeeded(for sessionID: UUID) {
-        guard markSessionSeenIfNeeded(sessionID) else { return }
-        cancelSelectedSessionSeenMark()
-        persist()
+        guard sessionID == selectedSessionID else { return }
+        scheduleSelectedSessionSeenMark()
     }
 
-    @discardableResult
-    private func markSelectedSessionSeenIfNeeded(at date: Date = .init()) -> Bool {
-        guard let selectedSessionID else { return false }
-        return markSessionSeenIfNeeded(selectedSessionID, at: date)
+    private func hasFocusedVisibility(_ session: HolySession) -> Bool {
+        guard !suppressAutomaticSelectionPersistence,
+              selectedSessionID == session.id,
+              NSApp.isActive,
+              session.surfaceView.surface != nil,
+              !session.surfaceView.isHiddenOrHasHiddenAncestor,
+              let window = session.surfaceView.window,
+              window.isVisible, window.isKeyWindow, !window.isMiniaturized,
+              window.firstResponder === session.surfaceView,
+              session.surfaceView.focused else { return false }
+        return true
     }
 
     @discardableResult
     private func markSessionSeenIfNeeded(_ sessionID: UUID, at date: Date = .init()) -> Bool {
         guard let session = session(withID: sessionID),
-              NSApp.isActive,
-              let window = session.surfaceView.window,
-              window.isKeyWindow,
-              !window.isMiniaturized,
-              session.surfaceView.focused else {
+              selectedSessionAttentionDwell.observe(
+                sessionID: sessionID, eligible: hasFocusedVisibility(session),
+                now: ProcessInfo.processInfo.systemUptime
+              ) else {
             return false
         }
 
@@ -2846,15 +2865,35 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func scheduleSelectedSessionSeenMark() {
-        cancelSelectedSessionSeenMark()
-        guard markSelectedSessionSeenIfNeeded() else { return }
-        persist()
+        guard let session = selectedSession, hasFocusedVisibility(session) else {
+            cancelSelectedSessionSeenMark()
+            return
+        }
+        let key = "\(session.id)|\(ObjectIdentifier(session.surfaceView))"
+        if selectedSessionReadTaskKey != key {
+            cancelSelectedSessionSeenMark()
+            selectedSessionReadTaskKey = key
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if selectedSessionAttentionDwell.observe(sessionID: session.id, eligible: true, now: now) {
+            if markSessionSeenIfNeeded(session.id) { persist() }
+            return
+        }
+        guard selectedSessionReadTask == nil else { return }
+        let remaining = selectedSessionAttentionDwell.remaining(at: now)
+        selectedSessionReadTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            guard let self, !Task.isCancelled, self.selectedSessionReadTaskKey == key else { return }
+            self.selectedSessionReadTask = nil
+            self.scheduleSelectedSessionSeenMark()
+        }
     }
 
     private func cancelSelectedSessionSeenMark() {
         selectedSessionReadTask?.cancel()
         selectedSessionReadTask = nil
         selectedSessionReadTaskKey = nil
+        selectedSessionAttentionDwell = .init()
     }
 
     private func reconcileAttentionMetadata(
@@ -3100,6 +3139,7 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func applySessionStoreState(_ state: HolySessionStoreState) {
+        cancelSelectedSessionSeenMark()
         suppressAutomaticSelectionPersistence = true
         sessions = state.sessions
         savedTemplates = state.savedTemplates

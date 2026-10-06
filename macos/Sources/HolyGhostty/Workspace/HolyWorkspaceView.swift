@@ -1204,6 +1204,7 @@ struct HolyWorkspaceRootView: View {
     private func handleFocusedSurfaceChange(_ surfaceView: Ghostty.SurfaceView?) {
         guard let surfaceView,
               let session = store.sessions.first(where: { $0.surfaceView === surfaceView }) else {
+            store.sessionSurfaceDidLoseUserFocus()
             return
         }
 
