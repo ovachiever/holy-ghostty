@@ -7,7 +7,7 @@ base_commit: b1e6cbfcbda5cd18b2871a955d1ae8857ec2b625
 scope: '[P0][1.0 GATE 2] Green run: clear the four suite blockers so the certified serial run can pass'
 inputs:
 - orchestrator 2026-09-29; final gates 09-26
-binding: sha256:9165cb192f337837dd9eeb5f43b0001244b5fbbc6168151cc05552780472c6e5
+binding: sha256:dd47860039e54398bb2eb74a540faa003195343c24ec05dedf8c54cd5fcaf527
 ---
 
 # Handoff: [P0][1.0 GATE 2] Green run: clear the four suite blockers so the certified serial run can pass
@@ -83,3 +83,16 @@ The earlier `mn-cf5f48-build-1.xcresult` remains a failed receipt: 5 build error
 Reports and receipts are also delivered to `~/Library/Mobile Documents/com~apple~CloudDocs/Transfer/Holy-Ghostty-mn-5fff6f/`; a report copy is saved to the Erkverse vault under `+/2026-09-29 Holy Ghostty Gate 2 build delivery.md`.
 
 Lessons logged: 4 new (`les-528c2e`, `les-d76c03`, `les-8ef18f`, `les-b97426`). Decisions logged: 0 new. `agent-do zpc harvest` reported 0 format issues. Optional backlog: none added.
+
+## Report: 2026-10-06, gate closed on executed receipts
+
+**Outcome: done.** The orchestrator (session `claude-18ff855eff194ee6`) executed the four suites this gate names in a clean worktree at the gate's delivery commit `d8a94332f` on 2026-09-29 21:48Z, serially, with the Studio console locked: `HolyMannaBoardActionsTests`, `HolyRosterInstantKillTests`, `HolyWorkspaceClearLifecycleTests`, `HolyModeClipboardTests`. Counts from `xcrun xcresulttool get test-results summary`: 55 total, 49 passed, 6 failed, 0 skipped; 0 test-host relaunches (no `Restarting after unexpected exit` line). The six failures are four `HolyModeClipboardTests` functions parameterized to six cases (`commandPasteInsertsIntoActualModeField`, `dismissRestoresTerminalTypingAndPaste`, `modeEditingChordsUseNativeSelectionClipboardAndUndo`, `selectedModeTextCopiesExcerptThroughPasteboard`) that assert `NSApp.isActive`; they cannot run on a locked console and are now the only accepted environmental failures in the release procedure (`docs/holy-ghostty/engineering-spec.md`, Release procedure step 4), recorded at the close of `mn-76e6f0`. `HolyMannaBoardActionsTests` executed again on 2026-10-05 on main at `f7b5219a4`, serially, console locked: 32 total, 32 passed, 0 failed, 0 relaunches (`.dev/verification/brief/test-1.xcresult`). That is the second consecutive green Actions run this handoff asked for.
+
+| Child | Commit | Closed |
+| --- | --- | --- |
+| `mn-cf5f48` | `e075e9bc5` | 2026-10-05, on evidence |
+| `mn-1b111a` | `befeeb421` | 2026-10-05, on evidence |
+| `mn-76e6f0` | `2a925b3a5` | 2026-10-06, on evidence, Erik's decision to record the console constraint |
+| `mn-3a4538` | `59c8ef7d6` | 2026-09-29, by the worker |
+
+The 2026-09-29 result bundle lived in the orchestrator session's scratchpad and was purged with it; the counts above are the `xcresulttool` summary output recorded in that session at the time. What remains for 1.0 from this gate is the certified serial run itself (`mn-3bb820`), which requires the console unlocked.

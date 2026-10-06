@@ -506,6 +506,19 @@ tests. Compile-only test builds are not executed-test receipts.
    log, and `.xcresult` bundle to the ceremony item `mn-3bb820`, and copy the
    receipts to iCloud Transfer. Focused runs and build-for-testing do not replace
    this full serial run.
+
+   The run needs the Studio console unlocked, with the test host able to become
+   the active application. Four `HolyModeClipboardTests` functions, parameterized
+   to six cases (`commandPasteInsertsIntoActualModeField`,
+   `dismissRestoresTerminalTypingAndPaste`,
+   `modeEditingChordsUseNativeSelectionClipboardAndUndo`,
+   `selectedModeTextCopiesExcerptThroughPasteboard`), drive real typing and paste
+   through the key window and assert `NSApp.isActive`; on a locked console they
+   fail for that reason alone (receipt: 2026-09-29 clean-tree run at
+   `d8a94332f`, 55 total, 49 passed, 6 failed, console locked; recorded at the
+   close of `mn-76e6f0`). Those six failing on a locked console are
+   environmental, and they still block certification: unlock the console and
+   run again. No other case is accepted as environmental.
 5. Once the recorded commit has its certified green run and visual acceptance,
    create the annotated `v1.0.0` tag at that exact commit only on Erik's explicit
    instruction. Any later release change requires a new commit and certified

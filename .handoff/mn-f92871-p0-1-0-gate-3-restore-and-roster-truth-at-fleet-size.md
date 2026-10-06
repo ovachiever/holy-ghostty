@@ -7,7 +7,7 @@ base_commit: b1e6cbfcbda5cd18b2871a955d1ae8857ec2b625
 scope: '[P0][1.0 GATE 3] Restore and roster truth at fleet size'
 inputs:
 - orchestrator 2026-09-29; 09-24 handoff section 3
-binding: sha256:f66e1aca3c82a2d6654cc0e19167ba763baafdfaef043b8abcc0143126850dde
+binding: sha256:6dfd373d7a5351da185a6ecc68d15118641ee59101c930d66380ae43346010ac
 ---
 
 # Handoff: [P0][1.0 GATE 3] Restore and roster truth at fleet size
@@ -93,3 +93,16 @@ Source edits stopped before changing those two files because they are outside th
 Coord needs `mn-f92871-metadata-contract-scope` and `mn-f92871-executed-live-acceptance` preserve the two independent gaps. The live acceptance pass must be coordinated at close: execute the selected suites serially, validate 40 to 60 sessions across local/SSH hosts, verify the empty-history MacBook adoption and report, verify metadata on both installed hosts, and cover focus, lease expiry, and failed-surface detached creation after those children are implemented. Do not close the gate or report ready-to-install from these build receipts.
 
 Lessons logged: 5 (new) | Decisions logged: 0 (new). Lesson IDs: `les-b2435b`, `les-a8a129`, `les-d024d6`, `les-e1852a`, `les-5985f5`. The ZPC harvest dry run found no lesson-format issues; no broad lessons-file rewrite was performed.
+
+## Report: 2026-10-06, first run closed; the remainder continues as mn-04ad9c
+
+**Outcome: done for the discovery cluster; the state cluster moved to `mn-04ad9c`.** The orchestrator (session `claude-18ff855eff194ee6`) executed the suites this run's children name in a clean worktree at `d3a2a94a9` on 2026-09-29 21:59Z, serially, console locked: `HolyRemoteTmuxDiscoveryTimeoutTests`, `HolyHostsDiscoveryTests`, `HolyDiscoveredWorkingDirectoryTests`, `HolyConvergePlannerTests`, `HolyConvergeKeyTests`, `HolyConvergeGateTests`, `HolyTmuxLifecycleIdentityTests`, `HolyTmuxLifecycleServiceTests`, `HolyArchiveRetentionCoverageTests`, `HolyMannaBoardActionsTests`, `HolyRestoreIntegrationTests`, `HolyRestoreFreshnessStoreTests`. Counts from `xcrun xcresulttool get test-results summary`: 127 total, 127 passed, 0 failed, 0 skipped; 0 test-host relaunches.
+
+| Child | Commit | Closed |
+| --- | --- | --- |
+| `mn-27d9fd` | `5fdc8040a` | 2026-10-05, on evidence |
+| `mn-12801a` | `2d98378b7` | 2026-10-05, on evidence |
+| `mn-569b91` | source review, no product change; receipt is the executed converge, lifecycle, and retention suites above | 2026-10-06, by the operator |
+| `mn-56f896`, `mn-a0406e`, `mn-cf5fb6`, `mn-ede22a` | moved to `mn-04ad9c` (filed 2026-10-05) with `Domain/HolyModels.swift` and `Tmux/HolyTmuxSessionMetadata.swift` in scope and executed tests required; claimed by `codex-01a1122f1b6d7ab1` on 2026-10-06 | open there |
+
+Root cause of this run's build-only receipts: Holy's worker brief said app-hosted tests "must not launch the app", which the worker read as forbidding `xcodebuild test`; the brief was reworded in `f7b5219a4`. The 2026-09-29 result bundle lived in the orchestrator session's scratchpad and was purged with it; the counts above are the `xcresulttool` summary output recorded in that session at the time. Live fleet acceptance (40 to 60 sessions across two hosts) belongs to `mn-04ad9c`'s close and the ceremony.
