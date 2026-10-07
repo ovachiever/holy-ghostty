@@ -22,7 +22,7 @@ struct HolyRestoreCommandBuilderTests {
         #expect(HolyRestoreCommandBuilder.resumeArguments(
             runtime: .codex,
             providerSessionID: "0198c5c1-a2b3"
-        ) == ["codex", "--config", "check_for_update_on_startup=false", "resume", "0198c5c1-a2b3"])
+        ) == ["codex", "--config", "check_for_update_on_startup=false", "--no-daemon", "resume", "0198c5c1-a2b3"])
     }
 
     @Test func codexUnattendedLaunchesSuppressTheStartupUpdatePrompt() throws {
@@ -32,9 +32,15 @@ struct HolyRestoreCommandBuilderTests {
         // reports "startup update check false"; the override is a global
         // option and must precede the subcommand.
         let arguments = try #require(HolyRestoreCommandBuilder.resumeArguments(runtime: .codex, providerSessionID: "0198c5c1-a2b3"))
-        #expect(HolyRestoreCommandBuilder.codexUnattendedLaunchOverrides == ["--config", "check_for_update_on_startup=false"])
-        #expect(Array(arguments[1...2]) == HolyRestoreCommandBuilder.codexUnattendedLaunchOverrides)
+        #expect(HolyRestoreCommandBuilder.codexUnattendedLaunchOverrides == ["--config", "check_for_update_on_startup=false", "--no-daemon"])
+        #expect(Array(arguments[1...3]) == HolyRestoreCommandBuilder.codexUnattendedLaunchOverrides)
         #expect(arguments.firstIndex(of: "resume")! > arguments.firstIndex(of: "--config")!)
+        // Receipt 2026-10-07: a resume attached to the shared daemon sat on
+        // "Background server has incompatible feature settings" (Cancel
+        // preselected), and daemon-side hooks reported to the spawning pane.
+        // `--no-daemon` is a global option too and must precede `resume`.
+        #expect(arguments.firstIndex(of: "resume")! > arguments.firstIndex(of: "--no-daemon")!)
+        #expect(HolyRestoreCommandBuilder.resumeArguments(runtime: .claude, providerSessionID: "0198c5c1-a2b3")?.contains("--no-daemon") == false)
         #expect(HolyRestoreCommandBuilder.resumeArguments(runtime: .claude, providerSessionID: "0198c5c1-a2b3")?.contains("--config") == false)
     }
 
@@ -103,7 +109,7 @@ struct HolyRestoreCommandBuilderTests {
             runtime: .codex,
             providerSessionID: "0198c5c1-a2b3",
             executablePath: "/Users/u/.nvm/versions/node/v22.16.0/bin/codex"
-        ) == ["/Users/u/.nvm/versions/node/v22.16.0/bin/codex", "--config", "check_for_update_on_startup=false", "resume", "0198c5c1-a2b3"])
+        ) == ["/Users/u/.nvm/versions/node/v22.16.0/bin/codex", "--config", "check_for_update_on_startup=false", "--no-daemon", "resume", "0198c5c1-a2b3"])
         #expect(HolyRestoreCommandBuilder.resumeArguments(
             runtime: .opencode,
             providerSessionID: "ses_4f2",

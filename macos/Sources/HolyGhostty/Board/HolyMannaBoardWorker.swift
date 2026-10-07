@@ -28,8 +28,10 @@ struct HolyMannaWorkerProfile: Equatable {
     var launchArguments: [String] {
         switch runtime {
         case .codex:
-            // Dispatched workers are unattended: the update prompt would block
-            // the claim (see HolyRestoreCommandBuilder.codexUnattendedLaunchOverrides).
+            // Dispatched workers are unattended: the update prompt or the shared
+            // daemon's feature-mismatch menu would block the claim, and a
+            // daemon-hosted worker's hooks would report to the wrong pane
+            // (see HolyRestoreCommandBuilder.codexUnattendedLaunchOverrides).
             return ["--model", resolvedModel, "-c", "model_reasoning_effort=\"\(level.effort)\""]
                 + HolyRestoreCommandBuilder.codexUnattendedLaunchOverrides
         case .claude:

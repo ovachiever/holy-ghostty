@@ -40,7 +40,22 @@ enum HolyRestoreCommandBuilder {
     /// forbidden-flag rule keeps `-c` out of every resume command; `--config`
     /// is a global option and precedes the subcommand. User-started sessions (templates, the New
     /// Session sheet) keep Codex's default so Erik still sees updates.
-    static let codexUnattendedLaunchOverrides: [String] = ["--config", "check_for_update_on_startup=false"]
+    ///
+    /// `--no-daemon` ("Run without the shared background server, even if it
+    /// is already running") keeps the session in the pane's own process.
+    /// Since 2026-09-26 Codex attaches sessions to one shared app-server
+    /// daemon (`daemon_auto_start`, stable) that auto-updates hourly. On
+    /// 2026-10-07 the 0.161.0 daemon turned `api_key_model_discovery` on while
+    /// every CLI here (0.157.1, 0.160.1) still defaults it off, and a resume
+    /// sat on "Background server has incompatible feature settings" with
+    /// Cancel preselected. Worse for Holy, the daemon runs hooks and notify
+    /// itself with ONE inherited TMUX_PANE (the pane whose TUI spawned it), so
+    /// a daemon-hosted pane's state lands on another pane or nowhere: pane %89
+    /// ran a full turn that morning and Holy recorded nothing. Verified:
+    /// 0.157.1 and 0.160.1 parse the flag; 0.154.0 rejects it ("unexpected
+    /// argument"), so a host still on 0.154.0 fails loudly at launch rather
+    /// than stalling silently.
+    static let codexUnattendedLaunchOverrides: [String] = ["--config", "check_for_update_on_startup=false", "--no-daemon"]
 
     static func resumeArguments(
         runtime: HolySessionRuntime,
