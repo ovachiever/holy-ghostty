@@ -42,11 +42,12 @@ The workspace brings live terminals, project boards, and conversation archives o
 - The SSH transport manager shares two interactive masters and one control
   master per destination. Admission queues bound surface and control work,
   reserve lifecycle capacity, and limit concurrent discovery.
-- Claude Usage Guard reads account and per-session windows, reset times, burn
-  rates, and projected caps. Its default tiers notify at 75%, deny new worker
-  spawns at 90%, and request checkpoint-and-pause at 95% or an imminent cap.
-  Manual wrap-up, account changes, stale readings, and HTTP 429 backoff have
-  explicit handling. Hooks continue refreshing while the app is closed.
+- Claude Usage Guard reads account and per-session windows and reset times.
+  Its default tiers notify at 75%, deny new worker spawns at 90%, and request
+  checkpoint-and-pause at 95%. Percent is the only trigger; it never projects
+  time to a cap. Manual wrap-up, account changes, stale readings, and HTTP 429
+  backoff have explicit handling. Hooks continue refreshing while the app is
+  closed.
 - Codex usage readings share the tmux status bar through `codex app-server`
   rate-limit and usage calls. They include reported per-model limits and banked
   reset credits, with rollout snapshots as last-known fallback. Codex readings

@@ -24,7 +24,6 @@ struct HolyClaudeUsageBridgePaths: Equatable, Sendable {
 
     var policyURL: URL { usageDirectoryURL.appendingPathComponent("policy.json", isDirectory: false) }
     var latestURL: URL { usageDirectoryURL.appendingPathComponent("latest.json", isDirectory: false) }
-    var historyURL: URL { usageDirectoryURL.appendingPathComponent("history.jsonl", isDirectory: false) }
     var sessionsDirectoryURL: URL { usageDirectoryURL.appendingPathComponent("sessions", isDirectory: true) }
     var accountsDirectoryURL: URL { usageDirectoryURL.appendingPathComponent("accounts", isDirectory: true) }
     var wrapUpRequestURL: URL { usageDirectoryURL.appendingPathComponent("wrap-up-requested.json", isDirectory: false) }
@@ -170,8 +169,8 @@ enum HolyClaudeUsageBridge {
             }
         }
         // The usage directory holds nothing secret (numbers, reset times,
-        // account e-mail) and its history is what makes the meter useful again
-        // on re-enable, so it stays.
+        // account e-mail) and its per-account readings are what make the
+        // meter useful again on re-enable, so it stays.
         return removedAnything ? .removed : .notInstalled
     }
 
@@ -272,7 +271,7 @@ enum HolyClaudeUsageBridge {
     }
 
     /// Polls Anthropic's OAuth usage endpoint with the keychain token and writes
-    /// `usage/latest.json`, `usage/history.jsonl`, and `usage/accounts/<email>.json`.
+    /// `usage/latest.json` and `usage/accounts/<email>.json`.
     /// The token is read over a pipe and sent only as a header: it never
     /// appears in a command line.
     static let probeScript = #"""
@@ -302,15 +301,12 @@ enum HolyClaudeUsageBridge {
     KEYCHAIN_SERVICE = "Claude Code-credentials"
     CLAUDE_CONFIG = os.path.expanduser("~/.claude.json")
     # The endpoint's two window lengths, from its own bucket names. The weekly
-    # window is the retention boundary for history: no bucket can use an older
-    # sample. The session window bounds per-session files: a session silent for
-    # a whole window has nothing current to say.
+    # window bounds how old a codex rollout snapshot may be before it is
+    # ignored. The session window bounds per-session files: a session silent
+    # for a whole window has nothing current to say. Neither projects
+    # time-to-cap: the probe reports percent and reset times only.
     WEEKLY_WINDOW_SECONDS = 7 * 24 * 60 * 60
     SESSION_WINDOW_SECONDS = 5 * 60 * 60
-    # Recent burn rate is taken over the trailing tenth of a bucket's window:
-    # long enough to hold several probe samples, short enough to react to a swarm
-    # starting inside one session window.
-    RECENT_WINDOW_FRACTION = 0.1
     # A probe must finish inside one poll period so runs never pile up; the
     # keychain read gets a quarter of that period and the request the rest.
     KEYCHAIN_SHARE_OF_DEADLINE = 0.25
@@ -730,86 +726,18 @@ enum HolyClaudeUsageBridge {
         return normalize_codex(raw), meta
 
 
-    def load_history(path, now):
-        samples = []
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                for line in handle:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        sample = json.loads(line)
-                    except ValueError:
-                        continue
-                    stamp = sample.get("t")
-                    if isinstance(stamp, (int, float)) and now - stamp <= WEEKLY_WINDOW_SECONDS:
-                        samples.append(sample)
-        except OSError:
-            pass
-        return samples
-
-
-    def project(buckets, samples, account_email, now):
-        """Attach burn-rate projections: percent-per-hour and ETA to 100%."""
-        for bucket in buckets:
-            key = bucket["key"]
-            percent = bucket.get("percent")
-            bucket["rate_percent_per_hour"] = None
-            bucket["eta_full_at"] = None
-            if percent is None:
-                continue
-            recent_span = bucket["window_seconds"] * RECENT_WINDOW_FRACTION
-            points = [
-                (s["t"], s["b"][key])
-                for s in samples
-                if s.get("a") == account_email
-                and isinstance(s.get("b"), dict)
-                and isinstance(s["b"].get(key), (int, float))
-                and now - s["t"] <= recent_span
-            ]
-            points.append((now, percent))
-            # A reset inside the recent span makes earlier points meaningless.
-            trimmed = []
-            for point in points:
-                if trimmed and point[1] < trimmed[-1][1]:
-                    trimmed = []
-                trimmed.append(point)
-            if len(trimmed) < 2:
-                continue
-            t0, p0 = trimmed[0]
-            t1, p1 = trimmed[-1]
-            elapsed = t1 - t0
-            if elapsed <= 0:
-                continue
-            rate = (p1 - p0) / elapsed * 3600.0
-            bucket["rate_percent_per_hour"] = round(rate, 2)
-            if rate > 0:
-                eta = now + (100.0 - p1) / rate * 3600.0
-                resets_at = bucket.get("resets_at")
-                # A window that resets before the projected cap never reaches it.
-                if resets_at is None or eta < resets_at:
-                    bucket["eta_full_at"] = int(eta)
-
-
     def bucket_level(bucket, policy, now):
-        """Mirror of HolyClaudeUsageEvaluator (also mirrored in the guard)."""
+        """Mirror of HolyClaudeUsageEvaluator (also mirrored in the guard).
+        Percent and provider severity only: never a projected time-to-cap."""
         percent = bucket.get("percent")
         if not isinstance(percent, (int, float)):
             return "normal"
-        lead = policy["lead_minutes"] * 60.0
         if percent >= 100:
             return "capped"
         if percent >= policy["critical_percent"]:
             return "critical"
-        eta = bucket.get("eta_full_at")
-        remaining = (eta - now) if isinstance(eta, (int, float)) else None
-        if remaining is not None and remaining <= lead:
-            return "critical"
         if percent >= policy["restrain_percent"]:
             return "restrain"
-        if remaining is not None and remaining <= lead * 2 and percent >= policy["warn_percent"] / 2.0:
-            return "warn"
         if percent >= policy["warn_percent"]:
             return "warn"
         severity = (bucket.get("severity") or "").lower()
@@ -964,7 +892,6 @@ enum HolyClaudeUsageBridge {
         accounts_dir = os.path.join(root, "accounts")
         os.makedirs(accounts_dir, mode=0o700, exist_ok=True)
         latest_path = os.path.join(root, "latest.json")
-        history_path = os.path.join(root, "history.jsonl")
         policy = load_policy(root)
         deadline = policy["poll_seconds"]
 
@@ -1017,17 +944,13 @@ enum HolyClaudeUsageBridge {
                 snapshot["error"] = error
             else:
                 buckets, extra = normalize(raw)
-                samples = load_history(history_path, now)
-                project(buckets, samples, account.get("email"), now)
                 snapshot["buckets"] = buckets
                 snapshot["extra_usage"] = extra
 
         # Codex rides the same snapshot but is a different vendor: its fetch
-        # is independent of the Anthropic account and of Claude's errors, and
-        # its history projection reuses the same sample rows.
+        # is independent of the Anthropic account and of Claude's errors.
         codex_buckets, codex_meta = collect_codex(now, max(5.0, deadline * KEYCHAIN_SHARE_OF_DEADLINE))
         if codex_buckets:
-            project(codex_buckets, load_history(history_path, now), account.get("email"), now)
             snapshot["buckets"] = [
                 b for b in snapshot["buckets"] if not (b.get("key") or "").startswith("codex:")
             ] + codex_buckets
@@ -1035,14 +958,6 @@ enum HolyClaudeUsageBridge {
             snapshot["codex"] = codex_meta
 
         if snapshot["error"] is None:
-            sample = {
-                "t": now,
-                "a": account.get("email"),
-                "b": {b["key"]: b["percent"] for b in snapshot["buckets"] if b["percent"] is not None},
-            }
-            samples = load_history(history_path, now)
-            samples.append(sample)
-            write_atomic(history_path, "".join(json.dumps(s, separators=(",", ":")) + "\n" for s in samples))
             email = account.get("email")
             if email:
                 safe = "".join(c if c.isalnum() or c in "@._-" else "_" for c in email)
@@ -1154,10 +1069,6 @@ enum HolyClaudeUsageBridge {
         return "%d%%" % int(round(value))
 
 
-    def fmt_minutes(seconds):
-        return "%d min" % max(0, int(round(seconds / 60.0)))
-
-
     def fmt_clock(stamp):
         if not isinstance(stamp, (int, float)):
             return "unknown"
@@ -1165,24 +1076,19 @@ enum HolyClaudeUsageBridge {
 
 
     def level_for(bucket, policy, now):
-        """Mirror of HolyClaudeUsageEvaluator.level(for:policy:now:)."""
+        """Mirror of HolyClaudeUsageEvaluator.level(for:policy:now:).
+        Percent and provider severity only: never a projected time-to-cap,
+        because a usage percentage says nothing about how long it lasts."""
         percent = bucket.get("percent")
         if not isinstance(percent, (int, float)):
             return None
         label = bucket.get("label") or bucket.get("key")
-        lead = policy["lead_minutes"] * 60.0
         if percent >= 100:
             return "capped", "%s is at %s" % (label, fmt_percent(percent))
         if percent >= policy["critical_percent"]:
             return "critical", "%s at %s" % (label, fmt_percent(percent))
-        eta = bucket.get("eta_full_at")
-        remaining = (eta - now) if isinstance(eta, (int, float)) else None
-        if remaining is not None and remaining <= lead:
-            return "critical", "%s at %s, cap in ~%s at current pace" % (label, fmt_percent(percent), fmt_minutes(remaining))
         if percent >= policy["restrain_percent"]:
             return "restrain", "%s at %s" % (label, fmt_percent(percent))
-        if remaining is not None and remaining <= lead * 2 and percent >= policy["warn_percent"] / 2.0:
-            return "warn", "%s at %s, cap in ~%s at current pace" % (label, fmt_percent(percent), fmt_minutes(remaining))
         if percent >= policy["warn_percent"]:
             return "warn", "%s at %s" % (label, fmt_percent(percent))
         severity = (bucket.get("severity") or "").lower()
@@ -1241,7 +1147,7 @@ enum HolyClaudeUsageBridge {
         return buckets
 
 
-    def merged_buckets(latest, own):
+    def merged_buckets(latest, own, now):
         """This session's own 5h/weekly reading outranks the machine-wide one:
         it comes from this session's API responses, so it is right even when
         the keychain has moved to another account."""
@@ -1254,6 +1160,12 @@ enum HolyClaudeUsageBridge {
             if key.startswith("codex:"):
                 # Codex headroom is another vendor's meter: it must never
                 # pause a Claude session or deny its subagent spawns.
+                continue
+            resets_at = bucket.get("resets_at")
+            if isinstance(resets_at, (int, float)) and resets_at <= now:
+                # The window this number described has reset since the probe
+                # last ran (Holy closed, machine asleep): it is nobody's
+                # headroom now, and the refresh requested above replaces it.
                 continue
             copy = dict(bucket)
             copy["source"] = "machine"
@@ -1317,7 +1229,7 @@ enum HolyClaudeUsageBridge {
         return request
 
 
-    def describe(buckets, now):
+    def describe(buckets):
         parts = []
         for bucket in buckets:
             percent = bucket.get("percent")
@@ -1327,16 +1239,13 @@ enum HolyClaudeUsageBridge {
             resets = bucket.get("resets_at")
             if isinstance(resets, (int, float)):
                 text += " (resets %s)" % fmt_clock(resets)
-            eta = bucket.get("eta_full_at")
-            if isinstance(eta, (int, float)) and eta > now:
-                text += " ETA to cap ~%s" % fmt_minutes(eta - now)
             parts.append(text)
         return "; ".join(parts) if parts else "no usage numbers available"
 
 
     def message(level, reason, buckets, account_email, now, wrap_up):
         account = account_email or "unknown account"
-        summary = describe(buckets, now)
+        summary = describe(buckets)
         if wrap_up:
             head = "HOLY USAGE GUARD — the user asked every session to pause now (%s)." % (wrap_up.get("reason") or "usage")
         elif level == "capped":
@@ -1443,7 +1352,7 @@ enum HolyClaudeUsageBridge {
             maybe_refresh(root, latest, policy, now)
         account_email = current_email or latest_email
         own = session_buckets(root, session_id, now)
-        buckets = merged_buckets(latest, own)
+        buckets = merged_buckets(latest, own, now)
         level, _bucket, reason = assess(buckets, policy, now)
         wrap_up = wrap_up_request(root, account_email, now)
         if wrap_up and LEVELS.index(level) < LEVELS.index("critical"):

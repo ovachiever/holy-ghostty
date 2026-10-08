@@ -19,15 +19,6 @@ struct HolyClaudeUsageGuardTests {
         #expect(level(percent: 100) == .capped)
     }
 
-    @Test func projectedCapInsideLeadWindowIsCritical() {
-        let inside = bucket(percent: 60, etaFullAt: now.addingTimeInterval(policy.leadMinutes * 60 - 1))
-        let nearlyInside = bucket(percent: 60, etaFullAt: now.addingTimeInterval(policy.leadMinutes * 60 * 2 - 1))
-        let far = bucket(percent: 60, etaFullAt: now.addingTimeInterval(policy.leadMinutes * 60 * 5))
-        #expect(HolyClaudeUsageEvaluator.level(for: inside, policy: policy, now: now)?.level == .critical)
-        #expect(HolyClaudeUsageEvaluator.level(for: nearlyInside, policy: policy, now: now)?.level == .warn)
-        #expect(HolyClaudeUsageEvaluator.level(for: far, policy: policy, now: now)?.level == .normal)
-    }
-
     @Test func providerSeverityCountsAsWarning() {
         let bucket = bucket(percent: 20, severity: "warning")
         #expect(HolyClaudeUsageEvaluator.level(for: bucket, policy: policy, now: now)?.level == .warn)
@@ -60,7 +51,9 @@ struct HolyClaudeUsageGuardTests {
     // MARK: - Parser
 
     @Test func parsesProbeSnapshotAndSessionReading() throws {
-        let snapshot = try HolyClaudeUsageSnapshotParser.parseSnapshot(Data(latestJSON(percent: 42).utf8))
+        let snapshot = try HolyClaudeUsageSnapshotParser.parseSnapshot(
+            Data(latestJSON(percent: 42, resetsAt: now.addingTimeInterval(3_600)).utf8)
+        )
         #expect(snapshot.account.email == "erik@example.com")
         #expect(snapshot.buckets.count == 3)
         #expect(snapshot.bucket("weekly_scoped:Fable")?.label == "Week (Fable)")
@@ -231,6 +224,36 @@ struct HolyClaudeUsageGuardTests {
         #expect(try fixture.runGuard(event: "PreToolUse", tool: "Bash", sessionID: "s3") == nil)
     }
 
+    @Test func guardIgnoresProjectionFieldsLeftInOlderSnapshots() throws {
+        // 2026-10-08: a snapshot six hours old still carried a burn-rate ETA
+        // that had already passed, and "cap in ~0 min" paused a session at 2%.
+        // Projection fields are no longer read, from any snapshot.
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.installGuard(policy: policy)
+        let stale = latestJSON(percent: 2).replacingOccurrences(
+            of: "\"is_active\": true",
+            with: "\"is_active\": true, \"rate_percent_per_hour\": 48.0, \"eta_full_at\": \(Int(Date().timeIntervalSince1970) - 4 * 3_600)"
+        )
+        try fixture.write(stale, to: fixture.paths.latestURL)
+        #expect(try fixture.runGuard(event: "PreToolUse", tool: "Agent", sessionID: "s10") == nil)
+        #expect(try fixture.runGuard(event: "PreToolUse", tool: "Bash", sessionID: "s10") == nil)
+    }
+
+    @Test func guardIgnoresMachineWindowsThatAlreadyReset() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.installGuard(policy: policy)
+        // The probe last ran inside a session window that has since reset:
+        // its number describes headroom that no longer exists.
+        try fixture.write(
+            latestJSON(percent: policy.criticalPercent + 2, resetsAt: Date().addingTimeInterval(-600)),
+            to: fixture.paths.latestURL
+        )
+        #expect(try fixture.runGuard(event: "PreToolUse", tool: "Agent", sessionID: "s11") == nil)
+        #expect(try fixture.runGuard(event: "PreToolUse", tool: "Bash", sessionID: "s11") == nil)
+    }
+
     @Test func guardPrefersTheSessionsOwnReading() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -300,27 +323,23 @@ struct HolyClaudeUsageGuardTests {
         let fixture = try Fixture()
         defer { fixture.remove() }
         try fixture.installGuard(policy: policy)
-        let cases: [(percent: Double, etaOffset: TimeInterval?, severity: String?)] = [
-            (10, nil, nil),
-            (policy.warnPercent - 0.5, nil, nil),
-            (policy.warnPercent, nil, nil),
-            (policy.restrainPercent - 0.5, nil, nil),
-            (policy.restrainPercent, nil, nil),
-            (policy.criticalPercent - 0.5, nil, nil),
-            (policy.criticalPercent, nil, nil),
-            (100, nil, nil),
-            (60, policy.leadMinutes * 60 - 5, nil),
-            (60, policy.leadMinutes * 60 * 2 - 5, nil),
-            (60, policy.leadMinutes * 60 * 3, nil),
-            (20, nil, "warning"),
+        let cases: [(percent: Double, severity: String?)] = [
+            (10, nil),
+            (policy.warnPercent - 0.5, nil),
+            (policy.warnPercent, nil),
+            (policy.restrainPercent - 0.5, nil),
+            (policy.restrainPercent, nil),
+            (policy.criticalPercent - 0.5, nil),
+            (policy.criticalPercent, nil),
+            (100, nil),
+            (20, "warning"),
         ]
         for testCase in cases {
-            let sessionID = "mirror-\(Int(testCase.percent))-\(Int(testCase.etaOffset ?? 0))-\(testCase.severity ?? "n")"
-            let etaDate = testCase.etaOffset.map { Date().addingTimeInterval($0) }
-            let swiftBucket = bucket(percent: testCase.percent, severity: testCase.severity, etaFullAt: etaDate)
+            let sessionID = "mirror-\(Int(testCase.percent))-\(testCase.severity ?? "n")"
+            let swiftBucket = bucket(percent: testCase.percent, severity: testCase.severity)
             let swiftLevel = HolyClaudeUsageEvaluator.level(for: swiftBucket, policy: policy, now: Date())?.level ?? .normal
             try fixture.write(
-                latestJSON(percent: testCase.percent, etaFullAt: etaDate, severity: testCase.severity, singleBucket: true),
+                latestJSON(percent: testCase.percent, severity: testCase.severity, singleBucket: true),
                 to: fixture.paths.latestURL
             )
             let output = try fixture.runGuard(event: "PreToolUse", tool: "Agent", sessionID: sessionID)
@@ -339,7 +358,7 @@ struct HolyClaudeUsageGuardTests {
             } else {
                 pythonLevel = .warn
             }
-            #expect(pythonLevel == swiftLevel, "percent \(testCase.percent) eta \(String(describing: testCase.etaOffset)) severity \(String(describing: testCase.severity))")
+            #expect(pythonLevel == swiftLevel, "percent \(testCase.percent) severity \(String(describing: testCase.severity))")
         }
     }
 
@@ -536,8 +555,7 @@ struct HolyClaudeUsageGuardTests {
     private func bucket(
         key: String = "session",
         percent: Double,
-        severity: String? = nil,
-        etaFullAt: Date? = nil
+        severity: String? = nil
     ) -> HolyClaudeUsageBucket {
         HolyClaudeUsageBucket(
             key: key,
@@ -546,31 +564,30 @@ struct HolyClaudeUsageGuardTests {
             severity: severity,
             resetsAt: now.addingTimeInterval(3_600),
             windowSeconds: 5 * 3_600,
-            isActive: true,
-            ratePercentPerHour: nil,
-            etaFullAt: etaFullAt
+            isActive: true
         )
     }
 
+    /// A probe snapshot. Reset times default to an hour from the real clock
+    /// because the guard ignores machine-wide windows that have already reset.
     private func latestJSON(
         percent: Double,
         email: String = "erik@example.com",
-        etaFullAt: Date? = nil,
         severity: String? = nil,
-        singleBucket: Bool = false
+        singleBucket: Bool = false,
+        resetsAt: Date? = nil
     ) -> String {
-        let eta = etaFullAt.map { String(Int($0.timeIntervalSince1970)) } ?? "null"
         let sev = severity.map { "\"\($0)\"" } ?? "\"normal\""
-        let resets = Int(now.timeIntervalSince1970) + 3_600
+        let resets = Int((resetsAt ?? Date().addingTimeInterval(3_600)).timeIntervalSince1970)
         let weekly = singleBucket ? "" : """
-            ,{"key": "weekly_all", "label": "Week (all models)", "percent": 4, "severity": "normal", "resets_at": \(resets + 86_400), "window_seconds": 604800, "is_active": false, "rate_percent_per_hour": null, "eta_full_at": null},
-            {"key": "weekly_scoped:Fable", "label": "Week (Fable)", "percent": 7, "severity": "normal", "resets_at": \(resets + 86_400), "window_seconds": 604800, "is_active": false, "rate_percent_per_hour": null, "eta_full_at": null}
+            ,{"key": "weekly_all", "label": "Week (all models)", "percent": 4, "severity": "normal", "resets_at": \(resets + 86_400), "window_seconds": 604800, "is_active": false},
+            {"key": "weekly_scoped:Fable", "label": "Week (Fable)", "percent": 7, "severity": "normal", "resets_at": \(resets + 86_400), "window_seconds": 604800, "is_active": false}
             """
         return """
         {"schema": 1, "fetched_at": \(Int(Date().timeIntervalSince1970)),
          "account": {"email": "\(email)", "account_uuid": "u1", "organization": "org", "subscription": "max", "tier": "default_claude_max_20x", "token_expires_at": \(resets)},
          "buckets": [
-           {"key": "session", "label": "Session (5h)", "percent": \(percent), "severity": \(sev), "resets_at": \(resets), "window_seconds": 18000, "is_active": true, "rate_percent_per_hour": 12.5, "eta_full_at": \(eta)}
+           {"key": "session", "label": "Session (5h)", "percent": \(percent), "severity": \(sev), "resets_at": \(resets), "window_seconds": 18000, "is_active": true}
            \(weekly)
          ],
          "extra_usage": {"enabled": false, "spend_limit_reached": false},

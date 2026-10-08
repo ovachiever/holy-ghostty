@@ -1,8 +1,7 @@
 import SwiftUI
 
-/// The Claude usage details sheet: reset times, burn-rate ETA, the
-/// last-known numbers for every account Holy has seen, and the wrap-up
-/// switch. The live numbers themselves render in the tmux green bar
+/// The Claude usage details sheet: reset times, the last-known numbers for
+/// every account Holy has seen, and the wrap-up switch. The live numbers themselves render in the tmux green bar
 /// (centred, via the @holy_usage_v1 server option the probe publishes);
 /// this view is reached from the roster's … menu as "Claude Usage…".
 struct HolyClaudeUsageDetailView: View {
@@ -244,12 +243,6 @@ enum HolyClaudeUsageFormatting {
         var parts: [String] = []
         if let resetsAt = bucket.resetsAt {
             parts.append("resets \(clock(resetsAt, now: now))")
-        }
-        if let rate = bucket.ratePercentPerHour, rate > 0 {
-            parts.append(String(format: "%.1f%%/h", rate))
-        }
-        if let eta = bucket.etaFullAt, eta > now {
-            parts.append("cap in ~\(HolyClaudeUsageEvaluator.formatMinutes(eta.timeIntervalSince(now)))")
         }
         if let severity = bucket.severity, severity.lowercased() != "normal" {
             parts.append("severity \(severity)")

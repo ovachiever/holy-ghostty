@@ -145,12 +145,14 @@ configuration, and session controls.
 
 Enable **Claude Usage Guard…** from the app menu. Account usage appears beside
 the clock in the tmux status bar. **Claude Usage…** in the roster menu opens
-reset times, projected caps, account readings, refresh, and manual wrap-up.
+reset times, account readings, refresh, and manual wrap-up.
 
 The defaults notify Claude at 75%, block new worker spawns at 90%, and request a
-checkpoint and pause at 95% or within 20 minutes of the projected cap. Existing
-work continues at the 90% tier. Per-session readings take precedence for their
-account windows. Stale readings carry an age marker.
+checkpoint and pause at 95%. Percent is the only trigger: Holy never projects
+time to a cap, because a usage percentage says nothing about how long it lasts.
+Existing work continues at the 90% tier. Per-session readings take precedence
+for their account windows. Stale readings carry an age marker, and a
+machine-wide window whose reset time has passed is ignored until the next probe.
 
 Codex contributes rate-limit, per-model, and reset-credit readings through
 `codex app-server`. These are usage gauges; the installed guard hooks act on

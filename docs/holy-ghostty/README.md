@@ -251,13 +251,15 @@ Enable the Claude Model Indicator to supply each session's own window readings.
 | Level | Default trigger | Claude action |
 |---|---|---|
 | Normal | Below thresholds | Continue. |
-| Notice | 75%, a qualifying projected cap within 40 minutes, or provider severity | Tell the user and continue working. |
+| Notice | 75% or provider severity | Tell the user and continue working. |
 | No new spawns | 90% | Deny Agent, Task, and Workflow spawns; continue current work. |
-| Wrap up | 95% or projected cap within 20 minutes | Checkpoint, report PAUSED (usage cap), and end the turn. |
+| Wrap up | 95% | Checkpoint, report PAUSED (usage cap), and end the turn. |
 | Capped | 100% | Apply wrap-up handling. |
 
-The 40-minute notice requires usage of at least half the notice threshold.
-Projected caps take precedence over lower percentage tiers. User prompts receive
+Percent is the only trigger. Holy never projects time to a cap: a usage
+percentage says nothing about how long it will last, and a stale projection once
+read as "cap in ~0 min" and paused a session at 2%. A machine-wide window whose
+reset time has passed is ignored until the next probe. User prompts receive
 context rather than a deny decision. The hook refreshes stale data while Holy
 is closed. A pause instruction requires the agent to follow it.
 
@@ -271,8 +273,8 @@ defaults write org.holyghostty.app holy.claudeUsage.pollSeconds 60
 
 The tmux bar shows machine-wide Claude and Codex usage beside the clock.
 `Claude Usage…` in the roster's `…` menu opens account readings, reset times,
-burn rates, projected caps, Refresh, and Wrap up all sessions. Manual wrap-up
-expires after one lead window or an account change. Cancel wrap-up withdraws it.
+Refresh, and Wrap up all sessions. Manual wrap-up expires after `leadMinutes`
+or an account change. Cancel wrap-up withdraws it.
 
 Only the signed-in Claude account is polled live. Per-session windows preserve
 the session's own readings after a login elsewhere. HTTP 429 responses trigger

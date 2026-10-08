@@ -36,8 +36,6 @@ struct HolyClaudeUsageBucket: Equatable, Identifiable, Sendable {
     let resetsAt: Date?
     let windowSeconds: TimeInterval
     let isActive: Bool
-    let ratePercentPerHour: Double?
-    let etaFullAt: Date?
 
     var id: String { key }
 
@@ -123,13 +121,14 @@ struct HolyClaudeUsagePolicy: Equatable, Codable, Sendable {
     /// note. One twentieth of a window is the margin between "commit and write
     /// the note" and "the API refuses the call".
     var criticalPercent: Double
-    /// Minutes of projected time-to-cap (from the recent burn rate) that count
-    /// as imminent regardless of percent. Long enough for a human to notice a
-    /// notification and run /login on another account.
+    /// Minutes a manual wrap-up request stands before it expires on its own,
+    /// and twice the cadence at which the notice and no-spawn tiers are
+    /// repeated to a session. Long enough for a human to run /login on another
+    /// account. Never a projection: the guard reads percent, not time-to-cap,
+    /// because a usage percentage says nothing about how long it will last.
     var leadMinutes: Double
-    /// Seconds between probes. The guard promises `leadMinutes` of warning, so
-    /// sampling must be much finer than that; one minute keeps the meter within
-    /// a minute of truth at the cost of a light request per minute.
+    /// Seconds between probes. One minute keeps the meter within a minute of
+    /// truth at the cost of a light request per minute.
     var pollSeconds: Double
 
     static let `default` = HolyClaudeUsagePolicy(
@@ -194,9 +193,13 @@ struct HolyClaudeUsageAssessment: Equatable, Sendable {
     let reason: String?
 }
 
-/// The one place a usage number becomes a level. The generated guard hook
-/// carries a Python mirror of exactly these rules; `HolyClaudeUsageGuardTests`
-/// runs both against the same fixtures.
+/// The one place a usage number becomes a level. Percent and the provider's
+/// own severity are the only inputs: there is no burn rate and no projected
+/// time-to-cap, because a percentage says nothing about how long it lasts.
+/// (A six-hour-old projection once read as "cap in ~0 min" and paused a
+/// session at 2%.) The generated guard hook carries a Python mirror of
+/// exactly these rules; `HolyClaudeUsageGuardTests` runs both against the
+/// same fixtures.
 enum HolyClaudeUsageEvaluator {
     static func level(
         for bucket: HolyClaudeUsageBucket,
@@ -204,22 +207,14 @@ enum HolyClaudeUsageEvaluator {
         now: Date
     ) -> (level: HolyClaudeUsageLevel, reason: String)? {
         guard let percent = bucket.percent else { return nil }
-        let lead = policy.leadMinutes * 60
         if percent >= 100 {
             return (.capped, "\(bucket.label) is at \(formatPercent(percent))")
         }
         if percent >= policy.criticalPercent {
             return (.critical, "\(bucket.label) at \(formatPercent(percent))")
         }
-        let remaining = bucket.etaFullAt?.timeIntervalSince(now)
-        if let remaining, remaining <= lead {
-            return (.critical, "\(bucket.label) at \(formatPercent(percent)), cap in ~\(formatMinutes(remaining)) at current pace")
-        }
         if percent >= policy.restrainPercent {
             return (.restrain, "\(bucket.label) at \(formatPercent(percent))")
-        }
-        if let remaining, remaining <= lead * 2, percent >= policy.warnPercent / 2 {
-            return (.warn, "\(bucket.label) at \(formatPercent(percent)), cap in ~\(formatMinutes(remaining)) at current pace")
         }
         if percent >= policy.warnPercent {
             return (.warn, "\(bucket.label) at \(formatPercent(percent))")
@@ -251,11 +246,6 @@ enum HolyClaudeUsageEvaluator {
 
     static func formatPercent(_ value: Double) -> String {
         "\(Int(value.rounded()))%"
-    }
-
-    static func formatMinutes(_ seconds: TimeInterval) -> String {
-        let minutes = max(0, Int((seconds / 60).rounded()))
-        return "\(minutes) min"
     }
 }
 
@@ -313,9 +303,7 @@ enum HolyClaudeUsageSnapshotParser {
                 severity: nil,
                 resetsAt: date(from: entry["resets_at"]),
                 windowSeconds: seconds,
-                isActive: true,
-                ratePercentPerHour: nil,
-                etaFullAt: nil
+                isActive: true
             )
         }
         return HolyClaudeUsageSessionReading(
@@ -337,9 +325,7 @@ enum HolyClaudeUsageSnapshotParser {
             severity: object["severity"] as? String,
             resetsAt: date(from: object["resets_at"]),
             windowSeconds: number(object["window_seconds"]) ?? 0,
-            isActive: (object["is_active"] as? Bool) ?? false,
-            ratePercentPerHour: number(object["rate_percent_per_hour"]),
-            etaFullAt: date(from: object["eta_full_at"])
+            isActive: (object["is_active"] as? Bool) ?? false
         )
     }
 
