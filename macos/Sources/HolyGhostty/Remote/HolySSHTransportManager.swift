@@ -74,6 +74,20 @@ struct HolySSHTransportCommand: Sendable, Equatable {
 /// sleep/network/Tailscale convergence window without creating a handshake
 /// storm.
 final class HolySSHTransportManager: @unchecked Sendable {
+    /// Connect bounds for a fresh master. A Tailscale identity flip black-holes
+    /// the SYN to the stale identity (2026-10-09), so a connect must stay
+    /// bounded; a healthy connect through Holy's master measured 0.1-0.3 s
+    /// (2026-10-13). Control lanes answer discovery and lifecycle probes and
+    /// fail faster than interactive lanes, which carry a user's terminal.
+    static let controlLaneConnectTimeoutSeconds = 5
+    static let interactiveLaneConnectTimeoutSeconds = 8
+    /// Dead-link tolerance for every lane and the master that carries them:
+    /// interval x count = 60 s. The master must tolerate at least what its
+    /// interactive lanes do, or one keepalive miss on the master tears down
+    /// every surface it multiplexes at once (81 MacBook surfaces reconnected
+    /// in one batch at 07:39 on 2026-10-16).
+    static let serverAliveIntervalSeconds = 15
+    static let serverAliveCountMax = 4
     static let shared = HolySSHTransportManager()
 
     static let interactiveLaneCount = 2
@@ -235,7 +249,9 @@ final class HolySSHTransportManager: @unchecked Sendable {
         let directory = controlDirectoryURL.path
         let lockPath = controlPath + ".lock"
         let sshPath = sshExecutableURL.path
-        let connectTimeout = lane == .control ? "5" : "8"
+        let connectTimeout = lane == .control
+            ? Self.controlLaneConnectTimeoutSeconds
+            : Self.interactiveLaneConnectTimeoutSeconds
         let batchMode = lane == .control ? ["-o", "BatchMode=yes"] : []
 
         let healthCommand = shellCommand([
@@ -254,8 +270,8 @@ final class HolySSHTransportManager: @unchecked Sendable {
             "-o", "ControlPersist=600",
             "-o", "ConnectionAttempts=1",
             "-o", "ConnectTimeout=\(connectTimeout)",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=2",
+            "-o", "ServerAliveInterval=\(Self.serverAliveIntervalSeconds)",
+            "-o", "ServerAliveCountMax=\(Self.serverAliveCountMax)",
             "-o", "TCPKeepAlive=no",
         ] + batchMode + ["--", destination])
         let rawClientCommand = shellCommand([

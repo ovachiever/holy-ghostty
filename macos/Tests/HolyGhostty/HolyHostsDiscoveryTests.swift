@@ -14,6 +14,11 @@ private actor HostsDiscoverySnapshots {
     }
 }
 
+private actor HostsDiscoveryInspections {
+    private(set) var names: [String] = []
+    func record(_ name: String) { names.append(name) }
+}
+
 struct HolyHostsDiscoveryTests {
     private typealias Reply = HolyRemoteTmuxDiscoveryService.HostsTestReply
 
@@ -171,6 +176,31 @@ struct HolyHostsDiscoveryTests {
             onProgress: { _, _ in }
         )
         #expect(sessions.isEmpty)
+    }
+
+    /// The detail pass is one bounded process per inventoried session, each
+    /// published as it lands: 96 Studio sessions took 57 s under one process
+    /// (2026-10-13), which no single deadline may be asked to cover.
+    @Test func detailsAreOneBoundedProcessPerInventoriedSession() async throws {
+        let snapshots = HostsDiscoverySnapshots()
+        let inspected = HostsDiscoveryInspections()
+        let rows = studioInventory.split(whereSeparator: \.isNewline).map(String.init)
+        let sessions = try await HolyRemoteTmuxDiscoveryService.hostsDiscoveryForTesting(
+            host: .init(label: "Studio", sshDestination: "studio", tmuxSocketName: "holy"),
+            inventory: ["holy": .output(studioInventory)],
+            onProgress: { await snapshots.append($0, $1) }
+        ) { _, sessionName in
+            await inspected.record(sessionName)
+            return .output(rows.first { $0.hasPrefix(sessionName + "\u{1F}") } ?? "")
+        }
+        let names = await inspected.names
+        #expect(sessions.count == 43)
+        #expect(names.count == 43)
+        #expect(Set(names).count == 43)
+        #expect(Set(names) == Set(rows.map { $0.components(separatedBy: "\u{1F}")[0] }))
+        let entries = await snapshots.entries
+        #expect(entries.count == 1 + 1 + 43)
+        #expect(entries.last?.sessions.count == 43)
     }
 
     @Test func deadlineIncludesQueuedSSHAdmissionWithoutLaunchingAProcess() async throws {

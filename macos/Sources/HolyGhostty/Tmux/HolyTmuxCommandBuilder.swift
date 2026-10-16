@@ -192,9 +192,14 @@ enum HolyTmuxCommandBuilder {
                 "set-option", "-q", "-t", paneTarget, "@holy_host_state_db_v1", databasePath,
             ]))
         }
+        // The journal fills missing registers only; live tmux options stay
+        // authoritative and the agent-state monitor repeats this same sync on
+        // its own cadence. A journal failure (a held writer lock during the
+        // 96-row Restore All of 2026-10-15) must never abort the session it
+        // describes: the python reports to stderr and the launch goes on.
         lines.append(HolyHostStateMirror.command(
             tmuxPrefix: tmuxPrefix, target: paneTarget, databasePath: databasePath
-        ) + " || exit 1")
+        ) + " || true")
         if attach {
             lines.append("exec \(shellCommand(tmuxPrefix + ["attach", "-t", sessionTarget]))")
         }
@@ -236,9 +241,12 @@ enum HolyTmuxCommandBuilder {
         if !databasePath.isEmpty {
             preamble.append("tmux set-option -q -t \"$TMUX_PANE\" @holy_host_state_db_v1 \(posixQuote(databasePath)) || exit 1")
         }
+        // Best effort for the same reason as the launch script's mirror: a
+        // pane that exits here takes its session with it, which is how four
+        // restored rows reported "can't find session" on 2026-10-15.
         preamble.append(HolyHostStateMirror.command(
             tmuxPrefix: ["tmux"], databasePath: databasePath
-        ) + " || exit 1")
+        ) + " || true")
         return "sh -lc \(posixQuote((preamble + [shellScript]).joined(separator: "; ")))"
     }
 
@@ -256,10 +264,10 @@ enum HolyTmuxCommandBuilder {
             purpose: .interactive(sessionKey: sessionKey),
             options: [
                 "-tt",
-                "-o", "ServerAliveInterval=15",
-                "-o", "ServerAliveCountMax=4",
+                "-o", "ServerAliveInterval=\(HolySSHTransportManager.serverAliveIntervalSeconds)",
+                "-o", "ServerAliveCountMax=\(HolySSHTransportManager.serverAliveCountMax)",
                 "-o", "TCPKeepAlive=no",
-                "-o", "ConnectTimeout=8",
+                "-o", "ConnectTimeout=\(HolySSHTransportManager.interactiveLaneConnectTimeoutSeconds)",
             ],
             remoteCommand: [shellCommand(["zsh", "-lc", localScript])]
         ).shellInvocation

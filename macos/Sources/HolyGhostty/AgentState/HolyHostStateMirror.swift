@@ -16,6 +16,17 @@ enum HolyHostStateMirror {
     );
     """
 
+    /// How long the journal waits for the host database's writer lock, as the
+    /// seconds argument of Python's `sqlite3.connect(timeout:)`: the same
+    /// authority the app's own writers use (`HolyDatabaseSchema`), never a
+    /// shorter literal. Receipt: the 2026-10-15 cold-boot Restore All of 96
+    /// rows failed 22 with "mirror failed: OperationalError" because this
+    /// waited 1 s while four concurrent restores, per-row workspace saves,
+    /// and the retention worker held the lock.
+    static var busyTimeoutSecondsArgument: String {
+        String(Double(HolyDatabaseSchema.busyTimeoutMilliseconds) / 1_000)
+    }
+
     static func command(
         tmuxPrefix: [String],
         target: String = "",
@@ -24,8 +35,10 @@ enum HolyHostStateMirror {
         monitor: Bool = false
     ) -> String {
         let prefix = jsonLiteral(tmuxPrefix)
-        return ["python3", "-c", script, monitor ? "monitor" : (restore ? "sync" : "snapshot"), databasePath, prefix, target]
-            .map(quote).joined(separator: " ")
+        return [
+            "python3", "-c", script, monitor ? "monitor" : (restore ? "sync" : "snapshot"),
+            databasePath, prefix, busyTimeoutSecondsArgument, target,
+        ].map(quote).joined(separator: " ")
     }
 
     static func quote(_ value: String) -> String {
@@ -40,7 +53,7 @@ enum HolyHostStateMirror {
     SCHEMA = \#(jsonLiteral(schema))
 
     def main():
-        mode, requested_db, prefix_json, target = sys.argv[1:]
+        mode, requested_db, prefix_json, busy_timeout, target = sys.argv[1:]
         target = target or os.environ.get("TMUX_PANE", "")
         requested_db = os.environ.get("HOLY_HOST_STATE_DATABASE") or requested_db
         prefix = json.loads(prefix_json)
@@ -66,7 +79,7 @@ enum HolyHostStateMirror {
             rows_by_db.setdefault(db_path, []).append(row)
         for db_path, rows in rows_by_db.items():
             os.makedirs(os.path.dirname(os.path.abspath(db_path)), mode=0o700, exist_ok=True)
-            with sqlite3.connect(db_path, timeout=1) as db:
+            with sqlite3.connect(db_path, timeout=float(busy_timeout)) as db:
                 db.execute(SCHEMA)
                 # Registers carry producer timestamps. Under the writer lock,
                 # never replace a newer journal event with an earlier snapshot.

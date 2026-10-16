@@ -127,6 +127,43 @@ struct HolyCodexLiveAcceptanceTests {
     }
 }
 
+struct HolyHostStateMirrorLockTests {
+    /// The journal's lock wait is the app's own writer authority, carried as
+    /// an argument so the python has no literal of its own.
+    @Test func journalWaitsForTheWriterLockAsLongAsTheAppDoes() throws {
+        let seconds = try #require(Double(HolyHostStateMirror.busyTimeoutSecondsArgument))
+        #expect(seconds == Double(HolyDatabaseSchema.busyTimeoutMilliseconds) / 1_000)
+        let command = HolyHostStateMirror.command(tmuxPrefix: ["tmux"], target: "=lane:")
+        #expect(command.hasSuffix("\(HolyHostStateMirror.quote(HolyHostStateMirror.busyTimeoutSecondsArgument)) '=lane:'"))
+    }
+
+    /// 2026-10-15: 22 of 96 restored rows died with "mirror failed:
+    /// OperationalError" because the journal gave up on the writer lock after
+    /// one second. A lock held for two seconds must be outwaited.
+    @Test func journalOutwaitsAWriterLockHeldLongerThanTheOldSecond() throws {
+        let fixture = try HolyHostStateTestFixture()
+        defer { fixture.stop() }
+        try fixture.create()
+
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        holder.arguments = [
+            "python3", "-c",
+            "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); c.execute('BEGIN IMMEDIATE'); time.sleep(2); c.commit()",
+            fixture.database.path,
+        ]
+        holder.standardOutput = Pipe()
+        holder.standardError = Pipe()
+        try holder.run()
+        defer { holder.waitUntilExit() }
+        Thread.sleep(forTimeInterval: 0.5)
+
+        let started = ContinuousClock.now
+        try fixture.mirror()
+        #expect(started.duration(to: .now) >= .seconds(1), "the journal returned before the lock could have been released")
+    }
+}
+
 private final class HolyHostStateTestFixture {
         let root: URL
         let database: URL

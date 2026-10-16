@@ -29,6 +29,15 @@ struct HolySSHAdmissionLimits: Sendable, Equatable {
     var discoveryOperationsGlobally = 4
     var discoveryOperationsPerHost = 1
 
+    /// How many single-session inspections one admitted discovery sweep may
+    /// run at once on a host: the control master's capacity minus the slots
+    /// lifecycle keeps in reserve. The sweep is one admitted operation whose
+    /// inner processes share that master, so this is the only authority for
+    /// its width.
+    var discoveryInspectionWidthPerHost: Int {
+        max(1, controlOperationsPerHost - reservedLifecycleOperationsPerHost)
+    }
+
     static let production = Self()
 
     var normalized: Self {

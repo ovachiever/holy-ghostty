@@ -444,3 +444,34 @@ struct HolySSHControlPathLengthTests {
         }
     }
 }
+
+
+struct HolySSHTransportKeepaliveTests {
+    /// The master tolerates at least what the interactive lanes it carries
+    /// tolerate, from one authority: 81 MacBook surfaces reconnected in one
+    /// batch at 07:39 on 2026-10-16 when their master dropped first.
+    @Test func masterAndInteractiveLanesShareOneKeepaliveAuthority() throws {
+        let fixture = try HolySSHTransportTestFixture()
+        defer { fixture.destroy() }
+        let master = try #require(fixture.manager().command(
+            destination: "erik@studio.blue-wren.ts.net",
+            purpose: .control,
+            options: ["-o", "BatchMode=yes"],
+            remoteCommand: ["true"]
+        ).arguments.last)
+
+        let interval = HolySSHTransportManager.serverAliveIntervalSeconds
+        let count = HolySSHTransportManager.serverAliveCountMax
+        #expect(master.contains("'ServerAliveInterval=\(interval)'"))
+        #expect(master.contains("'ServerAliveCountMax=\(count)'"))
+        #expect(master.contains("'ConnectTimeout=\(HolySSHTransportManager.controlLaneConnectTimeoutSeconds)'"))
+
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Lane")
+        spec.tmux = .init(socketName: "fixture", sessionName: "lane", createIfMissing: true)
+        spec.transport = .init(kind: .ssh, hostLabel: "Studio", sshDestination: "erik@studio.blue-wren.ts.net")
+        let lane = try #require(HolyTmuxCommandBuilder.command(for: spec))
+        #expect(lane.contains("ServerAliveInterval=\(interval)"))
+        #expect(lane.contains("ServerAliveCountMax=\(count)"))
+        #expect(lane.contains("ConnectTimeout=\(HolySSHTransportManager.interactiveLaneConnectTimeoutSeconds)"))
+    }
+}

@@ -23,9 +23,11 @@ actor HolyRemoteTmuxDiscoveryService {
         }
     }
 
-    /// - Parameter timeout: Optional hard wall-clock cap applied per discovery
-    ///   process. Passed by the converge sweep (5s) so a hung host can never
-    ///   stall the run. Hosts uses its own bounded inventory/detail sweep.
+    /// Census once per socket over SSH, then inspect one session per bounded
+    /// process, exactly as the local sweep does. `timeout` bounds a single
+    /// inspection, never the fleet: one whole-fleet process took 57 s for 93
+    /// Studio sessions (2026-10-13) and timed out at every cap, so the
+    /// MacBook's view of the Studio never completed after 2026-10-09.
     func discoverSessionsThrowing(
         for host: HolyRemoteHostRecord,
         timeout: TimeInterval? = nil,
@@ -38,12 +40,15 @@ actor HolyRemoteTmuxDiscoveryService {
             for: normalizedHost.sshDestination,
             operation: .discovery
         ) {
-            try await self.discoverSessionsThrowing(
+            try await self.discoverSessionsIncrementally(
                 for: normalizedHost,
                 includeHiddenSessions: includeHiddenSessions,
                 usesSSH: true
-            ) { host, socketName in
-                await self.runRemoteDiscovery(for: host, socketName: socketName, timeout: timeout)
+            ) { socketName, sessionName in
+                let script = await self.detailOrCensusScript(
+                    socketName: socketName, sessionName: sessionName, includeGitMetadata: true
+                )
+                return await self.runRemoteDiscovery(for: normalizedHost, script: script, timeout: timeout)
             }
         }
     }
@@ -64,45 +69,47 @@ actor HolyRemoteTmuxDiscoveryService {
             tmuxSocketName: tmuxSocketName
         )
 
-        return try await discoverLocalSessionsIncrementally(
+        return try await discoverSessionsIncrementally(
             for: localHost,
-            includeHiddenSessions: includeHiddenSessions
+            includeHiddenSessions: includeHiddenSessions,
+            usesSSH: false
         ) { socketName, sessionName in
-            let script = sessionName.map {
-                self.remoteDiscoveryScript(socketName: socketName, includeGitMetadata: false, sessionName: $0)
-            } ?? self.identityDiscoveryScript(socketName: socketName)
+            let script = await self.detailOrCensusScript(
+                socketName: socketName, sessionName: sessionName, includeGitMetadata: false
+            )
             return await self.runLocalDiscovery(script: script, timeout: timeout)
         }
     }
 
-    private func discoverLocalSessionsIncrementally(
+    /// The census (`sessionName == nil`) is one identity query per socket; a
+    /// detail is the full classifier for exactly one session.
+    private func detailOrCensusScript(
+        socketName: String?,
+        sessionName: String?,
+        includeGitMetadata: Bool
+    ) -> String {
+        sessionName.map {
+            remoteDiscoveryScript(socketName: socketName, includeGitMetadata: includeGitMetadata, sessionName: $0)
+        } ?? identityDiscoveryScript(socketName: socketName)
+    }
+
+    private func discoverSessionsIncrementally(
         for host: HolyRemoteHostRecord,
         includeHiddenSessions: Bool,
-        using runDiscovery: (String?, String?) async -> HolyProcessRunOutcome
+        usesSSH: Bool,
+        using runDiscovery: @escaping @Sendable (String?, String?) async -> HolyProcessRunOutcome
     ) async throws -> [HolyDiscoveredTmuxSession] {
         var discovered: [HolyDiscoveredTmuxSession] = []
         for target in probeTargets(for: host) {
             try Task.checkCancellation()
             let census = try commandResult(from: await runDiscovery(target.socketName, nil))
             guard census.exitCode == 0 else {
-                throw friendlyDiscoveryError(for: host, result: census, usesSSH: false)
+                throw friendlyDiscoveryError(for: host, result: census, usesSSH: usesSSH)
             }
             let inventory = try parseHostsSessions(output: census.stdout, host: host, socketName: target.socketName)
-            for expected in inventory {
-                try Task.checkCancellation()
-                let detail = try commandResult(from: await runDiscovery(target.socketName, expected.sessionName))
-                guard detail.exitCode == 0 else {
-                    throw friendlyDiscoveryError(for: host, result: detail, usesSSH: false)
-                }
-                let sessions = try parseHostsSessions(output: detail.stdout, host: host, socketName: target.socketName)
-                guard sessions.count == 1, let session = sessions.first, session.id == expected.id else {
-                    // Converge uses a successful result as authority to archive
-                    // absent rows. A vanished or misidentified detail is an
-                    // incomplete sweep, never evidence that the socket is empty.
-                    throw HolyTmuxDiscoveryExecutionError.incomplete(
-                        "Session \(expected.sessionName) changed during inspection. Sync again to reconcile the inventory."
-                    )
-                }
+            try await inspectInventory(
+                inventory, host: host, usesSSH: usesSSH, socketName: target.socketName, using: runDiscovery
+            ) { session in
                 if includeHiddenSessions || !session.shouldHideFromDiscovery {
                     discovered.append(session)
                 }
@@ -112,9 +119,57 @@ actor HolyRemoteTmuxDiscoveryService {
         return sortedSessions(discovered)
     }
 
+    /// Inspects every inventoried session in its own bounded process, at most
+    /// `discoveryInspectionWidthPerHost` at a time, and fails the sweep closed
+    /// on the first inspection that fails. Converge uses a successful result
+    /// as authority to archive absent rows: a vanished or misidentified detail
+    /// is an incomplete sweep, never evidence that the socket is empty.
+    private func inspectInventory(
+        _ inventory: [HolyDiscoveredTmuxSession],
+        host: HolyRemoteHostRecord,
+        usesSSH: Bool,
+        socketName: String?,
+        using runDiscovery: @escaping @Sendable (String?, String?) async -> HolyProcessRunOutcome,
+        onInspected: (HolyDiscoveredTmuxSession) async throws -> Void
+    ) async throws {
+        let width = HolySSHAdmissionLimits.production.normalized.discoveryInspectionWidthPerHost
+        try await withThrowingTaskGroup(of: (HolyDiscoveredTmuxSession, HolyProcessRunOutcome).self) { group in
+            var nextIndex = 0
+            func inspectNext() {
+                guard nextIndex < inventory.count else { return }
+                let expected = inventory[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    (expected, await runDiscovery(socketName, expected.sessionName))
+                }
+            }
+            while nextIndex < inventory.count, nextIndex < width {
+                inspectNext()
+            }
+            while let (expected, outcome) = try await group.next() {
+                try Task.checkCancellation()
+                let detail = try commandResult(from: outcome)
+                guard detail.exitCode == 0 else {
+                    throw friendlyDiscoveryError(for: host, result: detail, usesSSH: usesSSH)
+                }
+                let sessions = try parseHostsSessions(output: detail.stdout, host: host, socketName: socketName)
+                guard sessions.count == 1, let session = sessions.first, session.id == expected.id else {
+                    throw HolyTmuxDiscoveryExecutionError.incomplete(
+                        "Session \(expected.sessionName) changed during inspection. Sync again to reconcile the inventory."
+                    )
+                }
+                try await onInspected(session)
+                inspectNext()
+            }
+        }
+    }
+
     /// Hosts inventories every session before attempting expensive runtime and
-    /// git inspection. The deadline includes waiting for SSH admission, and a
-    /// detail failure leaves the already-published inventory visible.
+    /// git inspection. `timeout` bounds waiting for SSH admission and each
+    /// single-session inspection, never the fleet: a fleet-wide cap is a cap
+    /// on how many sessions Holy may know about (96 Studio sessions needed
+    /// 57 s under one process, 2026-10-13). A detail failure leaves the
+    /// already-published inventory visible.
     func discoverHostsSessions(
         for host: HolyRemoteHostRecord,
         usesSSH: Bool,
@@ -122,51 +177,67 @@ actor HolyRemoteTmuxDiscoveryService {
         onProgress: @escaping HostsProgress
     ) async throws -> [HolyDiscoveredTmuxSession] {
         let host = host.normalized()
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        return try await withThrowingTaskGroup(of: [HolyDiscoveredTmuxSession].self) { group in
-            group.addTask {
-                let discover: @Sendable () async throws -> [HolyDiscoveredTmuxSession] = {
-                    try await self.discoverHostsInventory(for: host, usesSSH: usesSSH, onProgress: onProgress) { socket, inventory in
-                        let remaining = deadline - ProcessInfo.processInfo.systemUptime
-                        guard remaining > 0, !Task.isCancelled else {
-                            return .timedOut(context: host.displayTitle, seconds: timeout)
-                        }
-                        let script = await self.hostsDiscoveryScript(socketName: socket, inventory: inventory, usesSSH: usesSSH)
-                        if usesSSH {
-                            return await self.runRemoteDiscovery(for: host, script: script, timeout: remaining)
-                        }
-                        return await self.runLocalDiscovery(script: script, timeout: remaining)
-                    }
-                }
+        let discover: @Sendable () async throws -> [HolyDiscoveredTmuxSession] = {
+            try await self.discoverHostsInventory(for: host, usesSSH: usesSSH, onProgress: onProgress) { socket, sessionName in
+                let script = await self.detailOrCensusScript(
+                    socketName: socket, sessionName: sessionName, includeGitMetadata: usesSSH
+                )
                 if usesSSH {
-                    return try await HolySSHAdmissionController.shared.withControlPermit(
-                        for: host.sshDestination,
-                        operation: .discovery,
-                        discover
-                    )
+                    return await self.runRemoteDiscovery(for: host, script: script, timeout: timeout)
                 }
-                return try await discover()
+                return await self.runLocalDiscovery(script: script, timeout: timeout)
+            }
+        }
+        guard usesSSH else { return try await discover() }
+
+        let lease = try await admittedControlLease(for: host, operation: .discovery, within: timeout)
+        do {
+            let sessions = try await discover()
+            await HolySSHAdmissionController.shared.release(lease)
+            return sessions
+        } catch {
+            await HolySSHAdmissionController.shared.release(lease)
+            throw error
+        }
+    }
+
+    /// Waits for a control permit at most `timeout` seconds. Queued admission
+    /// obeys the caller's deadline without ever launching a process, and a
+    /// permit that arrives after the deadline is released, never leaked.
+    private func admittedControlLease(
+        for host: HolyRemoteHostRecord,
+        operation: HolySSHControlOperation,
+        within timeout: TimeInterval
+    ) async throws -> HolySSHAdmissionLease {
+        try await withThrowingTaskGroup(of: HolySSHAdmissionLease?.self) { group in
+            group.addTask {
+                let lease = try await HolySSHAdmissionController.shared.acquireControl(
+                    for: host.sshDestination,
+                    operation: operation
+                )
+                if Task.isCancelled {
+                    await HolySSHAdmissionController.shared.release(lease)
+                    return nil
+                }
+                return lease
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(timeout))
                 throw HolyTmuxDiscoveryExecutionError.timedOut(context: host.displayTitle, seconds: timeout)
             }
             defer { group.cancelAll() }
-            return try await group.next() ?? []
+            guard let lease = try await group.next() ?? nil else {
+                throw HolyTmuxDiscoveryExecutionError.timedOut(context: host.displayTitle, seconds: timeout)
+            }
+            return lease
         }
-    }
-
-    private func hostsDiscoveryScript(socketName: String?, inventory: Bool, usesSSH: Bool) -> String {
-        inventory
-            ? identityDiscoveryScript(socketName: socketName)
-            : remoteDiscoveryScript(socketName: socketName, includeGitMetadata: usesSSH)
     }
 
     private func discoverHostsInventory(
         for host: HolyRemoteHostRecord,
         usesSSH: Bool,
         onProgress: HostsProgress,
-        using runDiscovery: (String?, Bool) async -> HolyProcessRunOutcome
+        using runDiscovery: @escaping @Sendable (String?, String?) async -> HolyProcessRunOutcome
     ) async throws -> [HolyDiscoveredTmuxSession] {
         let targets = probeTargets(for: host)
         var progress = HolyHostsDiscoveryProgress(socketCount: targets.count)
@@ -174,29 +245,29 @@ actor HolyRemoteTmuxDiscoveryService {
         await onProgress([], progress)
 
         // Membership comes from the cheap census, never from the classifier.
-        for inventoryPass in [true, false] {
-            for target in targets {
-                try Task.checkCancellation()
-                let expected = inventory.values.filter { $0.tmuxSocketName == target.socketName }
-                if !inventoryPass && expected.isEmpty { continue }
-                let result = try commandResult(from: await runDiscovery(target.socketName, inventoryPass))
-                try Task.checkCancellation()
-                guard result.exitCode == 0 else {
-                    throw friendlyDiscoveryError(for: host, result: result, usesSSH: usesSSH)
-                }
-                let sessions = try parseHostsSessions(output: result.stdout, host: host, socketName: target.socketName)
-                for session in sessions { inventory[session.id] = session }
-                if inventoryPass { progress.inspectedSocketCount += 1 }
-                await onProgress(sortedSessions(Array(inventory.values)), progress)
-                if !inventoryPass {
-                    let returnedIDs = Set(sessions.map(\.id))
-                    let missingCount = expected.filter { !returnedIDs.contains($0.id) }.count
-                    if missingCount > 0 {
-                        throw HolyTmuxDiscoveryExecutionError.incomplete(
-                            "Details omitted \(missingCount) inventoried sessions. Refresh to reconcile the inventory."
-                        )
-                    }
-                }
+        for target in targets {
+            try Task.checkCancellation()
+            let result = try commandResult(from: await runDiscovery(target.socketName, nil))
+            try Task.checkCancellation()
+            guard result.exitCode == 0 else {
+                throw friendlyDiscoveryError(for: host, result: result, usesSSH: usesSSH)
+            }
+            let sessions = try parseHostsSessions(output: result.stdout, host: host, socketName: target.socketName)
+            for session in sessions { inventory[session.id] = session }
+            progress.inspectedSocketCount += 1
+            await onProgress(sortedSessions(Array(inventory.values)), progress)
+        }
+
+        // Details: one bounded process per inventoried session, published as
+        // each lands, so the fleet never has to fit inside one deadline.
+        for target in targets {
+            let expected = sortedSessions(inventory.values.filter { $0.tmuxSocketName == target.socketName })
+            if expected.isEmpty { continue }
+            try await inspectInventory(
+                expected, host: host, usesSSH: usesSSH, socketName: target.socketName, using: runDiscovery
+            ) { session in
+                inventory[session.id] = session
+                await onProgress(self.sortedSessions(Array(inventory.values)), progress)
             }
         }
         return sortedSessions(Array(inventory.values))
@@ -327,15 +398,6 @@ actor HolyRemoteTmuxDiscoveryService {
         }
 
         return sortedSessions(discoveredSessions)
-    }
-
-    private func runRemoteDiscovery(
-        for host: HolyRemoteHostRecord,
-        socketName: String?,
-        timeout: TimeInterval?
-    ) async -> HolyProcessRunOutcome {
-        let script = remoteDiscoveryScript(socketName: socketName, includeGitMetadata: true)
-        return await runRemoteDiscovery(for: host, script: script, timeout: timeout)
     }
 
     private func runRemoteDiscovery(
@@ -1271,18 +1333,48 @@ extension HolyRemoteTmuxDiscoveryService {
         includeHiddenSessions: Bool = true,
         using reply: @escaping @Sendable (String?, String?) async -> HostsTestReply
     ) async throws -> [HolyDiscoveredTmuxSession] {
-        try await shared.discoverLocalSessionsIncrementally(
+        try await incrementalDiscoveryForTesting(
+            host: host, includeHiddenSessions: includeHiddenSessions, usesSSH: false, using: reply
+        )
+    }
+
+    /// The converge sweep over SSH: the same census-then-detail contract as
+    /// the local sweep, one bounded process per session.
+    static func remoteDiscoveryForTesting(
+        host: HolyRemoteHostRecord,
+        includeHiddenSessions: Bool = true,
+        using reply: @escaping @Sendable (String?, String?) async -> HostsTestReply
+    ) async throws -> [HolyDiscoveredTmuxSession] {
+        try await incrementalDiscoveryForTesting(
+            host: host, includeHiddenSessions: includeHiddenSessions, usesSSH: true, using: reply
+        )
+    }
+
+    private static func incrementalDiscoveryForTesting(
+        host: HolyRemoteHostRecord,
+        includeHiddenSessions: Bool,
+        usesSSH: Bool,
+        using reply: @escaping @Sendable (String?, String?) async -> HostsTestReply
+    ) async throws -> [HolyDiscoveredTmuxSession] {
+        try await shared.discoverSessionsIncrementally(
             for: host,
-            includeHiddenSessions: includeHiddenSessions
+            includeHiddenSessions: includeHiddenSessions,
+            usesSSH: usesSSH
         ) { socket, session in
-            switch await reply(socket, session) {
-            case let .output(output):
-                return .completed(.init(stdout: output, stderr: "", exitCode: 0))
-            case let .failure(code, error):
-                return .completed(.init(stdout: "", stderr: error, exitCode: code))
-            case .timeout:
-                return .timedOut(context: host.displayTitle, seconds: 5)
-            }
+            outcome(for: await reply(socket, session), host: host, seconds: 5)
+        }
+    }
+
+    private static func outcome(for reply: HostsTestReply?, host: HolyRemoteHostRecord, seconds: TimeInterval) -> HolyProcessRunOutcome {
+        switch reply {
+        case let .output(output):
+            return .completed(.init(stdout: output, stderr: "", exitCode: 0))
+        case let .failure(code, error):
+            return .completed(.init(stdout: "", stderr: error, exitCode: code))
+        case .timeout:
+            return .timedOut(context: host.displayTitle, seconds: seconds)
+        case nil:
+            return .launchFailed(context: host.displayTitle, description: "Missing discovery fixture")
         }
     }
 
@@ -1301,24 +1393,38 @@ extension HolyRemoteTmuxDiscoveryService {
         return (result.stdout, result.stderr, result.exitCode)
     }
 
+    /// A per-socket detail fixture answers every session on that socket with
+    /// the one row naming it; a fixture with no such row is handed back whole,
+    /// so malformed and empty fixtures still exercise the incomplete paths.
     static func hostsDiscoveryForTesting(
         host: HolyRemoteHostRecord,
         inventory: [String: HostsTestReply],
         details: [String: HostsTestReply],
         onProgress: @escaping HostsProgress
     ) async throws -> [HolyDiscoveredTmuxSession] {
-        try await shared.discoverHostsInventory(for: host, usesSSH: true, onProgress: onProgress) { socket, inventoryPass in
-            let reply = (inventoryPass ? inventory : details)[socket ?? "default"]
-            switch reply {
-            case let .output(output):
-                return .completed(.init(stdout: output, stderr: "", exitCode: 0))
-            case let .failure(code, error):
-                return .completed(.init(stdout: "", stderr: error, exitCode: code))
-            case .timeout:
-                return .timedOut(context: host.displayTitle, seconds: 30)
-            case nil:
-                return .launchFailed(context: host.displayTitle, description: "Missing discovery fixture")
+        try await hostsDiscoveryForTesting(host: host, inventory: inventory, onProgress: onProgress) { socket, sessionName in
+            let fixture = details[socket ?? "default"]
+            guard case let .output(output) = fixture else { return fixture }
+            let row = output.split(whereSeparator: \.isNewline).first { line in
+                line.split(separator: "\u{1F}", omittingEmptySubsequences: false).first.map(String.init) == sessionName
             }
+            return .output(row.map(String.init) ?? output)
+        }
+    }
+
+    static func hostsDiscoveryForTesting(
+        host: HolyRemoteHostRecord,
+        inventory: [String: HostsTestReply],
+        onProgress: @escaping HostsProgress,
+        detail: @escaping @Sendable (String?, String) async -> HostsTestReply?
+    ) async throws -> [HolyDiscoveredTmuxSession] {
+        try await shared.discoverHostsInventory(for: host, usesSSH: true, onProgress: onProgress) { socket, sessionName in
+            let reply: HostsTestReply? = if let sessionName {
+                await detail(socket, sessionName)
+            } else {
+                inventory[socket ?? "default"]
+            }
+            return outcome(for: reply, host: host, seconds: 30)
         }
     }
 

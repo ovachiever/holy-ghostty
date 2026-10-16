@@ -491,7 +491,7 @@ enum HolyAgentStateBridge {
       tmux set-option -pq -t "$TMUX_PANE" @holy_harness_identity_v1 "$identity_wire" || exit 1
     fi
     mirror_state() {
-      python3 -c \#(HolyHostStateMirror.quote(HolyHostStateMirror.script)) snapshot "" '["tmux"]' "$TMUX_PANE"
+      python3 -c \#(HolyHostStateMirror.quote(HolyHostStateMirror.script)) snapshot "" '["tmux"]' \#(HolyHostStateMirror.quote(HolyHostStateMirror.busyTimeoutSecondsArgument)) "$TMUX_PANE"
     }
 
     previous=""

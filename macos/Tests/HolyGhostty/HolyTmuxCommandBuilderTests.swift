@@ -134,6 +134,35 @@ struct HolyTmuxCommandBuilderTests {
         #expect(Self.mirrorTargets(in: commands) == [Self.paneTarget])
     }
 
+    /// Every script a shell would read, through every quoted layer.
+    private static func allScripts(in script: String) -> [String] {
+        [script] + HolyShellLexer(script).nestedScripts.flatMap(allScripts(in:))
+    }
+
+    /// A journal failure (a held writer lock during the 96-row Restore All of
+    /// 2026-10-15) must never abort the launch or the pane that carries it:
+    /// the mirror is best effort in the launch script and in the bootstrap.
+    @Test(arguments: [true, false])
+    func journalFailureNeverAbortsTheLaunchOrItsPane(detached: Bool) throws {
+        let spec = Self.spec(createIfMissing: true, ssh: false)
+        let script: String = if detached {
+            try #require(HolyTmuxCommandBuilder.detachedCreateCommand(for: spec)?.arguments.last)
+        } else {
+            try #require(HolyTmuxCommandBuilder.command(for: spec))
+        }
+        let busy = HolyHostStateMirror.quote(HolyHostStateMirror.busyTimeoutSecondsArgument)
+        let scripts = Self.allScripts(in: script)
+        // Every argv element is quoted by the builder: `'python3' '-c' …`.
+        let mirrorLines = scripts.flatMap { $0.components(separatedBy: "'python3' '-c'").dropFirst() }
+        #expect(mirrorLines.count >= 2, "launch script and bootstrap each carry one mirror")
+        for line in mirrorLines {
+            let tail = line.components(separatedBy: busy).last ?? ""
+            let verdict = tail.components(separatedBy: "||").dropFirst().first?
+                .trimmingCharacters(in: .whitespaces).prefix(4)
+            #expect(verdict == "true", "mirror must be best effort, got: \(tail.prefix(60))")
+        }
+    }
+
     @Test func exactTargetFormsMatchTheModelLabelWriter() throws {
         #expect(HolyTmuxCommandBuilder.exactSessionTarget("lane") == "=lane")
         #expect(HolyTmuxCommandBuilder.exactSessionPaneTarget("lane") == "=lane:")

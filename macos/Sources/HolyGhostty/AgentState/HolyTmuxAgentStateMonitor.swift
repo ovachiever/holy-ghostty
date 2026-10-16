@@ -400,7 +400,7 @@ extension HolyTmuxAgentStateMonitor {
                 purpose: .control,
                 options: [
                     "-o", "BatchMode=yes",
-                    "-o", "ConnectTimeout=1",
+                    "-o", "ConnectTimeout=\(HolySSHTransportManager.controlLaneConnectTimeoutSeconds)",
                     "-o", "ServerAliveInterval=1",
                     "-o", "ServerAliveCountMax=1",
                 ],
