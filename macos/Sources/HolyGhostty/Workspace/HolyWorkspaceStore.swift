@@ -81,7 +81,6 @@ final class HolyWorkspaceStore: ObservableObject {
         category: "HolyAttentionDebug"
     )
     @Published private(set) var isConverging = false
-    @Published private(set) var lastConvergeReport: HolyConvergeReport?
     private var lastConvergeStartedAt: Date?
     /// Existing inspection deadline: remote rich discovery uses it per socket;
     /// local discovery uses it per census/session, so fleet size is not a cap.
@@ -1148,7 +1147,6 @@ final class HolyWorkspaceStore: ObservableObject {
                 if identityChanged || retentionChanged {
                     self.persist()
                 }
-                self.lastConvergeReport = report
                 AppDelegate.logger.notice("\(report.details, privacy: .public)")
                 self.isConverging = false
             }
