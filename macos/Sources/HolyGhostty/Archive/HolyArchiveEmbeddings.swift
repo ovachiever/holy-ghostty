@@ -29,9 +29,14 @@ enum HolyArchiveEmbeddingError: LocalizedError {
 }
 
 enum HolyArchiveEmbeddingProviderFactory {
+    /// `environment` defaults to the process environment with the login
+    /// shell's exports laid under it, so a Dock launch finds the same keys an
+    /// `open` from a terminal would. A provider built before that capture
+    /// finishes still converges: its lookup asks again at embed time.
     static func makeConfigured(
         defaults: UserDefaults = .standard,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = HolyLoginShellEnvironment.snapshot(),
+        keyLookup: HolyLoginShellEnvironment.Lookup = .shared
     ) -> (any HolyArchiveEmbeddingProviding)? {
         let provider = defaults.string(forKey: "holy.archive.embedding.provider")?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "openai"
@@ -40,21 +45,41 @@ enum HolyArchiveEmbeddingProviderFactory {
         case "voyage":
             return HolyVoyageEmbeddingProvider(
                 apiKey: environment["VOYAGE_API_KEY"],
-                model: defaults.string(forKey: "holy.archive.embedding.voyage.model") ?? "voyage-3.5"
+                model: defaults.string(forKey: "holy.archive.embedding.voyage.model") ?? "voyage-3.5",
+                keyLookup: keyLookup
             )
         case "cohere":
             return HolyCohereEmbeddingProvider(
                 apiKey: environment["COHERE_API_KEY"],
-                model: defaults.string(forKey: "holy.archive.embedding.cohere.model") ?? "embed-v4.0"
+                model: defaults.string(forKey: "holy.archive.embedding.cohere.model") ?? "embed-v4.0",
+                keyLookup: keyLookup
             )
         default:
             return HolyOpenAIEmbeddingProvider(
                 apiKey: environment["OPENAI_API_KEY"],
                 model: defaults.string(forKey: "holy.intelligence.embed.model")
-                    ?? HolyIntelligenceRole.embed.defaultModel
+                    ?? HolyIntelligenceRole.embed.defaultModel,
+                keyLookup: keyLookup
             )
         }
     }
+}
+
+/// The key an embedding provider was handed, else the login shell's: known
+/// synchronously once the capture has finished, awaited at embed time.
+struct HolyArchiveEmbeddingKey: Sendable {
+    let variable: String
+    let explicit: String?
+    let lookup: HolyLoginShellEnvironment.Lookup
+
+    var known: String? { explicit?.holyArchiveNilIfBlank ?? lookup.peek(variable) }
+
+    func resolve() async -> String? {
+        if let known { return known }
+        return await lookup.value(variable)
+    }
+
+    var missingMessage: String { HolyLoginShellEnvironment.missingVariableMessage(variable) }
 }
 
 struct HolyOpenAIEmbeddingProvider: HolyArchiveEmbeddingProviding {
@@ -63,22 +88,25 @@ struct HolyOpenAIEmbeddingProvider: HolyArchiveEmbeddingProviding {
     let apiKey: String?
     let model: String
     let endpoint: URL
+    let key: HolyArchiveEmbeddingKey
 
     init(
         apiKey: String?,
         model: String = "text-embedding-3-small",
-        endpoint: URL = URL(string: "https://api.openai.com/v1/embeddings")!
+        endpoint: URL = URL(string: "https://api.openai.com/v1/embeddings")!,
+        keyLookup: HolyLoginShellEnvironment.Lookup = .shared
     ) {
         self.apiKey = apiKey
         self.model = model
         self.endpoint = endpoint
+        self.key = .init(variable: "OPENAI_API_KEY", explicit: apiKey, lookup: keyLookup)
     }
 
-    var isAvailable: Bool { apiKey?.holyArchiveNilIfBlank != nil }
+    var isAvailable: Bool { key.known != nil }
 
     func embed(_ texts: [String], purpose: HolyArchiveEmbeddingPurpose) async throws -> [[Float]] {
-        guard let apiKey = apiKey?.holyArchiveNilIfBlank else {
-            throw HolyArchiveEmbeddingError.unavailable("OPENAI_API_KEY is not set.")
+        guard let apiKey = await key.resolve() else {
+            throw HolyArchiveEmbeddingError.unavailable(key.missingMessage)
         }
         // The API counts tokens, and code tokenizes far denser than prose,
         // so a character bound is only a first guess: when the API says an
@@ -120,22 +148,25 @@ struct HolyVoyageEmbeddingProvider: HolyArchiveEmbeddingProviding {
     let apiKey: String?
     let model: String
     let endpoint: URL
+    let key: HolyArchiveEmbeddingKey
 
     init(
         apiKey: String?,
         model: String = "voyage-3.5",
-        endpoint: URL = URL(string: "https://api.voyageai.com/v1/embeddings")!
+        endpoint: URL = URL(string: "https://api.voyageai.com/v1/embeddings")!,
+        keyLookup: HolyLoginShellEnvironment.Lookup = .shared
     ) {
         self.apiKey = apiKey
         self.model = model
         self.endpoint = endpoint
+        self.key = .init(variable: "VOYAGE_API_KEY", explicit: apiKey, lookup: keyLookup)
     }
 
-    var isAvailable: Bool { apiKey?.holyArchiveNilIfBlank != nil }
+    var isAvailable: Bool { key.known != nil }
 
     func embed(_ texts: [String], purpose: HolyArchiveEmbeddingPurpose) async throws -> [[Float]] {
-        guard let apiKey = apiKey?.holyArchiveNilIfBlank else {
-            throw HolyArchiveEmbeddingError.unavailable("VOYAGE_API_KEY is not set.")
+        guard let apiKey = await key.resolve() else {
+            throw HolyArchiveEmbeddingError.unavailable(key.missingMessage)
         }
         let body: [String: Any] = [
             "model": model,
@@ -169,22 +200,25 @@ struct HolyCohereEmbeddingProvider: HolyArchiveEmbeddingProviding {
     let apiKey: String?
     let model: String
     let endpoint: URL
+    let key: HolyArchiveEmbeddingKey
 
     init(
         apiKey: String?,
         model: String = "embed-v4.0",
-        endpoint: URL = URL(string: "https://api.cohere.com/v2/embed")!
+        endpoint: URL = URL(string: "https://api.cohere.com/v2/embed")!,
+        keyLookup: HolyLoginShellEnvironment.Lookup = .shared
     ) {
         self.apiKey = apiKey
         self.model = model
         self.endpoint = endpoint
+        self.key = .init(variable: "COHERE_API_KEY", explicit: apiKey, lookup: keyLookup)
     }
 
-    var isAvailable: Bool { apiKey?.holyArchiveNilIfBlank != nil }
+    var isAvailable: Bool { key.known != nil }
 
     func embed(_ texts: [String], purpose: HolyArchiveEmbeddingPurpose) async throws -> [[Float]] {
-        guard let apiKey = apiKey?.holyArchiveNilIfBlank else {
-            throw HolyArchiveEmbeddingError.unavailable("COHERE_API_KEY is not set.")
+        guard let apiKey = await key.resolve() else {
+            throw HolyArchiveEmbeddingError.unavailable(key.missingMessage)
         }
         let body: [String: Any] = [
             "model": model,

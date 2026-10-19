@@ -226,6 +226,10 @@ class AppDelegate: NSObject,
             Self.purgeStaleDeliveredNotifications()
         }
         HolyDatabase.bootstrapIfNeeded()
+        // A Dock launch carries none of the user's shell exports; capture the
+        // login shell's now so archive research and embeddings find their
+        // keys before anyone asks (see HolyLoginShellEnvironment).
+        HolyLoginShellEnvironment.prime()
         HolyMigrationService.importLegacyWorkspaceIfNeeded()
         // Bounded cleanup runs on its own utility timer. A whole-file VACUUM
         // is an explicit menu action, never work on the launch/main thread.

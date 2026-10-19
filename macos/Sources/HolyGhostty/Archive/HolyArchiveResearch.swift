@@ -34,7 +34,8 @@ enum HolyArchiveResearchError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .missingAPIKey: "OPENAI_API_KEY is not set. Archive research cannot start."
+        case .missingAPIKey:
+            HolyLoginShellEnvironment.missingVariableMessage("OPENAI_API_KEY") + " Archive research cannot start."
         case let .invalidResponse(detail): "The research model returned an invalid response: \(detail)"
         case let .requestFailed(status, detail): "Archive research failed with HTTP \(status): \(detail)"
         }
@@ -46,21 +47,32 @@ struct HolyArchiveOpenAIResearchModel: HolyArchiveResearchModeling {
     let apiKey: String?
     let endpoint: URL
     let timeout: TimeInterval
+    /// Where the key comes from when the process environment has none: a
+    /// Dock launch carries no shell exports, so the login shell is asked.
+    let keyLookup: HolyLoginShellEnvironment.Lookup
 
     init(
         apiKey: String? = ProcessInfo.processInfo.environment["OPENAI_API_KEY"],
         endpoint: URL = URL(string: "https://api.openai.com/v1/responses")!,
-        timeout: TimeInterval = 180
+        timeout: TimeInterval = 180,
+        keyLookup: HolyLoginShellEnvironment.Lookup = .shared
     ) {
         self.apiKey = apiKey
         self.endpoint = endpoint
         self.timeout = timeout
+        self.keyLookup = keyLookup
+    }
+
+    /// The explicit key when it is non-blank, else the login shell's.
+    func resolvedAPIKey() async -> String? {
+        if let apiKey = apiKey?.holyArchiveNilIfBlank { return apiKey }
+        return await keyLookup.value("OPENAI_API_KEY")
     }
 
     func respond(
         _ researchRequest: HolyArchiveResearchRequest
     ) async throws -> HolyArchiveResearchModelResponse {
-        guard let apiKey = apiKey?.holyArchiveNilIfBlank else { throw HolyArchiveResearchError.missingAPIKey }
+        guard let apiKey = await resolvedAPIKey() else { throw HolyArchiveResearchError.missingAPIKey }
         var body: [String: Any] = [
             "model": researchRequest.model,
             "instructions": researchRequest.instructions,
