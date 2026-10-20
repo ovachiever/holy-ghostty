@@ -34,6 +34,10 @@ P4 proceeds consumer by consumer. Pane launch-status feasibility belongs to P5. 
 6. Record exact source/runtime, commands and actual executed counts. Keep compilation, isolated execution and installed acceptance distinct. Do not close phases or the parent with required tests missing.
 7. Standalone false-empty repair `mn-92f3fc` remains open outside this chain with no blockers. It is not implemented merely by changing these orders.
 
+## Build progress, 2026-10-19
+
+G0's explicit authorization and propagation are recorded. P0's first code increment is implemented and verified: bounded framing, verified in-memory bootstrap, atomic inventory assembly and stale/partial protection. Its receipt is in the canonical `mn-fd3980` handoff, with 17 passing Swift tests and the 10-test Python suite passing on both 3.9.6 and 3.15.0. P1/P2 consumer integration is the next milestone and has not been claimed as complete. No live app cutover or installed acceptance has occurred.
+
 ## Propagation receipt
 
 All ten implementation records point to R3 `7039113e1ffc8449a1fad392be0b6756c8869e5f` / `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. The nine actionable handoffs were re-sealed; the eleven blocker edges are unchanged. Foreign board rows were preserved. See `.dev/holy-host-link-r3/propagation.json`.

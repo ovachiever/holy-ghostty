@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 0] Implement wire and bootstrap boundaries'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:1926c57970eacaa72dbe5fdaf25c9f10fa8e2b264245c256898c052ccf5097ab
+binding: sha256:47f2bd4c4032da85d7d28198b5185150afebe28c361f976f3bd7b0f80edb9b1e
 ---
 
 # Handoff: [HOST LINK][PHASE 0] Implement wire and bootstrap boundaries
@@ -68,6 +68,21 @@ Applicable scenarios: T4 (wire/snapshot), T6 (bootstrap/version), T9 (input boun
 2. Update this handoff only when continuation context changed.
 3. Seal changes with `agent-do manna handoff seal mn-fd3980`.
 4. Commit with `Manna: mn-fd3980` and run `agent-do manna done mn-fd3980` only after the work is verified.
+
+## P0 implementation receipt, 2026-10-19
+
+Implemented `macos/Sources/HolyGhostty/Remote/HostLink/HolyHostLinkWire.swift`, the verified Python loader beside it, and `POLICY.md`. The Swift code provides strict bounded incremental frames, version/generation validation, atomic streamed inventory with scope/epoch/count/digest/schema checks, and explicit revocation of absence authority on interruption. Partial observations retain the last complete fleet. The loader validates source length/digest before execution and preserves buffered request bytes.
+
+Executed verification on this machine:
+
+- `swift test --package-path macos --scratch-path .dev/host-link-swift`: **17 Swift Testing tests passed**, including parameterized malformed-input cases and a synthetic 1,000-session/4,000-pane inventory through the production decoder/assembler.
+- `/usr/bin/python3 -B -m unittest discover -s macos/Tests/HostLink -p 'test_*.py' -v`: **10 tests passed on Python 3.9.6**.
+- `python3 -B -m unittest discover -s macos/Tests/HostLink -p 'test_*.py' -v`: **10 tests passed on Python 3.15.0**. Same suite on a second runtime, not 10 additional unique scenarios.
+- Strict SwiftLint passed on the three new Swift files. `git diff --check` passed. The focused CI workflow YAML parsed locally; no remote CI run is claimed.
+
+Receipts and exact source hashes: `.dev/holy-host-link-r3/p0-tests.json`, `swift-boundaries.log`, `python39.log`, `python315.log`, and `swiftlint.log`. The standalone Swift package compiles the actual production source without app launch, external dependencies, SSH or tmux. `.github/workflows/test-host-link.yml` keeps these focused suites executable on future changes.
+
+P0 boundaries are complete. P1 still owns SSH process lifecycle, real helper/collector and lossless tmux codec, consumer wiring, production policy selection and replacement cleanup/reconnect integration. P2 adds the real monitoring/journal path. No installed app, production session, current false-empty path, or historical leak reproduction was changed by P0. The P1/P2 milestone and full acceptance remain open.
 
 ## R3 authority and propagation
 
