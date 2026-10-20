@@ -1,91 +1,11 @@
-generated_at: "2026-09-02T22:35:32Z"
-session: 5b8c630f-2a02-4417-9183-c509e6296eab
+generated_at: "2026-10-19T14:37:20Z"
+session: ba0dc299-a59a-45e4-a252-0fd19b71fd2d
 findings:
 - kind: landed_open
-  issue_id: mn-9a6145
+  issue_id: mn-137814
   detail: referenced by landed commit trailer but status is open
-  evidence: 39f37cb5f59e, 5ed27ac836f1, e6d10b68a88b, +13 more
-  proposed_fix: review the commits; if the work landed, claim and done mn-9a6145
-- kind: landed_open
-  issue_id: mn-f2a0b1
-  detail: referenced by landed commit trailer but status is open
-  evidence: 03a429c38352, 99f7370324fb, 8384506347ce
-  proposed_fix: review the commits; if the work landed, claim and done mn-f2a0b1
-- kind: landed_open
-  issue_id: mn-70875b
-  detail: referenced by landed commit trailer but status is open
-  evidence: bc004f7c53c7
-  proposed_fix: review the commits; if the work landed, claim and done mn-70875b
-- kind: landed_open
-  issue_id: mn-4db5d4
-  detail: referenced by landed commit trailer but status is open
-  evidence: f5320cfdd2ec, e32bab02de53, e260f8780ce4, +3 more
-  proposed_fix: review the commits; if the work landed, claim and done mn-4db5d4
-- kind: landed_open
-  issue_id: mn-943f71
-  detail: referenced by landed commit trailer but status is open
-  evidence: a895d4030918, eaebd0d7d294
-  proposed_fix: review the commits; if the work landed, claim and done mn-943f71
-- kind: landed_open
-  issue_id: mn-b2e2e9
-  detail: referenced by landed commit trailer but status is open
-  evidence: 47ac8f53135c, ce1d96579451, c42bfccdff10
-  proposed_fix: review the commits; if the work landed, claim and done mn-b2e2e9
-- kind: landed_open
-  issue_id: mn-5dc58b
-  detail: referenced by landed commit trailer but status is open
-  evidence: 305f964d16b1, ee2bdf7a9edf, 4204cfbfa3a9, +9 more
-  proposed_fix: review the commits; if the work landed, claim and done mn-5dc58b
-- kind: landed_open
-  issue_id: mn-81331d
-  detail: referenced by landed commit trailer but status is open
-  evidence: b5825fac070d, 4e76e844bb51, 83495669412e, +2 more
-  proposed_fix: review the commits; if the work landed, claim and done mn-81331d
-- kind: landed_open
-  issue_id: mn-7afa94
-  detail: referenced by landed commit trailer but status is open
-  evidence: 726217efa2fc
-  proposed_fix: review the commits; if the work landed, claim and done mn-7afa94
-- kind: landed_open
-  issue_id: mn-7fbb07
-  detail: referenced by landed commit trailer but status is open
-  evidence: 5666813121a8, 4a1f23d84c84
-  proposed_fix: review the commits; if the work landed, claim and done mn-7fbb07
-- kind: landed_open
-  issue_id: mn-0368e0
-  detail: referenced by landed commit trailer but status is open
-  evidence: 4eee14abcdbf, 0537673887d8
-  proposed_fix: review the commits; if the work landed, claim and done mn-0368e0
-- kind: landed_open
-  issue_id: mn-938022
-  detail: referenced by landed commit trailer but status is open
-  evidence: 27b78e1915c0, 8e8dc14183eb, fcb8a02b8c84
-  proposed_fix: review the commits; if the work landed, claim and done mn-938022
-- kind: landed_open
-  issue_id: mn-13a213
-  detail: referenced by landed commit trailer but status is open
-  evidence: 3ce096d8dd2e
-  proposed_fix: review the commits; if the work landed, claim and done mn-13a213
-- kind: landed_open
-  issue_id: mn-330752
-  detail: referenced by landed commit trailer but status is in_progress
-  evidence: bc7ebb722664, 2f443748353c, b5ffc3a81634, +4 more
-  proposed_fix: review the commits; if the work landed, claim and done mn-330752
-- kind: landed_open
-  issue_id: mn-40f637
-  detail: referenced by landed commit trailer but status is in_progress
-  evidence: 9158f8a409b0
-  proposed_fix: review the commits; if the work landed, claim and done mn-40f637
-- kind: landed_open
-  issue_id: mn-fe97c2
-  detail: referenced by landed commit trailer but status is in_progress
-  evidence: cc933d53947d, 7952aea4a2fa, dea86a58c4d4
-  proposed_fix: review the commits; if the work landed, claim and done mn-fe97c2
-- kind: landed_open
-  issue_id: mn-b775ac
-  detail: referenced by landed commit trailer but status is open
-  evidence: e0dfd8a22cf0
-  proposed_fix: review the commits; if the work landed, claim and done mn-b775ac
+  evidence: d9f5b0d9bae6
+  proposed_fix: review the commits; if the work landed, claim and done mn-137814
 - kind: stale_dream
   issue_id: mn-cb681f
   detail: open dream older than 14 days
@@ -96,6 +16,48 @@ findings:
   detail: open dream older than 14 days
   evidence: created_at 2026-07-18
   proposed_fix: promote to an item on a track, or close it
+- kind: stale_dream
+  issue_id: mn-1da4a6
+  detail: open dream older than 14 days
+  evidence: created_at 2026-09-01
+  proposed_fix: promote to an item on a track, or close it
+- kind: stale_dream
+  issue_id: mn-cbf9bb
+  detail: open dream older than 14 days
+  evidence: created_at 2026-09-26
+  proposed_fix: promote to an item on a track, or close it
+- kind: doc_reference
+  issue_id: mn-8749ca
+  detail: referenced id does not exist on this board
+  evidence: .handoff/43-mn-c3a823-p1-sync-remote-ward-sync-never-ran-automatically-dead-periodic-p.md:34
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .handoff/53-mn-f4d942-p3-ux-inbox-collapsed-right-edge-rail-when-the-inbox-panel-is-cl.md:32
+- kind: doc_reference
+  issue_id: mn-1c1f4c
+  detail: referenced id does not exist on this board
+  evidence: .handoff/mn-252f7a-p2-board-ux-pre-warm-ai-digests-and-summaries-so-every-board-and.md:33
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .handoff/.archive/mn-31aaf2-20260803T215237.329636Z.md:3
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .handoff/.archive/mn-fe1b48-20260803T203817.387231Z.md:3
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .handoff/.archive/mn-fe1b48-20260803T203817.387231Z.md:36
+- kind: doc_reference
+  issue_id: mn-b7efa6
+  detail: referenced id does not exist on this board
+  evidence: .handoff/.archive/mn-fe1b48-20260803T203817.387231Z.md:36
+- kind: doc_reference
+  issue_id: mn-eb6b3e
+  detail: referenced id does not exist on this board
+  evidence: .handoff/.archive/mn-eb6b3e-20260818T220917.620872Z.md:3
 - kind: doc_reference
   issue_id: mn-4d778d
   detail: referenced id does not exist on this board
@@ -109,13 +71,113 @@ findings:
   detail: referenced id does not exist on this board
   evidence: .handoff/.archive/legacy-sources/4df76067642671fd5fb20ac03150562a420325f3323e348910d8f4a4eae43d7c.source:186
 - kind: doc_reference
-  issue_id: mn-b7efa6
+  issue_id: mn-a98f88
   detail: referenced id does not exist on this board
-  evidence: .handoff/44-mn-fe1b48-sessions-panel-right-hand-utility-surface-hosting-agent-sessions.md:36
+  evidence: .handoff/.archive/mn-a98f88-20260721T211542.938581Z.md:3
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .handoff/.archive/mn-a98f88-20260721T211542.938581Z.md:36
 - kind: doc_reference
   issue_id: mn-b7efa6
   detail: referenced id does not exist on this board
-  evidence: .handoff/45b44-mn-a98f88-handoff-wiring-end-to-end-resume-verification.md:36
+  evidence: .handoff/.archive/mn-a98f88-20260721T211542.938581Z.md:36
+- kind: doc_reference
+  issue_id: mn-c6b46f
+  detail: referenced id does not exist on this board
+  evidence: .handoff/.archive/mn-c6b46f-20260905T205239.363634Z.md:3
+- kind: doc_reference
+  issue_id: mn-8749ca
+  detail: referenced id does not exist on this board
+  evidence: .handoff/.archive/mn-8749ca-20260721T211542.904111Z.md:3
+- kind: doc_reference
+  issue_id: mn-42501b
+  detail: referenced id does not exist on this board
+  evidence: .handoff/HOLY-MANAGED-COLLABORATION-PROPOSAL-2026-10-13.md:111
+- kind: doc_reference
+  issue_id: mn-dd4384
+  detail: referenced id does not exist on this board
+  evidence: .handoff/HOLY-MANAGED-COLLABORATION-PROPOSAL-2026-10-13.md:279
+- kind: doc_reference
+  issue_id: mn-86a41b
+  detail: referenced id does not exist on this board
+  evidence: .handoff/HOLY-MANAGED-COLLABORATION-PROPOSAL-2026-10-13.md:280
+- kind: doc_reference
+  issue_id: mn-0364a0
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:16
+- kind: doc_reference
+  issue_id: mn-dd4384
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:18
+- kind: doc_reference
+  issue_id: mn-7ccdce
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:22
+- kind: doc_reference
+  issue_id: mn-233677
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:73
+- kind: doc_reference
+  issue_id: mn-067dc8
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:80
+- kind: doc_reference
+  issue_id: mn-d47934
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:81
+- kind: doc_reference
+  issue_id: mn-926ccd
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:82
+- kind: doc_reference
+  issue_id: mn-122e0d
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:83
+- kind: doc_reference
+  issue_id: mn-43462f
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:85
+- kind: doc_reference
+  issue_id: mn-d396fa
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:87
+- kind: doc_reference
+  issue_id: mn-204dcb
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:87
+- kind: doc_reference
+  issue_id: mn-6b4352
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:87
+- kind: doc_reference
+  issue_id: mn-f412cf
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:87
+- kind: doc_reference
+  issue_id: mn-c7c018
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:87
+- kind: doc_reference
+  issue_id: mn-32c17f
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-24.md:87
+- kind: doc_reference
+  issue_id: mn-abcdef
+  detail: referenced id does not exist on this board
+  evidence: .handoff/mn-7ec016-p1-core-terminal-mn-ids-render-blue-in-the-core-render-pass-the-r.md:96
+- kind: doc_reference
+  issue_id: mn-cb43d9
+  detail: referenced id does not exist on this board
+  evidence: .handoff/mn-9682f6-p1-board-dispatch-used-a-board-display-name-as-the-working-direc.md:33
+- kind: doc_reference
+  issue_id: mn-123456
+  detail: referenced id does not exist on this board
+  evidence: .handoff/mn-9682f6-p1-board-dispatch-used-a-board-display-name-as-the-working-direc.md:74
+- kind: doc_reference
+  issue_id: mn-42501b
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-26.md:36
 - kind: doc_reference
   issue_id: mn-b7efa6
   detail: referenced id does not exist on this board
@@ -145,6 +207,10 @@ findings:
   detail: referenced id does not exist on this board
   evidence: .handoff/68-mn-767817-archive-mode-native-full-width-rebuild-of-agent-sessions.md:538
 - kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .handoff/49-mn-4db5d4-inbox-right-hand-inbox-panel-shell-ready-host-toggle-badge-becom.md:61
+- kind: doc_reference
   issue_id: mn-4d778d
   detail: referenced id does not exist on this board
   evidence: .handoff/64-mn-13a213-p0-recovery-real-crash-2026-08-14-live-but-younger-server-re-ope.md:143
@@ -153,13 +219,53 @@ findings:
   detail: referenced id does not exist on this board
   evidence: .handoff/55-mn-b2e2e9-inbox-focus-instant-manna-per-source-refresh-root-cause-the-unav.md:143
 - kind: doc_reference
+  issue_id: mn-dd4384
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-23.md:14
+- kind: doc_reference
+  issue_id: mn-0364a0
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-23.md:61
+- kind: doc_reference
+  issue_id: mn-d396fa
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-23.md:73
+- kind: doc_reference
+  issue_id: mn-204dcb
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-23.md:136
+- kind: doc_reference
+  issue_id: mn-067dc8
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SESSION-HANDOFF-2026-09-23.md:136
+- kind: doc_reference
   issue_id: mn-7dfdb0
   detail: referenced id does not exist on this board
   evidence: .handoff/12-mn-9a6145-p0-recovery-add-restore-all-restore-selected-and-recovery-backup.md:38
 - kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .handoff/12-mn-9a6145-p0-recovery-add-restore-all-restore-selected-and-recovery-backup.md:92
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .handoff/71-mn-ac80c9-board-hygiene-reconcile-the-46-drift-findings-and-retire-superse.md:33
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .handoff/71-mn-ac80c9-board-hygiene-reconcile-the-46-drift-findings-and-retire-superse.md:33
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .handoff/71-mn-ac80c9-board-hygiene-reconcile-the-46-drift-findings-and-retire-superse.md:33
+- kind: doc_reference
   issue_id: mn-1cca0f
   detail: referenced id does not exist on this board
   evidence: .handoff/71-mn-ac80c9-board-hygiene-reconcile-the-46-drift-findings-and-retire-superse.md:33
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .handoff/70-mn-3772d7-inbox-narrowing-github-only-two-tab-dock-manna-source-deleted-br.md:33
 - kind: doc_reference
   issue_id: mn-f79edc
   detail: referenced id does not exist on this board
@@ -177,9 +283,133 @@ findings:
   detail: referenced id does not exist on this board
   evidence: .handoff/OVERSEER-JARVIS-PLAN-2026-07-16.md:137
 - kind: doc_reference
+  issue_id: mn-8749ca
+  detail: referenced id does not exist on this board
+  evidence: .handoff/SCROLL-PERF-ATTACK-PLAN-2026-07-19.md:59
+- kind: doc_reference
   issue_id: mn-4d778d
   detail: referenced id does not exist on this board
   evidence: .handoff/63-mn-938022-p0-restore-restored-sessions-carry-wrong-names-and-wrong-notes-i.md:143
+- kind: doc_reference
+  issue_id: mn-123456
+  detail: referenced id does not exist on this board
+  evidence: .dev/mn-board-actions/repro-failed-spawn-details.json:81
+- kind: doc_reference
+  issue_id: mn-123456
+  detail: referenced id does not exist on this board
+  evidence: .dev/mn-board-actions/repro-default-summary.json:70
+- kind: doc_reference
+  issue_id: mn-123456
+  detail: referenced id does not exist on this board
+  evidence: .dev/mn-board-actions/repro-default-tests.json:64
+- kind: doc_reference
+  issue_id: mn-abcdef
+  detail: referenced id does not exist on this board
+  evidence: .dev/mn-board-actions/repro-default-tests.json:116
+- kind: doc_reference
+  issue_id: mn-abcdef
+  detail: referenced id does not exist on this board
+  evidence: .dev/mn-board-actions/peer-failure-summary.json:75
+- kind: doc_reference
+  issue_id: mn-05ca4c
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:17
+- kind: doc_reference
+  issue_id: mn-78ebe6
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:28
+- kind: doc_reference
+  issue_id: mn-005efa
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:29
+- kind: doc_reference
+  issue_id: mn-dd4384
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:30
+- kind: doc_reference
+  issue_id: mn-772f53
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:31
+- kind: doc_reference
+  issue_id: mn-17c022
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:32
+- kind: doc_reference
+  issue_id: mn-c985d8
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:33
+- kind: doc_reference
+  issue_id: mn-a85fb1
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:34
+- kind: doc_reference
+  issue_id: mn-e8e908
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:35
+- kind: doc_reference
+  issue_id: mn-899032
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:36
+- kind: doc_reference
+  issue_id: mn-26deed
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:37
+- kind: doc_reference
+  issue_id: mn-95a544
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:38
+- kind: doc_reference
+  issue_id: mn-96748f
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:39
+- kind: doc_reference
+  issue_id: mn-2a2d0d
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:40
+- kind: doc_reference
+  issue_id: mn-ebbd3c
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:41
+- kind: doc_reference
+  issue_id: mn-5554ab
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:42
+- kind: doc_reference
+  issue_id: mn-e2f955
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:43
+- kind: doc_reference
+  issue_id: mn-09b102
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:44
+- kind: doc_reference
+  issue_id: mn-dc5728
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:45
+- kind: doc_reference
+  issue_id: mn-55f537
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:46
+- kind: doc_reference
+  issue_id: mn-33ac5b
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:47
+- kind: doc_reference
+  issue_id: mn-991183
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:48
+- kind: doc_reference
+  issue_id: mn-cb43d9
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:49
+- kind: doc_reference
+  issue_id: mn-5af6fa
+  detail: referenced id does not exist on this board
+  evidence: .dev/resurrect-2026-09-23/rows.json:50
+- kind: doc_reference
+  issue_id: mn-8749ca
+  detail: referenced id does not exist on this board
+  evidence: .dev/scroll-traces/MACBOOK-SCROLL-PERF-RESULTS-2026-07-19.md:3
 - kind: doc_reference
   issue_id: mn-b17dc6
   detail: referenced id does not exist on this board
@@ -193,13 +423,53 @@ findings:
   detail: referenced id does not exist on this board
   evidence: .dev/brief-holy-capture-2026-08-11.json:113
 - kind: doc_reference
+  issue_id: mn-abcdef
+  detail: referenced id does not exist on this board
+  evidence: .dev/mn-0b49e9/serial-failure-diagnostics/0_Test_My Mac_Diagnostics/GhosttyTests-F4AF2C33-5F05-44E4-BBD7-789A057C2ABD-Configuration-Test Scheme Action-Iteration-1/GhosttyTests-AC5E708B-127B-4E1A-BBBC-B854A21F74B8/StandardOutputAndStandardError.txt:1053
+- kind: doc_reference
+  issue_id: mn-012345
+  detail: referenced id does not exist on this board
+  evidence: .dev/mn-0b49e9/serial-failure-diagnostics/0_Test_My Mac_Diagnostics/GhosttyTests-F4AF2C33-5F05-44E4-BBD7-789A057C2ABD-Configuration-Test Scheme Action-Iteration-1/GhosttyTests-AC5E708B-127B-4E1A-BBBC-B854A21F74B8/StandardOutputAndStandardError.txt:1054
+- kind: doc_reference
+  issue_id: mn-123456
+  detail: referenced id does not exist on this board
+  evidence: .dev/mn-0b49e9/serial-failure-diagnostics/0_Test_My Mac_Diagnostics/GhosttyTests-F4AF2C33-5F05-44E4-BBD7-789A057C2ABD-Configuration-Test Scheme Action-Iteration-1/GhosttyTests-AC5E708B-127B-4E1A-BBBC-B854A21F74B8/StandardOutputAndStandardError.txt:1075
+- kind: doc_reference
+  issue_id: mn-42501b
+  detail: referenced id does not exist on this board
+  evidence: .dev/holy-managed-collaboration-proposal-2026-10-13/proposal-ast.json:1
+- kind: doc_reference
+  issue_id: mn-dd4384
+  detail: referenced id does not exist on this board
+  evidence: .dev/holy-managed-collaboration-proposal-2026-10-13/proposal-ast.json:1
+- kind: doc_reference
+  issue_id: mn-86a41b
+  detail: referenced id does not exist on this board
+  evidence: .dev/holy-managed-collaboration-proposal-2026-10-13/proposal-ast.json:1
+- kind: doc_reference
   issue_id: mn-7dfdb0
   detail: referenced id does not exist on this board
   evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/board/issues.jsonl:14
 - kind: doc_reference
+  issue_id: mn-8749ca
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/board/issues.jsonl:49
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/board/issues.jsonl:53
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/board/issues.jsonl:54
+- kind: doc_reference
   issue_id: mn-b7efa6
   detail: referenced id does not exist on this board
   evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/board/issues.jsonl:54
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/board/issues.jsonl:64
 - kind: doc_reference
   issue_id: mn-f79edc
   detail: referenced id does not exist on this board
@@ -208,6 +478,10 @@ findings:
   issue_id: mn-bbbeac
   detail: referenced id does not exist on this board
   evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/board/issues.jsonl:82
+- kind: doc_reference
+  issue_id: mn-eb6b3e
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/board/issues.jsonl:84
 - kind: doc_reference
   issue_id: mn-b17dc6
   detail: referenced id does not exist on this board
@@ -225,6 +499,10 @@ findings:
   detail: referenced id does not exist on this board
   evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/board/drift.yaml:102
 - kind: doc_reference
+  issue_id: mn-8749ca
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/handoff/SCROLL-PERF-ATTACK-PLAN-2026-07-19.md.source:59
+- kind: doc_reference
   issue_id: mn-b17dc6
   detail: referenced id does not exist on this board
   evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/handoff/OVERSEER-JARVIS-PLAN-2026-07-16.md.source:137
@@ -241,13 +519,57 @@ findings:
   detail: referenced id does not exist on this board
   evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/sources/local/09-INBOX-LATENCY.md.source:110
 - kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/sources/external/07-INBOX-V1.md.source:28
+- kind: doc_reference
   issue_id: mn-7dfdb0
   detail: referenced id does not exist on this board
   evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/sources/external/06-CRASH-RESTORE.md.source:5
 - kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/sources/external/06-CRASH-RESTORE.md.source:59
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/sources/external/02-HOLY-PANEL.md.source:3
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/sources/external/02-HOLY-PANEL.md.source:3
+- kind: doc_reference
   issue_id: mn-b7efa6
   detail: referenced id does not exist on this board
   evidence: .dev/sweep-20260821/backup-round2/holy-ghostty/sources/external/02-HOLY-PANEL.md.source:3
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/brief-les-40ecc8.md:40
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/brief-les-40ecc8.md:40
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/brief-les-0e740c.md:40
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/brief-les-0e740c.md:40
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/verdict-les-40ecc8.md:8
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/sweep-les-7b19e7.txt:6
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/sweep-les-7b19e7.txt:7
 - kind: doc_reference
   issue_id: mn-b7efa6
   detail: referenced id does not exist on this board
@@ -257,6 +579,18 @@ findings:
   detail: referenced id does not exist on this board
   evidence: .zpc/.state/counsel/relit-1788187724/sweep-les-7b19e7.txt:54
 - kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/brief-les-7b19e7.md:42
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/brief-les-7b19e7.md:42
+- kind: doc_reference
+  issue_id: mn-eb6b3e
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/brief-les-7b19e7.md:54
+- kind: doc_reference
   issue_id: mn-b7efa6
   detail: referenced id does not exist on this board
   evidence: .zpc/.state/counsel/relit-1788187724/brief-les-7b19e7.md:77
@@ -264,6 +598,322 @@ findings:
   issue_id: mn-7dfdb0
   detail: referenced id does not exist on this board
   evidence: .zpc/.state/counsel/relit-1788187724/brief-les-7b19e7.md:122
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1788187724/sweep-les-40ecc8.txt:11
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-40ecc8.md:42
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:5
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:6
+- kind: doc_reference
+  issue_id: mn-b7efa6
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:10
+- kind: doc_reference
+  issue_id: mn-1cca0f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:11
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:12
+- kind: doc_reference
+  issue_id: mn-2b847f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:46
+- kind: doc_reference
+  issue_id: mn-7dfdb0
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:46
+- kind: doc_reference
+  issue_id: mn-73001f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:46
+- kind: doc_reference
+  issue_id: mn-d396fa
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:48
+- kind: doc_reference
+  issue_id: mn-204dcb
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:48
+- kind: doc_reference
+  issue_id: mn-6b4352
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:48
+- kind: doc_reference
+  issue_id: mn-f412cf
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:48
+- kind: doc_reference
+  issue_id: mn-c7c018
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:48
+- kind: doc_reference
+  issue_id: mn-32c17f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-7b19e7.txt:48
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:22
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:23
+- kind: doc_reference
+  issue_id: mn-b7efa6
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:27
+- kind: doc_reference
+  issue_id: mn-1cca0f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:28
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:29
+- kind: doc_reference
+  issue_id: mn-2b847f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:63
+- kind: doc_reference
+  issue_id: mn-7dfdb0
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:63
+- kind: doc_reference
+  issue_id: mn-73001f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:63
+- kind: doc_reference
+  issue_id: mn-d396fa
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:65
+- kind: doc_reference
+  issue_id: mn-204dcb
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:65
+- kind: doc_reference
+  issue_id: mn-6b4352
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:65
+- kind: doc_reference
+  issue_id: mn-f412cf
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:65
+- kind: doc_reference
+  issue_id: mn-c7c018
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:65
+- kind: doc_reference
+  issue_id: mn-32c17f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/brief-les-7b19e7.md:65
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1791915394/sweep-les-40ecc8.txt:25
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-40ecc8.md:56
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:5
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:6
+- kind: doc_reference
+  issue_id: mn-b7efa6
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:10
+- kind: doc_reference
+  issue_id: mn-1cca0f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:11
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:12
+- kind: doc_reference
+  issue_id: mn-2b847f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:45
+- kind: doc_reference
+  issue_id: mn-7dfdb0
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:45
+- kind: doc_reference
+  issue_id: mn-73001f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:45
+- kind: doc_reference
+  issue_id: mn-d396fa
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:47
+- kind: doc_reference
+  issue_id: mn-204dcb
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:47
+- kind: doc_reference
+  issue_id: mn-6b4352
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:47
+- kind: doc_reference
+  issue_id: mn-f412cf
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:47
+- kind: doc_reference
+  issue_id: mn-c7c018
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:47
+- kind: doc_reference
+  issue_id: mn-32c17f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-7b19e7.txt:47
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:40
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:41
+- kind: doc_reference
+  issue_id: mn-b7efa6
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:45
+- kind: doc_reference
+  issue_id: mn-1cca0f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:46
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:47
+- kind: doc_reference
+  issue_id: mn-2b847f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:80
+- kind: doc_reference
+  issue_id: mn-7dfdb0
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:80
+- kind: doc_reference
+  issue_id: mn-73001f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:80
+- kind: doc_reference
+  issue_id: mn-d396fa
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:82
+- kind: doc_reference
+  issue_id: mn-204dcb
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:82
+- kind: doc_reference
+  issue_id: mn-6b4352
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:82
+- kind: doc_reference
+  issue_id: mn-f412cf
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:82
+- kind: doc_reference
+  issue_id: mn-c7c018
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:82
+- kind: doc_reference
+  issue_id: mn-32c17f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/brief-les-7b19e7.md:82
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1790696107/sweep-les-40ecc8.txt:21
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/brief-les-40ecc8.md:48
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/sweep-les-7b19e7.txt:5
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/sweep-les-7b19e7.txt:6
+- kind: doc_reference
+  issue_id: mn-b7efa6
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/sweep-les-7b19e7.txt:10
+- kind: doc_reference
+  issue_id: mn-1cca0f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/sweep-les-7b19e7.txt:11
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/sweep-les-7b19e7.txt:12
+- kind: doc_reference
+  issue_id: mn-2b847f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/sweep-les-7b19e7.txt:45
+- kind: doc_reference
+  issue_id: mn-7dfdb0
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/sweep-les-7b19e7.txt:45
+- kind: doc_reference
+  issue_id: mn-73001f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/sweep-les-7b19e7.txt:45
+- kind: doc_reference
+  issue_id: mn-a98f88
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/brief-les-7b19e7.md:37
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/brief-les-7b19e7.md:38
+- kind: doc_reference
+  issue_id: mn-b7efa6
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/brief-les-7b19e7.md:42
+- kind: doc_reference
+  issue_id: mn-1cca0f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/brief-les-7b19e7.md:43
+- kind: doc_reference
+  issue_id: mn-31aaf2
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/brief-les-7b19e7.md:44
+- kind: doc_reference
+  issue_id: mn-2b847f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/brief-les-7b19e7.md:77
+- kind: doc_reference
+  issue_id: mn-7dfdb0
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/brief-les-7b19e7.md:77
+- kind: doc_reference
+  issue_id: mn-73001f
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/brief-les-7b19e7.md:77
+- kind: doc_reference
+  issue_id: mn-fe1b48
+  detail: referenced id does not exist on this board
+  evidence: .zpc/.state/counsel/relit-1789441526/sweep-les-40ecc8.txt:16
 - kind: doc_reference
   issue_id: mn-c7e91b
   detail: referenced id does not exist on this board
@@ -296,58 +946,392 @@ findings:
   issue_id: mn-b7ff4b
   detail: referenced id does not exist on this board
   evidence: /Users/erik/.claude/projects/-Users-erik-Custom-Coding-holy-ghostty/memory/one-ledger-two-faces-design.md:11
-- kind: prompt_pairing
-  issue_id: mn-fe1b48
-  detail: prompt pointer .handoff/44-mn-fe1b48-sessions-panel-right-hand-utility-surface-hosting-agent-sessions.md does not resolve to claiming file .handoff/45b44-mn-a98f88-handoff-wiring-end-to-end-resume-verification.md
-  evidence: .handoff/45b44-mn-a98f88-handoff-wiring-end-to-end-resume-verification.md
-  proposed_fix: repoint --prompt or drop the stale claim
+- kind: doc_reference
+  issue_id: mn-4061c8
+  detail: referenced id does not exist on this board
+  evidence: /Users/erik/.claude/projects/-Users-erik-Custom-Coding-holy-ghostty/memory/dispatch-note-blocks-manna-claim.md:15
 - kind: handoff_presentation
   detail: .manna/handoff-order.yaml is not normalized to the current active paired item set
   evidence: handoff_order
   proposed_fix: agent-do manna sync
 - kind: handoff_presentation
+  issue_id: mn-211310
+  detail: handoff path is .handoff/01b02-mn-211310-roster-drag-to-reorder-sessions-in-left-menu.md, expected .handoff/01-mn-211310-roster-drag-to-reorder-sessions-in-left-menu.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-c3b48a
+  detail: handoff path is .handoff/05-mn-c3b48a-p0-pty-make-paste-and-injected-input-byte-exact.md, expected .handoff/02-mn-c3b48a-p0-pty-make-paste-and-injected-input-byte-exact.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-e13961
+  detail: handoff path is .handoff/06-mn-e13961-p0-hooks-complete-the-open-harness-identity-lifecycle-and-model-p.md, expected .handoff/03-mn-e13961-p0-hooks-complete-the-open-harness-identity-lifecycle-and-model-p.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-8179b6
+  detail: handoff path is .handoff/07b39-mn-8179b6-accept-state-prove-six-state-indicators-and-reliable-notificatio.md, expected .handoff/04b33-mn-8179b6-accept-state-prove-six-state-indicators-and-reliable-notificatio.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-679893
+  detail: handoff path is .handoff/08b06-mn-679893-accept-model-keep-the-displayed-model-truthful-after-model.md, expected .handoff/05-mn-679893-accept-model-keep-the-displayed-model-truthful-after-model.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-15ba3d
+  detail: handoff path is .handoff/09b02-mn-15ba3d-p1-sync-define-stable-bidirectional-cross-host-metadata-semantic.md, expected .handoff/06-mn-15ba3d-p1-sync-define-stable-bidirectional-cross-host-metadata-semantic.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-9eb075
+  detail: handoff path is .handoff/10b09-mn-9eb075-p1-sync-add-opt-in-sync-session-config-to-menu-and-attach-all.md, expected .handoff/07b06-mn-9eb075-p1-sync-add-opt-in-sync-session-config-to-menu-and-attach-all.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-3cdfa0
+  detail: handoff path is .handoff/11b06-mn-3cdfa0-p0-recovery-write-automatic-generational-recovery-manifests.md, expected .handoff/08-mn-3cdfa0-p0-recovery-write-automatic-generational-recovery-manifests.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-e59548
+  detail: handoff path is .handoff/13b06-mn-e59548-p1-holyctl-expose-versioned-read-only-sessions-list-and-observe.md, expected .handoff/09-mn-e59548-p1-holyctl-expose-versioned-read-only-sessions-list-and-observe.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-c674c4
+  detail: handoff path is .handoff/14b13-mn-c674c4-p1-watch-add-cross-session-watch-with-provenance.md, expected .handoff/10b09-mn-c674c4-p1-watch-add-cross-session-watch-with-provenance.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-e49b22
+  detail: handoff path is .handoff/15b06-mn-e49b22-p0-control-prove-a-pane-is-safe-for-autonomous-input.md, expected .handoff/11-mn-e49b22-p0-control-prove-a-pane-is-safe-for-autonomous-input.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-573ec9
+  detail: handoff path is .handoff/16b15-mn-573ec9-p2-control-add-brokered-leases-human-preemption-quotas-and-audit.md, expected .handoff/12b11-mn-573ec9-p2-control-add-brokered-leases-human-preemption-quotas-and-audit.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-610814
+  detail: handoff path is .handoff/17b16-mn-610814-p2-control-add-byte-verified-messages-and-runtime-safe-control-a.md, expected .handoff/13b12-mn-610814-p2-control-add-byte-verified-messages-and-runtime-safe-control-a.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-9febbc
+  detail: handoff path is .handoff/18-mn-9febbc-meta-manna-board-durability-git-tracked-as-of-5e6ab5fb3-verify-s.md, expected .handoff/14-mn-9febbc-meta-manna-board-durability-git-tracked-as-of-5e6ab5fb3-verify-s.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-137c79
+  detail: handoff path is .handoff/19-mn-137c79-p1-ux-state-prompt-to-enable-authoritative-agent-indicators-on-l.md, expected .handoff/15-mn-137c79-p1-ux-state-prompt-to-enable-authoritative-agent-indicators-on-l.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-510a47
+  detail: handoff path is .handoff/20-mn-510a47-p2-ux-sidebar-header-gear-menu-for-holy-feature-toggles.md, expected .handoff/16-mn-510a47-p2-ux-sidebar-header-gear-menu-for-holy-feature-toggles.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-a11942
+  detail: handoff path is .handoff/21-mn-a11942-p2-ux-mirror-workspace-commands-into-the-macos-menu-bar.md, expected .handoff/17-mn-a11942-p2-ux-mirror-workspace-commands-into-the-macos-menu-bar.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-7e8e0d
+  detail: handoff path is .handoff/22-mn-7e8e0d-p1-state-verify-committed-finish-latency-vs-the-2-second-unread-c.md, expected .handoff/18-mn-7e8e0d-p1-state-verify-committed-finish-latency-vs-the-2-second-unread-c.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-737aa0
+  detail: handoff path is .handoff/24-mn-737aa0-p2-state-restore-notification-click-ownership-guard-without-brea.md, expected .handoff/19-mn-737aa0-p2-state-restore-notification-click-ownership-guard-without-brea.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-00761e
+  detail: handoff path is .handoff/25-mn-00761e-p3-cleanup-agent-state-review-cleanups-shared-posixquote-dead-si.md, expected .handoff/20-mn-00761e-p3-cleanup-agent-state-review-cleanups-shared-posixquote-dead-si.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-a320e4
+  detail: handoff path is .handoff/26-mn-a320e4-p3-ux-heat-gauge-session-usage-intensity-over-rolling-24h-window.md, expected .handoff/21-mn-a320e4-p3-ux-heat-gauge-session-usage-intensity-over-rolling-24h-window.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-55a186
+  detail: handoff path is .handoff/27-mn-55a186-p2-ux-hooks-remote-bridge-installer-should-recognize-a-host-s-ow.md, expected .handoff/22-mn-55a186-p2-ux-hooks-remote-bridge-installer-should-recognize-a-host-s-ow.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-26259c
+  detail: handoff path is .handoff/29b40-mn-26259c-p1-secondchair-c1-on-demand-focused-session-chat-panel-lifetime-c.md, expected .handoff/23b34-mn-26259c-p1-secondchair-c1-on-demand-focused-session-chat-panel-lifetime-c.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-5016e9
+  detail: handoff path is .handoff/30b29-mn-5016e9-p1-secondchair-c2-proposal-review-control-byte-safe-insertdraft-h.md, expected .handoff/24b23-mn-5016e9-p1-secondchair-c2-proposal-review-control-byte-safe-insertdraft-h.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-c38172
+  detail: handoff path is .handoff/31b29-mn-c38172-p2-secondchair-c3-roster-aware-pull-q-a-ask-about-other-sessions.md, expected .handoff/25b23-mn-c38172-p2-secondchair-c3-roster-aware-pull-q-a-ask-about-other-sessions.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-70a8ac
+  detail: handoff path is .handoff/32b29-mn-70a8ac-parked-secondchair-old-j4-autonomous-hands-superseded-by-human-e.md, expected .handoff/26b23-mn-70a8ac-parked-secondchair-old-j4-autonomous-hands-superseded-by-human-e.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-a40d06
+  detail: handoff path is .handoff/33b31-mn-a40d06-p3-secondchair-optional-c4-ptt-tts-via-hardened-agent-do-voice-s.md, expected .handoff/27b25-mn-a40d06-p3-secondchair-optional-c4-ptt-tts-via-hardened-agent-do-voice-s.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-fca1e5
+  detail: handoff path is .handoff/34-mn-fca1e5-p2-overseer-red-team-mitigations-attribution-redaction-alias-reg.md, expected .handoff/28-mn-fca1e5-p2-overseer-red-team-mitigations-attribution-redaction-alias-reg.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-596e37
+  detail: handoff path is .handoff/35b31-mn-596e37-parked-trust-program-human-directed-relay-machine-enter-separate.md, expected .handoff/29b25-mn-596e37-parked-trust-program-human-directed-relay-machine-enter-separate.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-d70c83
+  detail: handoff path is .handoff/36-mn-d70c83-p2-verify-selection-define-wheel-selection-semantics-under-tmux-m.md, expected .handoff/30-mn-d70c83-p2-verify-selection-define-wheel-selection-semantics-under-tmux-m.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-d35a9f
+  detail: handoff path is .handoff/37-mn-d35a9f-p2-core-port-and-benchmark-ghostty-renderer-state-fairness.md, expected .handoff/31-mn-d35a9f-p2-core-port-and-benchmark-ghostty-renderer-state-fairness.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-307da2
+  detail: handoff path is .handoff/38-mn-307da2-p1-notify-coalesce-notification-removal-and-make-cleanup-idempot.md, expected .handoff/32-mn-307da2-p1-notify-coalesce-notification-removal-and-make-cleanup-idempot.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-490160
+  detail: handoff path is .handoff/39-mn-490160-p1-perf-state-decouple-animated-terminal-titles-from-session-ref.md, expected .handoff/33-mn-490160-p1-perf-state-decouple-animated-terminal-titles-from-session-ref.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-c85876
+  detail: handoff path is .handoff/40-mn-c85876-p1-secondchair-c0-chair-protocol-fake-provider-vertical-slice.md, expected .handoff/34-mn-c85876-p1-secondchair-c0-chair-protocol-fake-provider-vertical-slice.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-2b3a11
+  detail: handoff path is .handoff/42-mn-2b3a11-p1-sync-always-on-cross-host-note-pin-sync-via-tmux-user-options.md, expected .handoff/35-mn-2b3a11-p1-sync-always-on-cross-host-note-pin-sync-via-tmux-user-options.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-c3a823
+  detail: handoff path is .handoff/43-mn-c3a823-p1-sync-remote-ward-sync-never-ran-automatically-dead-periodic-p.md, expected .handoff/36-mn-c3a823-p1-sync-remote-ward-sync-never-ran-automatically-dead-periodic-p.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-f0b1cc
+  detail: handoff path is .handoff/46-mn-f0b1cc-p2-state-codex-surface-codex-hooks-not-approved-as-a-visible-deg.md, expected .handoff/37-mn-f0b1cc-p2-state-codex-surface-codex-hooks-not-approved-as-a-visible-deg.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-54c1ae
+  detail: handoff path is .handoff/48-mn-54c1ae-pre-existing-test-failure-holyremoteagentstatebridgeservicetests.md, expected .handoff/38-mn-54c1ae-pre-existing-test-failure-holyremoteagentstatebridgeservicetests.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-0532e8
+  detail: handoff path is .handoff/51-mn-0532e8-load-flake-holyremotetmuxdiscoverytimeouttests-exitedparentwithi.md, expected .handoff/39-mn-0532e8-load-flake-holyremotetmuxdiscoverytimeouttests-exitedparentwithi.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-6f00cd
+  detail: handoff path is .handoff/52b11-mn-6f00cd-p2-recovery-recovery-backups-ui-sessions-recovery-backups-create.md, expected .handoff/40b08-mn-6f00cd-p2-recovery-recovery-backups-ui-sessions-recovery-backups-create.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-f4d942
+  detail: handoff path is .handoff/53-mn-f4d942-p3-ux-inbox-collapsed-right-edge-rail-when-the-inbox-panel-is-cl.md, expected .handoff/41-mn-f4d942-p3-ux-inbox-collapsed-right-edge-rail-when-the-inbox-panel-is-cl.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-61655a
+  detail: handoff path is .handoff/61-mn-61655a-p1-restore-ambiguous-picker-allow-restoring-both-matching-conver.md, expected .handoff/42-mn-61655a-p1-restore-ambiguous-picker-allow-restoring-both-matching-conver.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-071d16
+  detail: handoff path is .handoff/62-mn-071d16-p2-notify-agent-state-notification-pipeline-re-removes-acknowled.md, expected .handoff/43-mn-071d16-p2-notify-agent-state-notification-pipeline-re-removes-acknowled.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-b864b4
+  detail: handoff path is .handoff/66-mn-b864b4-post-incident-gaps-clear-readopt-wipes-attention-metadata-no-re-k.md, expected .handoff/44-mn-b864b4-post-incident-gaps-clear-readopt-wipes-attention-metadata-no-re-k.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
   issue_id: mn-7a8cae
-  detail: handoff path is .handoff/69-mn-7a8cae-attention-one-record-roster-and-board-read-coord-holy-writes-its.md, expected .handoff/68-mn-7a8cae-attention-one-record-roster-and-board-read-coord-holy-writes-its.md
+  detail: handoff path is .handoff/69-mn-7a8cae-attention-one-record-roster-and-board-read-coord-holy-writes-its.md, expected .handoff/45-mn-7a8cae-attention-one-record-roster-and-board-read-coord-holy-writes-its.md
   evidence: handoff_filename
   proposed_fix: agent-do manna sync
 - kind: handoff_presentation
   issue_id: mn-ac80c9
-  detail: handoff path is .handoff/71-mn-ac80c9-board-hygiene-reconcile-the-46-drift-findings-and-retire-superse.md, expected .handoff/69-mn-ac80c9-board-hygiene-reconcile-the-46-drift-findings-and-retire-superse.md
-  evidence: handoff_filename
-  proposed_fix: agent-do manna sync
-- kind: handoff_presentation
-  issue_id: mn-40f637
-  detail: handoff path is .handoff/mn-40f637-p1-keystone-codex-harness-session-id-never-lands-for-codex-sessi.md, expected .handoff/70-mn-40f637-p1-keystone-codex-harness-session-id-never-lands-for-codex-sessi.md; rename is held until its live claim releases
+  detail: handoff path is .handoff/71-mn-ac80c9-board-hygiene-reconcile-the-46-drift-findings-and-retire-superse.md, expected .handoff/46-mn-ac80c9-board-hygiene-reconcile-the-46-drift-findings-and-retire-superse.md
   evidence: handoff_filename
   proposed_fix: agent-do manna sync
 - kind: handoff_presentation
   issue_id: mn-456903
-  detail: handoff path is .handoff/mn-456903-p2-agent-state-installer-reports-blocked-on-erik-s-machine-so-la.md, expected .handoff/71-mn-456903-p2-agent-state-installer-reports-blocked-on-erik-s-machine-so-la.md
+  detail: handoff path is .handoff/mn-456903-p2-agent-state-installer-reports-blocked-on-erik-s-machine-so-la.md, expected .handoff/47-mn-456903-p2-agent-state-installer-reports-blocked-on-erik-s-machine-so-la.md
   evidence: handoff_filename
   proposed_fix: agent-do manna sync
 - kind: handoff_presentation
-  issue_id: mn-7681f4
-  detail: handoff path is .handoff/mn-7681f4-p1-security-restore-provider-supplied-resume-command-strings-run.md, expected .handoff/72-mn-7681f4-p1-security-restore-provider-supplied-resume-command-strings-run.md
+  issue_id: mn-b09383
+  detail: handoff path is .handoff/mn-b09383-p1-kernel-zone-watch-verdict-correlate-the-week-name-the-leaker-o.md, expected .handoff/48-mn-b09383-p1-kernel-zone-watch-verdict-correlate-the-week-name-the-leaker-o.md
   evidence: handoff_filename
   proposed_fix: agent-do manna sync
 - kind: handoff_presentation
-  issue_id: mn-fe97c2
-  detail: handoff path is .handoff/mn-fe97c2-archive-mode-cockpit-consistent-face-with-agent-sessions-behavio.md, expected .handoff/73-mn-fe97c2-archive-mode-cockpit-consistent-face-with-agent-sessions-behavio.md; rename is held until its live claim releases
+  issue_id: mn-137814
+  detail: handoff path is .handoff/mn-137814-p1-terminal-links-localhost-urls-in-remote-panes-cmd-click-open-o.md, expected .handoff/49-mn-137814-p1-terminal-links-localhost-urls-in-remote-panes-cmd-click-open-o.md
   evidence: handoff_filename
   proposed_fix: agent-do manna sync
 - kind: handoff_presentation
-  issue_id: mn-4308c4
-  detail: handoff path is .handoff/mn-4308c4-p1-kernel-zone-leak-watch-catch-the-kalloc-1024-leaker-and-build.md, expected .handoff/74-mn-4308c4-p1-kernel-zone-leak-watch-catch-the-kalloc-1024-leaker-and-build.md; rename is held until its live claim releases
+  issue_id: mn-3bb820
+  detail: handoff path is .handoff/mn-3bb820-p0-release-1-0-ceremony-gate-certified-serial-green-run-on-the-r.md, expected .handoff/50-mn-3bb820-p0-release-1-0-ceremony-gate-certified-serial-green-run-on-the-r.md
   evidence: handoff_filename
   proposed_fix: agent-do manna sync
 - kind: handoff_presentation
-  issue_id: mn-d856ee
-  detail: handoff path is .handoff/mn-d856ee-p1-ops-ssh-host-hygiene-retire-the-keepalive-tmux-launchagent-ra.md, expected .handoff/75-mn-d856ee-p1-ops-ssh-host-hygiene-retire-the-keepalive-tmux-launchagent-ra.md; rename is held until its live claim releases
+  issue_id: mn-8a90ee
+  detail: handoff path is .handoff/mn-8a90ee-p1-roster-done-done-indicator-a-distinct-mark-when-the-agent-has.md, expected .handoff/51-mn-8a90ee-p1-roster-done-done-indicator-a-distinct-mark-when-the-agent-has.md
   evidence: handoff_filename
   proposed_fix: agent-do manna sync
 - kind: handoff_presentation
-  issue_id: mn-b775ac
-  detail: handoff path is .handoff/mn-b775ac-p0-archive-db-archive-ingest-starves-the-ui-writer-move-to-its-o.md, expected .handoff/76-mn-b775ac-p0-archive-db-archive-ingest-starves-the-ui-writer-move-to-its-o.md
+  issue_id: mn-7cb9f1
+  detail: handoff path is .handoff/mn-7cb9f1-p2-roster-green-dot-semantics-born-seen-attention-earned-only-by.md, expected .handoff/52-mn-7cb9f1-p2-roster-green-dot-semantics-born-seen-attention-earned-only-by.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-8b31bf
+  detail: handoff path is .handoff/mn-8b31bf-p2-board-terminal-command-click-on-an-mn-id-opens-a-popover-dige.md, expected .handoff/53-mn-8b31bf-p2-board-terminal-command-click-on-an-mn-id-opens-a-popover-dige.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-285186
+  detail: handoff path is .handoff/mn-285186-field-check-db-session-events-stays-bounded-on-the-installed-dat.md, expected .handoff/54-mn-285186-field-check-db-session-events-stays-bounded-on-the-installed-dat.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-742b41
+  detail: handoff path is .handoff/mn-742b41-p1-panes-editor-terminal-native-editor-and-files-pane-beside-the.md, expected .handoff/55-mn-742b41-p1-panes-editor-terminal-native-editor-and-files-pane-beside-the.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-7ec08d
+  detail: handoff path is .handoff/mn-7ec08d-field-check-next-holy-launched-codex-worker-runs-in-process-own-c.md, expected .handoff/56-mn-7ec08d-field-check-next-holy-launched-codex-worker-runs-in-process-own-c.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-ffc2a4
+  detail: handoff path is .handoff/mn-ffc2a4-field-check-cold-boot-restore-all-of-the-full-studio-fleet-repor.md, expected .handoff/57-mn-ffc2a4-field-check-cold-boot-restore-all-of-the-full-studio-fleet-repor.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-b6f422
+  detail: handoff path is .handoff/mn-b6f422-field-check-macbook-s-remote-inventory-of-the-studio-completes-a.md, expected .handoff/58-mn-b6f422-field-check-macbook-s-remote-inventory-of-the-studio-completes-a.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-56f896
+  detail: completed handoff path is .handoff/02-mn-56f896-p0-meta-preserve-notes-today-pins-titles-and-identity-across-lif.md, expected unnumbered history path .handoff/mn-56f896-p0-meta-preserve-notes-today-pins-titles-and-identity-across-lif.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-ca1805
+  detail: completed handoff path is .handoff/03-mn-ca1805-p1-db-session-events-retention-unbounded-growth-409-of-443-mb-11.md, expected unnumbered history path .handoff/mn-ca1805-p1-db-session-events-retention-unbounded-growth-409-of-443-mb-11.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-569b91
+  detail: completed handoff path is .handoff/04-mn-569b91-verify-tmux-reconcile-known-sessions-and-safely-reap-true-orphan.md, expected unnumbered history path .handoff/mn-569b91-verify-tmux-reconcile-known-sessions-and-safely-reap-true-orphan.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-9a6145
+  detail: completed handoff path is .handoff/12-mn-9a6145-p0-recovery-add-restore-all-restore-selected-and-recovery-backup.md, expected unnumbered history path .handoff/mn-9a6145-p0-recovery-add-restore-all-restore-selected-and-recovery-backup.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-cf5fb6
+  detail: completed handoff path is .handoff/23-mn-cf5fb6-p0-state-restore-stalled-looping-agent-alerts-via-working-lease-e.md, expected unnumbered history path .handoff/mn-cf5fb6-p0-state-restore-stalled-looping-agent-alerts-via-working-lease-e.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-a0406e
+  detail: completed handoff path is .handoff/28-mn-a0406e-p0-state-launch-time-focus-churn-marks-every-session-seen-used-a.md, expected unnumbered history path .handoff/mn-a0406e-p0-state-launch-time-focus-churn-marks-every-session-seen-used-a.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-f2a0b1
+  detail: completed handoff path is .handoff/47-mn-f2a0b1-p2-state-background-work-orbit-one-census-for-agents-workflows-a.md, expected unnumbered history path .handoff/mn-f2a0b1-p2-state-background-work-orbit-one-census-for-agents-workflows-a.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-4db5d4
+  detail: completed handoff path is .handoff/49-mn-4db5d4-inbox-right-hand-inbox-panel-shell-ready-host-toggle-badge-becom.md, expected unnumbered history path .handoff/mn-4db5d4-inbox-right-hand-inbox-panel-shell-ready-host-toggle-badge-becom.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-943f71
+  detail: completed handoff path is .handoff/54-mn-943f71-inbox-visual-pass-fixes-retire-collision-alerts-github-first-man.md, expected unnumbered history path .handoff/mn-943f71-inbox-visual-pass-fixes-retire-collision-alerts-github-first-man.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-b2e2e9
+  detail: completed handoff path is .handoff/55-mn-b2e2e9-inbox-focus-instant-manna-per-source-refresh-root-cause-the-unav.md, expected unnumbered history path .handoff/mn-b2e2e9-inbox-focus-instant-manna-per-source-refresh-root-cause-the-unav.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-5dc58b
+  detail: completed handoff path is .handoff/56-mn-5dc58b-inbox-brief-intelligent-panel-two-drawers-answer-line-ranked-thr.md, expected unnumbered history path .handoff/mn-5dc58b-inbox-brief-intelligent-panel-two-drawers-answer-line-ranked-thr.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-81331d
+  detail: completed handoff path is .handoff/57-mn-81331d-p1-state-working-throbber-missing-on-the-focused-holy-session-wh.md, expected unnumbered history path .handoff/mn-81331d-p1-state-working-throbber-missing-on-the-focused-holy-session-wh.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-7afa94
+  detail: completed handoff path is .handoff/58-mn-7afa94-p1-ux-keys-p-dead-panel-toggle-keystroke-has-never-worked-despit.md, expected unnumbered history path .handoff/mn-7afa94-p1-ux-keys-p-dead-panel-toggle-keystroke-has-never-worked-despit.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-7fbb07
+  detail: completed handoff path is .handoff/59-mn-7fbb07-inbox-brief-remote-estates-the-brief-executes-where-the-session-l.md, expected unnumbered history path .handoff/mn-7fbb07-inbox-brief-remote-estates-the-brief-executes-where-the-session-l.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-0368e0
+  detail: completed handoff path is .handoff/60-mn-0368e0-p0-app-clear-detach-all-terminates-the-app-within-80ms-flight-re.md, expected unnumbered history path .handoff/mn-0368e0-p0-app-clear-detach-all-terminates-the-app-within-80ms-flight-re.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-938022
+  detail: completed handoff path is .handoff/63-mn-938022-p0-restore-restored-sessions-carry-wrong-names-and-wrong-notes-i.md, expected unnumbered history path .handoff/mn-938022-p0-restore-restored-sessions-carry-wrong-names-and-wrong-notes-i.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-13a213
+  detail: completed handoff path is .handoff/64-mn-13a213-p0-recovery-real-crash-2026-08-14-live-but-younger-server-re-ope.md, expected unnumbered history path .handoff/mn-13a213-p0-recovery-real-crash-2026-08-14-live-but-younger-server-re-ope.md
+  evidence: handoff_filename
+  proposed_fix: agent-do manna sync
+- kind: handoff_presentation
+  issue_id: mn-330752
+  detail: completed handoff path is .handoff/67-mn-330752-board-mode-native-full-screen-manna-cockpit-in-the-workspace.md, expected unnumbered history path .handoff/mn-330752-board-mode-native-full-screen-manna-cockpit-in-the-workspace.md
   evidence: handoff_filename
   proposed_fix: agent-do manna sync
 - kind: handoff_presentation
