@@ -36,7 +36,7 @@ P4 proceeds consumer by consumer. Pane launch-status feasibility belongs to P5. 
 
 ## Build progress, 2026-10-19
 
-G0's explicit authorization and propagation are recorded. P0's first code increment is implemented and verified: bounded framing, verified in-memory bootstrap, atomic inventory assembly and stale/partial protection. Its receipt is in the canonical `mn-fd3980` handoff, with 17 passing Swift tests and the 10-test Python suite passing on both 3.9.6 and 3.15.0. P1/P2 consumer integration is the next milestone and has not been claimed as complete. No live app cutover or installed acceptance has occurred.
+G0 and P0 are done. P0's first code increment is committed as `d6afbd369`: bounded framing, verified in-memory bootstrap, atomic inventory assembly and stale/partial protection. Its receipt is in the canonical `mn-fd3980` handoff, with 17 passing Swift tests and the 10-test Python suite passing on both 3.9.6 and 3.15.0. P1 (`mn-26dc3e`) is now unblocked; P1/P2 consumer integration is the next milestone and has not been claimed as complete. No live app cutover or installed acceptance has occurred.
 
 ## Propagation receipt
 
