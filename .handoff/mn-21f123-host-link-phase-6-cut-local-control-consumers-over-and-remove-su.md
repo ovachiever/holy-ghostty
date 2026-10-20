@@ -2,15 +2,15 @@
 workflow: 2
 manna: mn-21f123
 track: mn-c9746b
-source: .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
+source: .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
 base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
-scope: '[HOST LINK][PHASE 6] Cut local control consumers over and remove superseded paths'
+scope: '[HOST LINK][PHASE 6] Remove superseded paths and verify local contracts'
 inputs:
-- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
-binding: sha256:86e2f6f7f51148e7750f07b1cf43afa313d4ba75834cd06394bf14bc8f8735b2
+- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
+binding: sha256:bad4b19cde62e8e3760141bad30f445d7cf496f5fbba69cad2cefaabab3e8a01
 ---
 
-# Handoff: [HOST LINK][PHASE 6] Cut local control consumers over and remove superseded paths
+# Handoff: [HOST LINK][PHASE 6] Remove superseded paths and verify local contracts
 
 Board state is canonical in `.manna/`. This file is the work order for one item only.
 
@@ -22,45 +22,43 @@ agent-do manna claim mn-21f123
 
 ## Scope
 
-[HOST LINK][PHASE 6] Cut local control consumers over and remove superseded paths
+[HOST LINK][PHASE 6] Remove superseded paths and verify local contracts
 
 ## Inputs
 
-- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
+- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
 
 ## Work order
 
 ### Authority
 
-Do not implement or execute application tests until approval item mn-cdfbf4 closes with the focused independent delta receipt and Erik's explicit ratification/implementation go, and all blockers below are satisfied. This documentation revision is not implementation authorization. Live app-hosted tests, installs, route changes and large-surface runs require the spec's coordinated window.
+Erik explicitly authorized these build-order updates and implementation on 2026-10-19; see spec section 18.2. Historical-leak investigation and another approval/review cycle are not prerequisites. Respect the item dependencies and claim ownership before coding. Isolated implementation tests are authorized; live app-hosted tests, installs, route changes and large-surface runs retain the coordinated-window requirements. No live SSH/tmux session interruption, push or sshd/Tailscale change.
 
 ### Inputs and dependencies
 
-Canonical R2 spec: `.handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md`, normative sections 11-14, 16.1-16.3, 17.3, committed at `e04fee411ba48e9764b04a3fb5083dd75492c149`. Specification SHA-256: `36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1`. Original-proposal audit/authorship record: `mn-8bb8f7`. Supplied independent review and R2 dispositions: spec section 18.1. Parent: `mn-c9746b`.
+Canonical R3 spec: `.handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md`, normative sections 9-18, committed at `7039113e1ffc8449a1fad392be0b6756c8869e5f`. Specification SHA-256: `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Parent: `mn-c9746b`. Review history and current authorization: sections 18.1/18.2.
 
-Prerequisites: `mn-4cc6d8`. Verify current canonical state and the accepted spec pin before claiming; do not steal a claim.
+Prerequisites: `mn-4cc6d8`. Verify canonical state and do not steal a claim.
 
 ### Deliverables
 
-1. Move local consumers to the shared helper/transport contract and run every consumer's existing semantics through both local and SSH adapters. Inventory direct process execution, injected managers, nested mirror calls, and raw SSH construction across the current production tree.
+1. Verify retained local consumers and migrated remote consumers against their shared identity, coverage, journal, failure and confirmation contracts. Keep local execution in place unless measured simplification justifies a separately recorded implementation choice; helper symmetry alone is not a requirement.
 
-2. Remove only superseded control wrappers, slots, diagnostics, inspectors, and admission logic whose last consumer has migrated and whose successor safety behavior is tested. Preserve destination/trust validation, safe argv, private filesystem ownership, journal producer paths, identity checks, fair scheduling, and component diagnostics.
+2. Remove superseded remote-control command builders and wrappers only after their last caller migrates. Preserve local behavior, independent producer journal writes, route validation, diagnostics and process ownership. Pane wrapper/admission deletion belongs to P5.
 
-3. This control-cleanup branch depends on P4 and may proceed independently of P5. Pane wrappers/admission stay until P5 is accepted; their removal belongs to P5, so P6 must not wait on or silently implement the pool.
-
-4. Enforce a source check forbidding new consumer-built control SSH outside the owning transport adapter. Document explicit phase rollback preserving existing database readability, tmux registers, journals, and live attachments.
+3. Scan production process execution, SSH strings, injected managers and nested helper calls for remaining owners. Fail a source check when a migrated remote consumer constructs legacy per-request control SSH. Retained local execution is legitimate, not a fallback.
 
 ### Acceptance
 
-1. T16 and all relevant transport, admission, monitor/mirror, discovery/convergence, metadata/lifecycle/restore, Board, bridge and Archive suites pass on the pinned build with actual executed counts.
+1. Applicable T16 semantic contracts and relevant regression suites execute for retained local and migrated remote implementations. No mandatory local-helper rewrite or extra IPC is introduced without its justification.
 
-2. The complete source ownership scan accounts for every baseline caller plus later additions. No consumer can fall back to the old per-request control transport; no load-bearing journal or identity responsibility is deleted.
+2. Every removed path has no remaining production caller and its responsibilities have tested owners. No independent host journal writer or pane transport is accidentally removed.
 
-3. Current canonical build-contract, formatting/lint and applicable compilation checks pass. Report executed tests separately from build-for-testing; keep live app-hosted runs within a coordinated window.
+3. Ownership scan and source checks pass; P6 remains independent of P5 after P4. Preserve existing confirmation, identity and recovery semantics.
 
 ### Verification and return
 
-Acceptance scenarios: T16. Section 17's explicit -E/-S split controls test placement: focused safety cases are early; sustained/full-scale certification is P7. The full scenario definitions and section 12.3 policy authority remain binding. Save receipts under `.dev/`; record exact source/build/helper digests, commands, actual executed test counts, denominators, failures and uncertainty. Update and seal this canonical handoff; commit owned paths with the full Manna trailer. Do not mark done with missing or failed required acceptance. Preserve other workers' changes. No push, PR, sshd/Tailscale change, kill of live user SSH/tmux sessions, or automatic legacy fallback is implied.
+Applicable scenarios: T16. Run focused safety cases for the capability being introduced; sustained/full-scale certification remains P7. Record exact source/runtime, commands, executed counts and failures in `.dev/`; distinguish synthetic, compiled, executed and installed evidence. Update/seal this handoff and commit owned paths with its Manna trailer. Do not mark done with required checks missing. Preserve foreign changes and live sessions.
 
 ## Completion
 
@@ -69,8 +67,6 @@ Acceptance scenarios: T16. Section 17's explicit -E/-S split controls test place
 3. Seal changes with `agent-do manna handoff seal mn-21f123`.
 4. Commit with `Manna: mn-21f123` and run `agent-do manna done mn-21f123` only after the work is verified.
 
-## R2 review propagation
+## R3 authority and propagation
 
-- Refreshed to specification commit `e04fee411ba48e9764b04a3fb5083dd75492c149` and digest `36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1` after the supplied independent review.
-- Scope and acceptance above replace the earlier unmeasured-budget and early-certification wording. Current blockers, ownership and lifecycle status were preserved.
-- This is a documentation update. No application test, implementation result, independent delta approval or human ratification is claimed.
+Pinned to `7039113e1ffc8449a1fad392be0b6756c8869e5f`, sha256 `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Erik authorized implementation and excluded historical-leak investigation. Dependencies are preserved; P1/P2 share the first useful milestone. Supersedes the R2 work-order wording, without claiming independent signature or installed acceptance.

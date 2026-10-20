@@ -2,12 +2,12 @@
 workflow: 2
 manna: mn-26dc3e
 track: mn-c9746b
-source: .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
+source: .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
 base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 1] Implement the owned link and read-only remote Hosts'
 inputs:
-- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
-binding: sha256:621c9bbf797c002eed4349c3c4681d6e1c071884099fdd742b9cbe6ea4187fc5
+- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
+binding: sha256:c82e161cc922c1b4b569616903283a29eee83669507299570a27c5f001e1f368
 ---
 
 # Handoff: [HOST LINK][PHASE 1] Implement the owned link and read-only remote Hosts
@@ -26,29 +26,29 @@ agent-do manna claim mn-26dc3e
 
 ## Inputs
 
-- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
+- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
 
 ## Work order
 
 ### Authority
 
-Do not implement or execute application tests until approval item mn-cdfbf4 closes with the focused independent delta receipt and Erik's explicit ratification/implementation go, and all blockers below are satisfied. This documentation revision is not implementation authorization. Live app-hosted tests, installs, route changes and large-surface runs require the spec's coordinated window.
+Erik explicitly authorized these build-order updates and implementation on 2026-10-19; see spec section 18.2. Historical-leak investigation and another approval/review cycle are not prerequisites. Respect the item dependencies and claim ownership before coding. Isolated implementation tests are authorized; live app-hosted tests, installs, route changes and large-surface runs retain the coordinated-window requirements. No live SSH/tmux session interruption, push or sshd/Tailscale change.
 
 ### Inputs and dependencies
 
-Canonical R2 spec: `.handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md`, normative sections 10-13, 16.2, 17, committed at `e04fee411ba48e9764b04a3fb5083dd75492c149`. Specification SHA-256: `36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1`. Original-proposal audit/authorship record: `mn-8bb8f7`. Supplied independent review and R2 dispositions: spec section 18.1. Parent: `mn-c9746b`.
+Canonical R3 spec: `.handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md`, normative sections 9-18, committed at `7039113e1ffc8449a1fad392be0b6756c8869e5f`. Specification SHA-256: `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Parent: `mn-c9746b`. Review history and current authorization: sections 18.1/18.2.
 
-Prerequisites: `mn-fd3980`. Verify current canonical state and the accepted spec pin before claiming; do not steal a claim.
+Prerequisites: `mn-fd3980`. Verify canonical state and do not steal a claim.
 
 ### Deliverables
 
-1. Implement the registry, owned foreground SSH/local transport, bundled helper bootstrap, framing, generation fencing, health state machine, scheduler and request/child accounting using the validated P0 policy register. Control transport must have no ownership API for pane masters. Enforce bounded frames, queues and workers without imposing a total healthy-fleet snapshot ceiling.
+1. Build the owned foreground SSH transport, helper lifecycle, handshake, state machine and request/child accounting on P0 primitives. Use only abstractions the remote Hosts consumer needs. Keep local production execution unchanged and the control owner unable to terminate pane masters. Validate connect/collection policies with this implementation.
 
-2. Implement fast per-socket census, exact server/session identity, bounded snapshot assembly and ordered state differences, per-component freshness, and retained stale rows. Migrate only remote Hosts authority. Keep local consumers and all mutation/create capabilities on their current paths until their assigned phases.
+2. Implement fast per-socket census, lossless real-tmux field encoding, exact server/session identity, streamed snapshot assembly, component freshness and retained stale rows. Migrate only remote Hosts authority. Complete snapshots suffice initially; deltas require demonstrated need. Prove codec/bootstrap and cleanup before activation.
 
 3. Test production parser fragmentation, malformed frames, queue and output limits, inherited pipes, owned cleanup/reap, worker isolation, reconnect and resnapshot. No per-request SSH fallback or additional steady-state control channel opens.
 
-4. Add independent transport/process counters and a source ownership check that can be extended during later migrations. Explicit rollback restores the prior version; it does not run two authorities or touch pane attachments.
+4. Add independent transport/process counters and a source ownership check that can be extended during later migrations. Explicit rollback restores the prior version; it does not run two authorities or touch pane attachments. Together with P2 this forms the first useful end-to-end milestone; keep separate small verified commits. Record actual runtime identities in fixtures/handshake instead of blocking coding on production-host probes.
 
 ### Acceptance
 
@@ -56,11 +56,11 @@ Prerequisites: `mn-fd3980`. Verify current canonical state and the accepted spec
 
 2. T2-E uses a small real isolated SSH/tmux fixture for repeat lifecycle/accounting checks and a generated 1,000-session/4,000-pane inventory through the production parser, assembly and scheduler. Vary encoded bytes across the withdrawn cache threshold. Preserve every identity and complete valid coverage, prove zero per-RPC SSH opens and restored idle descriptors, and report operation/byte counts. Label generated rows as synthetic. T2-S's 100,000-cycle real-fleet exercise and T3-S repetition belong to P7 and do not block P1.
 
-3. Remote Hosts shows truthful complete/partial/unavailable state and recovers authority only after a valid full snapshot. All write/create operations remain unavailable through the new link; live terminal identities are preserved.
+3. Remote Hosts shows truthful complete/partial/unavailable state and recovers authority only after a valid full snapshot. All write/create operations remain unavailable through the new link; live terminal identities are preserved. This focused Hosts step may land independently; the combined milestone remains open until P2 proves the real agent-state/journal path through reconnect.
 
 ### Verification and return
 
-Acceptance scenarios: T1, T2-E, T3-E, T4, T5, T6, T9, T10. Section 17's explicit -E/-S split controls test placement: focused safety cases are early; sustained/full-scale certification is P7. The full scenario definitions and section 12.3 policy authority remain binding. Save receipts under `.dev/`; record exact source/build/helper digests, commands, actual executed test counts, denominators, failures and uncertainty. Update and seal this canonical handoff; commit owned paths with the full Manna trailer. Do not mark done with missing or failed required acceptance. Preserve other workers' changes. No push, PR, sshd/Tailscale change, kill of live user SSH/tmux sessions, or automatic legacy fallback is implied.
+Applicable scenarios: T1, T2-E, T3-E, T4, T5, T6, T9, T10. Run focused safety cases for the capability being introduced; sustained/full-scale certification remains P7. Record exact source/runtime, commands, executed counts and failures in `.dev/`; distinguish synthetic, compiled, executed and installed evidence. Update/seal this handoff and commit owned paths with its Manna trailer. Do not mark done with required checks missing. Preserve foreign changes and live sessions.
 
 ## Completion
 
@@ -69,8 +69,6 @@ Acceptance scenarios: T1, T2-E, T3-E, T4, T5, T6, T9, T10. Section 17's explicit
 3. Seal changes with `agent-do manna handoff seal mn-26dc3e`.
 4. Commit with `Manna: mn-26dc3e` and run `agent-do manna done mn-26dc3e` only after the work is verified.
 
-## R2 review propagation
+## R3 authority and propagation
 
-- Refreshed to specification commit `e04fee411ba48e9764b04a3fb5083dd75492c149` and digest `36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1` after the supplied independent review.
-- Scope and acceptance above replace the earlier unmeasured-budget and early-certification wording. Current blockers, ownership and lifecycle status were preserved.
-- This is a documentation update. No application test, implementation result, independent delta approval or human ratification is claimed.
+Pinned to `7039113e1ffc8449a1fad392be0b6756c8869e5f`, sha256 `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Erik authorized implementation and excluded historical-leak investigation. Dependencies are preserved; P1/P2 share the first useful milestone. Supersedes the R2 work-order wording, without claiming independent signature or installed acceptance.

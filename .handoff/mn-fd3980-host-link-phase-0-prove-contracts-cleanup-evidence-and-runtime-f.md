@@ -2,15 +2,15 @@
 workflow: 2
 manna: mn-fd3980
 track: mn-c9746b
-source: .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
+source: .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
 base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
-scope: '[HOST LINK][PHASE 0] Prove contracts, cleanup evidence, and runtime feasibility'
+scope: '[HOST LINK][PHASE 0] Implement wire and bootstrap boundaries'
 inputs:
-- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
-binding: sha256:433319125c32ebf6be4d772d60e8cfe305c28e895d1afa770176ad85f5c63dd8
+- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
+binding: sha256:1926c57970eacaa72dbe5fdaf25c9f10fa8e2b264245c256898c052ccf5097ab
 ---
 
-# Handoff: [HOST LINK][PHASE 0] Prove contracts, cleanup evidence, and runtime feasibility
+# Handoff: [HOST LINK][PHASE 0] Implement wire and bootstrap boundaries
 
 Board state is canonical in `.manna/`. This file is the work order for one item only.
 
@@ -22,45 +22,45 @@ agent-do manna claim mn-fd3980
 
 ## Scope
 
-[HOST LINK][PHASE 0] Prove contracts, cleanup evidence, and runtime feasibility
+[HOST LINK][PHASE 0] Implement wire and bootstrap boundaries
 
 ## Inputs
 
-- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
+- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
 
 ## Work order
 
 ### Authority
 
-Do not implement or execute application tests until approval item mn-cdfbf4 closes with the focused independent delta receipt and Erik's explicit ratification/implementation go, and all blockers below are satisfied. This documentation revision is not implementation authorization. Live app-hosted tests, installs, route changes and large-surface runs require the spec's coordinated window.
+Erik explicitly authorized these build-order updates and implementation on 2026-10-19; see spec section 18.2. Historical-leak investigation and another approval/review cycle are not prerequisites. Respect the item dependencies and claim ownership before coding. Isolated implementation tests are authorized; live app-hosted tests, installs, route changes and large-surface runs retain the coordinated-window requirements. No live SSH/tmux session interruption, push or sshd/Tailscale change.
 
 ### Inputs and dependencies
 
-Canonical R2 spec: `.handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md`, normative sections 9-15, 16.1-16.2, 17.1-17.4, committed at `e04fee411ba48e9764b04a3fb5083dd75492c149`. Specification SHA-256: `36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1`. Original-proposal audit/authorship record: `mn-8bb8f7`. Supplied independent review and R2 dispositions: spec section 18.1. Parent: `mn-c9746b`.
+Canonical R3 spec: `.handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md`, normative sections 9-18, committed at `7039113e1ffc8449a1fad392be0b6756c8869e5f`. Specification SHA-256: `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Parent: `mn-c9746b`. Review history and current authorization: sections 18.1/18.2.
 
-Prerequisites: `mn-cdfbf4`. Verify current canonical state and the accepted spec pin before claiming; do not steal a claim.
+Prerequisites: `mn-cdfbf4`. Verify canonical state and do not steal a claim.
 
 ### Deliverables
 
-1. After G0 closes, pin both hosts' actual OS/OpenSSH/tmux/Python paths and versions, helper inputs, and effective isolated-test policies. Inventory all current and indirect callers and classify authority, identity, retry, cancellation and persistence duties. Reconcile the audited 17-call-site baseline against current source. Produce the section 12.3 policy register: classify every numeric value, identify its source or derivation and named reason, units/scope, overflow behavior and validation receipt. No unexplained default or total snapshot-byte cap is allowed.
+1. Implement the first production wire/bootstrap primitives used by the host helper and client: bounded incremental JSON frames, strict envelope/version/generation validation, exact source length/digest bootstrap, and preservation of protocol bytes following the source. Keep functions/modules limited to the first consumer.
 
-2. Build an isolated SSH/tmux fixture with owned account/service, keys, known-hosts, sockets, journal, app databases, and PID manifest under .dev/. Reproduce the old cancellation boundaries with client channel evidence, server DEBUG3 allocation/release logs, process trees, and FD baselines. Preserve an unproven result if the original defect cannot be reproduced.
+2. Implement the atomic streamed-inventory contract: begin, ordered bounded chunks, end count/digest/coverage validation. Large fleets span frames; no total healthy-inventory byte ceiling. Truncation or malformed input never commits empty authoritative state.
 
-3. Prove the lossless tmux field codec with real tmux bytes, bootstrap/source-boundary buffering, Python 3.9 compatibility, and the installed-client pane launch-status seam. Distinguish process spawn, channel acceptance, attach preparation, exact attached client identity, and termination without changing renderer behavior.
+3. Run focused executable fixtures on the production primitives, including fragmented input, malformed/oversized/deep/duplicate-key data, wrong version/generation, bootstrap truncation/digest failure and complete large-inventory assembly. Record the actual fixture runtime and supported Python 3.9 compatibility.
 
-4. Freeze executable T1/T6/T9 fixtures and the ownership/cleanup contract. Control bounds and defaults must be concrete and validated before P1 enables remote Hosts; select pane-specific values before P5. Prove control cleanup cannot reach user terminals or hosted processes. Record baseline timing/memory for later target selection without inventing release ceilings. No T2-S marathon or full installed-fleet certification belongs to this gate. A failed required feasibility prerequisite returns to the spec; no custom mux client, daemon, auto-install or legacy fallback is allowed.
+4. Document the operational policies introduced by this code beside their implementation/tests. Replacement process cleanup, real tmux text codec and SSH lifecycle belong to P1 before consumer activation. Do not investigate the historical leak, require both production hosts, inventory all future operations, or prove the pane seam here.
 
 ### Acceptance
 
-1. Version and namespace manifests, complete operation inventory, codec/bootstrap and minimum-runtime results, pane-status seam evidence, and the justified control-policy register are linked from this handoff. Every required bound/default has a reason and boundary or measurement receipt; missing safety bounds cannot be replaced by unbounded operation.
+1. Production wire/bootstrap code and focused T4/T6/T9 fixtures execute with honest counts. Exact length/digest boundaries preserve subsequent input and reject invalid sources before execution.
 
-2. T1/T6/T9 fixtures execute on isolated resources and distinguish measured cleanup behavior from incident hypotheses. Zero user tmux objects or live pane masters are changed.
+2. Streamed snapshots preserve all identities in a generated 1,000-session/4,000-pane fixture. Truncated, malformed, wrong-generation or mismatched count/digest/coverage cannot publish authoritative absence. Synthetic rows are not claimed as physical fleet acceptance.
 
-3. Review the feasibility report before P1 starts. If a required seam or safety invariant fails, leave the phase open; do not waive it by lowering denominators or changing architecture without reviewed specification changes.
+3. Introduced bounds have a named failure rationale and boundary tests; no live user SSH/tmux objects are touched. P0 completion proves these boundaries only, not remote Hosts or the P1/P2 end-to-end milestone.
 
 ### Verification and return
 
-Acceptance scenarios: T1, T6, T9. Section 17's explicit -E/-S split controls test placement: focused safety cases are early; sustained/full-scale certification is P7. The full scenario definitions and section 12.3 policy authority remain binding. Save receipts under `.dev/`; record exact source/build/helper digests, commands, actual executed test counts, denominators, failures and uncertainty. Update and seal this canonical handoff; commit owned paths with the full Manna trailer. Do not mark done with missing or failed required acceptance. Preserve other workers' changes. No push, PR, sshd/Tailscale change, kill of live user SSH/tmux sessions, or automatic legacy fallback is implied.
+Applicable scenarios: T4 (wire/snapshot), T6 (bootstrap/version), T9 (input bounds). Run focused safety cases for the capability being introduced; sustained/full-scale certification remains P7. Record exact source/runtime, commands, executed counts and failures in `.dev/`; distinguish synthetic, compiled, executed and installed evidence. Update/seal this handoff and commit owned paths with its Manna trailer. Do not mark done with required checks missing. Preserve foreign changes and live sessions.
 
 ## Completion
 
@@ -69,8 +69,6 @@ Acceptance scenarios: T1, T6, T9. Section 17's explicit -E/-S split controls tes
 3. Seal changes with `agent-do manna handoff seal mn-fd3980`.
 4. Commit with `Manna: mn-fd3980` and run `agent-do manna done mn-fd3980` only after the work is verified.
 
-## R2 review propagation
+## R3 authority and propagation
 
-- Refreshed to specification commit `e04fee411ba48e9764b04a3fb5083dd75492c149` and digest `36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1` after the supplied independent review.
-- Scope and acceptance above replace the earlier unmeasured-budget and early-certification wording. Current blockers, ownership and lifecycle status were preserved.
-- This is a documentation update. No application test, implementation result, independent delta approval or human ratification is claimed.
+Pinned to `7039113e1ffc8449a1fad392be0b6756c8869e5f`, sha256 `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Erik authorized implementation and excluded historical-leak investigation. Dependencies are preserved; P1/P2 share the first useful milestone. Supersedes the R2 work-order wording, without claiming independent signature or installed acceptance.

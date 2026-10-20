@@ -2,12 +2,12 @@
 workflow: 2
 manna: mn-f2e102
 track: mn-c9746b
-source: .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
+source: .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
 base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 5] Implement safe pane pooling and attachment accounting'
 inputs:
-- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
-binding: sha256:0eae0b51df4d851326299d3309789e8ad4f329ba2b0e60188f9b1a2b0755b1b2
+- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
+binding: sha256:4684d00835a7aac872d3dfdb28aa381825e2cd262e1d207756d2432e22a39b69
 ---
 
 # Handoff: [HOST LINK][PHASE 5] Implement safe pane pooling and attachment accounting
@@ -26,33 +26,35 @@ agent-do manna claim mn-f2e102
 
 ## Inputs
 
-- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at e04fee411ba48e9764b04a3fb5083dd75492c149; sha256:36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1; R2 independent-review corrections, documentation only
+- .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
 
 ## Work order
 
 ### Authority
 
-Do not implement or execute application tests until approval item mn-cdfbf4 closes with the focused independent delta receipt and Erik's explicit ratification/implementation go, and all blockers below are satisfied. This documentation revision is not implementation authorization. Live app-hosted tests, installs, route changes and large-surface runs require the spec's coordinated window.
+Erik explicitly authorized these build-order updates and implementation on 2026-10-19; see spec section 18.2. Historical-leak investigation and another approval/review cycle are not prerequisites. Respect the item dependencies and claim ownership before coding. Isolated implementation tests are authorized; live app-hosted tests, installs, route changes and large-surface runs retain the coordinated-window requirements. No live SSH/tmux session interruption, push or sshd/Tailscale change.
 
 ### Inputs and dependencies
 
-Canonical R2 spec: `.handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md`, normative sections 10 (I1, I5, I9-I10), 15, 16.2-16.3, 17, committed at `e04fee411ba48e9764b04a3fb5083dd75492c149`. Specification SHA-256: `36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1`. Original-proposal audit/authorship record: `mn-8bb8f7`. Supplied independent review and R2 dispositions: spec section 18.1. Parent: `mn-c9746b`.
+Canonical R3 spec: `.handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md`, normative sections 9-18, committed at `7039113e1ffc8449a1fad392be0b6756c8869e5f`. Specification SHA-256: `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Parent: `mn-c9746b`. Review history and current authorization: sections 18.1/18.2.
 
-Prerequisites: `mn-4cc6d8`. Verify current canonical state and the accepted spec pin before claiming; do not steal a claim.
+Prerequisites: `mn-4cc6d8`. Verify canonical state and do not steal a claim.
 
 ### Deliverables
 
-1. After P0 proves the installed-client feedback seam and P4 separates creation from attachment, implement pane-only master ownership, reservation/lease accounting, explicit launch stages, fair paced opens, adaptive allocation, and per-route circuit breaking.
+1. Entry gate owned by P5: prove the installed-client pane launch-status seam on supported clients. Distinguish process spawn, channel acceptance, attach preparation, exact attached client identity and termination. A failed seam blocks pane pooling only, never earlier control-link work.
 
-2. Treat generic channel rejection as evidence, not a measured capacity. Fence a suspect master, preserve existing attachments, and permit one controlled fresh-master attempt for a proven not-started attachment. A fresh rejection stops expansion.
+2. After P0 proves the installed-client feedback seam and P4 separates creation from attachment, implement pane-only master ownership, reservation/lease accounting, explicit launch stages, fair paced opens, adaptive allocation, and per-route circuit breaking.
 
-3. Drain without rebalancing active panes. Retire only exact owned masters with proven zero active, pending, uncertain leases and attached channels. Never adopt, unlink, kill, or close unknown/busy masters during migration or rollback.
+3. Treat generic channel rejection as evidence, not a measured capacity. Fence a suspect master, preserve existing attachments, and permit one controlled fresh-master attempt for a proven not-started attachment. A fresh rejection stops expansion.
 
-4. Remove the fixed total surface cap only with bounded scheduling in place. Preserve renderer input, resize, signals, PTY and exit behavior, and pane keepalive policy. The control link and the pool remain separate rollback units.
+4. Drain without rebalancing active panes. Retire only exact owned masters with proven zero active, pending, uncertain leases and attached channels. Never adopt, unlink, kill, or close unknown/busy masters during migration or rollback.
+
+5. Remove the fixed total surface cap only with bounded scheduling in place. Preserve renderer input, resize, signals, PTY and exit behavior, and pane keepalive policy. The control link and the pool remain separate rollback units.
 
 ### Acceptance
 
-1. T13-E/T14 and relevant T15 accounting pass on supported clients with isolated MaxSessions 1 and 10, using enough real lightweight attachments to cross allocation, rejection, retry and drain boundaries. Existing panes remain usable, lease/channel accounting balances, and the opening policy has its section 12.3 rationale and test receipt.
+1. The pane launch-status seam is proven before enabling the pool. T13-E/T14 and relevant T15 accounting pass on supported clients with isolated MaxSessions 1 and 10, using enough real lightweight attachments to cross allocation, rejection, retry and drain boundaries. Existing panes remain usable, lease/channel accounting balances, and the opening policy has its section 12.3 rationale and test receipt.
 
 2. No fixed total-pane admission ceiling, lost batch row, blind create retry or uncontrolled handshake burst remains. Preserve renderer input/resize/signals/exit, exact client identity and idle cleanup. Record timing and FD/PTY/renderer-memory baselines for the certification target card; do not use the withdrawn 3/8/180-second targets as gates.
 
@@ -60,7 +62,7 @@ Prerequisites: `mn-4cc6d8`. Verify current canonical state and the accepted spec
 
 ### Verification and return
 
-Acceptance scenarios: T13-E, T14, T15. Section 17's explicit -E/-S split controls test placement: focused safety cases are early; sustained/full-scale certification is P7. The full scenario definitions and section 12.3 policy authority remain binding. Save receipts under `.dev/`; record exact source/build/helper digests, commands, actual executed test counts, denominators, failures and uncertainty. Update and seal this canonical handoff; commit owned paths with the full Manna trailer. Do not mark done with missing or failed required acceptance. Preserve other workers' changes. No push, PR, sshd/Tailscale change, kill of live user SSH/tmux sessions, or automatic legacy fallback is implied.
+Applicable scenarios: T13-E, T14, T15. Run focused safety cases for the capability being introduced; sustained/full-scale certification remains P7. Record exact source/runtime, commands, executed counts and failures in `.dev/`; distinguish synthetic, compiled, executed and installed evidence. Update/seal this handoff and commit owned paths with its Manna trailer. Do not mark done with required checks missing. Preserve foreign changes and live sessions.
 
 ## Completion
 
@@ -69,8 +71,6 @@ Acceptance scenarios: T13-E, T14, T15. Section 17's explicit -E/-S split control
 3. Seal changes with `agent-do manna handoff seal mn-f2e102`.
 4. Commit with `Manna: mn-f2e102` and run `agent-do manna done mn-f2e102` only after the work is verified.
 
-## R2 review propagation
+## R3 authority and propagation
 
-- Refreshed to specification commit `e04fee411ba48e9764b04a3fb5083dd75492c149` and digest `36529447847a7970d430e95c1a3edd74ff607eb7877bc6f95e210a044d2a76a1` after the supplied independent review.
-- Scope and acceptance above replace the earlier unmeasured-budget and early-certification wording. Current blockers, ownership and lifecycle status were preserved.
-- This is a documentation update. No application test, implementation result, independent delta approval or human ratification is claimed.
+Pinned to `7039113e1ffc8449a1fad392be0b6756c8869e5f`, sha256 `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Erik authorized implementation and excluded historical-leak investigation. Dependencies are preserved; P1/P2 share the first useful milestone. Supersedes the R2 work-order wording, without claiming independent signature or installed acceptance.
