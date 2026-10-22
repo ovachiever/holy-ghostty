@@ -34,11 +34,13 @@ P4 proceeds consumer by consumer. Pane launch-status feasibility belongs to P5. 
 6. Record exact source/runtime, commands and actual executed counts. Keep compilation, isolated execution and installed acceptance distinct. Do not close phases or the parent with required tests missing.
 7. Standalone false-empty repair `mn-92f3fc` remains open outside this chain with no blockers. It is not implemented merely by changing these orders.
 
-## Build progress, 2026-10-19
+## Build progress, 2026-10-22
 
-G0 and P0 are done. P0's first code increment is committed as `d6afbd369`: bounded framing, verified in-memory bootstrap, atomic inventory assembly and stale/partial protection. Its receipt is in the canonical `mn-fd3980` handoff, with 17 passing Swift tests and the 10-test Python suite passing on both 3.9.6 and 3.15.0. P1 (`mn-26dc3e`) is now unblocked; P1/P2 consumer integration is the next milestone and has not been claimed as complete. No live app cutover or installed acceptance has occurred.
+G0, P0 and P1 are done. P0's boundary increment is `d6afbd369`. P1 is committed as `c2366ecfe`: owned foreground SSH, verified read-only helper, exact inventory identity, partial/stale presentation and remote Hosts cutover. Its canonical `mn-26dc3e` handoff records 31 passing Swift test functions (54 parameterized invocations), 31 passing Python tests on each of 3.9.6 and 3.15.0, real isolated SSH recovery, a 1,000-session/4,000-pane synthetic inventory over 64 MiB, and the resolved Python shutdown crash.
 
-The phase table shows design dependencies. Manna's normal `done` lifecycle cleared the two satisfied G0-to-P0 and P0-to-P1 blockers; nine active blocker edges remain. These are completed prerequisites, not waived gates.
+ReleaseLocal app build and strict signature verification passed. The app test bundle compiled in Debug; zero app-hosted tests executed. No app was launched or installed on either Mac, no MacBook rebuild occurred, and no live SSH/tmux session was interrupted. Build products and detailed receipts are under `.dev/host-link-p1/`.
+
+Manna marked `mn-26dc3e` done using commit evidence and unblocked **P2 `mn-fc9773`**, the remote monitor and durable journal migration. P1/P2's combined milestone is still open. The separate false-empty fix and P7's installed/fleet/soak acceptance remain pending. The dependency table records design prerequisites; eight active blocker edges remain after normal completion of G0, P0 and P1.
 
 ## Propagation receipt
 
@@ -46,4 +48,4 @@ All ten implementation records point to R3 `7039113e1ffc8449a1fad392be0b6756c886
 
 The prior R2 review and document history remain in git and spec section 18.1. R3 does not claim an independent reviewer signed the new bytes; it records the supplied reviews and Erik's explicit instruction to update the orders and begin. Canonical handoff paths may change under board presentation sync, so use IDs to retrieve them.
 
-**TL;DR (12th grade):** The build is authorized. Start the wire/bootstrap code, then deliver Hosts and live agent status over the owned link. The old leak investigation is removed, pane pooling waits for its own proof, and local execution stays put unless moving it has a demonstrated benefit. Final installed acceptance remains open.
+**TL;DR (12th grade):** P1 is built and tested: remote Hosts now has an owned connection and preserves old rows when a fresh inspection fails. P2 is next and unblocked. The installed apps have not changed; real monitoring, journal behavior and final two-machine acceptance still need their own phases.
