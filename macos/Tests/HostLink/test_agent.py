@@ -1,0 +1,352 @@
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+
+ROOT = Path(__file__).resolve().parents[3]
+AGENT = ROOT / "macos/Sources/HolyGhostty/Remote/HostLink/holy_host_agent.py"
+BOOTSTRAP = AGENT.with_name("holy_host_bootstrap.py")
+spec = importlib.util.spec_from_file_location("holy_host_agent", AGENT)
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+
+
+class TmuxFixture:
+    def __init__(self):
+        self.name = "holy-p1-test-" + uuid.uuid4().hex[:12]
+        self.tmux = shutil.which("tmux")
+        if not self.tmux:
+            raise RuntimeError("tmux is required for the isolated P1 gate")
+        self.env = agent.clean_environment()
+        self.run("-f", "/dev/null", "new-session", "-d", "-s", "test", "sleep 600")
+
+    def run(self, *args):
+        return subprocess.check_output([self.tmux, "-L", self.name, *args], env=self.env, timeout=5)
+
+    def close(self):
+        self.run("kill-server")  # Only this UUID-named, test-created server.
+
+
+class AgentProcess:
+    def __init__(self, environment=None, source=None):
+        source = source if source is not None else AGENT.read_bytes()
+        self.digest = hashlib.sha256(source).hexdigest()
+        self.process = subprocess.Popen([sys.executable, "-u", str(BOOTSTRAP), str(len(source))],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        env=environment)
+        self.pending = bytearray()
+        self.process.stdin.write(("HL1 %d %s\n" % (len(source), self.digest)).encode() + source)
+        self.send("hello", helper_sha256=self.digest, limits={"frame_bytes": agent.FRAME_BYTES, "json_depth": agent.JSON_DEPTH})
+        self.welcome = self.until("welcome")
+
+    def send(self, kind, **values):
+        value = dict(v=1, kind=kind, connection_id="test-connection", generation="1")
+        value.update(values)
+        self.process.stdin.write(agent.encode(value) + b"\n")
+        self.process.stdin.flush()
+
+    def frame(self, timeout=5):
+        end = time.monotonic() + timeout
+        while b"\n" not in self.pending:
+            remaining = end - time.monotonic()
+            if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+                raise AssertionError("helper frame timeout")
+            block = os.read(self.process.stdout.fileno(), 65536)
+            if not block:
+                raise AssertionError("helper EOF: " + self.process.stderr.read().decode())
+            self.pending.extend(block)
+        raw, _, rest = self.pending.partition(b"\n")
+        self.pending = bytearray(rest)
+        return json.loads(raw), bytes(raw) + b"\n"
+
+    def until(self, kind):
+        while True:
+            value, _ = self.frame()
+            if value["kind"] == kind:
+                return value
+
+    def inventory(self, scopes, number="1", budget=30000):
+        self.send("request", request_id=number, op="inventory.read", args={"scopes": scopes}, budget_ms=budget)
+        frames, digest = [], hashlib.sha256()
+        while True:
+            value, raw = self.frame()
+            if value["kind"].startswith("snapshot_"):
+                frames.append(value)
+            if value["kind"] in ("snapshot_chunk", "snapshot_row_part"):
+                digest.update(raw)
+            if value["kind"] == "snapshot_end":
+                assert value["sha256"] == digest.hexdigest()
+                return frames
+
+    def close(self):
+        if self.process.poll() is None:
+            self.send("shutdown")
+            # The parent deliberately keeps stdin open. Shutdown must not
+            # depend on EOF or leave a buffered reader alive at finalization.
+            code = self.process.wait(timeout=5)
+            if code != 0:
+                raise AssertionError("helper shutdown exit %d: %s" % (code, self.process.stderr.read().decode()))
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            stream.close()
+
+
+class CodecAndChildrenTests(unittest.TestCase):
+    def test_bad_handshakes_are_blocked_and_missing_tmux_is_explicit(self):
+        source = AGENT.read_bytes()
+        digest = hashlib.sha256(source).hexdigest()
+        hello = dict(v=1, kind="hello", connection_id="test", generation="1", helper_sha256=digest,
+                     limits={"frame_bytes": agent.FRAME_BYTES, "json_depth": agent.JSON_DEPTH})
+        for override, expected in [({"v": 2}, b"unsupported_version"),
+                                   ({"helper_sha256": "0" * 64}, b"incompatible_limits_or_digest")]:
+            with self.subTest(override=override):
+                payload = ("HL1 %d %s\n" % (len(source), digest)).encode() + source + agent.encode(dict(hello, **override)) + b"\n"
+                result = subprocess.run([sys.executable, "-u", str(BOOTSTRAP), str(len(source))],
+                                        input=payload, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(expected, result.stderr)
+        payload = ("HL1 %d %s\n" % (len(source), digest)).encode() + source + agent.encode(hello) + b"\n"
+        result = subprocess.run([sys.executable, "-u", str(BOOTSTRAP), str(len(source))], input=payload,
+                                capture_output=True, timeout=5, env=dict(os.environ, PATH=""))
+        error = json.loads(result.stdout.splitlines()[0])
+        self.assertEqual((error["code"], error["component"], error["retry"]), ("dependency_missing", "tmux", "blocked"))
+
+    def test_slow_reader_overload_and_cancel_remain_bounded(self):
+        # Only the collector is synthetic. Production admission, queueing,
+        # encoding, input/output and cancellation all execute unchanged.
+        prefix = AGENT.read_text().split('if __name__ == "__main__":')[0]
+        source = prefix + '''
+class OutputFixture(Collector):
+    def collect(self, scope, cancel, budget, consume):
+        count = 1000000 if scope == 'slow' else 1
+        for i in range(count):
+            consume(dict(socket_id=scope, server_epoch='e'*64, session_id='$'+str(i), pane_id='%'+str(i), text='x'*100000))
+        return 'e'*64
+Collector = OutputFixture
+sys.exit(main())
+'''
+        helper = AgentProcess(source=source.encode())
+        try:
+            helper.send("request", request_id="1", op="inventory.read", args={"scopes": ["slow"]}, budget_ms=30000)
+            helper.until("accepted")
+            time.sleep(0.1)  # Let stdout and the one-part producer queue fill.
+            helper.send("request", request_id="2", op="inventory.read", args={"scopes": ["slow"]}, budget_ms=30000)
+            helper.send("cancel", request_id="1")
+            errors = []
+            while True:
+                value, _ = helper.frame()
+                if value["kind"] == "error":
+                    errors.append(value["code"])
+                if value["kind"] == "cancel_result":
+                    self.assertTrue(value["canceled"])
+                    break
+            self.assertEqual(errors, ["overloaded", "canceled"])
+            frames = helper.inventory(["fast"], "3")
+            self.assertEqual(frames[-1]["rows"], "1")
+            self.assertEqual(frames[-1]["coverage"][0]["status"], "complete")
+        finally:
+            helper.close()
+
+    def test_one_blocked_scope_does_not_block_healthy_scope(self):
+        class CollectorFixture:
+            def collect(self, scope, cancel, budget, consume):
+                if scope == "holy":
+                    cancel.wait(0.25)
+                    raise agent.LinkError("read_timed_out")
+                consume(dict(socket_id=scope, server_epoch="e" * 64))
+                return "e" * 64
+        work = agent.Inventory(dict(request_id="1", args={"scopes": ["default", "holy"]}, budget_ms=30000),
+                               CollectorFixture(), lambda: None, agent.FRAME_BYTES)
+        try:
+            self.assertEqual(work.queues["default"].get(timeout=0.1)[0], "row")
+            self.assertEqual(work.queues["default"].get(timeout=0.1)[1]["status"], "complete")
+            failed = work.queues["holy"].get(timeout=1)[1]
+            self.assertEqual((failed["status"], failed["reason"]), ("unavailable", "read_timed_out"))
+        finally:
+            work.close()
+
+    def test_real_tmux_codec_at_every_byte_boundary(self):
+        fixture = TmuxFixture()
+        try:
+            text = "TAB\tLF\nCR\r\\quote'\"雪🙂\x1f #($(never-run))"
+            fixture.run("set-option", "-t", "test", "@holy_test", text)
+            raw = fixture.run("list-panes", "-a", "-F", "#{q:@holy_test}\t#{q:session_id}\t#{q:pane_id}")
+            decoder, rows = agent.TmuxDecoder(), []
+            for byte in raw:
+                rows.extend(decoder.feed(bytes([byte])))
+            decoder.finish()
+            self.assertEqual(rows, [[text, "$0", "%0"]])
+        finally:
+            fixture.close()
+
+    def test_json_rejects_duplicate_depth_nonfinite_invalid_unicode(self):
+        for raw in [b'{"x":1,"x":2}', b'{"x":1e400}', b'{"x":NaN}', b'{"x":"\\uD800"}',
+                    b'[]', b'{"x":"\xff"}', b'{"x":' + b'[' * 30 + b'0' + b']' * 30 + b'}']:
+            with self.subTest(raw=raw), self.assertRaises(agent.LinkError):
+                agent.decode(raw)
+
+    def test_worker_stdin_is_devnull_and_stderr_is_drained(self):
+        children, output = agent.Children(), bytearray()
+        children.run([sys.executable, "-c", "import sys; assert sys.stdin.read() == ''; sys.stderr.write('e'*200000); print('ok')"],
+                     threading.Event(), 5, output.extend)
+        self.assertEqual(output, b"ok\n")
+        self.assertEqual(children.counts(), {"started": "1", "reaped": "1", "live": "0"})
+
+    def test_exited_parent_inherited_pipe_and_term_ignoring_descendant_are_reaped(self):
+        children, output = agent.Children(), bytearray()
+        program = "import os,signal,time; pid=os.fork(); print(pid,flush=True) if pid else None; os._exit(0) if pid else None; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)"
+        started = time.monotonic()
+        with self.assertRaisesRegex(agent.LinkError, "read_timed_out"):
+            children.run([sys.executable, "-c", program], threading.Event(), 0.2, output.extend)
+        self.assertLess(time.monotonic() - started, 2)
+        pid = int(output.strip())
+        # A grandchild may be briefly reaped by launchd, never by this process.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("test descendant survived cleanup: " + str(pid))
+        self.assertEqual(children.counts()["live"], "0")
+
+    def test_pre_canceled_worker_does_not_leave_child(self):
+        cancel = threading.Event()
+        cancel.set()
+        children = agent.Children()
+        with self.assertRaisesRegex(agent.LinkError, "canceled"):
+            children.run([sys.executable, "-c", "import time; time.sleep(60)"], cancel, 5, lambda _: None)
+        self.assertEqual(children.counts()["started"], children.counts()["reaped"])
+
+    def test_cancel_fast_child_reaps_zombie_without_poisoning_next_request(self):
+        children = agent.Children()
+        for _ in range(10):
+            cancel = threading.Event()
+            def received(_):
+                cancel.set()
+            with self.assertRaisesRegex(agent.LinkError, "canceled"):
+                children.run([sys.executable, "-u", "-c", "import time; print('ready'); time.sleep(30)"],
+                             cancel, 5, received)
+            self.assertFalse(children.cleanup_failed)
+            self.assertEqual(children.counts()["live"], "0")
+        self.assertEqual(children.counts(), {"started": "10", "reaped": "10", "live": "0"})
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = TmuxFixture()
+        self.helper = AgentProcess()
+
+    def tearDown(self):
+        self.helper.close()
+        self.fixture.close()
+
+    def test_twenty_collections_one_helper_fixed_calls_and_exact_membership(self):
+        self.fixture.run("new-session", "-d", "-s", "two", "sleep 600")
+        self.fixture.run("split-window", "-d", "-t", "two", "sleep 600")
+        previous = None
+        start = time.monotonic()
+        for index in range(20):
+            frames = self.helper.inventory([self.fixture.name], str(index + 1))
+            rows = [row for frame in frames if frame["kind"] == "snapshot_chunk" for row in frame["rows"]]
+            end = frames[-1]
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(len({(row["session_id"], row["pane_id"]) for row in rows}), 3)
+            self.assertEqual(end["coverage"][0]["status"], "complete")
+            self.assertEqual(end["children"]["started"], end["children"]["reaped"])
+            self.assertEqual(end["children"]["live"], "0")
+            current = int(end["children"]["started"])
+            if previous is not None:
+                self.assertEqual(current - previous, 3)
+            previous = current
+        print("P1 real tmux: 20 collections, 3 panes, 60 inventory CLI calls, seconds=%.3f" % (time.monotonic() - start))
+
+    def test_unavailable_scope_never_becomes_empty_complete(self):
+        frames = self.helper.inventory(["holy-p1-missing-" + uuid.uuid4().hex[:12]])
+        self.assertEqual(frames[-1]["rows"], "0")
+        self.assertEqual(frames[-1]["coverage"][0]["status"], "unavailable")
+        self.assertIn("tmux_exit_1", frames[-1]["coverage"][0]["reason"])
+
+    def test_literal_shell_text_and_versioned_metadata_survive(self):
+        value = "line one\nline two\t\\雪 #($(touch SHOULD_NOT_EXIST))"
+        self.fixture.run("set-option", "-t", "test", "@holy_title", value)
+        self.fixture.run("set-option", "-t", "test", "@holy_note_v1", "v1:bm90ZQ==")
+        frames = self.helper.inventory([self.fixture.name])
+        row = next(frame["rows"][0] for frame in frames if "rows" in frame and isinstance(frame["rows"], list))
+        self.assertEqual(row["@holy_title"], value)
+        self.assertEqual(row["@holy_note_v1"], "v1:bm90ZQ==")
+
+    def test_rename_during_census_invalidates_coverage(self):
+        fixture = self.fixture
+        class RenameCollector(agent.Collector):
+            def rows(self, scope, fields, cancel, budget, consume):
+                super().rows(scope, fields, cancel, budget, consume)
+                if fields == agent.FIELDS:
+                    fixture.run("rename-session", "-t", "test", "renamed")
+        children = agent.Children()
+        collector = RenameCollector(fixture.tmux, "test-boot", children)
+        with self.assertRaisesRegex(agent.LinkError, "identity_changed"):
+            collector.collect(fixture.name, threading.Event(), 5, lambda _: None)
+        self.assertEqual(children.counts()["started"], children.counts()["reaped"])
+
+    def test_restarted_tmux_reuses_ids_but_never_epoch(self):
+        first = self.helper.inventory([self.fixture.name], "1")
+        before = next(frame["rows"][0] for frame in first if frame["kind"] == "snapshot_chunk")
+        self.fixture.close()
+        self.fixture.run("-f", "/dev/null", "new-session", "-d", "-s", "test", "sleep 600")
+        second = self.helper.inventory([self.fixture.name], "2")
+        after = next(frame["rows"][0] for frame in second if frame["kind"] == "snapshot_chunk")
+        self.assertEqual((before["session_id"], before["pane_id"]), (after["session_id"], after["pane_id"]))
+        self.assertNotEqual(before["server_epoch"], after["server_epoch"])
+
+    def test_unknown_write_operation_rejected_without_spawn(self):
+        self.helper.send("request", request_id="1", op="session.kill", args={"scopes": [self.fixture.name]}, budget_ms=5000)
+        error = self.helper.until("error")
+        self.assertEqual(error["code"], "invalid_request")
+        self.assertIn(b"test", self.fixture.run("list-sessions", "-F", "#{session_name}"))
+
+    def test_cancel_during_output_keeps_helper_and_tmux_usable(self):
+        self.helper.send("request", request_id="1", op="inventory.read", args={"scopes": [self.fixture.name]}, budget_ms=30000)
+        self.helper.until("accepted")
+        self.helper.send("cancel", request_id="1")
+        self.helper.until("cancel_result")
+        frames = self.helper.inventory([self.fixture.name], "2")
+        self.assertEqual(frames[-1]["coverage"][0]["status"], "complete")
+
+    def test_eof_exits_helper_and_preserves_session(self):
+        self.helper.process.stdin.close()
+        self.assertEqual(self.helper.process.wait(timeout=5), 0)
+        self.assertIn(b"test", self.fixture.run("list-sessions", "-F", "#{session_name}"))
+
+    def test_shutdown_with_open_stdin_exits_normally(self):
+        self.helper.send("shutdown")
+        self.assertEqual(self.helper.process.wait(timeout=5), 0)
+        self.assertFalse(self.helper.process.stdin.closed)
+        self.assertEqual(self.helper.process.stderr.read(), b"")
+        self.assertIn(b"test", self.fixture.run("list-sessions", "-F", "#{session_name}"))
+
+    def test_fragmented_input_and_truncated_eof_fail_closed(self):
+        raw = agent.encode(dict(v=1, kind="heartbeat", connection_id="test-connection", generation="1")) + b"\n"
+        for byte in raw:
+            self.helper.process.stdin.write(bytes([byte]))
+            self.helper.process.stdin.flush()
+        self.helper.process.stdin.write(b'{"v":')
+        self.helper.process.stdin.close()
+        self.assertEqual(self.helper.process.wait(timeout=5), 1)
+        self.assertIn(b"truncated_frame", self.helper.process.stderr.read())
+
+
+if __name__ == "__main__":
+    unittest.main()

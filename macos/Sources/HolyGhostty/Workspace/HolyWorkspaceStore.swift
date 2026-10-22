@@ -2349,6 +2349,7 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     func deleteRemoteHost(_ host: HolyRemoteHostRecord) {
+        Task { await HolyHostLinkHostsAdapter.shared.remove(hostID: host.id) }
         remoteHosts.removeAll { $0.id == host.id }
         discoveredRemoteSessionsByHostID.removeValue(forKey: host.id)
         remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
@@ -2438,7 +2439,7 @@ final class HolyWorkspaceStore: ObservableObject {
 
         remoteDiscoveryBusyHostIDs.insert(host.id)
         remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
-        discoveredRemoteSessionsByHostID[host.id] = []
+        // A failed observation cannot erase the last known remote fleet.
         remoteHostsDiscoveryProgress[host.id] = .init(
             socketCount: HolyRemoteTmuxDiscoveryService.shared.probedSocketNames(for: host).count
         )
@@ -2452,17 +2453,20 @@ final class HolyWorkspaceStore: ObservableObject {
                     guard let self, self.remoteHostsDiscoveryProgress[host.id] != nil else { return }
                     self.discoveredRemoteSessionsByHostID[host.id] = sessions
                     self.remoteHostsDiscoveryProgress[host.id] = progress
+                    if let failure = progress.failure {
+                        self.remoteDiscoveryErrorsByHostID[host.id] = failure
+                    } else if !progress.isStale {
+                        self.remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
+                    }
                 }
                 await MainActor.run {
                     guard let self, self.remoteHostsDiscoveryProgress[host.id] != nil else { return }
                     self.discoveredRemoteSessionsByHostID[host.id] = sessions
-                    let changed = self.applyDiscoveredRemoteSessionMetadata(sessions, on: host)
                     self.remoteDiscoveryBusyHostIDs.remove(host.id)
                     self.remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
-                    self.markRemoteHostDiscovered(host.id)
-                    if changed {
-                        self.persist()
-                    }
+                    // P1 completes core inventory. The legacy rich-metadata
+                    // completeness timestamp and active-session merge retain
+                    // their existing authority until their migration phases.
                 }
             } catch {
                 await MainActor.run {
@@ -3694,10 +3698,9 @@ final class HolyWorkspaceStore: ObservableObject {
             Task { [weak self] in
                 defer { self?.remoteMetadataRefreshHostIDs.remove(host.id) }
                 do {
-                    let discovered = try await HolyRemoteTmuxDiscoveryService.shared.discoverHostsSessions(
+                    let discovered = try await HolyRemoteTmuxDiscoveryService.shared.discoverSessionsThrowing(
                         for: host,
-                        usesSSH: true,
-                        onProgress: { _, _ in }
+                        includeHiddenSessions: true
                     )
                     if let self, self.applyDiscoveredRemoteSessionMetadata(discovered, on: host) {
                         self.persist()
@@ -4113,23 +4116,6 @@ final class HolyWorkspaceStore: ObservableObject {
         } else {
             remoteHostImportMessage = "Added \(addedHosts) machines from \(sourceLabel)."
         }
-    }
-
-    private func markRemoteHostDiscovered(_ hostID: UUID) {
-        guard let index = remoteHosts.firstIndex(where: { $0.id == hostID }) else { return }
-
-        remoteHosts[index] = HolyRemoteHostRecord(
-            id: remoteHosts[index].id,
-            label: remoteHosts[index].label,
-            sshDestination: remoteHosts[index].sshDestination,
-            tmuxSocketName: remoteHosts[index].tmuxSocketName,
-            createdAt: remoteHosts[index].createdAt,
-            updatedAt: .now,
-            lastDiscoveredAt: .now
-        )
-
-        persistRemoteHosts()
-        reconcileLaunchProfiles()
     }
 
     private func migrateRemoteHostIfNeeded(_ host: HolyRemoteHostRecord) -> HolyRemoteHostRecord {

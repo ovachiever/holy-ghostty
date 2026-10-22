@@ -1,4 +1,4 @@
-name: Test Host Link boundaries
+name: Test Host Link ownership and boundaries
 
 on:
   workflow_dispatch:
@@ -7,6 +7,8 @@ on:
       - ".github/workflows/test-host-link.yml"
       - "macos/Package.swift"
       - "macos/Sources/HolyGhostty/Remote/HostLink/**"
+      - "macos/Sources/HolyGhostty/Remote/HolyHostLinkHostsAdapter.swift"
+      - "macos/Sources/HolyGhostty/Remote/HolyRemoteTmuxDiscoveryService.swift"
       - "macos/Tests/HostLink/**"
   push:
     branches: [main, "wip/**"]
@@ -14,6 +16,8 @@ on:
       - ".github/workflows/test-host-link.yml"
       - "macos/Package.swift"
       - "macos/Sources/HolyGhostty/Remote/HostLink/**"
+      - "macos/Sources/HolyGhostty/Remote/HolyHostLinkHostsAdapter.swift"
+      - "macos/Sources/HolyGhostty/Remote/HolyRemoteTmuxDiscoveryService.swift"
       - "macos/Tests/HostLink/**"
 
 permissions:
@@ -29,7 +33,12 @@ jobs:
         run: |
           swift --version
           python3 --version
+          /usr/bin/python3 --version
+      - name: Install isolated test prerequisite
+        run: brew list tmux >/dev/null 2>&1 || brew install tmux
       - name: Test production wire and snapshot code without launching Holy
         run: swift test --package-path macos --scratch-path .dev/host-link-swift
-      - name: Test verified helper bootstrap
-        run: python3 -B -m unittest discover -s macos/Tests/HostLink -p 'test_*.py' -v
+      - name: Test helper, bootstrap and source ownership on installed runtimes
+        run: |
+          /usr/bin/python3 -B -m unittest discover -s macos/Tests/HostLink -p 'test_*.py' -v
+          python3 -B -m unittest discover -s macos/Tests/HostLink -p 'test_*.py' -v

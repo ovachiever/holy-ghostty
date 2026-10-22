@@ -1,0 +1,610 @@
+"""Read-only Host Link v1. Python 3.9+, stdlib only, never installs anything.
+
+Only the protocol thread writes stdout. Each configured socket owns one bounded
+producer queue and transient tmux CLI process group. No tmux server is started,
+attached to, signalled, or used as a cleanup group. See POLICY.md for bounds.
+"""
+import base64
+import hashlib
+import json
+import math
+import os
+import queue
+import re
+import selectors
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+FRAME_BYTES = 65536
+JSON_DEPTH = 3  # envelope -> rows/coverage array -> flat row object
+READ_BYTES = 16384
+DIAGNOSTIC_BYTES = 4096
+HEARTBEAT_SECONDS = 1.0
+SILENCE_SECONDS = 10.0
+TERM_SECONDS = 0.25
+REAP_SECONDS = 1.0
+CONTROL_FRAMES = 4  # welcome/accepted, terminal reply, cancel acknowledgement, heartbeat
+FIELDS = (
+    "session_id", "session_created", "session_name", "session_attached", "session_windows",
+    "window_id", "window_active", "pane_id", "pane_active", "pane_current_path",
+    "pane_current_command", "pane_title", "@holy_title", "@holy_runtime", "@holy_objective",
+    "@holy_working_directory", "@holy_command", "@holy_task_title", "@holy_task_source",
+    "@holy_note_v1", "@holy_note_updated_at_v1", "@holy_today_pin_v1",
+    "@holy_today_pin_updated_at_v1", "@holy_title_v1", "@holy_title_updated_at_v1",
+)
+IDENTITY_FIELDS = ("socket_path", "pid", "start_time", "uid", "session_id", "session_created",
+                   "session_name", "window_id", "pane_id")
+
+
+class LinkError(Exception):
+    def __init__(self, code, stage="inventory", evidence=""):
+        super().__init__(code)
+        self.code, self.stage = code, stage
+        self.evidence = evidence[:DIAGNOSTIC_BYTES]
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
+def decode(raw, limit=FRAME_BYTES):
+    if len(raw) > limit:
+        raise LinkError("frame_too_large", "protocol")
+    # Bound recursion before json.loads allocates containers.
+    depth, quoted, escaped = 0, False, False
+    for char in raw:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == 92:
+                escaped = True
+            elif char == 34:
+                quoted = False
+        elif char == 34:
+            quoted = True
+        elif char in (123, 91):
+            depth += 1
+            if depth > JSON_DEPTH:
+                raise LinkError("nesting_too_deep", "protocol")
+        elif char in (125, 93):
+            depth -= 1
+
+    def pairs(items):
+        obj = {}
+        for key, value in items:
+            if key in obj:
+                raise LinkError("duplicate_key", "protocol")
+            obj[key] = value
+        return obj
+
+    def number(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("non-finite")
+        return result
+
+    try:
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_float=number,
+                         parse_constant=lambda _: (_ for _ in ()).throw(ValueError("constant")))
+        # Reject lone JSON surrogates, including dictionary keys.
+        encode(obj)
+        if not isinstance(obj, dict):
+            raise ValueError("object required")
+        return obj
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise LinkError("invalid_json", "protocol") from error
+
+
+class TmuxDecoder:
+    """Incremental tmux q: codec. Escaped LF is data, not shell continuation."""
+    def __init__(self):
+        self.fields, self.field, self.escaped = [], bytearray(), False
+
+    def feed(self, block):
+        for byte in block:
+            if self.escaped:
+                if byte not in b"|&;<>(){}$`\\\"'*?[# =%\n\t":
+                    raise LinkError("invalid_tmux_escape")
+                self.field.append(byte)
+                self.escaped = False
+            elif byte == 92:
+                self.escaped = True
+            elif byte in (9, 10):
+                self.fields.append(self.field.decode("utf-8", errors="strict"))
+                self.field.clear()
+                if byte == 10:
+                    yield self.fields
+                    self.fields = []
+            else:
+                self.field.append(byte)
+
+    def finish(self):
+        if self.fields or self.field or self.escaped:
+            raise LinkError("truncated_tmux_record")
+
+
+class Children:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.started, self.reaped, self.live = 0, 0, set()
+        self.cleanup_failed = False
+
+    def counts(self):
+        with self.lock:
+            return {"started": str(self.started), "reaped": str(self.reaped),
+                    "live": str(len(self.live))}
+
+    def run(self, argv, cancel, budget, on_bytes, env=None):
+        """Drain both pipes, hold ownership until reap, never inherit protocol stdin."""
+        if cancel.is_set():
+            raise LinkError("canceled_before_start", "child")
+        with self.lock:
+            if self.cleanup_failed:
+                raise LinkError("child_cleanup_failed", "cleanup")
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True, close_fds=True, env=env)
+        with self.lock:
+            self.started += 1
+            self.live.add(process.pid)
+        selector, diagnostic = selectors.DefaultSelector(), bytearray()
+        deadline = time.monotonic() + budget
+        try:
+            for stream in (process.stdout, process.stderr):
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ)
+            while selector.get_map():
+                if cancel.is_set():
+                    raise LinkError("canceled", "child")
+                if time.monotonic() >= deadline:
+                    raise LinkError("read_timed_out", "child")
+                for key, _ in selector.select(min(0.05, max(0, deadline - time.monotonic()))):
+                    block = os.read(key.fd, READ_BYTES)
+                    if not block:
+                        selector.unregister(key.fileobj)
+                    elif key.fileobj is process.stdout:
+                        on_bytes(block)
+                        # This is a per-read idle budget. Queue backpressure and
+                        # continuing inventory output are progress, not a fleet
+                        # size deadline. Cancellation/lease expiry remain active.
+                        deadline = time.monotonic() + budget
+                    elif len(diagnostic) < DIAGNOSTIC_BYTES:
+                        diagnostic.extend(block[:DIAGNOSTIC_BYTES - len(diagnostic)])
+            try:
+                code = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired as error:
+                raise LinkError("read_timed_out", "child") from error
+            if code != 0:
+                raise LinkError("tmux_exit_" + str(code), "child", diagnostic.decode("utf-8", "replace"))
+        finally:
+            # Do not poll/reap early: an exited leader holding inherited pipes
+            # remains our unreaped child, preventing its PID/group from reuse.
+            try:
+                if process.returncode is None:
+                    for sig, grace in ((signal.SIGTERM, TERM_SECONDS), (signal.SIGKILL, REAP_SECONDS)):
+                        try:
+                            os.killpg(process.pid, sig)
+                        except ProcessLookupError:
+                            pass
+                        except PermissionError as error:
+                            # Darwin returns EPERM for a group containing only
+                            # an unreaped zombie. Reap our child, then use only
+                            # signal 0 to prove the group disappeared. Never
+                            # send another destructive signal after PID reuse
+                            # becomes possible; any remaining group fails closed.
+                            process.wait(timeout=REAP_SECONDS)
+                            try:
+                                os.killpg(process.pid, 0)
+                            except ProcessLookupError:
+                                break
+                            raise error
+                        # Keep the leader unreaped through escalation so descendants
+                        # ignoring TERM cannot outlive cleanup after the leader exits.
+                        if sig == signal.SIGTERM:
+                            time.sleep(grace)
+                        else:
+                            process.wait(timeout=grace)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                with self.lock:
+                    self.cleanup_failed = True
+                raise LinkError("child_cleanup_failed", "cleanup", type(error).__name__) from error
+            finally:
+                selector.close()
+                process.stdout.close()
+                process.stderr.close()
+                if process.returncode is not None:
+                    with self.lock:
+                        self.live.remove(process.pid)
+                        self.reaped += 1
+
+
+def clean_environment():
+    return {key: value for key, value in os.environ.items()
+            if key not in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")}
+
+
+def boot_identity(children):
+    if sys.platform == "darwin":
+        output = bytearray()
+        children.run(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], threading.Event(), 5,
+                     lambda block: output.extend(block[:DIAGNOSTIC_BYTES - len(output)]))
+        value = output.decode().strip()
+    else:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
+            value = stream.read(DIAGNOSTIC_BYTES).strip()
+    if not re.fullmatch(r"[0-9A-Fa-f-]{36}", value):
+        raise LinkError("boot_identity_unavailable", "handshake")
+    return value
+
+
+class Collector:
+    def __init__(self, tmux, boot, children):
+        self.tmux, self.boot, self.children = tmux, boot, children
+        self.environment = clean_environment()
+
+    def rows(self, scope, fields, cancel, budget, consume):
+        decoder = TmuxDecoder()
+        fmt = "\t".join("#{q:" + field + "}" for field in fields)
+        args = [self.tmux, "-N", "-L", scope, "list-panes", "-a", "-F", fmt]
+
+        def output(block):
+            for row in decoder.feed(block):
+                if len(row) != len(fields):
+                    raise LinkError("malformed_tmux_record")
+                consume(dict(zip(fields, row)))
+
+        self.children.run(args, cancel, budget, output, self.environment)
+        decoder.finish()
+
+    def census(self, scope, cancel, budget):
+        members, server = set(), []
+
+        def consume(row):
+            identity = tuple(row[field] for field in IDENTITY_FIELDS[:4])
+            if server and server[0] != identity:
+                raise LinkError("identity_changed")
+            if not server:
+                server.append(identity)
+            key = tuple(row[field] for field in IDENTITY_FIELDS[4:])
+            if key in members or not re.fullmatch(r"\$[0-9]+", row["session_id"]) \
+                    or not re.fullmatch(r"%[0-9]+", row["pane_id"]):
+                raise LinkError("invalid_tmux_identity")
+            members.add(key)
+
+        self.rows(scope, IDENTITY_FIELDS, cancel, budget, consume)
+        # A successful empty output without a verifiable server identity is
+        # unknown, not an authoritative empty tmux fleet.
+        if not server:
+            raise LinkError("server_identity_unavailable")
+        path, pid, started, uid = server[0]
+        info = os.stat(path)
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() \
+                or uid != str(os.getuid()) or not pid.isdecimal() or not started.isdecimal():
+            raise LinkError("invalid_server_identity")
+        epoch = hashlib.sha256(encode([self.boot, pid, started, path, str(info.st_dev),
+                                       str(info.st_ino), str(info.st_ctime_ns), uid])).hexdigest()
+        return epoch, members, path
+
+    def collect(self, scope, cancel, budget, consume):
+        epoch, before, path = self.census(scope, cancel, budget)
+        observed = set()
+
+        def row(value):
+            key = tuple(value[field] for field in IDENTITY_FIELDS[4:])
+            if key not in before or key in observed:
+                raise LinkError("identity_changed")
+            observed.add(key)
+            value.update(socket_id=scope, server_epoch=epoch, socket_path=path,
+                         socket_owner=str(os.getuid()))
+            consume(value)
+
+        self.rows(scope, FIELDS, cancel, budget, row)
+        after_epoch, after, _ = self.census(scope, cancel, budget)
+        if after_epoch != epoch or before != after or before != observed:
+            raise LinkError("identity_changed")
+        return epoch
+
+
+class Inventory:
+    def __init__(self, request, collector, wake, frame_bytes):
+        self.request_id = request["request_id"]
+        self.scopes = request["args"]["scopes"]
+        self.budget = request["budget_ms"] / 1000
+        self.part_bytes = frame_bytes // 2
+        self.cancel = threading.Event()
+        self.queues = {scope: queue.Queue(maxsize=1) for scope in self.scopes}
+        self.threads = []
+        self.coverage, self.epochs = {}, {}
+        self.chunks, self.rows, self.hash = 0, 0, hashlib.sha256()
+        self.active_scope = None
+        self.next_scope = 0
+        for scope in self.scopes:
+            thread = threading.Thread(target=self.worker, args=(scope, collector, wake), daemon=True)
+            self.threads.append(thread)
+            thread.start()
+
+    def worker(self, scope, collector, wake):
+        def put(value):
+            while not self.cancel.is_set():
+                try:
+                    self.queues[scope].put(value, timeout=0.05)
+                    wake()
+                    return
+                except queue.Full:
+                    pass
+            raise LinkError("canceled")
+
+        epoch = None
+        try:
+            def row(value):
+                nonlocal epoch
+                epoch = value["server_epoch"]
+                raw = encode(value)
+                if len(raw) <= self.part_bytes:
+                    put(("row", raw))
+                else:
+                    for part, offset in enumerate(range(0, len(raw), self.part_bytes)):
+                        block = raw[offset:offset + self.part_bytes]
+                        put(("part", {"part": str(part), "final": offset + len(block) == len(raw),
+                                      "data": base64.b64encode(block).decode("ascii")}))
+            epoch = collector.collect(scope, self.cancel, self.budget, row)
+            coverage = {"socket_id": scope, "status": "complete", "server_epoch": epoch}
+        except (LinkError, OSError, UnicodeError, MemoryError) as error:
+            code = error.code if isinstance(error, LinkError) else type(error).__name__
+            coverage = {"socket_id": scope, "status": "partial" if epoch else "unavailable", "reason": code}
+            if isinstance(error, OSError):
+                coverage["reason"] += ":errno=" + str(error.errno)
+            if epoch:
+                coverage["server_epoch"] = epoch
+        try:
+            put(("done", coverage))
+        except LinkError:
+            pass
+
+    def close(self):
+        self.cancel.set()
+        for thread in self.threads:
+            thread.join(TERM_SECONDS + REAP_SECONDS + 0.25)
+        if any(thread.is_alive() for thread in self.threads):
+            raise LinkError("child_cleanup_failed", "cleanup")
+
+
+class Agent:
+    def __init__(self, stream, output, digest):
+        self.stream, self.output, self.digest = stream, output, digest
+        self.children, self.closed = Children(), threading.Event()
+        self.incoming = bytearray()
+        self.control = []
+        self.identity = None
+        self.inventory = None
+        self.seen_request = 0
+        self.frame_bytes = FRAME_BYTES
+        self.pending = b""
+        self.last_input = self.last_output = self.last_heartbeat = time.monotonic()
+        self.wake_read, self.wake_write = os.pipe()
+        os.set_blocking(self.wake_read, False)
+        os.set_blocking(self.wake_write, False)
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.wake_read, selectors.EVENT_READ)
+        # The bootstrap may have read protocol bytes ahead into this buffer.
+        # Keep that same stream, but let the protocol loop own all input. A
+        # daemon blocked in BufferedReader.readline can abort Python at exit.
+        os.set_blocking(stream.fileno(), False)
+        self.selector.register(stream, selectors.EVENT_READ)
+        os.set_blocking(output, False)
+
+    def wake(self):
+        try:
+            os.write(self.wake_write, b".")
+        except (BlockingIOError, OSError):
+            pass
+
+    def read_input(self):
+        """At most one frame per turn; None means would-block, b'' means EOF."""
+        if b"\n" not in self.incoming:
+            remaining = self.frame_bytes + 1 - len(self.incoming)
+            if remaining <= 0:
+                raise LinkError("frame_too_large", "protocol")
+            block = self.stream.read(min(READ_BYTES, remaining))
+            if block is None:
+                return False
+            if not block:
+                if self.incoming:
+                    raise LinkError("truncated_frame", "protocol")
+                self.closed.set()
+                return False
+            self.incoming.extend(block)
+        boundary = self.incoming.find(b"\n")
+        if boundary >= 0:
+            raw = bytes(self.incoming[:boundary])
+            del self.incoming[:boundary + 1]
+            self.receive(decode(raw, self.frame_bytes))
+            self.last_input = time.monotonic()
+        return True
+
+    def frame(self, kind, **values):
+        value = dict(v=1, kind=kind, **self.identity)
+        value.update(values)
+        raw = encode(value)
+        if len(raw) > self.frame_bytes:
+            raise LinkError("frame_too_large", "output")
+        return raw + b"\n"
+
+    def enqueue(self, kind, **values):
+        if len(self.control) == CONTROL_FRAMES:
+            raise LinkError("control_queue_overloaded", "output")
+        self.control.append(self.frame(kind, **values))
+
+    def receive(self, value):
+        if self.identity is None:
+            connection, generation = value.get("connection_id"), value.get("generation")
+            if value.get("v") != 1 or type(value.get("v")) is not int or value.get("kind") != "hello" \
+                    or not isinstance(connection, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,128}", connection) \
+                    or not isinstance(generation, str) or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation):
+                raise LinkError("unsupported_version", "handshake")
+            self.identity = {key: value[key] for key in ("connection_id", "generation")}
+            limits = value.get("limits", {})
+            if not isinstance(limits, dict) or type(limits.get("frame_bytes")) is not int or limits["frame_bytes"] < 4096 \
+                    or limits.get("json_depth") != JSON_DEPTH or value.get("helper_sha256") != self.digest:
+                raise LinkError("incompatible_limits_or_digest", "handshake")
+            self.frame_bytes = min(FRAME_BYTES, limits["frame_bytes"])
+            tmux = shutil.which("tmux")
+            if not tmux:
+                self.enqueue("error", code="dependency_missing", stage="handshake", component="tmux", retry="blocked")
+                return
+            boot = boot_identity(self.children)
+            version = bytearray()
+            self.children.run([tmux, "-V"], self.closed, 5,
+                              lambda block: version.extend(block[:DIAGNOSTIC_BYTES - len(version)]))
+            self.collector = Collector(os.path.realpath(tmux), boot, self.children)
+            self.enqueue("welcome", minor=0, helper_sha256=self.digest, uid=str(os.getuid()),
+                         boot_id=boot, python=sys.executable, python_version=sys.version.split()[0],
+                         tmux=self.collector.tmux, tmux_version=version.decode().strip(),
+                         capabilities=["inventory.v1", "inventory.row_parts", "cancel", "heartbeat"],
+                         limits={"frame_bytes": self.frame_bytes, "json_depth": JSON_DEPTH})
+            return
+        if type(value.get("v")) is not int or value["v"] != 1 \
+                or any(value.get(key) != item for key, item in self.identity.items()):
+            raise LinkError("wrong_generation", "protocol")
+        kind = value.get("kind")
+        if kind == "heartbeat":
+            return
+        if kind == "shutdown":
+            self.closed.set()
+            return
+        if kind == "cancel":
+            matched = self.inventory is not None and value.get("request_id") == self.inventory.request_id
+            if matched:
+                self.inventory.close()
+                self.inventory = None
+                self.enqueue("error", request_id=value["request_id"], code="canceled", stage="inventory", retry="none")
+            self.enqueue("cancel_result", request_id=value.get("request_id"), canceled=matched)
+            return
+        if kind != "request":
+            raise LinkError("unsupported_frame", "protocol")
+        request_id = value.get("request_id", "")
+        # A monotonic request sequence gives bounded duplicate protection without
+        # a growing tombstone dictionary. IDs are never reused in a generation.
+        if not isinstance(request_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", request_id) or int(request_id) <= self.seen_request:
+            raise LinkError("invalid_request_id", "protocol")
+        self.seen_request = int(request_id)
+        args = value.get("args")
+        scopes = args.get("scopes") if isinstance(args, dict) else None
+        if value.get("op") != "inventory.read" or not isinstance(scopes, list) or not 1 <= len(scopes) <= 2 \
+                or any(not isinstance(scope, str) or not scope or "/" in scope or "\x00" in scope for scope in scopes) \
+                or len(set(scopes)) != len(scopes) or (len(scopes) == 2 and set(scopes) != {"default", "holy"}) \
+                or type(value.get("budget_ms")) is not int or not 0 < value["budget_ms"] <= (1 << 63) - 1:
+            self.enqueue("error", request_id=request_id, code="invalid_request", stage="admission", retry="none")
+        elif self.inventory:
+            self.enqueue("error", request_id=request_id, code="overloaded", stage="admission", retry="after_current")
+        elif not hasattr(self, "collector"):
+            self.enqueue("error", request_id=request_id, code="dependency_missing", stage="inventory", retry="blocked")
+        else:
+            self.inventory = Inventory(value, self.collector, self.wake, self.frame_bytes)
+            self.enqueue("accepted", request_id=request_id)
+            self.enqueue("snapshot_begin", request_id=request_id, snapshot_id=request_id, component="inventory",
+                         schema="inventory.v1", started_at_ns=str(time.monotonic_ns()), scopes=scopes)
+
+    def inventory_frame(self):
+        work = self.inventory
+        if work is None:
+            return b""
+        for _ in work.scopes:
+            scope = work.active_scope or work.scopes[work.next_scope]
+            if work.active_scope is None:
+                work.next_scope = (work.next_scope + 1) % len(work.scopes)
+            try:
+                kind, value = work.queues[scope].get_nowait()
+            except queue.Empty:
+                continue
+            if kind == "row":
+                raw = self.frame("snapshot_chunk", request_id=work.request_id,
+                                 snapshot_id=work.request_id, index=str(work.chunks), rows=[decode(value)])
+                work.rows += 1
+                work.chunks += 1
+                work.hash.update(raw)
+                return raw
+            if kind == "part":
+                raw = self.frame("snapshot_row_part", request_id=work.request_id, snapshot_id=work.request_id,
+                                 index=str(work.chunks), **value)
+                work.active_scope = None if value["final"] else scope
+                if value["final"]:
+                    work.rows += 1
+                work.chunks += 1
+                work.hash.update(raw)
+                return raw
+            if work.active_scope:
+                work.close()
+                self.inventory = None
+                return self.frame("error", request_id=work.request_id, code="observation_incomplete",
+                                  stage="inventory", retry="read", evidence=value.get("reason", "row_interrupted"))
+            work.coverage[scope] = value
+        if len(work.coverage) == len(work.scopes):
+            work.close()
+            raw = self.frame("snapshot_end", request_id=work.request_id, snapshot_id=work.request_id,
+                             finished_at_ns=str(time.monotonic_ns()), chunks=str(work.chunks), rows=str(work.rows),
+                             sha256=work.hash.hexdigest(), coverage=list(work.coverage.values()),
+                             children=self.children.counts())
+            self.inventory = None
+            return raw
+        return b""
+
+    def run(self):
+        try:
+            while not self.closed.is_set():
+                now = time.monotonic()
+                if now - self.last_input > SILENCE_SECONDS:
+                    raise LinkError("client_silent", "transport")
+                input_progress = self.read_input()
+                if self.closed.is_set():
+                    break
+                if self.identity and now - self.last_heartbeat >= HEARTBEAT_SECONDS:
+                    self.enqueue("heartbeat", children=self.children.counts())
+                    self.last_heartbeat = now
+                if not self.pending:
+                    self.pending = self.control.pop(0) if self.control else self.inventory_frame()
+                if self.pending:
+                    try:
+                        written = os.write(self.output, self.pending)
+                        self.pending = self.pending[written:]
+                        self.last_output = time.monotonic()
+                        continue
+                    except BlockingIOError:
+                        if now - self.last_output > SILENCE_SECONDS:
+                            raise LinkError("output_stalled", "transport")
+                if input_progress:
+                    continue
+                # Bounded wait lets cancellation and a healthy scope proceed
+                # even while another collector or the output pipe is blocked.
+                self.selector.select(0.02 if self.pending else 0.1)
+                try:
+                    os.read(self.wake_read, READ_BYTES)
+                except BlockingIOError:
+                    pass
+        except (LinkError, OSError, ValueError, UnicodeError) as error:
+            print("holy_host_agent: " + str(error), file=sys.stderr)
+            return 1
+        finally:
+            self.closed.set()
+            if self.inventory:
+                self.inventory.close()
+            self.selector.close()
+            os.close(self.wake_read)
+            os.close(self.wake_write)
+        return 0
+
+
+def main():
+    agent = Agent(globals().get("HOST_LINK_INPUT", sys.stdin.buffer), sys.stdout.fileno(),
+                  globals().get("HOST_LINK_SOURCE_SHA256", ""))
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: (agent.closed.set(), agent.wake()))
+    return agent.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

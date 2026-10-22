@@ -239,6 +239,8 @@ struct HolyHostLinkSnapshotAssembler {
         var epochs: [String: String] = [:]
         var chunks = 0
         var hash = SHA256()
+        var rowParts = Data()
+        var nextPart = 0
     }
     private let identity: HolyHostLinkIdentity
     private let limits: HolyHostLinkWireLimits
@@ -287,15 +289,43 @@ struct HolyHostLinkSnapshotAssembler {
             pending = Pending(id: id, scopes: Set(scopes), startedAt: startedAt)
             latestObservation = nil
             isStale = true
-        case "snapshot_chunk":
+        case "snapshot_chunk", "snapshot_row_part":
             guard var current = pending, current.id == id,
-                  frame["index"] as? String == String(current.chunks),
-                  let rows = frame["rows"] as? [[String: Any]], !rows.isEmpty else {
+                  frame["index"] as? String == String(current.chunks) else {
                 throw HolyHostLinkWireError.invalidSnapshot
             }
             // Remove the stored copy before appending, avoiding a growing COW
             // copy of the fleet on every chunk. Failure discards this candidate.
             pending = nil
+            let rows: [[String: Any]]
+            if frame["kind"] as? String == "snapshot_row_part" {
+                guard frame["part"] as? String == String(current.nextPart),
+                      let encoded = frame["data"] as? String,
+                      let part = Data(base64Encoded: encoded), !part.isEmpty,
+                      let final = frame["final"] as? NSNumber,
+                      CFGetTypeID(final) == CFBooleanGetTypeID() else {
+                    throw HolyHostLinkWireError.invalidSnapshot
+                }
+                current.rowParts.append(part)
+                current.nextPart += 1
+                if final.boolValue {
+                    // A row may span bounded frames. Its retained bytes are
+                    // inventory data, not a new total-result or fleet ceiling.
+                    let rowLimits = try HolyHostLinkWireLimits(
+                        frameBytes: current.rowParts.count, jsonDepth: limits.jsonDepth
+                    )
+                    rows = [try HolyHostLinkFrameDecoder.object(current.rowParts, limits: rowLimits)]
+                    current.rowParts = Data()
+                    current.nextPart = 0
+                } else {
+                    rows = []
+                }
+            } else {
+                guard current.nextPart == 0, let values = frame["rows"] as? [[String: Any]], !values.isEmpty else {
+                    throw HolyHostLinkWireError.invalidSnapshot
+                }
+                rows = values
+            }
             for row in rows {
                 let socket = try text(row, "socket_id")
                 let epoch = try text(row, "server_epoch")
@@ -313,7 +343,7 @@ struct HolyHostLinkSnapshotAssembler {
             current.chunks += 1
             pending = current
         case "snapshot_end":
-            guard let current = pending, current.id == id,
+            guard let current = pending, current.id == id, current.nextPart == 0,
                   let finishedAt = frame["finished_at_ns"] as? String,
                   HolyHostLinkIdentity.isCounter(finishedAt),
                   finishedAt.count > current.startedAt.count

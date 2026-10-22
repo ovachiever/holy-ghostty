@@ -188,11 +188,12 @@ struct HolyHostsDiscoveryTests {
         let sessions = try await HolyRemoteTmuxDiscoveryService.hostsDiscoveryForTesting(
             host: .init(label: "Studio", sshDestination: "studio", tmuxSocketName: "holy"),
             inventory: ["holy": .output(studioInventory)],
-            onProgress: { await snapshots.append($0, $1) }
-        ) { _, sessionName in
-            await inspected.record(sessionName)
-            return .output(rows.first { $0.hasPrefix(sessionName + "\u{1F}") } ?? "")
-        }
+            onProgress: { await snapshots.append($0, $1) },
+            detail: { _, sessionName in
+                await inspected.record(sessionName)
+                return .output(rows.first { $0.hasPrefix(sessionName + "\u{1F}") } ?? "")
+            }
+        )
         let names = await inspected.names
         #expect(sessions.count == 43)
         #expect(names.count == 43)
@@ -203,8 +204,8 @@ struct HolyHostsDiscoveryTests {
         #expect(entries.last?.sessions.count == 43)
     }
 
-    @Test func deadlineIncludesQueuedSSHAdmissionWithoutLaunchingAProcess() async throws {
-        let destination = "holy-hosts-test-\(UUID().uuidString.lowercased())"
+    @Test func invalidHostLinkRouteIsRejectedBeforeLaunchWithLegacyAdmissionBusy() async throws {
+        let destination = "invalid host \(UUID().uuidString.lowercased())"
         let admission = HolySSHAdmissionController.shared
         let lease = try await admission.acquireControl(for: destination, operation: .discovery)
         let start = ContinuousClock.now
@@ -214,14 +215,14 @@ struct HolyHostsDiscoveryTests {
                 for: .init(sshDestination: destination),
                 usesSSH: true,
                 timeout: 0.05,
-                onProgress: { _, _ in Issue.record("Queued discovery must not reach a process") }
+                onProgress: { _, _ in Issue.record("An invalid route must not reach a process") }
             )
-            Issue.record("Queued admission must obey the deadline")
+            Issue.record("An invalid route must fail closed")
         } catch { failure = error.localizedDescription }
         let snapshot = await admission.snapshot(for: destination)
         await admission.release(lease)
         #expect(start.duration(to: .now) < .seconds(2))
-        #expect(failure?.contains("timed out") == true)
+        #expect(failure?.contains("invalid_destination") == true)
         #expect(snapshot.queuedControlOperations == 0)
         #expect(snapshot.activeDiscoveryOperations == 1)
     }

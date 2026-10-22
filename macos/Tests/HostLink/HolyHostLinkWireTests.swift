@@ -275,6 +275,35 @@ struct HolyHostLinkWireTests {
         }
     }
 
+    @Test func multipartRowRequiresOrderedCompletePartsAndStrictRowJSON() throws {
+        let bytes = try JSONSerialization.data(withJSONObject: row(), options: [.sortedKeys])
+        func part(_ index: Int, final: Any, payload: Data) throws -> Data {
+            try frame("snapshot_row_part", ["snapshot_id": "snapshot-a", "index": String(index),
+                                            "part": String(index), "final": final, "data": payload.base64EncodedString()])
+        }
+        let halves = [Data(bytes.prefix(bytes.count / 2)), Data(bytes.dropFirst(bytes.count / 2))]
+        let frames = try [part(0, final: false, payload: halves[0]), part(1, final: true, payload: halves[1])]
+        var assembler = HolyHostLinkSnapshotAssembler(identity: try identity(), limits: try limits())
+        try assembler.consume(begin())
+        for raw in frames { try assembler.consume(raw) }
+        try assembler.consume(end(frames, rows: 1))
+        #expect(assembler.committed?.rows == [bytes])
+        for invalid in [try part(1, final: true, payload: halves[1]),
+                        try part(0, final: 1, payload: bytes),
+                        try part(0, final: true, payload: Data(#"{"x":1,"x":2}"#.utf8))] {
+            var rejected = HolyHostLinkSnapshotAssembler(identity: try identity(), limits: try limits())
+            try rejected.consume(begin())
+            #expect(throws: (any Error).self) { try rejected.consume(invalid) }
+            #expect(rejected.committed == nil && rejected.isStale)
+        }
+        for invalid in [try end([frames[0]], rows: 0), try chunk([row()], index: 1)] {
+            var rejected = HolyHostLinkSnapshotAssembler(identity: try identity(), limits: try limits())
+            try rejected.consume(begin())
+            try rejected.consume(frames[0])
+            #expect(throws: (any Error).self) { try rejected.consume(invalid) }
+        }
+    }
+
     @Test func thousandSessionsFourThousandPanesStreamAcrossFrames() throws {
         let bounds = try limits(16_384)
         var assembler = HolyHostLinkSnapshotAssembler(identity: try identity(), limits: bounds)

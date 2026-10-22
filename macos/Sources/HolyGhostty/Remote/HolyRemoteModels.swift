@@ -65,10 +65,23 @@ struct HolyRemoteHostRecord: Codable, Equatable, Identifiable {
 struct HolyHostsDiscoveryProgress: Equatable {
     var inspectedSocketCount = 0
     let socketCount: Int
+    var coreInventoryOnly = false
+    var lastSuccessAt: Date?
+    var isStale = false
+    var linkStatus: String?
+    var failure: String?
 
     var inventoryComplete: Bool { inspectedSocketCount == socketCount }
 
     func summary(sessionCount: Int, isBusy: Bool, error: String?) -> String {
+        if coreInventoryOnly {
+            let age = lastSuccessAt.map { " Last observation: \($0.formatted(date: .omitted, time: .standard))." } ?? ""
+            if let reason = failure ?? error {
+                return "Showing \(sessionCount) retained sessions. Inventory incomplete: \(reason).\(age)"
+            }
+            if isStale { return "Showing \(sessionCount) retained sessions. \(linkStatus ?? "Inventory is stale.")\(age)" }
+            return "\(sessionCount) tmux sessions. Session list is current.\(age)"
+        }
         let count = "Showing \(sessionCount) of \(sessionCount) discovered so far."
         if let error {
             return "\(count) Discovery incomplete. \(error)"
@@ -130,8 +143,13 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
     let attachedClientCount: Int
     let windowCount: Int
     let discoveredAt: Date
+    var liveIdentity: HolyHostLinkSessionIdentity?
 
     var id: String {
+        if let identity = liveIdentity {
+            return [hostID.uuidString, identity.socket, identity.serverEpoch, identity.sessionID, identity.created].joined(separator: ":")
+        }
+        return
         [
             hostID.uuidString,
             tmuxSocketName?.holyTrimmed.nilIfEmpty ?? "default",

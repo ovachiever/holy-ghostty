@@ -164,12 +164,9 @@ actor HolyRemoteTmuxDiscoveryService {
         }
     }
 
-    /// Hosts inventories every session before attempting expensive runtime and
-    /// git inspection. `timeout` bounds waiting for SSH admission and each
-    /// single-session inspection, never the fleet: a fleet-wide cap is a cap
-    /// on how many sessions Holy may know about (96 Studio sessions needed
-    /// 57 s under one process, 2026-10-13). A detail failure leaves the
-    /// already-published inventory visible.
+    /// Remote Hosts uses the owned read-only link and its per-read idle budget.
+    /// Local Hosts retains its existing census/detail path. Neither path has a
+    /// whole-fleet deadline; incomplete observations retain visible rows.
     func discoverHostsSessions(
         for host: HolyRemoteHostRecord,
         usesSSH: Bool,
@@ -177,60 +174,18 @@ actor HolyRemoteTmuxDiscoveryService {
         onProgress: @escaping HostsProgress
     ) async throws -> [HolyDiscoveredTmuxSession] {
         let host = host.normalized()
+        if usesSSH {
+            return try await HolyHostLinkHostsAdapter.shared.refresh(host: host, timeout: timeout, onProgress: onProgress)
+        }
         let discover: @Sendable () async throws -> [HolyDiscoveredTmuxSession] = {
             try await self.discoverHostsInventory(for: host, usesSSH: usesSSH, onProgress: onProgress) { socket, sessionName in
                 let script = await self.detailOrCensusScript(
                     socketName: socket, sessionName: sessionName, includeGitMetadata: usesSSH
                 )
-                if usesSSH {
-                    return await self.runRemoteDiscovery(for: host, script: script, timeout: timeout)
-                }
                 return await self.runLocalDiscovery(script: script, timeout: timeout)
             }
         }
-        guard usesSSH else { return try await discover() }
-
-        let lease = try await admittedControlLease(for: host, operation: .discovery, within: timeout)
-        do {
-            let sessions = try await discover()
-            await HolySSHAdmissionController.shared.release(lease)
-            return sessions
-        } catch {
-            await HolySSHAdmissionController.shared.release(lease)
-            throw error
-        }
-    }
-
-    /// Waits for a control permit at most `timeout` seconds. Queued admission
-    /// obeys the caller's deadline without ever launching a process, and a
-    /// permit that arrives after the deadline is released, never leaked.
-    private func admittedControlLease(
-        for host: HolyRemoteHostRecord,
-        operation: HolySSHControlOperation,
-        within timeout: TimeInterval
-    ) async throws -> HolySSHAdmissionLease {
-        try await withThrowingTaskGroup(of: HolySSHAdmissionLease?.self) { group in
-            group.addTask {
-                let lease = try await HolySSHAdmissionController.shared.acquireControl(
-                    for: host.sshDestination,
-                    operation: operation
-                )
-                if Task.isCancelled {
-                    await HolySSHAdmissionController.shared.release(lease)
-                    return nil
-                }
-                return lease
-            }
-            group.addTask {
-                try await Task.sleep(for: .seconds(timeout))
-                throw HolyTmuxDiscoveryExecutionError.timedOut(context: host.displayTitle, seconds: timeout)
-            }
-            defer { group.cancelAll() }
-            guard let lease = try await group.next() ?? nil else {
-                throw HolyTmuxDiscoveryExecutionError.timedOut(context: host.displayTitle, seconds: timeout)
-            }
-            return lease
-        }
+        return try await discover()
     }
 
     private func discoverHostsInventory(

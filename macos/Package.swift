@@ -11,13 +11,14 @@ let package = Package(
         .target(
             name: "HolyHostLinkCore",
             path: "Sources/HolyGhostty/Remote/HostLink",
-            exclude: ["holy_host_bootstrap.py", "POLICY.md"]
+            exclude: ["POLICY.md"],
+            resources: [.copy("holy_host_bootstrap.py"), .copy("holy_host_agent.py")]
         ),
         .testTarget(
             name: "HolyHostLinkCoreTests",
             dependencies: ["HolyHostLinkCore"],
             path: "Tests/HostLink",
-            exclude: ["test_bootstrap.py"]
+            exclude: ["test_bootstrap.py", "test_agent.py", "test_source_ownership.py", "ssh_fixture.py"]
         ),
     ]
 )
