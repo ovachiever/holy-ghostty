@@ -569,6 +569,7 @@ enum HolyHarnessSessionIdentity {
 }
 
 enum HolyAgentStateTransport {
+    static let humanUseReasonCode = "user-prompt"
     static let notificationTitle = "com.holyghostty.agent-state.v1"
     static let tmuxOption = "@holy_agent_state_v1"
     /// A finish is durable independently of the latest lifecycle. Later

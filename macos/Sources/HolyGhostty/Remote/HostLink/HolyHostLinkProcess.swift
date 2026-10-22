@@ -49,7 +49,20 @@ struct HolyHostLinkLaunch: Sendable {
               let agent = bundle.url(forResource: "holy_host_agent", withExtension: "py") else {
             throw HolyHostLinkFailure(code: "bundled_helper_missing", stage: "bootstrap", blocked: true)
         }
-        return (try String(contentsOf: loader, encoding: .utf8), try Data(contentsOf: agent))
+        return (try String(contentsOf: loader, encoding: .utf8),
+                try Data((journalSource() + "\n").utf8) + Data(contentsOf: agent))
+    }
+
+    static func journalSource() throws -> String {
+        #if SWIFT_PACKAGE
+        let bundle = Bundle.module
+        #else
+        let bundle = Bundle.main
+        #endif
+        guard let journal = bundle.url(forResource: "holy_host_journal", withExtension: "py") else {
+            throw HolyHostLinkFailure(code: "bundled_journal_missing", stage: "bootstrap", blocked: true)
+        }
+        return try String(contentsOf: journal, encoding: .utf8)
     }
 
     static func isValidDestination(_ destination: String) -> Bool {
@@ -151,6 +164,8 @@ final class HolyHostLinkProcess: @unchecked Sendable {
     private var lastPing = ProcessInfo.processInfo.systemUptime
     private var closingAt: TimeInterval?
     private var onLoss: (@Sendable (HolyHostLinkFailure) -> Void)?
+    private var onJournal: (@Sendable (HolyHostLinkJournalStatus) -> Void)?
+    private var journalTimeoutMilliseconds: Int?
 
     init(launch: HolyHostLinkLaunch, identity: HolyHostLinkIdentity, policy: HolyHostLinkPolicy = .production) throws {
         self.launch = launch
@@ -160,16 +175,17 @@ final class HolyHostLinkProcess: @unchecked Sendable {
         assembler = HolyHostLinkSnapshotAssembler(identity: identity, limits: try policy.wire)
     }
 
-    func start(onLoss: @escaping @Sendable (HolyHostLinkFailure) -> Void) async throws {
+    func start(onJournal: (@Sendable (HolyHostLinkJournalStatus) -> Void)? = nil,
+               onLoss: @escaping @Sendable (HolyHostLinkFailure) -> Void) async throws {
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
             try await withCheckedThrowingContinuation { continuation in
-                queue.async { self.begin(continuation, onLoss: onLoss) }
+                queue.async { self.onJournal = onJournal; self.begin(continuation, onLoss: onLoss) }
             }
         } onCancel: { self.queue.async { self.close(.init(code: "canceled", stage: "connect")) } }
     }
 
-    func inventory(scopes: [String], budgetMilliseconds: Int) async throws -> HolyHostLinkSnapshot {
+    func inventory(scopes: [String], budgetMilliseconds: Int, journalTimeoutMilliseconds: Int? = nil) async throws -> HolyHostLinkSnapshot {
         let cancellation = HostLinkCancellation()
         let token = UUID()
         return try await withTaskCancellationHandler {
@@ -187,8 +203,13 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                     self.request = continuation
                     self.requestToken = token
                     do {
+                        var args: [String: Any] = ["scopes": scopes]
+                        if let journalTimeoutMilliseconds {
+                            args["journal_timeout_ms"] = journalTimeoutMilliseconds
+                            self.journalTimeoutMilliseconds = journalTimeoutMilliseconds
+                        }
                         try self.send("request", ["request_id": String(self.requestNumber), "op": "inventory.read",
-                                                  "args": ["scopes": scopes], "budget_ms": budgetMilliseconds])
+                                                  "args": args, "budget_ms": budgetMilliseconds])
                     } catch { self.close(self.protocolFailure(error)) }
                 }
             }
@@ -209,7 +230,8 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                 if self.welcomed, !self.closing, !self.stopRequested {
                     do { try self.send("shutdown") } catch { self.close(self.protocolFailure(error)) }
                     self.stopRequested = true
-                    self.queue.asyncAfter(deadline: .now() + self.policy.termSeconds + self.policy.reapSeconds) { [weak self] in
+                    let journalWait = Double(self.journalTimeoutMilliseconds ?? 0) / 1000
+                    self.queue.asyncAfter(deadline: .now() + journalWait + self.policy.termSeconds + self.policy.reapSeconds) { [weak self] in
                         self?.close(.init(code: "stopped", stage: "transport"))
                     }
                 } else if !self.stopRequested {
@@ -352,11 +374,14 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             counters.remoteReaped = children["reaped"] ?? "unknown"
             counters.remoteLive = children["live"] ?? "unknown"
         }
+        if let journal = frame["journal"] as? [String: Any] {
+            onJournal?(try HolyHostLinkJournalStatus(journal))
+        }
         switch frame["kind"] as? String {
         case "welcome":
             guard !welcomed, frame["helper_sha256"] as? String == launch.digest,
                   let capabilities = frame["capabilities"] as? [String],
-                  ["inventory.v1", "inventory.row_parts", "cancel", "heartbeat"].allSatisfy(capabilities.contains),
+                  ["inventory.v1", "inventory.row_parts", "registers.v1", "journal.v1", "cancel", "heartbeat"].allSatisfy(capabilities.contains),
                   let limits = frame["limits"] as? [String: Int], limits["frame_bytes"] == policy.frameBytes,
                   limits["json_depth"] == policy.jsonDepth,
                   let uid = frame["uid"] as? String, UInt32(uid) != nil,

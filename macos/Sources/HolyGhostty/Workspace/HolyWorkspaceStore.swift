@@ -3377,6 +3377,11 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func applyAgentStateSnapshot(_ snapshot: HolyTmuxAgentStateSnapshot) {
+        if case .remote = snapshot.endpoint.location, let journal = snapshot.journal,
+           var progress = remoteHostsDiscoveryProgress[snapshot.endpoint.hostID] {
+            progress.journalIssue = journal.issue
+            remoteHostsDiscoveryProgress[snapshot.endpoint.hostID] = progress
+        }
         guard snapshot.failure == nil else { return }
 
         var attentionEvidenceChanged = false

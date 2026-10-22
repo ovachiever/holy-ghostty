@@ -40,7 +40,9 @@ G0, P0 and P1 are done. P0's boundary increment is `d6afbd369`. P1 is committed 
 
 ReleaseLocal app build and strict signature verification passed. The app test bundle compiled in Debug; zero app-hosted tests executed. No app was launched or installed on either Mac, no MacBook rebuild occurred, and no live SSH/tmux session was interrupted. Build products and detailed receipts are under `.dev/host-link-p1/`.
 
-Manna marked `mn-26dc3e` done using commit evidence and unblocked **P2 `mn-fc9773`**, the remote monitor and durable journal migration. P1/P2's combined milestone is still open. The separate false-empty fix and P7's installed/fleet/soak acceptance remain pending. The dependency table records design prerequisites; eight active blocker edges remain after normal completion of G0, P0 and P1.
+Manna marked `mn-26dc3e` done using commit evidence and unblocked P2. Erik then explicitly requested P2 `mn-fc9773`; it is claimed and its shared monitor/journal implementation passes 34 Swift test functions (57 invocations), 41 Python tests per runtime, strict lint, the ReleaseLocal build and signature verification. The Debug app test bundle also compiles successfully; zero app-hosted tests executed. Its handoff records real two-viewer SSH/producer/reconnect evidence and the exact source hashes. Disposition of one backed-up synthetic journal row remains in the P2 closeout. The fixture error that inserted that row is corrected; removal awaits Erik's answer. No installed app changed.
+
+P2 remains `in_progress` until its closeout is recorded; P3 `mn-72ffc6` is next. The separate false-empty fix and P7's installed/fleet/soak acceptance remain pending. The dependency table records design prerequisites; eight active blocker edges remain after normal completion of G0, P0 and P1.
 
 ## Propagation receipt
 
@@ -48,4 +50,4 @@ All ten implementation records point to R3 `7039113e1ffc8449a1fad392be0b6756c886
 
 The prior R2 review and document history remain in git and spec section 18.1. R3 does not claim an independent reviewer signed the new bytes; it records the supplied reviews and Erik's explicit instruction to update the orders and begin. Canonical handoff paths may change under board presentation sync, so use IDs to retrieve them.
 
-**TL;DR (12th grade):** P1 is built and tested: remote Hosts now has an owned connection and preserves old rows when a fresh inspection fails. P2 is next and unblocked. The installed apps have not changed; real monitoring, journal behavior and final two-machine acceptance still need their own phases.
+**TL;DR (12th grade):** P1 is done. P2 is built and passes its isolated monitoring/journal tests, with final closeout recorded in its handoff. No installed app changed. P3 follows P2; final two-machine and large-fleet certification remains P7 work.

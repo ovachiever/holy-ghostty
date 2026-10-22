@@ -1,5 +1,19 @@
 // swift-tools-version: 6.0
 import PackageDescription
+import Foundation
+
+// Compile the real register validators alongside the wire without app startup.
+let sourceRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Sources/HolyGhostty")
+let includedDirectories = ["Remote", "AgentState", "Database"]
+let agentSources = ["HolyAgentStateEnvelope.swift", "HolyHostStateMirror.swift", "HolyAgentStateBridge.swift", "HolyCodexNotifyConfiguration.swift"]
+func excludedFiles(_ directory: String, keeping: [String]) throws -> [String] {
+    try FileManager.default.contentsOfDirectory(atPath: sourceRoot.appendingPathComponent(directory).path)
+        .filter { !keeping.contains($0) }.map { directory.isEmpty ? $0 : directory + "/" + $0 }
+}
+let excluded = try excludedFiles("", keeping: includedDirectories)
+    + excludedFiles("Remote", keeping: ["HostLink"])
+    + excludedFiles("AgentState", keeping: agentSources)
+    + excludedFiles("Database", keeping: ["HolyDatabaseModels.swift"])
 
 // Executes the production Host Link boundary code without launching the app.
 // The same Swift files are included by Xcode's Sources synchronized group.
@@ -10,15 +24,18 @@ let package = Package(
     targets: [
         .target(
             name: "HolyHostLinkCore",
-            path: "Sources/HolyGhostty/Remote/HostLink",
-            exclude: ["POLICY.md"],
-            resources: [.copy("holy_host_bootstrap.py"), .copy("holy_host_agent.py")]
+            path: "Sources/HolyGhostty",
+            exclude: excluded + ["Remote/HostLink/POLICY.md"],
+            sources: (try FileManager.default.contentsOfDirectory(atPath: sourceRoot.appendingPathComponent("Remote/HostLink").path))
+                .filter { $0.hasSuffix(".swift") }.map { "Remote/HostLink/" + $0 }
+                + agentSources.map { "AgentState/" + $0 } + ["Database/HolyDatabaseModels.swift"],
+            resources: [.copy("Remote/HostLink/holy_host_bootstrap.py"), .copy("Remote/HostLink/holy_host_agent.py"), .copy("Remote/HostLink/holy_host_journal.py")]
         ),
         .testTarget(
             name: "HolyHostLinkCoreTests",
             dependencies: ["HolyHostLinkCore"],
             path: "Tests/HostLink",
-            exclude: ["test_bootstrap.py", "test_agent.py", "test_source_ownership.py", "ssh_fixture.py"]
+            exclude: ["test_bootstrap.py", "test_agent.py", "test_journal.py", "test_source_ownership.py", "ssh_fixture.py"]
         ),
     ]
 )

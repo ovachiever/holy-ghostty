@@ -43,7 +43,8 @@ def main():
         "StrictModes yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "UsePAM no",
         "AuthenticationMethods publickey", "PermitRootLogin no", "AllowUsers " + getpass.getuser(),
         "AllowTcpForwarding no", "AllowAgentForwarding no", "X11Forwarding no", "MaxSessions 1",
-        "LogLevel VERBOSE", "SetEnv HOME=" + str(folder), "UseDNS no", "PrintMotd no", "PrintLastLog no", "",
+        "LogLevel VERBOSE", "SetEnv HOME=" + str(folder) + " HOLY_HOST_STATE_DATABASE=" + str(folder / "host.sqlite3"),
+        "UseDNS no", "PrintMotd no", "PrintLastLog no", "",
     ]))
     client_config = folder / "ssh_config"
     client_config.write_text("\n".join([

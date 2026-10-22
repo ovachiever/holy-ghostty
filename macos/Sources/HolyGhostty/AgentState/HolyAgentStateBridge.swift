@@ -26,7 +26,7 @@ enum HolyAgentStateBridge {
     /// Generation ownership is deliberately separate from the v1 wire
     /// protocol. Bumping it lets the installer replace an older Holy-owned
     /// helper/plugin without treating a modified current generation as ours.
-    static let generationVersion = 6
+    static let generationVersion = 7
     static let openCodePluginFileName = "holy-agent-state.ts"
     static let codexNotifyAdapterFileName = "holy-codex-turn-complete.py"
     static let helperOwnershipMarkerPrefix =
@@ -607,7 +607,7 @@ enum HolyAgentStateBridge {
         /// Overrides the helper-based command entirely. Used by the watcher
         /// producer, which lives inline in the hook command so no second
         /// installed artifact is needed.
-        var command: String? = nil
+        var command: String?
     }
 
     /// Marker embedded in the inline watcher program; ownership detection

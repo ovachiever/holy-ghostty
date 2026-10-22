@@ -94,32 +94,12 @@ struct HolyTmuxAgentStateMonitorTests {
         }
     }
 
-    @Test func remotePlanIsOneSshCallAndOneGroupedTmuxQuery() throws {
-        let endpoint = HolyTmuxAgentStateEndpoint(
-            hostID: hostID,
-            hostLabel: "Build Host",
-            location: .remote(sshDestination: "build@example.test"),
-            socketName: "holy'prod"
-        )
-        let plan = try HolyTmuxAgentStateMonitor.commandPlan(for: endpoint)
-        let command = try #require(plan.arguments.last)
-
-        #expect(plan.executablePath == "/bin/zsh")
-        #expect(command.contains("'/usr/bin/ssh'"))
-        #expect(command.contains("zsystem flock -e"))
-        #expect(command.contains("holy_ssh_error_file="))
-        #expect(command.components(separatedBy: "'ControlMaster=no'").count == 2)
-        #expect(command.contains("'--' 'build@example.test'"))
-        #expect(command.components(separatedBy: "list-panes").count == 2)
-        #expect(command.contains("holy"))
-        #expect(command.contains("prod"))
-        #expect(command.contains("@holy_agent_state_v1"))
-        #expect(command.contains("@holy_agent_last_used_v1"))
-        #expect(command.contains("@holy_seen_v1"))
-        #expect(command.contains("@holy_agent_last_finished_v1"))
-        #expect(!command.contains("show-options"))
-        #expect(command.contains("host_indicator_state"))
-        #expect(!plan.scrubLocalTmuxEnvironment)
+    @Test func remoteMonitorCannotBuildALegacySshPollingCommand() {
+        let endpoint = HolyTmuxAgentStateEndpoint(hostID: hostID, hostLabel: "Build Host",
+            location: .remote(sshDestination: "build@example.test"), socketName: "holy")
+        #expect(throws: HolyTmuxAgentStateMonitorFailure.self) {
+            _ = try HolyTmuxAgentStateMonitor.commandPlan(for: endpoint)
+        }
         #expect(endpoint.pollInterval == 0.75)
         #expect(endpoint.pollInterval + endpoint.commandTimeout < 2)
     }

@@ -11,11 +11,12 @@ struct HolyHostLinkObservation: Sendable {
     let snapshot: HolyHostLinkSnapshot?
     let observedAt: Date?
     let isFresh: Bool
+    var journal: HolyHostLinkJournalStatus?
 }
 
 /// The route's lifetime is demand; individual refreshes are not connections.
 /// Removing/reconfiguring a route or shutting down its registry releases demand.
-/// Only read-only Hosts uses this owner in P1. No pane-master API is reachable.
+/// Hosts and monitoring share this owner. No pane-master API is reachable.
 actor HolyHostLink {
     typealias Observer = @Sendable (HolyHostLinkObservation) async -> Void
     private let launch: HolyHostLinkLaunch
@@ -37,13 +38,16 @@ actor HolyHostLink {
     private var readyAt: TimeInterval?
     private var retiredMetrics = HolyHostLinkProcessMetrics()
     private var operationID = UUID()
+    private var journalTimeoutMilliseconds: Int?
+    private var journal: HolyHostLinkJournalStatus?
 
     init(launch: HolyHostLinkLaunch, policy: HolyHostLinkPolicy = .production) {
         self.launch = launch
         self.policy = policy
     }
 
-    func inventory(scopes: [String], budgetMilliseconds: Int, observer: Observer? = nil) async throws -> HolyHostLinkSnapshot {
+    func inventory(scopes: [String], budgetMilliseconds: Int, journalTimeoutMilliseconds: Int? = nil,
+                   observer: Observer? = nil) async throws -> HolyHostLinkSnapshot {
         let waiterID = UUID()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -54,13 +58,14 @@ actor HolyHostLink {
                 }
                 if let observer { self.observer = observer }
                 if case let .blocked(error) = state { continuation.resume(throwing: error); return }
-                if operation != nil && self.scopes != scopes {
+                if operation != nil && (self.scopes != scopes || (journalTimeoutMilliseconds != nil && self.journalTimeoutMilliseconds == nil)) {
                     continuation.resume(throwing: HolyHostLinkFailure(code: "different_scope_busy", stage: "admission"))
                     return
                 }
                 waiters[waiterID] = continuation
                 self.scopes = scopes
                 self.budgetMilliseconds = budgetMilliseconds
+                if let journalTimeoutMilliseconds { self.journalTimeoutMilliseconds = journalTimeoutMilliseconds }
                 if operation == nil { startOperation() }
             }
         } onCancel: { Task { await self.cancel(waiterID) } }
@@ -76,6 +81,7 @@ actor HolyHostLink {
         operationID = UUID()
         operation = nil
         readyAt = nil
+        journal = nil
         state = .synchronizing
         let retiring = process
         startRetirement()
@@ -100,7 +106,7 @@ actor HolyHostLink {
 
     func observation() -> HolyHostLinkObservation {
         .init(state: state, snapshot: snapshot, observedAt: observedAt,
-              isFresh: state == .ready && snapshot?.coverage.values.allSatisfy(\.isComplete) == true)
+              isFresh: state == .ready && snapshot?.coverage.values.allSatisfy(\.isComplete) == true, journal: journal)
     }
 
     func metrics() async -> HolyHostLinkProcessMetrics {
@@ -142,21 +148,30 @@ actor HolyHostLink {
             state = .negotiating
             await publish()
             try checkOperation(id)
-            try await child.start { [weak self] error in
+            try await child.start(onJournal: { [weak self] status in
+                Task { await self?.updateJournal(status, generation: identity.generation) }
+            }, onLoss: { [weak self] error in
                 Task { await self?.lost(error, generation: identity.generation) }
-            }
+            })
         }
         try checkOperation(id)
         guard let process else { throw HolyHostLinkFailure(code: "generation_retired", stage: "transport") }
         state = .synchronizing
         await publish()
         try checkOperation(id)
-        return try await process.inventory(scopes: scopes, budgetMilliseconds: budgetMilliseconds)
+        return try await process.inventory(scopes: scopes, budgetMilliseconds: budgetMilliseconds,
+                                           journalTimeoutMilliseconds: journalTimeoutMilliseconds)
     }
 
     private func checkOperation(_ id: UUID) throws {
         try Task.checkCancellation()
         guard enabled, id == operationID else { throw CancellationError() }
+    }
+
+    private func updateJournal(_ status: HolyHostLinkJournalStatus, generation: String) async {
+        guard enabled, generation == String(self.generation), retirement == nil else { return }
+        journal = status
+        await publish()
     }
 
     private func finished(_ id: UUID, result: Result<HolyHostLinkSnapshot, any Error>) async {

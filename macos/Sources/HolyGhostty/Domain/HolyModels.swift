@@ -212,7 +212,7 @@ extension HolySessionAttentionMetadata {
     /// Reason code that marks an envelope as direct human use. Only a
     /// submitted prompt advances the blue recency axis, which makes it
     /// immune by construction to launch sweeps and attach-all seeding.
-    static let humanUseReasonCode = "user-prompt"
+    static let humanUseReasonCode = HolyAgentStateTransport.humanUseReasonCode
 
     @discardableResult
     mutating func migrateSeenTracking(at date: Date) -> Bool {
@@ -441,15 +441,15 @@ struct HolySessionIndicatorEvidence: Equatable {
     /// Durable-register process evidence from the tmux monitor: whether the
     /// pane that published the latest working claim still runs a non-shell
     /// foreground process. nil means unknown and degrades to lease behavior.
-    var producerProcessAlive: Bool? = nil
+    var producerProcessAlive: Bool?
     /// Last output activity in the producer pane's window. Diagnostic only:
     /// pane redraws are not hook traffic and cannot renew a working lease.
-    var producerLastOutputAt: Date? = nil
+    var producerLastOutputAt: Date?
     /// Latest moment anything happened here on any axis — human prompt,
     /// agent event, or the operator reading the session. Splits plain grey
     /// (quiet for you, but alive) from sleeping (dormant on every axis).
     /// nil degrades to `lastUsedAt`.
-    var lastActivityAt: Date? = nil
+    var lastActivityAt: Date?
     /// Diagnostic only. Screen redraws cannot renew an expired hook lease.
     let scrapePhase: HolySessionPhase?
     let now: Date
@@ -1678,7 +1678,7 @@ struct HolySessionLaunchSpec: Codable, Equatable {
     /// User-pinned "focus / today" flag. Optional so existing persisted
     /// launch-spec JSON (without this key) still decodes; nil == not focused.
     /// It remains pinned until explicitly unpinned, including across midnight.
-    var isFocused: Bool? = nil
+    var isFocused: Bool?
     /// Millisecond epoch for the last Today-pin edit. The flag may be nil while
     /// this stamp remains present, which represents an authoritative unpin.
     var todayPinUpdatedAtMilliseconds: Int64?
@@ -1696,7 +1696,7 @@ struct HolySessionLaunchSpec: Codable, Equatable {
     /// Cross-surface identity lives on `HolySessionRecord.harnessSessionID`;
     /// this remains in launch-spec JSON only so the immediately preceding
     /// crash-restore build keeps decoding and restoring safely.
-    var providerSessionID: String? = nil
+    var providerSessionID: String?
 
     static func interactiveShell(title: String = "Shell") -> Self {
         .init(

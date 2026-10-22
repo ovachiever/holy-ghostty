@@ -1,10 +1,13 @@
-# Host Link policies and wire contract (P1)
+# Host Link policies and wire contract (P1/P2)
 
-Remote Hosts uses one owned foreground SSH process per configured route. The
-helper executes verified bundled source in memory, under the authenticated SSH
-user, with Python 3.9+ and the existing tmux installation. There is no install,
-shell RPC, write capability, or legacy fallback. Local Hosts, remote monitoring,
-Sync, rich metadata, and interactive panes keep their existing execution paths.
+Remote Hosts and remote register monitoring share one owned foreground SSH
+process per route and application instance. The helper executes verified bundled
+source in memory, under the authenticated SSH user, with Python 3.9+ and the
+existing tmux installation. No install or shell RPC is required. Local monitor
+execution, Sync, rich metadata, user-issued metadata/seen writes, and interactive
+panes retain their existing paths until their assigned phases. P2 changes the
+incoming attention observations and journal synchronization, not the user action
+or attention presentation rules.
 
 ## Policies and reasons
 
@@ -19,12 +22,12 @@ policies are named constants in `holy_host_agent.py` and negotiated in hello.
 | JSON depth 3; minimum negotiated frame 4,096 bytes | The deepest current schema is envelope, rows/coverage array, flat object. The minimum frame accommodates control envelopes and a row part without a second protocol for tiny frames | Duplicate keys, invalid Unicode, non-finite numbers and deeper structures fail closed. Adding a schema requires reviewing this bound. |
 | Bootstrap source length equals bundled bytes | App already knows the exact source size and digest; no speculative source-size constant | Loader checks length before allocation and SHA-256 before execution. Header bound derives from its grammar: `HL1 `, 20 digits, space, 64 hex characters, LF. |
 | 16,384-byte I/O quantum; 4,096-byte diagnostic prefix | Keep per-turn copying and diagnostic retention independent of fleet size and noisy stderr | Both child pipes continue draining after diagnostic retention fills. Saturated output does not block input/cancellation. Diagnostics never include request bodies. |
-| One active inventory, no waiting RPC queue; one producer per requested socket | Hosts needs one census, and coalesces identical concurrent demand. Socket isolation prevents a hung namespace from hiding a healthy one | Busy RPC gets `overloaded`. Existing automatic scope is default plus holy; explicit configuration selects one socket. Two workers comes from those two existing scopes, not a fleet cap. |
+| One active inventory, no waiting RPC queue; one producer per requested socket | Hosts and monitoring coalesce route demand; a consumer joining an in-flight read waits and adds missing scope/journal capability on the same connection. Socket isolation prevents a hung namespace from hiding a healthy one | Busy RPC gets `overloaded`. Existing automatic scope is default plus holy; explicit configuration selects one socket. The shared registry unions current consumers' explicit scopes. Worker count follows those configured sockets, not session count; scope arguments remain frame-bounded. |
 | One queued part per socket, at most half a frame of raw row bytes per part | Bounds queued output; retains at most one currently encoded row per producer | Slow-reader, overload and cancellation test runs the production scheduler. Four control-frame slots cover welcome/accepted, terminal result, cancellation acknowledgement and heartbeat; overflow retires the link. |
 | App output bound: source bytes plus four frames | Source must precede hello; thereafter control work is small and bounded | Send rejects overflow. The helper reads at most one frame per loop; bootstrap-buffered bytes stay on the same nonblocking stream. No daemon reader survives shutdown. |
 | 5 s SSH connect; 30 s default collection idle budget | Retain the existing control connect and Hosts per-read budget. Neither is a whole-fleet completion deadline | Output progress resets the local read budget; queue backpressure does not consume it. Cancellation and the connection lease still apply. |
 | 1 s heartbeat, 10 s peer/output silence | Detect a dead owner independently of any slow RPC while tolerating multiple delayed heartbeat turns | Live fixtures complete ordinary reads well below one heartbeat. Slow-reader cancellation, client death and fresh-generation recovery execute. These are adjustable liveness policies, not claims of measured production latency. |
-| 0.25 s TERM grace, 1 s reap wait; bounded worker join adds 0.25 s scheduling allowance | Only read-only transient CLI children are eligible for escalation; preserve ownership through reap | TERM-ignoring inherited-pipe descendant test proves group cleanup. Graceful helper shutdown must exit 0. The client force-retires an unresponsive owned foreground process; no pane-master API is reachable. |
+| 0.25 s TERM grace, 1 s reap wait; bounded worker join adds 0.25 s scheduling allowance | Only owned transient CLI children are eligible for escalation; preserve ownership through reap | TERM-ignoring inherited-pipe descendant test proves group cleanup. Graceful helper shutdown must exit 0. The client force-retires an unresponsive owned foreground process; no pane-master API is reachable. |
 | Reconnect base 1 s, maximum 30 s, jitter 0.8–1.2; reset after 10 s stable | One retry per route, paced to avoid synchronized authentication bursts; sustained health resets the backoff | Deterministic recovery tests shorten retry timing explicitly. Authentication, host-key, dependency and protocol incompatibility block automatic retries. Explicit refresh may retry a blocked route. |
 | Decimal generation/request counters, at most 20 digits | Matches the unsigned 64-bit wire identity domain and rejects unbounded numeric parsing | Monotonic request IDs replace an ever-growing tombstone set. Connection UUID plus generation fences old responses. |
 | SSH destination grammar, 512-byte existing bound | Preserve the existing remote destination contract; prohibit option injection | Direct argv, fixed remote loader, no request-derived shell code. User SSH routing, key selection and host-key verification remain active. Multiplexing and agent/X11/port forwarding are disabled for this owner. |
@@ -63,7 +66,10 @@ destructive signal is sent after reap, when PID reuse becomes possible.
 All frames are JSON objects plus LF, with `v: 1`, `kind`, `connection_id` and
 decimal-string `generation`. Hello verifies source digest, limits, capabilities,
 runtime paths, authenticated UID and boot identity. Only `inventory.read`,
-`cancel`, `heartbeat` and `shutdown` are implemented. Control stdout contains no
+`cancel`, `heartbeat` and `shutdown` are implemented. Monitoring enables the
+journal with `args.journal_timeout_ms` taken from the app database policy.
+Welcome additionally requires `registers.v1` and `journal.v1`; heartbeat and
+snapshot end carry independent journal status. Control stdout contains no
 login noise. Unexpected protocol data blocks the owner.
 
 - `snapshot_begin`: request/snapshot ID, `component: inventory`,
@@ -83,6 +89,47 @@ ones, retaining unknown rows. That cache is never absence authority.
 `permitsAbsence` additionally requires current complete coverage. P1 does not
 feed the new snapshots into reconciliation or rich-metadata completion stamps.
 
+## P2 register and journal contract
+
+The complete core rows include the existing latest, finish, prompt, harness
+identity, seen, and watcher registers, plus pane liveness/output evidence. The
+same `HolyAgentStateParser` consumes local legacy rows and lossless remote
+fields. No remote whole-output, line-count, or fleet-size ceiling is inherited
+from the legacy delimiter parser. Each register retains its existing v1 field
+validation and 512-byte envelope / 96-byte seen-state contract. Missing required
+remote fields fail closed. No delta/event-replay machinery is introduced.
+
+| P2 policy | Reason and owner | Behavior |
+|---|---|---|
+| 750 ms remote cadence, 1.2 s collector idle budget, 2 s freshness objective | Existing `HolyTmuxAgentStateEndpoint` contract | Reads never overlap per endpoint. Shared route demand coalesces and reuses a recent snapshot; SQLite work cannot delay collection. P7 still owns fleet latency certification. |
+| 5,000 ms SQLite busy timeout | `HolyDatabaseSchema.busyTimeoutMilliseconds`, passed to the helper, not copied as an independent production default | One journal thread owns its connections, uses `BEGIN IMMEDIATE`, and closes every connection. Existing tables avoid a redundant DDL lock before the real transaction. |
+| One journal worker; one pending **or failed retained** snapshot per socket, plus one active batch | Bound history by current fleet rather than poll count | Merge each of the five independent registers by producer timestamp. Failed values survive into the next attempt. Departing unsaved identities increment a visible `unsaved_departed` count rather than silently becoming healthy. |
+| Shutdown grace adds the active journal's SQLite busy timeout | Python's SQLite lock wait is the only uncancelable region of journal shutdown | Stop prevents additional DB/child work, joins the worker, and closes connections. The parent allows this named wait before retiring its owned helper. Real locked-DB shutdown must exit 0, with no Python abort. |
+| Journal issue after 2 s pending, or immediately on error | Reuses the existing observation freshness objective as the UI lag threshold | Journal lag/error is separate from core success. Hosts shows both; a journal failure never authorizes absence or kills a session. |
+
+`holy_host_journal.py` is the single implementation used by the helper and
+`HolyHostStateMirror`'s independent producer/launch/local-monitor entry point.
+Its existing CLI arguments, five-register table schema, default host database,
+`HOLY_HOST_STATE_DATABASE` override, per-pane database option, and durable key
+(socket path, session name, pane position, option) are preserved. Hook generation
+7 embeds this shared source; the register wire version remains v1. Producer
+hooks still persist while every viewer is disconnected.
+
+The journal never overwrites a newer saved event. Equal-stamp envelope
+disagreements remain explicit errors. Seen-state ties follow the existing
+canonical-wire comparison, including unread tombstones. Malformed/unsupported
+registers remain live diagnostic evidence and cannot poison saved values. A
+missing-register restore validates the captured server incarnation and member,
+then uses one tmux conditional command queue to test identity and absence before
+writing. A racing nonempty live register wins. Saved journal keys deliberately
+survive a server restart; only freshly observed replacement identities can be
+restore targets.
+
+Journal accounting is `staged = completed + failed + coalesced + pending_scopes
++ active_workers`. Failed retained snapshots are already counted as failed;
+their retained-scope count is reported separately. Core freshness is never
+inferred from journal success or a transport heartbeat.
+
 ## Tests and primary contracts
 
 From repository root:
@@ -99,8 +146,8 @@ an isolated loopback sshd with generated keys, private configuration/home and
 They launch no Holy app and never use production SSH keys or tmux namespaces.
 Private fixture keys stay ignored in `.dev` and are excluded from exports.
 
-The source gate currently owns the remote Hosts entry point and the central
-transport's separation from pane masters. Extend it as later consumers migrate.
+The source gate owns remote Hosts, removal of remote monitor SSH builders,
+continued independent producer persistence, and separation from pane masters.
 
 Primary contracts checked: [tmux 3.8 q: codec](https://raw.githubusercontent.com/tmux/tmux/3.8/format.c),
 [tmux flags and formats](https://raw.githubusercontent.com/tmux/tmux/3.8/tmux.1),

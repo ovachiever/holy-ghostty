@@ -1,0 +1,237 @@
+import Darwin
+import Foundation
+import Testing
+#if SWIFT_PACKAGE
+@testable import HolyHostLinkCore
+#else
+@testable import Ghostty
+#endif
+
+// The process suite serializes descriptor-accounting tests across both files.
+extension HolyHostLinkProcessTests {
+    @Test func journalStatusRejectsInvalidCountersAndOverflowWithoutTrapping() throws {
+        let healthy: [String: Any] = [
+            "state": "healthy", "error": "", "last_success_ms": NSNull(), "lag_ms": 0,
+            "pending_scopes": 0, "active_workers": 0, "retained_scopes": 0,
+            "staged": 1, "completed": 1, "failed": 0, "coalesced": 0, "unsaved_departed": 0,
+        ]
+        #expect(try HolyHostLinkJournalStatus(healthy).lastSuccessAt == nil)
+        var overflow = healthy
+        for key in ["staged", "completed", "failed"] { overflow[key] = Int(1) << 62 }
+        #expect(throws: HolyHostLinkWireError.self) { _ = try HolyHostLinkJournalStatus(overflow) }
+        for invalid: Any in [true, -1, 1.5, Int.max, "1"] {
+            var value = healthy
+            value["staged"] = invalid
+            #expect(throws: HolyHostLinkWireError.self) { _ = try HolyHostLinkJournalStatus(value) }
+            value = healthy
+            value["last_success_ms"] = invalid
+            #expect(throws: HolyHostLinkWireError.self) { _ = try HolyHostLinkJournalStatus(value) }
+        }
+    }
+
+    @Test func hostsAndRealProducerMonitoringShareSSHAndSurviveReconnectAndDetachedWrites() async throws {
+        let fixture = try MonitoringSSHFixture()
+        var policy = HolyHostLinkPolicy.production
+        policy.retryBaseSeconds = 0.05
+        policy.retryMaxSeconds = 0.1
+        let launch = try fixture.launch()
+        let first = HolyHostLinkRegistry(policy: policy, launch: { _ in launch })
+        let second = HolyHostLinkRegistry(policy: policy, launch: { _ in launch })
+        do {
+            try fixture.hook(["codex", "working", "user-prompt", "real-thread"])
+            try fixture.hook(["codex", "finished", "turn-finished", "turn-1", "real-thread"])
+            try fixture.hook(["codex", "needs-user", "permission", "real-thread"])
+            let original = try await fixture.read(first, owner: "hosts", journal: false)
+            async let hosts = fixture.read(first, owner: "hosts", journal: false)
+            async let monitor = fixture.read(first, owner: "monitor", journal: true)
+            let (hostsValue, monitorValue) = try await (hosts, monitor)
+            #expect(hostsValue.snapshot?.identity == monitorValue.snapshot?.identity)
+            let firstPane = try HolyHostLinkPane(#require(original.snapshot?.rows.first))
+            for _ in 0..<10 {
+                let viewOne = try await fixture.read(first, owner: "monitor", journal: true)
+                let viewTwo = try await fixture.read(second, owner: "monitor", journal: true)
+                for value in [viewOne, viewTwo] {
+                    let observation = try fixture.observation(value)
+                    #expect(observation.envelope?.lifecycle == .needsUser)
+                    #expect(observation.lastFinishedEnvelope?.lifecycle == .finished)
+                    #expect(observation.lastUsedEnvelope?.reasonCode == "user-prompt")
+                    #expect(observation.harnessIdentityEnvelope?.sessionID == "real-thread")
+                    let question = try #require(observation.envelope)
+                    let seen = try HolyAgentSeenState(wireValue: "v1|seen|\(question.occurredAtMilliseconds)|\(question.occurredAtMilliseconds + 1)")
+                    #expect(!seen.acknowledgesNotification(for: question))
+                }
+            }
+            #expect(try fixture.sshSessionCount() == 2)
+            let before = try #require(await first.metrics(route: fixture.route))
+            #expect(before.started == 1)
+            await first.release(owner: "hosts")
+            #expect(await first.metrics(route: fixture.route)?.started == 1)
+            #expect(kill(try #require(before.foregroundPID), SIGKILL) == 0)
+            let recovered = try await fixture.eventually(first) { $0.snapshot?.identity != original.snapshot?.identity }
+            let recoveredPane = try HolyHostLinkPane(#require(recovered.snapshot?.rows.first))
+            #expect(recoveredPane.identity == firstPane.identity)
+            #expect(try fixture.observation(recovered).envelope?.lifecycle == .needsUser)
+            let retiredFirst = try #require(await first.remove(route: fixture.route))
+            let retiredSecond = try #require(await second.remove(route: fixture.route))
+            #expect(retiredFirst.started == 2 && retiredFirst.reaped == 2 && retiredFirst.openDescriptors == 0)
+            #expect(retiredFirst.cleanExits == 1 && retiredFirst.signaledExits == 1)
+            #expect(retiredSecond.started == 1 && retiredSecond.cleanExits == 1 && retiredSecond.openDescriptors == 0)
+
+            // The exact shipped hook generator continues persisting with both
+            // viewers gone. Clear only the fixture register, then reattach.
+            try fixture.hook(["codex", "finished", "turn-finished", "turn-2", "real-thread"])
+            let savedFinish = try fixture.tmux(["display-message", "-p", "-t", "preserved", "#{@holy_agent_last_finished_v1}"])
+            _ = try fixture.tmux(["set-option", "-pq", "-t", "preserved", "@holy_agent_last_finished_v1", ""])
+            let restored = try await fixture.eventually(first) { value in
+                try fixture.observation(value).lastFinishedEnvelope?.wireValue == savedFinish
+            }
+            #expect(try fixture.observation(restored).lastUsedEnvelope?.sessionID == "real-thread")
+            let finalCounts = try #require(await first.remove(route: fixture.route))
+            #expect(finalCounts.started == 1 && finalCounts.cleanExits == 1 && finalCounts.openDescriptors == 0)
+            #expect(try fixture.sshSessionCount() == 4)
+            #expect(!FileManager.default.fileExists(atPath: fixture.folder.appendingPathComponent("Library/Application Support/org.holyghostty.app/HolyGhostty/holy-ghostty.sqlite3").path))
+            print("P2 REAL SSH: Hosts + monitor, 2 real viewers, 10 paired reads, real producer hooks, reconnect + detached restore; 4 total SSH sessions, MaxSessions=1; preserved \(firstPane.identity.sessionID)")
+        } catch {
+            await first.remove(route: fixture.route)
+            await second.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        try await fixture.close()
+    }
+
+    @Test func framedRegistersMatchLegacySemanticsAndKeepLiteralNames() throws {
+        let endpoint = HolyTmuxAgentStateEndpoint(hostID: UUID(), hostLabel: "fixture", location: .remote(sshDestination: "fixture"), socketName: "fixture")
+        let stamp = Date(timeIntervalSince1970: 200)
+        let current = "v1|codex|needs-user|100|question|thread|permission"
+        let finished = "v1|codex|finished|90|finish|thread|turn-finished"
+        let used = "v1|codex|working|80|prompt|thread|user-prompt"
+        let fields = ["literal", "%0", current, finished, used, "v1|seen|90|101", "0", "codex", "100", "v1|codex|watching|300000|token", "v1|codex|idle|80|identity|thread|identity"]
+        let legacy = try HolyAgentStateParser.parse(stdout: fields.joined(separator: "\u{1F}"), endpoint: endpoint, observedAt: stamp)
+        let keys = ["session_name", "pane_id", "@holy_agent_state_v1", "@holy_agent_last_finished_v1", "@holy_agent_last_used_v1", "@holy_seen_v1", "pane_dead", "pane_current_command", "window_activity", "@holy_watcher_v1", "@holy_harness_identity_v1"]
+        var row = Dictionary(uniqueKeysWithValues: zip(keys, fields))
+        row.merge(["socket_id": "fixture", "server_epoch": String(repeating: "a", count: 64), "session_id": "$0", "session_created": "1", "window_id": "@0", "socket_path": "/fixture", "socket_owner": String(getuid()), "session_attached": "0", "session_windows": "1"]) { old, _ in old }
+        func parse(_ value: [String: String]) throws -> [HolyTmuxAgentStateObservationKey: HolyTmuxAgentStateObservation] {
+            let pane = try HolyHostLinkPane(JSONEncoder().encode(value))
+            return try HolyAgentStateParser.parse(panes: [pane], endpoint: endpoint, observedAt: stamp)
+        }
+        #expect(try parse(row) == legacy)
+        row["session_name"] = "name\nwith\tseparators\u{1F}雪"
+        #expect(try parse(row).values.first?.key.sessionName == row["session_name"])
+        row["@holy_agent_state_v1"] = nil
+        #expect(throws: HolyTmuxAgentStateMonitorFailure.self) { _ = try parse(row) }
+    }
+}
+
+private final class MonitoringSSHFixture: @unchecked Sendable {
+    let route = "holy-p1-lab"
+    let process: Process
+    let input: Pipe
+    let folder: URL
+    let socket: String
+    let config: String
+    let log: String
+    let tmuxPath: String
+
+    init() throws {
+        process = Process()
+        input = Pipe()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-B", URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("ssh_fixture.py").path]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.standardError
+        try process.run()
+        try input.fileHandleForReading.close()
+        try output.fileHandleForWriting.close()
+        var line = Data()
+        while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty {
+            if byte == Data([10]) { break }
+            line.append(byte)
+        }
+        try output.fileHandleForReading.close()
+        let manifest = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        config = try #require(manifest["config"] as? String)
+        socket = try #require(manifest["socket"] as? String)
+        log = try #require(manifest["log"] as? String)
+        folder = URL(fileURLWithPath: try #require(manifest["folder"] as? String))
+        tmuxPath = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/tmux") ? "/opt/homebrew/bin/tmux" : "/usr/local/bin/tmux"
+        _ = try tmux(["set-option", "-t", "preserved", "@holy_runtime", "codex"])
+        try HolyAgentStateBridge.helperScript.write(to: folder.appendingPathComponent("producer.sh"), atomically: true, encoding: .utf8)
+    }
+
+    func launch() throws -> HolyHostLinkLaunch {
+        let production = try HolyHostLinkLaunch.ssh(destination: route)
+        return .init(executable: production.executable, arguments: ["-F", config] + production.arguments,
+                     source: production.source, digest: production.digest)
+    }
+
+    func read(_ registry: HolyHostLinkRegistry, owner: String, journal: Bool) async throws -> HolyHostLinkObservation {
+        try await registry.read(route: route, owner: owner, scopes: [socket], budgetMilliseconds: 1200,
+                                journalTimeoutMilliseconds: journal ? Int(HolyDatabaseSchema.busyTimeoutMilliseconds) : nil)
+    }
+
+    func eventually(_ registry: HolyHostLinkRegistry, predicate: (HolyHostLinkObservation) throws -> Bool) async throws -> HolyHostLinkObservation {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        var last = "No observation"
+        while ContinuousClock.now < deadline {
+            do {
+                let value = try await read(registry, owner: "monitor", journal: true)
+                if try predicate(value) { return value }
+                last = "state=\(value.state), journal=\(String(describing: value.journal)), identity=\(String(describing: value.snapshot?.identity))"
+                if let row = value.snapshot?.rows.first { last += ", row=" + (String(data: row, encoding: .utf8) ?? "Invalid UTF-8") }
+            } catch { last = String(describing: error) }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw HolyHostLinkFailure(code: "monitor_recovery_timeout", stage: "test", evidence: last)
+    }
+
+    func observation(_ value: HolyHostLinkObservation) throws -> HolyTmuxAgentStateObservation {
+        let snapshot = try #require(value.snapshot)
+        #expect(snapshot.coverage[socket]?.isComplete == true)
+        let endpoint = HolyTmuxAgentStateEndpoint(hostID: UUID(), hostLabel: "fixture", location: .remote(sshDestination: route), socketName: socket)
+        let observedAt = try #require(value.observedAt)
+        return try #require(HolyAgentStateParser.parse(panes: snapshot.rows.map(HolyHostLinkPane.init), endpoint: endpoint,
+                                                      observedAt: observedAt).values.first)
+    }
+
+    func sshSessionCount() throws -> Int {
+        try String(contentsOfFile: log, encoding: .utf8).components(separatedBy: "Starting session: command").count - 1
+    }
+
+    func tmux(_ arguments: [String]) throws -> String { try run(tmuxPath, ["-L", socket] + arguments) }
+
+    func hook(_ arguments: [String]) throws {
+        let pane = try tmux(["display-message", "-p", "-t", "preserved", "#{pane_id}"])
+        let address = try tmux(["display-message", "-p", "-t", "preserved", "#{socket_path},#{pid},0"])
+        _ = try run("/bin/sh", [folder.appendingPathComponent("producer.sh").path] + arguments,
+                    extra: ["TMUX": address, "TMUX_PANE": pane, "HOLY_AGENT_STATE_TTY": folder.appendingPathComponent("osc").path])
+    }
+
+    private func run(_ executable: String, _ arguments: [String], extra: [String: String] = [:]) throws -> String {
+        let child = Process(), output = Pipe()
+        child.executableURL = URL(fileURLWithPath: executable)
+        child.arguments = arguments
+        var env = ProcessInfo.processInfo.environment.filter { !["TMUX", "TMUX_PANE", "TMUX_TMPDIR"].contains($0.key) }
+        env["HOLY_HOST_STATE_DATABASE"] = folder.appendingPathComponent("host.sqlite3").path
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env.merge(extra) { _, value in value }
+        child.environment = env
+        child.standardOutput = output
+        child.standardError = output
+        try child.run()
+        let bytes = output.fileHandleForReading.readDataToEndOfFile()
+        child.waitUntilExit()
+        let text = try #require(String(data: bytes, encoding: .utf8))
+        guard child.terminationStatus == 0 else { throw HolyHostLinkFailure(code: "producer_fixture_failed", stage: "test", evidence: text) }
+        return text.trimmingCharacters(in: .newlines)
+    }
+
+    func close() async throws {
+        try input.fileHandleForWriting.close()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while process.isRunning && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        #expect(!process.isRunning && process.terminationStatus == 0)
+    }
+}

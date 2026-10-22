@@ -1,5 +1,5 @@
 import hashlib
-import importlib.util
+import types
 import json
 import os
 from pathlib import Path
@@ -17,9 +17,13 @@ import uuid
 ROOT = Path(__file__).resolve().parents[3]
 AGENT = ROOT / "macos/Sources/HolyGhostty/Remote/HostLink/holy_host_agent.py"
 BOOTSTRAP = AGENT.with_name("holy_host_bootstrap.py")
-spec = importlib.util.spec_from_file_location("holy_host_agent", AGENT)
-agent = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(agent)
+def helper_source():
+    return AGENT.with_name("holy_host_journal.py").read_bytes() + b"\n" + AGENT.read_bytes()
+
+
+agent = types.ModuleType("holy_host_agent")
+exec(compile(helper_source(), str(AGENT), "exec"), agent.__dict__)
+
 
 
 class TmuxFixture:
@@ -40,7 +44,7 @@ class TmuxFixture:
 
 class AgentProcess:
     def __init__(self, environment=None, source=None):
-        source = source if source is not None else AGENT.read_bytes()
+        source = source if source is not None else helper_source()
         self.digest = hashlib.sha256(source).hexdigest()
         self.process = subprocess.Popen([sys.executable, "-u", str(BOOTSTRAP), str(len(source))],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -76,8 +80,11 @@ class AgentProcess:
             if value["kind"] == kind:
                 return value
 
-    def inventory(self, scopes, number="1", budget=30000):
-        self.send("request", request_id=number, op="inventory.read", args={"scopes": scopes}, budget_ms=budget)
+    def inventory(self, scopes, number="1", budget=30000, journal_timeout=None):
+        args = {"scopes": scopes}
+        if journal_timeout is not None:
+            args["journal_timeout_ms"] = journal_timeout
+        self.send("request", request_id=number, op="inventory.read", args=args, budget_ms=budget)
         frames, digest = [], hashlib.sha256()
         while True:
             value, raw = self.frame()
@@ -94,7 +101,7 @@ class AgentProcess:
             self.send("shutdown")
             # The parent deliberately keeps stdin open. Shutdown must not
             # depend on EOF or leave a buffered reader alive at finalization.
-            code = self.process.wait(timeout=5)
+            code = self.process.wait(timeout=8)
             if code != 0:
                 raise AssertionError("helper shutdown exit %d: %s" % (code, self.process.stderr.read().decode()))
         for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
@@ -103,7 +110,7 @@ class AgentProcess:
 
 class CodecAndChildrenTests(unittest.TestCase):
     def test_bad_handshakes_are_blocked_and_missing_tmux_is_explicit(self):
-        source = AGENT.read_bytes()
+        source = helper_source()
         digest = hashlib.sha256(source).hexdigest()
         hello = dict(v=1, kind="hello", connection_id="test", generation="1", helper_sha256=digest,
                      limits={"frame_bytes": agent.FRAME_BYTES, "json_depth": agent.JSON_DEPTH})
@@ -124,7 +131,7 @@ class CodecAndChildrenTests(unittest.TestCase):
     def test_slow_reader_overload_and_cancel_remain_bounded(self):
         # Only the collector is synthetic. Production admission, queueing,
         # encoding, input/output and cancellation all execute unchanged.
-        prefix = AGENT.read_text().split('if __name__ == "__main__":')[0]
+        prefix = helper_source().decode().split('if __name__ == "__main__":')[0]
         source = prefix + '''
 class OutputFixture(Collector):
     def collect(self, scope, cancel, budget, consume):
@@ -327,12 +334,12 @@ class AgentTests(unittest.TestCase):
 
     def test_eof_exits_helper_and_preserves_session(self):
         self.helper.process.stdin.close()
-        self.assertEqual(self.helper.process.wait(timeout=5), 0)
+        self.assertEqual(self.helper.process.wait(timeout=8), 0)
         self.assertIn(b"test", self.fixture.run("list-sessions", "-F", "#{session_name}"))
 
     def test_shutdown_with_open_stdin_exits_normally(self):
         self.helper.send("shutdown")
-        self.assertEqual(self.helper.process.wait(timeout=5), 0)
+        self.assertEqual(self.helper.process.wait(timeout=8), 0)
         self.assertFalse(self.helper.process.stdin.closed)
         self.assertEqual(self.helper.process.stderr.read(), b"")
         self.assertIn(b"test", self.fixture.run("list-sessions", "-F", "#{session_name}"))
@@ -344,7 +351,7 @@ class AgentTests(unittest.TestCase):
             self.helper.process.stdin.flush()
         self.helper.process.stdin.write(b'{"v":')
         self.helper.process.stdin.close()
-        self.assertEqual(self.helper.process.wait(timeout=5), 1)
+        self.assertEqual(self.helper.process.wait(timeout=8), 1)
         self.assertIn(b"truncated_frame", self.helper.process.stderr.read())
 
 

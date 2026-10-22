@@ -1,4 +1,4 @@
-"""Read-only Host Link v1. Python 3.9+, stdlib only, never installs anything.
+"""Host Link v1 inventory and host journal. Python 3.9+, stdlib only.
 
 Only the protocol thread writes stdout. Each configured socket owns one bounded
 producer queue and transient tmux CLI process group. No tmux server is started,
@@ -36,6 +36,10 @@ FIELDS = (
     "@holy_working_directory", "@holy_command", "@holy_task_title", "@holy_task_source",
     "@holy_note_v1", "@holy_note_updated_at_v1", "@holy_today_pin_v1",
     "@holy_today_pin_updated_at_v1", "@holy_title_v1", "@holy_title_updated_at_v1",
+    "window_index", "pane_index", "pane_dead", "window_activity", "pid", "start_time",
+    "@holy_agent_state_owner_v1", "@holy_host_state_db_v1", "@holy_agent_state_v1",
+    "@holy_agent_last_finished_v1", "@holy_agent_last_used_v1", "@holy_seen_v1",
+    "@holy_harness_identity_v1", "@holy_watcher_v1",
 )
 IDENTITY_FIELDS = ("socket_path", "pid", "start_time", "uid", "session_id", "session_created",
                    "session_name", "window_id", "pane_id")
@@ -309,8 +313,152 @@ class Collector:
         return epoch
 
 
+class JournalWorker:
+    """One worker, one coalesced pending snapshot per configured socket.
+
+    SQLite's canonical busy wait is isolated from protocol and core collectors.
+    Retention is at most one active and one pending fleet, never poll history.
+    Replacing pending work preserves the latest independent durable registers;
+    a departing unsaved identity is counted and remains a visible failure.
+    """
+    def __init__(self, collector, timeout, wake):
+        self.collector, self.timeout, self.wake = collector, timeout, wake
+        self.cancel = threading.Event()
+        self.condition = threading.Condition()
+        self.pending, self.active = {}, None
+        self.retained = {}
+        self.last_success, self.errors, self.dropped = None, {}, 0
+        self.staged, self.completed, self.failed, self.coalesced = 0, 0, 0, 0
+        self.oldest = None
+        self.thread = threading.Thread(target=self.run, name="holy-host-journal")
+        self.thread.start()
+
+    @staticmethod
+    def key(row):
+        return (row["server_epoch"], row["session_id"], row["session_created"], row["pane_id"])
+
+    def stage(self, scope, rows):
+        with self.condition:
+            previous = self.pending.get(scope)
+            retained = self.retained.pop(scope, None)
+            if retained is not None:
+                self.merge(retained, rows)
+            if previous is not None:
+                self.merge(previous, rows)
+                self.coalesced += 1
+            if self.oldest is None:
+                self.oldest = time.monotonic()
+            self.pending[scope] = rows
+            self.staged += 1
+            self.condition.notify()
+
+    def merge(self, previous, rows):
+        # Called under the condition lock. Failed work owns its latest values
+        # until a successor saves them or explicitly reports a departed loss.
+        keys = {self.key(row) for row in rows}
+        self.dropped += sum(self.key(row) not in keys and any(row.get(key) for key in JOURNAL_OPTIONS) for row in previous)
+        by_key = {self.key(row): row for row in previous}
+        for row in rows:
+            old = by_key.get(self.key(row), {})
+            for option in JOURNAL_OPTIONS:
+                prior, value = old.get(option, ""), row.get(option, "")
+                if not prior:
+                    continue
+                if option in old.get("journal_conflicts", ()) and journal_stamp(prior) >= journal_stamp(value):
+                    row.setdefault("journal_conflicts", []).append(option)
+                if prior == value:
+                    continue
+                if not value or journal_stamp(prior) > journal_stamp(value):
+                    row[option] = prior
+                elif journal_stamp(prior) == journal_stamp(value):
+                    if option == "@holy_seen_v1":
+                        row[option] = max((prior, value), key=journal_canonical)
+                    elif journal_canonical(prior) != journal_canonical(value):
+                        row.setdefault("journal_conflicts", []).append(option)
+
+    def status(self):
+        with self.condition:
+            error = next(iter(self.errors.values()), "")
+            return dict(state="failed" if error or self.dropped else
+                        ("pending" if self.pending or self.active is not None else "healthy"),
+                        error=error or ("unsaved_departed" if self.dropped else ""),
+                        last_success_ms=self.last_success, lag_ms=int((time.monotonic() - self.oldest) * 1000) if self.oldest else 0,
+                        pending_scopes=len(self.pending), active_workers=int(self.active is not None),
+                        retained_scopes=len(self.retained),
+                        staged=self.staged, completed=self.completed, failed=self.failed,
+                        coalesced=self.coalesced, unsaved_departed=self.dropped)
+
+    def restore(self, row, option, saved):
+        # The journal key intentionally survives a tmux restart; the mutation
+        # target must still be the incarnation observed by this helper.
+        scope = row["socket_id"]
+        epoch, members, _ = self.collector.census(scope, self.cancel, self.timeout)
+        member = tuple(row[key] for key in IDENTITY_FIELDS[4:])
+        if epoch != row["server_epoch"] or member not in members:
+            raise JournalError("restore_identity_changed")
+        conditions = ["#{!:#{" + option + "}}"]
+        for key in ("pid", "start_time", "session_id", "session_created", "pane_id"):
+            value = row[key]
+            if not re.fullmatch(r"[$%]?[0-9]+", value):
+                raise JournalError("invalid_restore_identity")
+            conditions.append("#{==:#{" + key + "}," + value + "}")
+        condition = conditions.pop()
+        for item in conditions:
+            condition = "#{&&:" + item + "," + condition + "}"
+        flag, destination = ("-q", row["session_id"]) if option == "@holy_seen_v1" else ("-pq", row["pane_id"])
+        command = "set-option " + flag + " -t " + destination + " " + option + " " + journal_quote(saved)
+        prefix = [self.collector.tmux, "-N", "-L", scope]
+        self.collector.children.run(prefix + ["if-shell", "-F", "-t", row["pane_id"], condition, command],
+                                    self.cancel, self.timeout, lambda _: None, self.collector.environment)
+        result = bytearray()
+        self.collector.children.run(prefix + ["display-message", "-p", "-t", row["pane_id"], "#{" + option + "}"],
+                                    self.cancel, self.timeout, result.extend, self.collector.environment)
+        return result.decode("utf-8").rstrip("\n")
+
+    def run(self):
+        while not self.cancel.is_set():
+            with self.condition:
+                self.condition.wait_for(lambda: self.pending or self.cancel.is_set())
+                if self.cancel.is_set():
+                    return
+                scope = next(iter(self.pending))
+                rows = self.pending.pop(scope)
+                self.active = scope
+            error = None
+            try:
+                journal_sync(rows, self.restore, self.timeout, canceled=self.cancel.is_set)
+            except Exception as caught:
+                error = type(caught).__name__ + ":" + str(caught)[:DIAGNOSTIC_BYTES // 2]
+            with self.condition:
+                self.active = None
+                if error:
+                    self.failed += 1
+                    self.errors[scope] = scope + ":" + error
+                    if scope in self.pending:
+                        self.merge(rows, self.pending[scope])
+                    else:
+                        self.retained[scope] = rows
+                else:
+                    self.completed += 1
+                    self.last_success = int(time.time() * 1000)
+                    self.errors.pop(scope, None)
+                    if not self.pending and not self.errors:
+                        self.oldest = None
+            self.wake()
+
+    def close(self):
+        self.cancel.set()
+        with self.condition:
+            self.condition.notify()
+        # sqlite busy_timeout is the only uncancelable region. No second DB
+        # or child starts after cancellation, and every handle closes on exit.
+        self.thread.join(self.timeout + TERM_SECONDS + REAP_SECONDS + 0.25)
+        if self.thread.is_alive():
+            raise LinkError("journal_cleanup_failed", "cleanup")
+
+
 class Inventory:
-    def __init__(self, request, collector, wake, frame_bytes):
+    def __init__(self, request, collector, wake, frame_bytes, journal=None):
         self.request_id = request["request_id"]
         self.scopes = request["args"]["scopes"]
         self.budget = request["budget_ms"] / 1000
@@ -322,6 +470,7 @@ class Inventory:
         self.chunks, self.rows, self.hash = 0, 0, hashlib.sha256()
         self.active_scope = None
         self.next_scope = 0
+        self.journal = journal
         for scope in self.scopes:
             thread = threading.Thread(target=self.worker, args=(scope, collector, wake), daemon=True)
             self.threads.append(thread)
@@ -339,10 +488,19 @@ class Inventory:
             raise LinkError("canceled")
 
         epoch = None
+        journal_rows = []
         try:
             def row(value):
                 nonlocal epoch
                 epoch = value["server_epoch"]
+                if self.journal and (value.get("@holy_runtime") or value.get("@holy_agent_state_owner_v1") == "holy"):
+                    staged = {key: value.get(key, "") for key in JOURNAL_FIELDS + (
+                        "socket_id", "server_epoch", "session_created", "window_id", "pid", "start_time")}
+                    for option in JOURNAL_OPTIONS:
+                        if staged[option] and not journal_valid(option, staged[option]):
+                            staged.setdefault("journal_invalid", []).append(option)
+                            staged[option] = ""
+                    journal_rows.append(staged)
                 raw = encode(value)
                 if len(raw) <= self.part_bytes:
                     put(("row", raw))
@@ -352,6 +510,8 @@ class Inventory:
                         put(("part", {"part": str(part), "final": offset + len(block) == len(raw),
                                       "data": base64.b64encode(block).decode("ascii")}))
             epoch = collector.collect(scope, self.cancel, self.budget, row)
+            if self.journal:
+                self.journal.stage(scope, journal_rows)
             coverage = {"socket_id": scope, "status": "complete", "server_epoch": epoch}
         except (LinkError, OSError, UnicodeError, MemoryError) as error:
             code = error.code if isinstance(error, LinkError) else type(error).__name__
@@ -381,6 +541,7 @@ class Agent:
         self.control = []
         self.identity = None
         self.inventory = None
+        self.journal = None
         self.seen_request = 0
         self.frame_bytes = FRAME_BYTES
         self.pending = b""
@@ -464,7 +625,7 @@ class Agent:
             self.enqueue("welcome", minor=0, helper_sha256=self.digest, uid=str(os.getuid()),
                          boot_id=boot, python=sys.executable, python_version=sys.version.split()[0],
                          tmux=self.collector.tmux, tmux_version=version.decode().strip(),
-                         capabilities=["inventory.v1", "inventory.row_parts", "cancel", "heartbeat"],
+                         capabilities=["inventory.v1", "inventory.row_parts", "registers.v1", "journal.v1", "cancel", "heartbeat"],
                          limits={"frame_bytes": self.frame_bytes, "json_depth": JSON_DEPTH})
             return
         if type(value.get("v")) is not int or value["v"] != 1 \
@@ -494,9 +655,11 @@ class Agent:
         self.seen_request = int(request_id)
         args = value.get("args")
         scopes = args.get("scopes") if isinstance(args, dict) else None
-        if value.get("op") != "inventory.read" or not isinstance(scopes, list) or not 1 <= len(scopes) <= 2 \
+        journal_timeout = args.get("journal_timeout_ms") if isinstance(args, dict) else None
+        if value.get("op") != "inventory.read" or not isinstance(scopes, list) or not scopes \
                 or any(not isinstance(scope, str) or not scope or "/" in scope or "\x00" in scope for scope in scopes) \
-                or len(set(scopes)) != len(scopes) or (len(scopes) == 2 and set(scopes) != {"default", "holy"}) \
+                or len(set(scopes)) != len(scopes) \
+                or (journal_timeout is not None and (type(journal_timeout) is not int or not 0 < journal_timeout <= (1 << 31) - 1)) \
                 or type(value.get("budget_ms")) is not int or not 0 < value["budget_ms"] <= (1 << 63) - 1:
             self.enqueue("error", request_id=request_id, code="invalid_request", stage="admission", retry="none")
         elif self.inventory:
@@ -504,7 +667,13 @@ class Agent:
         elif not hasattr(self, "collector"):
             self.enqueue("error", request_id=request_id, code="dependency_missing", stage="inventory", retry="blocked")
         else:
-            self.inventory = Inventory(value, self.collector, self.wake, self.frame_bytes)
+            if journal_timeout is not None:
+                if self.journal is None:
+                    self.journal = JournalWorker(self.collector, journal_timeout / 1000, self.wake)
+                elif self.journal.timeout != journal_timeout / 1000:
+                    self.enqueue("error", request_id=request_id, code="journal_policy_changed", stage="journal", retry="none")
+                    return
+            self.inventory = Inventory(value, self.collector, self.wake, self.frame_bytes, self.journal)
             self.enqueue("accepted", request_id=request_id)
             self.enqueue("snapshot_begin", request_id=request_id, snapshot_id=request_id, component="inventory",
                          schema="inventory.v1", started_at_ns=str(time.monotonic_ns()), scopes=scopes)
@@ -548,7 +717,7 @@ class Agent:
             raw = self.frame("snapshot_end", request_id=work.request_id, snapshot_id=work.request_id,
                              finished_at_ns=str(time.monotonic_ns()), chunks=str(work.chunks), rows=str(work.rows),
                              sha256=work.hash.hexdigest(), coverage=list(work.coverage.values()),
-                             children=self.children.counts())
+                             children=self.children.counts(), journal=self.journal.status() if self.journal else None)
             self.inventory = None
             return raw
         return b""
@@ -563,7 +732,7 @@ class Agent:
                 if self.closed.is_set():
                     break
                 if self.identity and now - self.last_heartbeat >= HEARTBEAT_SECONDS:
-                    self.enqueue("heartbeat", children=self.children.counts())
+                    self.enqueue("heartbeat", children=self.children.counts(), journal=self.journal.status() if self.journal else None)
                     self.last_heartbeat = now
                 if not self.pending:
                     self.pending = self.control.pop(0) if self.control else self.inventory_frame()
@@ -592,6 +761,8 @@ class Agent:
             self.closed.set()
             if self.inventory:
                 self.inventory.close()
+            if self.journal:
+                self.journal.close()
             self.selector.close()
             os.close(self.wake_read)
             os.close(self.wake_write)
