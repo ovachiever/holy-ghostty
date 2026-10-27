@@ -10,6 +10,7 @@ struct HolyArchiveResearchModelResponse: Equatable, Sendable {
     let responseID: String
     let text: String
     let toolCalls: [HolyArchiveResearchToolCall]
+    var stateJSON: String?
 }
 
 struct HolyArchiveResearchRequest {
@@ -20,6 +21,7 @@ struct HolyArchiveResearchRequest {
     let previousResponseID: String?
     let tools: [[String: Any]]
     let allowTools: Bool
+    var stateJSON: String = "{}"
 }
 
 protocol HolyArchiveResearchModeling: Sendable {
@@ -73,20 +75,7 @@ struct HolyArchiveOpenAIResearchModel: HolyArchiveResearchModeling {
         _ researchRequest: HolyArchiveResearchRequest
     ) async throws -> HolyArchiveResearchModelResponse {
         guard let apiKey = await resolvedAPIKey() else { throw HolyArchiveResearchError.missingAPIKey }
-        var body: [String: Any] = [
-            "model": researchRequest.model,
-            "instructions": researchRequest.instructions,
-            "input": researchRequest.input,
-            "tools": researchRequest.tools,
-            "tool_choice": researchRequest.allowTools ? "auto" : "none",
-            "reasoning": ["effort": researchRequest.reasoningEffort, "summary": "auto"],
-            "store": true,
-            "parallel_tool_calls": true,
-            "truncation": "auto",
-        ]
-        if let previousResponseID = researchRequest.previousResponseID {
-            body["previous_response_id"] = previousResponseID
-        }
+        let body = Self.body(researchRequest)
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -97,7 +86,9 @@ struct HolyArchiveOpenAIResearchModel: HolyArchiveResearchModeling {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
-        let (data, response) = try await URLSession(configuration: configuration).data(for: request)
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw HolyArchiveResearchError.invalidResponse("No HTTP response was returned.")
         }
@@ -112,6 +103,9 @@ struct HolyArchiveOpenAIResearchModel: HolyArchiveResearchModeling {
               let output = payload["output"] as? [[String: Any]] else {
             throw HolyArchiveResearchError.invalidResponse("The response id or output array was missing.")
         }
+        if let status = payload["status"] as? String, status != "completed" {
+            throw HolyArchiveResearchError.invalidResponse("OpenAI response is \(status); the answer is incomplete.")
+        }
         var texts: [String] = []
         var calls: [HolyArchiveResearchToolCall] = []
         for item in output {
@@ -123,13 +117,36 @@ struct HolyArchiveOpenAIResearchModel: HolyArchiveResearchModeling {
                 }
             case "function_call":
                 guard let callID = item["call_id"] as? String,
-                      let name = item["name"] as? String else { continue }
+                      let name = item["name"] as? String else {
+                    throw HolyArchiveResearchError.invalidResponse("OpenAI tool call was malformed.")
+                }
                 let arguments = item["arguments"] as? String ?? "{}"
                 calls.append(.init(callID: callID, name: name, argumentsJSON: arguments))
             default: continue
             }
         }
         return .init(responseID: responseID, text: texts.joined(separator: "\n"), toolCalls: calls)
+    }
+
+    static func body(_ researchRequest: HolyArchiveResearchRequest) -> [String: Any] {
+        var body: [String: Any] = [
+            "model": researchRequest.model,
+            "instructions": researchRequest.instructions,
+            "input": researchRequest.input,
+            "tools": researchRequest.tools,
+            "tool_choice": researchRequest.allowTools ? "auto" : "none",
+            "store": true,
+            "parallel_tool_calls": true,
+            "truncation": "auto",
+        ]
+        if researchRequest.reasoningEffort != "default" {
+            body["reasoning"] = ["effort": researchRequest.reasoningEffort]
+        }
+        if let previousResponseID = researchRequest.previousResponseID {
+            body["previous_response_id"] = previousResponseID
+        }
+
+        return body
     }
 }
 
@@ -478,12 +495,12 @@ actor HolyArchiveResearchAgent {
 
     private let repository: HolyArchiveRepository
     private let tools: HolyArchiveResearchTools
-    private let model: any HolyArchiveResearchModeling
+    private let model: (any HolyArchiveResearchModeling)?
 
     init(
         repository: HolyArchiveRepository,
         tools: HolyArchiveResearchTools,
-        model: any HolyArchiveResearchModeling = HolyArchiveOpenAIResearchModel()
+        model: (any HolyArchiveResearchModeling)? = nil
     ) {
         self.repository = repository
         self.tools = tools
@@ -492,40 +509,75 @@ actor HolyArchiveResearchAgent {
 
     func startChat(
         model modelName: String = "gpt-5.6",
-        reasoningEffort: String = "xhigh"
+        reasoningEffort: String = "xhigh",
+        provider: HolyArchiveResearchProvider? = nil
     ) throws -> HolyArchiveResearchChat {
         let now = Date.now
         let metadata = Self.json(["reasoning_effort": reasoningEffort])
         let chat = HolyArchiveResearchChat(
             id: UUID().uuidString.lowercased(), title: "New chat", createdAt: now,
-            updatedAt: now, backend: model.backend, model: modelName,
+            updatedAt: now, backend: model?.backend ?? (provider ?? .infer(modelName)).rawValue, model: modelName,
             stateJSON: "{}", metadataJSON: metadata
         )
         try repository.saveChat(chat)
         return chat
     }
 
-    func runTurn(chatID: String, userText: String) async -> HolyArchiveResearchAnswer {
+    func runTurn(
+        chatID: String, userText: String,
+        modelName: String? = nil, reasoningEffort: String? = nil,
+        provider: HolyArchiveResearchProvider? = nil
+    ) async -> HolyArchiveResearchAnswer {
         let prompt = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return .init(text: "Ask a question about the archive first.", citedSessionIDs: [], recommendedSessionID: nil) }
         do {
             guard var chat = try repository.chat(id: chatID) else {
                 throw HolyArchiveResearchError.invalidResponse("Chat \(chatID) does not exist.")
             }
+            let selectedModel = modelName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? chat.model
+            guard !selectedModel.isEmpty else {
+                throw HolyArchiveResearchError.invalidResponse("Choose a model before sending.")
+            }
+            let selectedBackend = provider?.rawValue ?? chat.backend
+            if selectedModel != chat.model || selectedBackend != chat.backend {
+                // Provider response IDs and signed thinking blocks cannot cross models.
+                chat.stateJSON = "{}"
+                chat.model = selectedModel
+                chat.backend = selectedBackend
+            }
+            if let reasoningEffort { chat.metadataJSON = Self.json(["reasoning_effort": reasoningEffort]) }
+            let selectedProvider = HolyArchiveResearchProvider(rawValue: chat.backend) ?? .infer(chat.model)
+            let model: any HolyArchiveResearchModeling = self.model
+                ?? (selectedProvider == .anthropic
+                    ? HolyArchiveAnthropicResearchModel() as any HolyArchiveResearchModeling
+                    : HolyArchiveOpenAIResearchModel() as any HolyArchiveResearchModeling)
             let turnStartState = chat.stateJSON
             let previousResponseID = Self.responseID(from: chat.stateJSON)
             let effort = Self.reasoningEffort(from: chat.metadataJSON)
             if chat.title == "New chat" { chat.title = Self.chatTitle(prompt) }
             chat.updatedAt = .now
             try repository.saveChat(chat)
+            let priorMessages = try repository.researchMessages(chatID: chatID)
+            var input: [[String: Any]] = []
+            if chat.stateJSON == "{}" {
+                // Replay persisted conversation and retrieved evidence when changing models.
+                // Tool records become quoted context, never orphan provider tool calls.
+                input = priorMessages.map { message in
+                    let role = message.role == .assistant ? "assistant" : "user"
+                    let content = message.role == .tool ? "Previously retrieved archive evidence:\n\(message.content)" : message.content
+                    return ["role": role, "content": [["type": "input_text", "text": content]]]
+                }
+            }
             _ = try repository.appendResearchMessage(chatID: chatID, role: .user, content: prompt)
-
-            var input: [[String: Any]] = [[
+            input.append([
                 "role": "user",
                 "content": [["type": "input_text", "text": prompt]],
-            ]]
+            ])
             var responseID = previousResponseID
             var cited: [String] = []
+            for message in priorMessages {
+                for id in message.citedSessionIDs where !cited.contains(id) { cited.append(id) }
+            }
             var toolCallCount = 0
             var guardedOutputCharacters = 0
             var allowTools = true
@@ -539,10 +591,11 @@ actor HolyArchiveResearchAgent {
                         input: input,
                         previousResponseID: responseID,
                         tools: HolyArchiveResearchTools.definitions,
-                        allowTools: allowTools
+                        allowTools: allowTools,
+                        stateJSON: chat.stateJSON
                     ))
                     responseID = response.responseID
-                    chat.stateJSON = Self.json(["response_id": response.responseID])
+                    chat.stateJSON = response.stateJSON ?? Self.json(["response_id": response.responseID])
                     chat.updatedAt = .now
                     try repository.saveChat(chat)
 

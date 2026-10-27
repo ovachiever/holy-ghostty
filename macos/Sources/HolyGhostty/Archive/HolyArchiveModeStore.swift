@@ -82,6 +82,10 @@ final class HolyArchiveModeStore: ObservableObject {
     @Published var selectedChatID: String?
     @Published var researchModel: String
     @Published var reasoningEffort: String
+    @Published var researchProvider: HolyArchiveResearchProvider
+    @Published private(set) var researchModels: [HolyArchiveResearchProvider: [HolyArchiveResearchModelOption]] = [:]
+    @Published private(set) var researchCatalogErrors: [HolyArchiveResearchProvider: String] = [:]
+    @Published private(set) var loadingResearchCatalogs: Set<HolyArchiveResearchProvider> = []
     @Published var searchFocusNonce = 0
     @Published var researchFocusNonce = 0
     @Published var visibleTranscriptMessageID: String?
@@ -118,8 +122,12 @@ final class HolyArchiveModeStore: ObservableObject {
         self.registry = registry
         self.remoteHostsProvider = remoteHostsProvider
         self.resumeHandler = resumeHandler
-        self.researchModel = UserDefaults.standard.string(forKey: "holy.intelligence.deep.model")
+        let initialResearchModel = UserDefaults.standard.string(forKey: "holy.archive.research.model")
+            ?? UserDefaults.standard.string(forKey: "holy.intelligence.deep.model")
             ?? HolyIntelligenceRole.deep.defaultModel
+        self.researchModel = initialResearchModel
+        self.researchProvider = UserDefaults.standard.string(forKey: "holy.archive.research.provider")
+            .flatMap(HolyArchiveResearchProvider.init(rawValue:)) ?? .infer(initialResearchModel)
         self.reasoningEffort = UserDefaults.standard.string(forKey: "holy.archive.research.effort") ?? "xhigh"
         let pacer = HolyArchiveWritePacer(isForeground: {
             await MainActor.run { NSApp.isActive }
@@ -895,6 +903,94 @@ final class HolyArchiveModeStore: ObservableObject {
         }
     }
 
+    var researchModelOption: HolyArchiveResearchModelOption {
+        researchModels[researchProvider]?.first(where: { $0.id == researchModel })
+            ?? (researchProvider == .openai ? .openAI(researchModel)
+                : .init(id: researchModel, title: researchModel, efforts: ["default"]))
+    }
+
+    var canSubmitResearch: Bool {
+        !isResearching && researchDraft.holyArchiveNilIfBlank != nil && researchModel.holyArchiveNilIfBlank != nil
+    }
+
+    var researchEfforts: [String] {
+        let efforts = researchModelOption.efforts
+        // An existing chat's saved setting remains visible until explicitly changed.
+        return efforts.contains(reasoningEffort) ? efforts : efforts + [reasoningEffort]
+    }
+
+    func selectResearchProvider(_ provider: HolyArchiveResearchProvider) {
+        guard !isResearching, researchProvider != provider else { return }
+        researchProvider = provider
+        researchModel = UserDefaults.standard.string(forKey: "holy.archive.research.\(provider.rawValue).model")
+            ?? ""
+        reasoningEffort = "default"
+        saveResearchSelection()
+    }
+
+    func selectResearchModel(_ model: String) {
+        guard !isResearching else { return }
+        researchModel = model
+        if !researchModelOption.efforts.contains(reasoningEffort) { reasoningEffort = "default" }
+        saveResearchSelection()
+    }
+
+    func selectResearchEffort(_ effort: String) {
+        guard !isResearching else { return }
+        reasoningEffort = effort
+        saveResearchSelection()
+    }
+
+    private func saveResearchSelection() {
+        let defaults = UserDefaults.standard
+        defaults.set(researchProvider.rawValue, forKey: "holy.archive.research.provider")
+        defaults.set(researchModel, forKey: "holy.archive.research.model")
+        defaults.set(researchModel, forKey: "holy.archive.research.\(researchProvider.rawValue).model")
+        defaults.set(reasoningEffort, forKey: "holy.archive.research.effort")
+    }
+
+    func refreshResearchModels(_ provider: HolyArchiveResearchProvider) async {
+        guard !loadingResearchCatalogs.contains(provider) else { return }
+        loadingResearchCatalogs.insert(provider)
+        defer { loadingResearchCatalogs.remove(provider) }
+        do {
+            let models = try await HolyArchiveResearchAPI().models(provider: provider)
+            researchModels[provider] = models
+            researchCatalogErrors[provider] = models.isEmpty ? "No models returned. Enter a model ID or refresh." : nil
+        } catch {
+            researchCatalogErrors[provider] = error.localizedDescription
+        }
+    }
+
+    func resolveResearchModel() async {
+        let provider = researchProvider
+        let name = researchModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard provider == .anthropic, !name.isEmpty,
+              researchModels[provider]?.contains(where: { $0.id == name }) != true else { return }
+        do {
+            // Debounce custom IDs; cancellation prevents requests for every keystroke.
+            try await Task.sleep(nanoseconds: 400_000_000)
+            let encoded = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? name
+            let option = try HolyArchiveResearchModelOption.anthropic(
+                await HolyArchiveResearchAPI().json(provider: provider, path: "models/\(encoded)")
+            )
+            guard researchProvider == provider, researchModel == name else { return }
+            let alias = HolyArchiveResearchModelOption(
+                id: name, title: option.title, efforts: option.efforts,
+                adaptiveThinking: option.adaptiveThinking, budgetThinking: option.budgetThinking,
+                maxTokens: option.maxTokens
+            )
+            researchModels[provider, default: []].removeAll { $0.id == name }
+            researchModels[provider, default: []].append(alias)
+            researchCatalogErrors[provider] = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            guard researchProvider == provider, researchModel == name, !Task.isCancelled else { return }
+            researchCatalogErrors[provider] = error.localizedDescription
+        }
+    }
+
     func showOrFocusChat() {
         if !chatIsPresented {
             chatIsPresented = true
@@ -909,12 +1005,16 @@ final class HolyArchiveModeStore: ObservableObject {
     }
 
     func newChat() {
-        guard let researchAgent else { return }
+        guard let researchAgent, !isResearching else { return }
+        let model = researchModel
+        let effort = reasoningEffort
+        let provider = researchProvider
         Task {
             do {
                 let chat = try await researchAgent.startChat(
-                    model: researchModel,
-                    reasoningEffort: reasoningEffort
+                    model: model,
+                    reasoningEffort: effort,
+                    provider: provider
                 )
                 selectedChatID = chat.id
                 researchMessages = []
@@ -931,10 +1031,17 @@ final class HolyArchiveModeStore: ObservableObject {
         guard let researchAgent, let chatID = selectedChatID, !isResearching else { return }
         let value = researchDraft.split(whereSeparator: \Character.isWhitespace).joined(separator: " ")
         guard !value.isEmpty else { return }
+        let model = researchModel
+        let effort = reasoningEffort
+        let provider = researchProvider
+        guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         researchDraft = ""
         isResearching = true
         Task {
-            _ = await researchAgent.runTurn(chatID: chatID, userText: value)
+            _ = await researchAgent.runTurn(
+                chatID: chatID, userText: value,
+                modelName: model, reasoningEffort: effort, provider: provider
+            )
             isResearching = false
             loadChat(chatID)
             refreshRecentChats()
@@ -951,13 +1058,14 @@ final class HolyArchiveModeStore: ObservableObject {
     }
 
     func loadChat(_ id: String) {
-        guard let repository else { return }
+        guard let repository, !isResearching else { return }
         do {
             selectedChatID = id
             researchMessages = try repository.researchMessages(chatID: id)
             if let chat = try repository.chat(id: id) {
                 researchModel = chat.model
                 reasoningEffort = Self.effort(from: chat.metadataJSON)
+                researchProvider = HolyArchiveResearchProvider(rawValue: chat.backend) ?? .infer(chat.model)
             }
             chatHistoryIsPresented = false
         } catch {
@@ -975,7 +1083,7 @@ final class HolyArchiveModeStore: ObservableObject {
     }
 
     func deleteSelectedChat() {
-        guard let repository, let selectedChatID else { return }
+        guard let repository, let selectedChatID, !isResearching else { return }
         do {
             try repository.deleteChat(id: selectedChatID)
             self.selectedChatID = nil

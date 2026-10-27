@@ -682,6 +682,40 @@ struct HolyArchiveModeTests {
         }
     }
 
+    @Test func researchSelectionChangesTheNextTurnAndPreservesConversation() async throws {
+        try await withRepositoryAsync { repository, _, _ in
+            let model = SelectionResearchModel()
+            let tools = HolyArchiveResearchTools(
+                repository: repository, search: HolyArchiveHybridSearch(repository: repository, embedder: nil)
+            )
+            let agent = HolyArchiveResearchAgent(repository: repository, tools: tools, model: model)
+            let chat = try await agent.startChat(model: "gpt-5.6", reasoningEffort: "high")
+            _ = await agent.runTurn(chatID: chat.id, userText: "Remember this question")
+            _ = try repository.appendResearchMessage(chatID: chat.id, role: .tool,
+                content: "Retrieved evidence", citedSessionIDs: ["known-session"])
+            let switched = await agent.runTurn(chatID: chat.id, userText: "Now use Claude",
+                                   modelName: "claude-test", reasoningEffort: "max", provider: .anthropic)
+            #expect(switched.citedSessionIDs == ["known-session"])
+            let loaded = try repository.chat(id: chat.id)
+            let saved = try #require(loaded)
+            #expect(saved.backend == "anthropic")
+            #expect(saved.model == "claude-test")
+            #expect(saved.metadataJSON.contains("max"))
+            let requests = await model.history()
+            #expect(requests[1].model == "claude-test")
+            #expect(requests[1].effort == "max")
+            #expect(requests[1].previous == nil)
+            #expect(requests[1].input.contains("Remember this question"))
+            #expect(requests[1].input.contains("Recorded answer"))
+            #expect(requests[1].input.contains("Retrieved evidence"))
+            _ = await agent.runTurn(chatID: chat.id, userText: "Continue", reasoningEffort: "low")
+            let continuation = await model.history()
+            #expect(continuation[2].previous == "response-2")
+            #expect(continuation[2].effort == "low")
+            #expect(!continuation[2].input.contains("Remember this question"))
+        }
+    }
+
     @Test func researchFailureRollsBackStateAndKeepsCompletedToolWork() async throws {
         try await withRepositoryAsync { repository, _, root in
             let session = sampleSession(id: "rollback-session")
@@ -1334,4 +1368,22 @@ private enum ScriptedResearchError: LocalizedError {
     case expectedFailure
 
     var errorDescription: String? { "Expected scripted failure" }
+}
+
+private actor SelectionResearchModel: HolyArchiveResearchModeling {
+    nonisolated let backend = "openai"
+    struct Recorded: Sendable {
+        let model: String
+        let effort: String
+        let previous: String?
+        let input: String
+    }
+    private var requests: [Recorded] = []
+    func respond(_ request: HolyArchiveResearchRequest) async throws -> HolyArchiveResearchModelResponse {
+        let data = try JSONSerialization.data(withJSONObject: request.input)
+        requests.append(.init(model: request.model, effort: request.reasoningEffort,
+                              previous: request.previousResponseID, input: try #require(String(data: data, encoding: .utf8))))
+        return .init(responseID: "response-\(requests.count)", text: "Recorded answer", toolCalls: [])
+    }
+    func history() -> [Recorded] { requests }
 }

@@ -657,23 +657,7 @@ struct HolyArchiveModeView: View {
                     if let id = store.researchMessages.last?.id { proxy.scrollTo(id, anchor: .bottom) }
                 }
             }
-            HStack(spacing: Metrics.s3) {
-                Text("model").foregroundStyle(Palette.muted)
-                TextField("model", text: $store.researchModel)
-                    .textFieldStyle(.plain)
-                    .frame(width: Metrics.columnWidth(contentCharacters: 24, headerCharacters: 5))
-                    .onChange(of: store.researchModel) { UserDefaults.standard.set($0, forKey: "holy.intelligence.deep.model") }
-                Text("effort").foregroundStyle(Palette.muted)
-                Picker("", selection: $store.reasoningEffort) {
-                    ForEach(["low", "medium", "high", "xhigh"], id: \.self) { Text($0).tag($0) }
-                }
-                .labelsHidden()
-                .fixedSize()
-                .onChange(of: store.reasoningEffort) { UserDefaults.standard.set($0, forKey: "holy.archive.research.effort") }
-                Spacer(minLength: 0)
-            }
-            .padding(.vertical, Metrics.s2)
-            .overlay(alignment: .top) { rule }
+            researchModelPicker
             HStack(spacing: Metrics.s2) {
                 TextField("ask the archive researcher", text: $store.researchDraft)
                     .textFieldStyle(.plain)
@@ -688,15 +672,98 @@ struct HolyArchiveModeView: View {
                     store.submitResearch()
                 } label: {
                     Text("[send]").foregroundStyle(
-                        store.isResearching || store.researchDraft.holyArchiveNilIfBlank == nil ? Palette.faint : Palette.green
+                        store.canSubmitResearch ? Palette.green : Palette.faint
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isResearching || store.researchDraft.holyArchiveNilIfBlank == nil)
+                .disabled(!store.canSubmitResearch)
             }
             .padding(.vertical, Metrics.s2)
         }
         .padding(.trailing, Metrics.s4)
+    }
+
+    private var researchModelPicker: some View {
+        VStack(alignment: .leading, spacing: Metrics.s1) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Metrics.s3) {
+                    researchModelControls
+                    researchEffortControl
+                }
+                VStack(alignment: .leading, spacing: Metrics.s2) {
+                    researchModelControls
+                    researchEffortControl
+                }
+            }
+            .disabled(store.isResearching)
+            if let error = store.researchCatalogErrors[store.researchProvider] {
+                Text(error).font(.caption).foregroundStyle(Palette.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Applies to the next message. Uses your provider API key.")
+                .font(.caption).foregroundStyle(Palette.muted)
+        }
+        .padding(.vertical, Metrics.s2)
+        .overlay(alignment: .top) { rule }
+        .task(id: store.researchProvider) {
+            if store.researchModels[store.researchProvider] == nil {
+                await store.refreshResearchModels(store.researchProvider)
+            }
+        }
+        .task(id: "\(store.researchProvider.rawValue):\(store.researchModel)") {
+            await store.resolveResearchModel()
+        }
+    }
+
+    private var researchModelControls: some View {
+        HStack(spacing: Metrics.s2) {
+            Picker("Provider", selection: Binding(
+                get: { store.researchProvider }, set: { store.selectResearchProvider($0) }
+            )) {
+                ForEach(HolyArchiveResearchProvider.allCases, id: \.self) {
+                    Text($0.title).tag($0)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+            Menu("Models") {
+                ForEach(store.researchModels[store.researchProvider] ?? []) { model in
+                    Button(model.title == model.id ? model.id : "\(model.title) (\(model.id))") {
+                        store.selectResearchModel(model.id)
+                    }
+                }
+                Divider()
+                Button("Refresh models") {
+                    Task { await store.refreshResearchModels(store.researchProvider) }
+                }
+            }
+            .fixedSize()
+            TextField("Model ID", text: Binding(
+                get: { store.researchModel }, set: { store.selectResearchModel($0) }
+            ))
+            .textFieldStyle(.plain)
+            .frame(minWidth: 100, idealWidth: 240)
+            .help("Select from Models or enter any model ID available to your API account.")
+            if store.loadingResearchCatalogs.contains(store.researchProvider) {
+                ProgressView().controlSize(.small)
+            }
+        }
+    }
+
+    private var researchEffortControl: some View {
+        HStack(spacing: Metrics.s2) {
+            Text("intelligence").foregroundStyle(Palette.muted)
+            Picker("Intelligence", selection: Binding(
+                get: { store.reasoningEffort }, set: { store.selectResearchEffort($0) }
+            )) {
+                ForEach(store.researchEfforts, id: \.self) { effort in
+                    Text(HolyArchiveResearchModelOption.effortTitle(effort)).tag(effort)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
     }
 
     private var chatHistory: some View {
