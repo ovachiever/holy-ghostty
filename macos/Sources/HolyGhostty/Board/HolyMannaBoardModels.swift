@@ -31,10 +31,60 @@ struct HolyMannaBoardContext: Equatable, Sendable {
     static func focused(session: HolySession?) -> Self {
         guard let session else { return .init(boardRoot: nil, remoteHost: nil) }
         let transport = session.record.launchSpec.transport.normalized
+        let remoteHost = transport.isRemote ? transport.sshDestination : nil
         return .init(
-            boardRoot: session.ownership.repositoryRoot ?? session.workingDirectory,
-            remoteHost: transport.isRemote ? transport.sshDestination : nil
+            boardRoot: boardRoot(
+                repositoryRoot: session.ownership.repositoryRoot,
+                workingDirectory: session.workingDirectory,
+                isRemote: remoteHost != nil
+            ),
+            remoteHost: remoteHost
         )
+    }
+
+    /// The directory `agent-do manna state` reads. manna opens `.manna` in
+    /// its working directory only: a subdirectory of a board is refused with
+    /// "Storage not initialized" (measured 2026-10-28 in holy-ghostty/macos).
+    /// A local session therefore resolves to the repository root when that
+    /// holds a board, else to the nearest ancestor of its directory that does;
+    /// with no board anywhere the old root stands, so the refusal and the
+    /// estate fallback keep their meaning. A remote session's paths live on
+    /// its host, so they pass through unprobed.
+    static func boardRoot(
+        repositoryRoot: String?,
+        workingDirectory: String?,
+        isRemote: Bool,
+        boardExists: (String) -> Bool = localBoardExists
+    ) -> String? {
+        let fallback = repositoryRoot ?? workingDirectory
+        guard !isRemote else { return fallback }
+        if let repositoryRoot, boardExists(repositoryRoot) {
+            return repositoryRoot
+        }
+        if let workingDirectory,
+           let board = nearestBoard(from: workingDirectory, boardExists: boardExists) {
+            return board
+        }
+        return fallback
+    }
+
+    /// The directory itself, then each ancestor up to the file system root.
+    static func nearestBoard(from directory: String, boardExists: (String) -> Bool) -> String? {
+        var url = URL(fileURLWithPath: directory).standardizedFileURL
+        while true {
+            if boardExists(url.path) { return url.path }
+            let parent = url.deletingLastPathComponent()
+            guard parent.path != url.path else { return nil }
+            url = parent
+        }
+    }
+
+    static func localBoardExists(_ directory: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(
+            atPath: URL(fileURLWithPath: directory).appendingPathComponent(".manna").path,
+            isDirectory: &isDirectory
+        ) && isDirectory.boolValue
     }
 
     func selecting(boardRoot: String) -> Self {

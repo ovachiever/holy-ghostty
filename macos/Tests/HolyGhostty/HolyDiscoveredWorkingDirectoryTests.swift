@@ -240,4 +240,47 @@ struct HolyDiscoveredWorkingDirectoryTests {
         #expect(session.archiveSnapshot().lastKnownWorkingDirectory == moved)
         #expect(session.archiveSnapshot().record.launchSpec.workingDirectory == created)
     }
+
+    // MARK: 2026-10-28: the session's directory is where its pane is now
+
+    /// A shell created at the umbrella root and moved into a project: the
+    /// roster, the git snapshot, new shells, and the board all read
+    /// `workingDirectory`, so it follows the observation while the launch
+    /// spec keeps the creation directory. The board root is the nearest
+    /// directory holding `.manna`, never the umbrella that refuses it.
+    @MainActor
+    @Test func sessionDirectoryFollowsTheObservedPaneAndBoardFindsItsManna() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("holy-56c24a-\(UUID().uuidString)")
+        let umbrella = root.appendingPathComponent("Custom-Coding").path
+        let project = umbrella + "/holy-ghostty"
+        let subdirectory = project + "/macos"
+        try FileManager.default.createDirectory(atPath: project + "/.manna", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: subdirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let config = try TemporaryConfig("command = /bin/cat\nshell-integration = none\n")
+        let ghostty = Ghostty.App(configPath: config.temporaryFile.path)
+        let app = try #require(ghostty.app)
+
+        for createIfMissing in [true, false] {
+            var spec = HolySessionLaunchSpec.interactiveShell(title: "56c24a")
+            spec.workingDirectory = umbrella
+            spec.tmux = .init(socketName: "holy", sessionName: "holy-shell-56c24a", createIfMissing: createIfMissing)
+            let session = HolySession(record: .init(launchSpec: spec), app: app)
+
+            #expect(session.workingDirectory == umbrella)
+            #expect(HolyMannaBoardContext.focused(session: session).boardRoot == umbrella)
+
+            var discovered = spec
+            discovered.workingDirectory = subdirectory
+            let changed = session.applyDiscoveredLaunchMetadata(from: discovered, refreshGitSnapshot: false)
+
+            #expect(changed, "a moved pane is a change worth persisting (createIfMissing: \(createIfMissing))")
+            #expect(session.record.launchSpec.workingDirectory == umbrella)
+            #expect(session.workingDirectory == subdirectory)
+            #expect(HolyMannaBoardContext.focused(session: session).boardRoot == project)
+            #expect(HolyMannaBoardContext.focused(session: session).remoteHost == nil)
+        }
+    }
 }

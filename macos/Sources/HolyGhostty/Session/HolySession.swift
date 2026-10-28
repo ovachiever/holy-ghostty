@@ -309,7 +309,18 @@ final class HolySession: ObservableObject, Identifiable {
         record.launchSpec.budget ?? .none
     }
 
+    /// Where the session is now. tmux discovery's observed pane path wins:
+    /// the launch spec keeps the directory Holy recorded at creation, and
+    /// since 1a04ce38c (2026-09-26) discovery no longer rewrites it, so a
+    /// shell created at `~/Custom-Coding` and moved into a project stayed at
+    /// the umbrella for the roster, the git snapshot, new shells, and the
+    /// board (`manna state` refused there; mn-56c24a follow-up, 2026-10-28).
+    /// The surface pwd is the outer shell's, so an attached tmux session
+    /// without an observation keeps its recorded directory.
     var workingDirectory: String? {
+        if let observedWorkingDirectory {
+            return observedWorkingDirectory
+        }
         let recordedWorkingDirectory = Self.normalizedMetadataString(record.launchSpec.workingDirectory)
         if prefersTmuxWorkingDirectory,
            let recordedWorkingDirectory {
@@ -715,7 +726,10 @@ final class HolySession: ObservableObject, Identifiable {
         }
         if let observed = workingDirectoryResolution.observed,
            observedWorkingDirectory != observed {
+            // A moved pane is a changed session: persist the directory and
+            // let the git snapshot follow it.
             observedWorkingDirectory = observed
+            changed = true
         }
 
         if let title = Self.normalizedMetadataString(discoveredLaunchSpec.title),
