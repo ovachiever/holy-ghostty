@@ -745,6 +745,72 @@ struct HolyArchiveModeTests {
         }
     }
 
+    @Test func researchTurnReportsEveryRowAndActivityInOrder() async throws {
+        try await withRepositoryAsync { repository, _, root in
+            let session = sampleSession(id: "events-session")
+            try repository.replace(session: session, messages: sampleMessages(sessionID: session.id), chunks: [])
+            let arguments = try jsonString([
+                "session_id": session.id, "role": NSNull(), "last_n": NSNull(),
+                "around_query": NSNull(), "start": 0,
+            ])
+            let model = ScriptedResearchModel(mode: .budget(arguments))
+            let search = HolyArchiveHybridSearch(repository: repository, embedder: nil)
+            let tools = HolyArchiveResearchTools(
+                repository: repository, search: search,
+                registry: .init(providers: [FixtureArchiveProvider(root: root, sessions: [session])])
+            )
+            let agent = HolyArchiveResearchAgent(repository: repository, tools: tools, model: model)
+            let chat = try await agent.startChat()
+            let recorder = ResearchTurnEventRecorder()
+            _ = await agent.runTurn(chatID: chat.id, userText: "Read it") { event in recorder.record(event) }
+            let events = recorder.snapshot()
+            guard case let .message(first)? = events.first else {
+                Issue.record("The sent message must be the first event")
+                return
+            }
+            #expect(first.role == .user)
+            #expect(first.content == "Read it")
+            #expect(events.contains(.status(HolyArchiveResearchAgent.thinkingStatus)))
+            #expect(events.contains(.status("reading messages of events-s")))
+            let rows = events.compactMap { event -> HolyArchiveResearchMessage? in
+                if case let .message(message) = event { return message }
+                return nil
+            }
+            #expect(rows.map(\.role) == [.user, .assistant, .tool, .assistant, .tool, .assistant])
+            #expect(rows.last?.content == "Budget respected")
+            let persisted = try repository.researchMessages(chatID: chat.id)
+            #expect(rows.map(\.id) == persisted.map(\.id))
+        }
+    }
+
+    @Test func firstExchangeNamesTheChatWithoutTouchingItsState() async throws {
+        try await withRepositoryAsync { repository, _, _ in
+            let model = TitleResearchModel()
+            let tools = HolyArchiveResearchTools(
+                repository: repository, search: HolyArchiveHybridSearch(repository: repository, embedder: nil)
+            )
+            let agent = HolyArchiveResearchAgent(repository: repository, tools: tools, model: model)
+            let chat = try await agent.startChat(model: "gpt-6.1-sol", reasoningEffort: "high")
+            _ = await agent.runTurn(chatID: chat.id, userText: "Which sessions touched the kernel zone leak?")
+            #expect(try repository.chat(id: chat.id)?.title == "Which sessions touched the kernel zone leak?")
+            let title = await agent.generateTitle(chatID: chat.id)
+            #expect(title == "Kernel Zone Leak Sessions")
+            let saved = try #require(try repository.chat(id: chat.id))
+            #expect(saved.title == "Kernel Zone Leak Sessions")
+            #expect(saved.stateJSON.contains("response-1"))
+            let request = try #require(await model.titleRequest())
+            #expect(request.tools.isEmpty)
+            #expect(!request.allowTools)
+            #expect(request.previousResponseID == nil)
+            #expect(request.reasoningEffort == "default")
+            #expect(request.model == "gpt-6.1-sol")
+            #expect(HolyArchiveResearchAgent.cleanTitle("- \"Kernel Zone Leak Hunt.\"\nmore") == "Kernel Zone Leak Hunt")
+            #expect(HolyArchiveResearchAgent.cleanTitle(" \n ") == nil)
+            #expect(HolyArchiveResearchAgent.toolStatus(.init(callID: "c", name: "search_sessions", argumentsJSON: #"{"query":"kernel zone"}"#)) == "searching \u{201C}kernel zone\u{201D}")
+            #expect(HolyArchiveResearchAgent.toolStatus(.init(callID: "c", name: "list_tags", argumentsJSON: "{}")) == "scoping tags")
+        }
+    }
+
     @Test func transcriptFindIsOverlappingAndCaseInsensitive() {
         let text = "Banana\nBANANA"
         let ranges = HolyArchiveTranscriptFind.ranges(of: "ana", in: text)
@@ -1386,4 +1452,39 @@ private actor SelectionResearchModel: HolyArchiveResearchModeling {
         return .init(responseID: "response-\(requests.count)", text: "Recorded answer", toolCalls: [])
     }
     func history() -> [Recorded] { requests }
+}
+
+private final class ResearchTurnEventRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [HolyArchiveResearchTurnEvent] = []
+
+    func record(_ event: HolyArchiveResearchTurnEvent) {
+        lock.lock()
+        events.append(event)
+        lock.unlock()
+    }
+
+    func snapshot() -> [HolyArchiveResearchTurnEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events
+    }
+}
+
+/// Answers the turn, then names the chat when asked without tools.
+private actor TitleResearchModel: HolyArchiveResearchModeling {
+    nonisolated let backend = "openai"
+    private var turns = 0
+    private var recordedTitleRequest: HolyArchiveResearchRequest?
+
+    func respond(_ request: HolyArchiveResearchRequest) async throws -> HolyArchiveResearchModelResponse {
+        if request.tools.isEmpty {
+            recordedTitleRequest = request
+            return .init(responseID: "title", text: "\"Kernel Zone Leak Sessions.\"\n", toolCalls: [])
+        }
+        turns += 1
+        return .init(responseID: "response-\(turns)", text: "Recorded answer", toolCalls: [])
+    }
+
+    func titleRequest() -> HolyArchiveResearchRequest? { recordedTitleRequest }
 }

@@ -29,14 +29,20 @@ struct HolyArchiveModeView: View {
     @State private var hoveredRowID: String?
     @State private var copiedLabel: String?
     @State private var copiedResetTask: Task<Void, Never>?
+    /// Non-nil while a model id is being typed in place of the model menu.
+    @State private var modelIDDraft: String?
+    @FocusState private var modelIDFocused: Bool
 
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
+            // Ask gets the full width: the session pane describes whatever
+            // the sessions tab last selected, not the chat on screen
+            // (Erik, 2026-10-21).
             let showsInlineInspector = HolyLedgerResponsiveLayout.showsInlineInspector(windowWidth: width)
-                && !store.chatIsFullscreen
+                && !store.chatIsPresented
             let showsCompactToggle = !HolyLedgerResponsiveLayout.showsInlineInspector(windowWidth: width)
-                && !store.chatIsFullscreen
+                && !store.chatIsPresented
             let inspectorWidth = inspectorWidth(width)
             VStack(spacing: 0) {
                 topbar(
@@ -158,14 +164,14 @@ struct HolyArchiveModeView: View {
         .overlay(alignment: .bottom) { rule }
     }
 
-    /// sessions | research — the TUI's `?` opens the researcher; here it is
+    /// sessions | ask — the TUI's `?` opens the researcher; here it is
     /// also a tab beside the crumb.
     private var tabs: some View {
         HStack(spacing: 0) {
             tab("sessions", active: !store.chatIsPresented) {
                 if store.chatIsPresented { store.toggleChat() }
             }
-            tab("research", active: store.chatIsPresented) {
+            tab("ask", active: store.chatIsPresented) {
                 store.showOrFocusChat()
             }
         }
@@ -606,164 +612,254 @@ struct HolyArchiveModeView: View {
 
     // MARK: - Research sheet
 
+    /// The chat: a titled head, the turns, the researcher's live activity, and
+    /// a composer whose model line is one quiet sentence (Erik, 2026-10-28:
+    /// "it should work much more like a chatbot").
     private var researchSheet: some View {
-        VStack(spacing: 0) {
-            sheetHead("agent-sessions chat", count: store.selectedChatID == nil ? "new" : "") {
-                if store.isResearching {
-                    spinner
-                    Text("thinking…").foregroundStyle(Palette.faint)
-                }
-                Spacer(minLength: 0)
-                HolyMannaFlowLayout(spacing: Metrics.s3) {
-                    linkButton("[copy]") { store.copyResearchTranscript() }
-                    linkButton("[new]") { store.newChat() }
-                    linkButton("[recent]") {
-                        store.refreshRecentChats()
-                        store.chatHistoryIsPresented.toggle()
-                    }
-                    Button { store.deleteSelectedChat() } label: {
-                        Text("[delete]").foregroundStyle(store.selectedChatID == nil ? Palette.faint : Palette.red)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.selectedChatID == nil)
-                    linkButton(store.chatIsFullscreen ? "[windowed]" : "[fullscreen]") {
-                        store.chatIsFullscreen.toggle()
-                    }
-                }
-            }
-            if store.chatHistoryIsPresented {
-                chatHistory
-            }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if store.researchMessages.isEmpty {
-                            VStack(alignment: .leading, spacing: Metrics.s2) {
-                                Text("ask across the archive").foregroundStyle(Palette.text)
-                                Text("The researcher can scope projects and tags, search content, read full messages, follow pagination, and return exact citations with resume commands.")
-                                    .foregroundStyle(Palette.muted)
-                                    .lineSpacing(Metrics.bodySize * (Metrics.bodyLineHeight - 1))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(.vertical, Metrics.s3)
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                sheetHead(store.researchTitle, count: "") {
+                    Spacer(minLength: 0)
+                    HolyMannaFlowLayout(spacing: Metrics.s3) {
+                        linkButton("[copy]") { store.copyResearchTranscript() }
+                        linkButton("[new]") { store.newChat() }
+                        linkButton("[recent]") {
+                            store.refreshRecentChats()
+                            store.chatHistoryIsPresented.toggle()
                         }
-                        ForEach(store.researchMessages) { message in
-                            HolyArchiveResearchMessageView(message: message, onCitation: store.openCitation)
-                                .id(message.id)
+                        Button { store.deleteSelectedChat() } label: {
+                            Text("[delete]").foregroundStyle(store.selectedChatID == nil ? Palette.faint : Palette.red)
                         }
+                        .buttonStyle(.plain)
+                        .disabled(store.selectedChatID == nil)
                     }
                 }
-                .onChange(of: store.researchMessages.count) { _ in
-                    if let id = store.researchMessages.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                if store.chatHistoryIsPresented {
+                    chatHistory
                 }
+                researchTranscript
+                researchComposer(sheetHeight: geometry.size.height)
             }
-            researchModelPicker
-            HStack(spacing: Metrics.s2) {
-                TextField("ask the archive researcher", text: $store.researchDraft)
-                    .textFieldStyle(.plain)
-                    .focused($researchFocused)
-                    .onSubmit { store.submitResearch() }
-                    .disabled(store.isResearching)
-                    .padding(.horizontal, Metrics.s2)
-                    .frame(height: Metrics.grepFieldHeight)
-                    .background(Palette.surface)
-                    .overlay(Rectangle().stroke(researchFocused ? Palette.blue : Palette.line, lineWidth: 1))
-                Button {
-                    store.submitResearch()
-                } label: {
-                    Text("[send]").foregroundStyle(
-                        store.canSubmitResearch ? Palette.green : Palette.faint
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(!store.canSubmitResearch)
-            }
-            .padding(.vertical, Metrics.s2)
         }
         .padding(.trailing, Metrics.s4)
     }
 
-    private var researchModelPicker: some View {
-        VStack(alignment: .leading, spacing: Metrics.s1) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: Metrics.s3) {
-                    researchModelControls
-                    researchEffortControl
+    private var researchTranscript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                let turns = Present.researchTurns(store.researchMessages)
+                LazyVStack(alignment: .leading, spacing: Metrics.s4) {
+                    if turns.isEmpty {
+                        researchEmptyState
+                    }
+                    ForEach(turns) { turn in
+                        HolyArchiveResearchTurnView(
+                            turn: turn,
+                            status: store.isResearching && turn.id == turns.last?.id ? store.researchStatus : nil,
+                            onCitation: store.openCitation
+                        )
+                        .id(turn.id)
+                    }
+                    Color.clear.frame(height: 1).id(researchBottomAnchor)
                 }
-                VStack(alignment: .leading, spacing: Metrics.s2) {
-                    researchModelControls
-                    researchEffortControl
+                .padding(.vertical, Metrics.s3)
+                .frame(maxWidth: Metrics.measure, alignment: .leading)
+            }
+            .onChange(of: store.researchMessages.count) { _ in scrollResearch(proxy) }
+            .onChange(of: store.researchStatus) { _ in scrollResearch(proxy) }
+            .onChange(of: store.selectedChatID) { _ in scrollResearch(proxy, animated: false) }
+        }
+    }
+
+    private var researchBottomAnchor: String { "research-bottom" }
+
+    private func scrollResearch(_ proxy: ScrollViewProxy, animated: Bool = true) {
+        if animated {
+            withAnimation(.easeOut) { proxy.scrollTo(researchBottomAnchor, anchor: .bottom) }
+        } else {
+            proxy.scrollTo(researchBottomAnchor, anchor: .bottom)
+        }
+    }
+
+    private var researchEmptyState: some View {
+        VStack(alignment: .leading, spacing: Metrics.s2) {
+            Text("ask across the archive").foregroundStyle(Palette.text)
+            Text("The researcher scopes projects and tags, searches content, reads whole transcripts, follows pagination, and answers with exact citations and resume commands. The first exchange names the chat.")
+                .foregroundStyle(Palette.muted)
+                .lineSpacing(Metrics.bodySize * (Metrics.bodyLineHeight - 1))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// A field that grows with the draft and scrolls past its share of the
+    /// sheet; Return sends; the model line sits beneath as one sentence.
+    private func researchComposer(sheetHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: Metrics.s2) {
+            HStack(alignment: .bottom, spacing: Metrics.s2) {
+                ScrollView {
+                    TextField("ask the archive", text: $store.researchDraft, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .lineLimit(1...)
+                        .focused($researchFocused)
+                        .onSubmit { store.submitResearch() }
+                        .modifier(HolyArchiveReturnSends { store.submitResearch() })
+                        .disabled(store.isResearching)
+                        .padding(.horizontal, Metrics.s2)
+                        .padding(.vertical, Metrics.s1)
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxHeight: sheetHeight * HolyArchiveMetrics.composerHeightFraction)
+                .background(Palette.surface)
+                .overlay(Rectangle().stroke(researchFocused ? Palette.blue : Palette.line, lineWidth: 1))
+                Button {
+                    store.submitResearch()
+                } label: {
+                    Text("[send]").foregroundStyle(store.canSubmitResearch ? Palette.green : Palette.faint)
+                }
+                .buttonStyle(.plain)
+                .disabled(!store.canSubmitResearch)
+                .padding(.bottom, Metrics.s1)
             }
-            .disabled(store.isResearching)
-            if let error = store.researchCatalogErrors[store.researchProvider] {
-                Text(error).font(.caption).foregroundStyle(Palette.red)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Text("Applies to the next message. Uses your provider API key.")
-                .font(.caption).foregroundStyle(Palette.muted)
+            researchModelLine
         }
         .padding(.vertical, Metrics.s2)
         .overlay(alignment: .top) { rule }
-        .task(id: store.researchProvider) {
-            if store.researchModels[store.researchProvider] == nil {
-                await store.refreshResearchModels(store.researchProvider)
+    }
+
+    /// `model gpt-6.1-sol ▾ · intelligence xhigh ▾`: the menus hang off the
+    /// values, the labels are words beside them, nothing is stranded at the
+    /// far edge (Erik, 2026-10-28).
+    private var researchModelLine: some View {
+        VStack(alignment: .leading, spacing: Metrics.s1) {
+            HStack(spacing: Metrics.s1) {
+                Text("model").foregroundStyle(Palette.muted)
+                if modelIDDraft != nil {
+                    researchModelIDField
+                } else {
+                    researchModelMenu
+                }
+                separator("·")
+                Text("intelligence").foregroundStyle(Palette.muted)
+                researchEffortMenu
+                if store.isLoadingResearchCatalogs {
+                    separator("·")
+                    spinner
+                    Text("loading catalogs").foregroundStyle(Palette.faint)
+                }
+                Spacer(minLength: 0)
             }
+            .lineLimit(1)
+            .disabled(store.isResearching)
+            if let error = store.researchCatalogErrors[store.researchProvider] {
+                Text(error)
+                    .foregroundStyle(Palette.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .task {
+            if store.researchShortlist.isEmpty { await store.refreshResearchCatalogs() }
         }
         .task(id: "\(store.researchProvider.rawValue):\(store.researchModel)") {
             await store.resolveResearchModel()
         }
     }
 
-    private var researchModelControls: some View {
-        HStack(spacing: Metrics.s2) {
-            Picker("Provider", selection: Binding(
-                get: { store.researchProvider }, set: { store.selectResearchProvider($0) }
-            )) {
-                ForEach(HolyArchiveResearchProvider.allCases, id: \.self) {
-                    Text($0.title).tag($0)
-                }
-            }
-            .labelsHidden()
-            .fixedSize()
-            Menu("Models") {
-                ForEach(store.researchModels[store.researchProvider] ?? []) { model in
-                    Button(model.title == model.id ? model.id : "\(model.title) (\(model.id))") {
-                        store.selectResearchModel(model.id)
+    private var researchModelLabel: String {
+        (store.researchModel.holyArchiveNilIfBlank ?? "choose a model") + " ▾"
+    }
+
+    /// The newest top-tier model of every family each lab serves, grouped by
+    /// lab; the whole catalogs one level down; a typed id for anything else.
+    private var researchModelMenu: some View {
+        Menu {
+            ForEach(store.researchShortlist, id: \.provider) { group in
+                Section(group.provider.title) {
+                    ForEach(group.models) { model in
+                        researchModelToggle(model, provider: group.provider)
                     }
                 }
-                Divider()
-                Button("Refresh models") {
-                    Task { await store.refreshResearchModels(store.researchProvider) }
+            }
+            ForEach(HolyArchiveResearchProvider.allCases, id: \.self) { provider in
+                if store.researchModels[provider]?.isEmpty != false,
+                   let error = store.researchCatalogErrors[provider] {
+                    Section(provider.title) { Text(error) }
                 }
             }
-            .fixedSize()
-            TextField("Model ID", text: Binding(
-                get: { store.researchModel }, set: { store.selectResearchModel($0) }
-            ))
-            .textFieldStyle(.plain)
-            .frame(minWidth: 100, idealWidth: 240)
-            .help("Select from Models or enter any model ID available to your API account.")
-            if store.loadingResearchCatalogs.contains(store.researchProvider) {
-                ProgressView().controlSize(.small)
+            Divider()
+            Menu("all models") {
+                ForEach(HolyArchiveResearchProvider.allCases, id: \.self) { provider in
+                    Section(provider.title) {
+                        ForEach(store.researchModels[provider] ?? []) { model in
+                            researchModelToggle(model, provider: provider)
+                        }
+                    }
+                }
             }
+            Button("other model id…") { modelIDDraft = store.researchModel }
+            Button("refresh catalogs") { Task { await store.refreshResearchCatalogs() } }
+        } label: {
+            Text(researchModelLabel).foregroundStyle(Palette.blue)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+
+    private func researchModelToggle(_ model: HolyArchiveResearchModelOption, provider: HolyArchiveResearchProvider) -> some View {
+        Toggle(isOn: Binding(
+            get: { store.researchProvider == provider && store.researchModel == model.id },
+            set: { if $0 { store.selectResearchModel(model.id, provider: provider) } }
+        )) {
+            Text(model.title == model.id ? model.id : "\(model.title)  \(model.id)")
         }
     }
 
-    private var researchEffortControl: some View {
-        HStack(spacing: Metrics.s2) {
-            Text("intelligence").foregroundStyle(Palette.muted)
-            Picker("Intelligence", selection: Binding(
-                get: { store.reasoningEffort }, set: { store.selectResearchEffort($0) }
-            )) {
-                ForEach(store.researchEfforts, id: \.self) { effort in
-                    Text(HolyArchiveResearchModelOption.effortTitle(effort)).tag(effort)
+    /// Typed in place of the menu: Return keeps it, Escape or leaving drops it.
+    private var researchModelIDField: some View {
+        TextField("model id", text: Binding(get: { modelIDDraft ?? "" }, set: { modelIDDraft = $0 }))
+            .textFieldStyle(.plain)
+            .focused($modelIDFocused)
+            .onSubmit {
+                if let id = modelIDDraft?.trimmingCharacters(in: .whitespacesAndNewlines).holyArchiveNilIfBlank {
+                    store.selectResearchModel(id)
+                }
+                modelIDDraft = nil
+            }
+            .onExitCommand { modelIDDraft = nil }
+            .onAppear { modelIDFocused = true }
+            .onChange(of: modelIDFocused) { focused in
+                if !focused { modelIDDraft = nil }
+            }
+            .padding(.horizontal, Metrics.s2)
+            .frame(
+                idealWidth: Metrics.grepFieldWidth / 2,
+                maxWidth: Metrics.grepFieldWidth,
+                minHeight: Metrics.grepFieldHeight,
+                maxHeight: Metrics.grepFieldHeight
+            )
+            .background(Palette.surface)
+            .overlay(Rectangle().stroke(Palette.blue, lineWidth: 1))
+    }
+
+    private var researchEffortMenu: some View {
+        Menu {
+            ForEach(store.researchEfforts, id: \.self) { effort in
+                Toggle(isOn: Binding(
+                    get: { store.reasoningEffort == effort },
+                    set: { if $0 { store.selectResearchEffort(effort) } }
+                )) {
+                    Text(Present.effortLabel(effort))
                 }
             }
-            .labelsHidden()
-            .fixedSize()
+        } label: {
+            Text(Present.effortLabel(store.reasoningEffort) + " ▾").foregroundStyle(Palette.blue)
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
     }
 
     private var chatHistory: some View {
@@ -1396,20 +1492,99 @@ struct HolyArchiveTranscriptMessageView: View {
     }
 }
 
-/// chat_widgets.py: your turns, the researcher's answers, tool calls folded.
-private struct HolyArchiveResearchMessageView: View {
-    let message: HolyArchiveResearchMessage
+/// index.js SPIN, shared by the head and the chat's live row.
+private struct HolyArchiveSpinnerView: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: spinnerInterval)) { timeline in
+            let frame = Int(timeline.date.timeIntervalSinceReferenceDate / spinnerInterval) % spinnerFrames.count
+            Text(spinnerFrames[frame]).foregroundStyle(HolyMannaBoardPalette.green)
+        }
+    }
+}
+
+/// One exchange: your message in a raised block, the researcher's steps
+/// folded to a line, its live activity while it works, then the answer.
+private struct HolyArchiveResearchTurnView: View {
+    let turn: HolyArchiveResearchTurn
+    let status: String?
     let onCitation: (String) -> Void
+    @State private var stepsExpanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: HolyMannaBoardMetrics.s2) {
+            if let user = turn.user {
+                userBlock(user)
+            }
+            if !turn.activity.isEmpty {
+                steps
+            }
+            if let status {
+                HStack(spacing: HolyMannaBoardMetrics.s2) {
+                    HolyArchiveSpinnerView()
+                    Text(status).foregroundStyle(HolyMannaBoardPalette.muted)
+                }
+            }
+            if let answer = turn.answer {
+                HolyArchiveResearchAnswerView(message: answer, onCitation: onCitation)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func userBlock(_ message: HolyArchiveResearchMessage) -> some View {
+        Text(message.content)
+            .foregroundStyle(HolyMannaBoardPalette.text)
+            .lineSpacing(HolyMannaBoardMetrics.bodySize * (HolyMannaBoardMetrics.bodyLineHeight - 1))
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, HolyMannaBoardMetrics.s3)
+            .padding(.vertical, HolyMannaBoardMetrics.s2)
+            .background(HolyMannaBoardPalette.raised)
+            .overlay(Rectangle().stroke(HolyMannaBoardPalette.line, lineWidth: 1))
+            .overlay(alignment: .leading) {
+                Rectangle().fill(HolyMannaBoardPalette.amber).frame(width: HolyMannaBoardMetrics.selectionEdgeWidth)
+            }
+            .contextMenu {
+                Button("copy") { HolyArchiveResearchClipboard.copy(message.content) }
+            }
+    }
+
+    private var steps: some View {
+        VStack(alignment: .leading, spacing: HolyMannaBoardMetrics.s1) {
+            Button {
+                stepsExpanded.toggle()
+            } label: {
+                HStack(spacing: HolyMannaBoardMetrics.s1) {
+                    Text(stepsExpanded ? "▾" : "▸").foregroundStyle(HolyMannaBoardPalette.faint)
+                    Text(HolyArchivePresentation.activitySummary(turn.activity))
+                        .foregroundStyle(HolyMannaBoardPalette.muted)
+                        .lineLimit(stepsExpanded ? nil : 1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if stepsExpanded {
+                ForEach(turn.activity) { step in
+                    HolyArchiveResearchStepView(message: step)
+                }
+                .padding(.leading, HolyMannaBoardMetrics.s3)
+            }
+        }
+    }
+}
+
+/// A tool call as the model wrote it; a tool output folded behind its size.
+private struct HolyArchiveResearchStepView: View {
+    let message: HolyArchiveResearchMessage
     @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: HolyMannaBoardMetrics.s1) {
-            if message.toolCallJSON != nil || message.role == .tool {
+            if message.role == .tool {
                 Button {
                     expanded.toggle()
                 } label: {
-                    Text((expanded ? "▾ " : "▸ ") + (message.role == .tool ? "TOOL OUTPUT" : "TOOL CALL"))
-                        .tracking(HolyMannaBoardMetrics.pillTracking)
+                    Text((expanded ? "▾ " : "▸ ") + "output · \(message.content.count) characters")
                         .foregroundStyle(HolyMannaBoardPalette.faint)
                         .contentShape(Rectangle())
                 }
@@ -1421,37 +1596,121 @@ private struct HolyArchiveResearchMessageView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
-                Text(message.role == .user ? "YOU" : "ASSISTANT")
-                    .tracking(HolyMannaBoardMetrics.pillTracking)
-                    .foregroundStyle(message.role == .user ? HolyMannaBoardPalette.amber : HolyMannaBoardPalette.faint)
                 Text(message.content)
-                    .foregroundStyle(HolyMannaBoardPalette.text)
-                    .lineSpacing(HolyMannaBoardMetrics.bodySize * (HolyMannaBoardMetrics.bodyLineHeight - 1))
+                    .foregroundStyle(HolyMannaBoardPalette.muted)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                if !message.citedSessionIDs.isEmpty {
-                    HolyMannaFlowLayout(spacing: HolyMannaBoardMetrics.s2) {
-                        Text("refs:").foregroundStyle(HolyMannaBoardPalette.muted)
-                        ForEach(message.citedSessionIDs, id: \.self) { id in
-                            Button {
-                                onCitation(id)
-                            } label: {
-                                Text("[\(String(id.prefix(8)))]").foregroundStyle(HolyMannaBoardPalette.blue)
-                            }
-                            .buttonStyle(.plain)
+            }
+        }
+        .contextMenu {
+            Button("copy") { HolyArchiveResearchClipboard.copy(message.content) }
+        }
+    }
+}
+
+/// The answer: prose with inline markdown, fenced commands as copyable
+/// blocks, cited sessions as links; a broken turn reads in red.
+private struct HolyArchiveResearchAnswerView: View {
+    let message: HolyArchiveResearchMessage
+    let onCitation: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: HolyMannaBoardMetrics.s2) {
+            ForEach(Array(HolyArchivePresentation.answerBlocks(message.content).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case let .prose(text):
+                    Text(HolyArchivePresentation.inlineMarkdown(text))
+                        .foregroundStyle(failed ? HolyMannaBoardPalette.red : HolyMannaBoardPalette.text)
+                        .lineSpacing(HolyMannaBoardMetrics.bodySize * (HolyMannaBoardMetrics.bodyLineHeight - 1))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                case let .code(code):
+                    HolyArchiveCodeBlockView(code: code)
+                }
+            }
+            if !message.citedSessionIDs.isEmpty {
+                HolyMannaFlowLayout(spacing: HolyMannaBoardMetrics.s2) {
+                    Text("refs:").foregroundStyle(HolyMannaBoardPalette.muted)
+                    ForEach(message.citedSessionIDs, id: \.self) { id in
+                        Button {
+                            onCitation(id)
+                        } label: {
+                            Text("[\(String(id.prefix(8)))]").foregroundStyle(HolyMannaBoardPalette.blue)
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }
         }
-        .padding(.vertical, HolyMannaBoardMetrics.s2)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(alignment: .bottom) { Rectangle().fill(HolyMannaBoardPalette.line).frame(height: 1) }
         .contextMenu {
-            Button("copy") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(message.content, forType: .string)
-            }
+            Button("copy") { HolyArchiveResearchClipboard.copy(message.content) }
         }
+    }
+
+    private var failed: Bool { message.content.hasPrefix(HolyArchiveResearchAgent.failurePrefix) }
+}
+
+/// A fenced block with its own [copy], flashing [copied] like the inspector.
+private struct HolyArchiveCodeBlockView: View {
+    let code: String
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: HolyMannaBoardMetrics.s2) {
+            Text(code)
+                .foregroundStyle(HolyMannaBoardPalette.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                copy()
+            } label: {
+                Text(copied ? "[copied]" : "[copy]")
+                    .foregroundStyle(copied ? HolyMannaBoardPalette.green : HolyMannaBoardPalette.blue)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(HolyMannaBoardMetrics.s2)
+        .background(HolyMannaBoardPalette.surface)
+        .overlay(Rectangle().stroke(HolyMannaBoardPalette.line, lineWidth: 1))
+    }
+
+    private func copy() {
+        HolyArchiveResearchClipboard.copy(code)
+        copied = true
+        resetTask?.cancel()
+        resetTask = Task {
+            try? await Task.sleep(for: .seconds(HolyMannaBoardMetrics.copiedFlashSeconds))
+            guard !Task.isCancelled else { return }
+            copied = false
+        }
+    }
+}
+
+/// Return sends, Shift-Return breaks the line: the chat convention, taken
+/// ahead of the vertical field's own Return handling where the OS allows a
+/// key-press hook; older systems keep the field's submit.
+private struct HolyArchiveReturnSends: ViewModifier {
+    let send: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content.onKeyPress(.return, phases: .down) { press in
+                guard !press.modifiers.contains(.shift) else { return .ignored }
+                send()
+                return .handled
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private enum HolyArchiveResearchClipboard {
+    static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 }

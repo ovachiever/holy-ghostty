@@ -116,6 +116,98 @@ struct HolyArchiveResearchModelTests {
         }
     }
 
+    /// Ids and families as both catalogs listed them on 2026-10-28.
+    @Test func shortlistIsTheNewestOfEveryTopTierFamilyPerLab() {
+        let openai = [
+            "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-sol", "gpt-6-astra", "gpt-live-1",
+            "gpt-image-2.5-sunburst", "gpt-5.6-sol", "gpt-5.5-pro", "gpt-5.5-2026-04-23", "gpt-5.4-mini",
+            "gpt-5.3-codex", "gpt-5.3-chat-latest", "gpt-realtime-2.1", "gpt-4o", "gpt-4", "o3-pro", "chatgpt-image-latest",
+        ].enumerated().map { index, id in
+            var option = HolyArchiveResearchModelOption.openAI(id)
+            option.createdAt = Date(timeIntervalSince1970: Double(1_000 - index))
+            return option
+        }
+        let anthropic = [
+            ("claude-haiku-5-5", "haiku"), ("claude-sonnet-5-5", "sonnet"), ("claude-opus-5-5", "opus"),
+            ("claude-fable-5-1", "fable"), ("claude-opus-5", "opus"), ("claude-sonnet-4-5-20250929", "sonnet"),
+        ].enumerated().map { index, row in
+            var option = HolyArchiveResearchModelOption(id: row.0, title: row.0, efforts: ["default"])
+            option.line = row.1
+            option.lifecycle = "active"
+            option.createdAt = Date(timeIntervalSince1970: Double(1_000 - index))
+            return option
+        }
+        let groups = HolyArchiveResearchShortlist.groups(openAI: openai, anthropic: anthropic)
+        #expect(groups.map(\.provider) == [.anthropic, .openai])
+        #expect(groups[0].models.map(\.id) == ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"])
+        #expect(groups[1].models.map(\.id) == ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-sol", "gpt-6-astra"])
+    }
+
+    @Test func shortlistFollowsTheLabsForward() {
+        func gpt(_ id: String, created: Double) -> HolyArchiveResearchModelOption {
+            var option = HolyArchiveResearchModelOption.openAI(id)
+            option.createdAt = Date(timeIntervalSince1970: created)
+            return option
+        }
+        let latest = HolyArchiveResearchShortlist.latestOpenAI([
+            gpt("gpt-6.1-sol", created: 1_000), gpt("gpt-8-nova-2027-03-01", created: 2_001), gpt("gpt-8-nova", created: 2_000),
+        ])
+        #expect(latest.map(\.id) == ["gpt-8-nova"])
+        var retiredGPT = gpt("gpt-6-astra", created: 1_000)
+        retiredGPT.shutdownDate = Date(timeIntervalSince1970: 0)
+        #expect(HolyArchiveResearchShortlist.latestOpenAI([retiredGPT]).isEmpty)
+
+        func claude(_ id: String, line: String, lifecycle: String = "active") -> HolyArchiveResearchModelOption {
+            var option = HolyArchiveResearchModelOption(id: id, title: id, efforts: ["default"])
+            option.line = line
+            option.lifecycle = lifecycle
+            return option
+        }
+        let families = HolyArchiveResearchShortlist.latestAnthropic([
+            claude("claude-opus-5", line: "opus"), claude("claude-opus-5-5", line: "opus", lifecycle: "deprecated"),
+            claude("claude-mythos-6", line: "mythos"), claude("claude-haiku-6", line: "haiku"),
+        ])
+        #expect(families.map(\.id) == ["claude-mythos-6", "claude-opus-5"])
+        let unlabeled = HolyArchiveResearchModelOption(id: "claude-3-7-sonnet-20250219", title: "", efforts: ["default"])
+        #expect(HolyArchiveResearchShortlist.anthropicFamily(of: unlabeled) == "sonnet")
+        #expect(HolyArchiveResearchShortlist.latestAnthropic([
+            unlabeled, HolyArchiveResearchModelOption(id: "claude-sonnet-4-5", title: "", efforts: ["default"]),
+        ]).map(\.id) == ["claude-sonnet-4-5"])
+    }
+
+    @Test func catalogRowsCarryTheirProvenance() throws {
+        let astra = try HolyArchiveResearchModelOption.openAI(["id": "gpt-6-astra", "created": 1_787_853_604, "shutdown_date": NSNull()])
+        #expect(astra.createdAt == Date(timeIntervalSince1970: 1_787_853_604))
+        #expect(astra.shutdownDate == nil)
+        let retired = try HolyArchiveResearchModelOption.openAI(["id": "gpt-4", "created": 1, "shutdown_date": "2026-10-23"])
+        #expect(retired.shutdownDate == ISO8601DateFormatter().date(from: "2026-10-23T00:00:00Z"))
+        let opus = try HolyArchiveResearchModelOption.anthropic([
+            "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "created_at": "2026-09-21T16:24:00Z",
+            "line": "opus", "lifecycle": "active",
+        ])
+        #expect(opus.line == "opus")
+        #expect(opus.lifecycle == "active")
+        #expect(opus.createdAt == ISO8601DateFormatter().date(from: "2026-09-21T16:24:00Z"))
+        #expect(throws: (any Error).self) { try HolyArchiveResearchModelOption.openAI(["created": 1]) }
+    }
+
+    @Test func toollessRequestsCarryNoToolFields() throws {
+        let plain = HolyArchiveResearchRequest(
+            model: "claude-test", reasoningEffort: "default", instructions: "title",
+            input: [["role": "user", "content": [["type": "input_text", "text": "question"]]]],
+            previousResponseID: nil, tools: [], allowTools: false
+        )
+        let openai = HolyArchiveOpenAIResearchModel.body(plain)
+        #expect(openai["tools"] == nil)
+        #expect(openai["tool_choice"] == nil)
+        #expect(openai["parallel_tool_calls"] == nil)
+        let claude = try HolyArchiveAnthropicResearchModel.body(
+            plain, option: .init(id: "claude-test", title: "Claude", efforts: ["default"])
+        )
+        #expect(claude["tools"] == nil)
+        #expect(claude["tool_choice"] == nil)
+    }
+
     private func request(effort: String = "default") -> HolyArchiveResearchRequest {
         .init(model: "claude-test", reasoningEffort: effort, instructions: "system",
               input: [["role": "user", "content": [["type": "input_text", "text": "question"]]]],

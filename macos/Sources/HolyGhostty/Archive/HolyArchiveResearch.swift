@@ -29,6 +29,13 @@ protocol HolyArchiveResearchModeling: Sendable {
     func respond(_ request: HolyArchiveResearchRequest) async throws -> HolyArchiveResearchModelResponse
 }
 
+/// What a running turn tells the surface, in order: each row as it lands in
+/// the chat and what the researcher is doing right now.
+enum HolyArchiveResearchTurnEvent: Sendable, Equatable {
+    case status(String)
+    case message(HolyArchiveResearchMessage)
+}
+
 enum HolyArchiveResearchError: LocalizedError {
     case missingAPIKey
     case invalidResponse(String)
@@ -133,12 +140,14 @@ struct HolyArchiveOpenAIResearchModel: HolyArchiveResearchModeling {
             "model": researchRequest.model,
             "instructions": researchRequest.instructions,
             "input": researchRequest.input,
-            "tools": researchRequest.tools,
-            "tool_choice": researchRequest.allowTools ? "auto" : "none",
             "store": true,
-            "parallel_tool_calls": true,
             "truncation": "auto",
         ]
+        if !researchRequest.tools.isEmpty {
+            body["tools"] = researchRequest.tools
+            body["tool_choice"] = researchRequest.allowTools ? "auto" : "none"
+            body["parallel_tool_calls"] = true
+        }
         if researchRequest.reasoningEffort != "default" {
             body["reasoning"] = ["effort": researchRequest.reasoningEffort]
         }
@@ -523,10 +532,15 @@ actor HolyArchiveResearchAgent {
         return chat
     }
 
+    static let thinkingStatus = "thinking…"
+    /// How a persisted answer announces that its turn broke; the surface reads it to color the row.
+    static let failurePrefix = "Chat turn failed mid-flight"
+
     func runTurn(
         chatID: String, userText: String,
         modelName: String? = nil, reasoningEffort: String? = nil,
-        provider: HolyArchiveResearchProvider? = nil
+        provider: HolyArchiveResearchProvider? = nil,
+        onEvent: @escaping @MainActor @Sendable (HolyArchiveResearchTurnEvent) -> Void = { _ in }
     ) async -> HolyArchiveResearchAnswer {
         let prompt = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return .init(text: "Ask a question about the archive first.", citedSessionIDs: [], recommendedSessionID: nil) }
@@ -568,7 +582,8 @@ actor HolyArchiveResearchAgent {
                     return ["role": role, "content": [["type": "input_text", "text": content]]]
                 }
             }
-            _ = try repository.appendResearchMessage(chatID: chatID, role: .user, content: prompt)
+            let userMessage = try repository.appendResearchMessage(chatID: chatID, role: .user, content: prompt)
+            await onEvent(.message(userMessage))
             input.append([
                 "role": "user",
                 "content": [["type": "input_text", "text": prompt]],
@@ -584,6 +599,7 @@ actor HolyArchiveResearchAgent {
 
             do {
                 while true {
+                    await onEvent(.status(Self.thinkingStatus))
                     let response = try await model.respond(.init(
                         model: chat.model,
                         reasoningEffort: effort,
@@ -601,10 +617,11 @@ actor HolyArchiveResearchAgent {
 
                     if response.toolCalls.isEmpty {
                         let answerText = response.text.holyArchiveNilIfBlank ?? "(no response)"
-                        _ = try repository.appendResearchMessage(
+                        let answer = try repository.appendResearchMessage(
                             chatID: chatID, role: .assistant, content: answerText,
                             citedSessionIDs: cited
                         )
+                        await onEvent(.message(answer))
                         return .init(
                             text: answerText,
                             citedSessionIDs: cited,
@@ -618,17 +635,20 @@ actor HolyArchiveResearchAgent {
                         let callJSON = Self.json([
                             "call_id": call.callID, "name": call.name, "arguments": call.argumentsJSON,
                         ])
-                        _ = try repository.appendResearchMessage(
+                        let callMessage = try repository.appendResearchMessage(
                             chatID: chatID, role: .assistant,
                             content: "\(call.name)(\(call.argumentsJSON))", toolCallJSON: callJSON
                         )
+                        await onEvent(.message(callMessage))
+                        await onEvent(.status(Self.toolStatus(call)))
                         let fullOutput = await tools.call(name: call.name, argumentsJSON: call.argumentsJSON)
                         let outputIDs = Self.collectSessionIDs(fromJSON: fullOutput)
                         for id in outputIDs where !cited.contains(id) { cited.append(id) }
-                        _ = try repository.appendResearchMessage(
+                        let outputMessage = try repository.appendResearchMessage(
                             chatID: chatID, role: .tool, content: fullOutput,
                             toolOutputJSON: fullOutput, citedSessionIDs: outputIDs
                         )
+                        await onEvent(.message(outputMessage))
                         let guarded = Self.guarded(fullOutput)
                         guardedOutputCharacters += guarded.count
                         outputs.append([
@@ -648,11 +668,12 @@ actor HolyArchiveResearchAgent {
                 chat.stateJSON = turnStartState
                 chat.updatedAt = .now
                 try repository.saveChat(chat)
-                let text = "Chat turn failed mid-flight: \(String(describing: type(of: error))): \(error.localizedDescription)\n\(toolCallCount) tool call(s) completed. Conversation state was rolled back; retrieved evidence remains in this chat."
-                _ = try repository.appendResearchMessage(
+                let text = "\(Self.failurePrefix): \(String(describing: type(of: error))): \(error.localizedDescription)\n\(toolCallCount) tool call(s) completed. Conversation state was rolled back; retrieved evidence remains in this chat."
+                let failure = try repository.appendResearchMessage(
                     chatID: chatID, role: .assistant, content: text,
                     citedSessionIDs: cited
                 )
+                await onEvent(.message(failure))
                 return .init(text: text, citedSessionIDs: cited, recommendedSessionID: nil)
             }
         } catch {
@@ -660,6 +681,77 @@ actor HolyArchiveResearchAgent {
                 text: "Chat failed: \(String(describing: type(of: error))): \(error.localizedDescription)",
                 citedSessionIDs: [], recommendedSessionID: nil
             )
+        }
+    }
+
+    /// A short title for the chat, written by the chat's own model from the
+    /// first exchange. The clipped prompt stands until this lands and stays
+    /// if it fails; nothing here blocks the answer.
+    func generateTitle(chatID: String) async -> String? {
+        do {
+            guard let chat = try repository.chat(id: chatID) else { return nil }
+            let messages = try repository.researchMessages(chatID: chatID)
+            guard let prompt = messages.first(where: { $0.role == .user })?.content,
+                  let answer = messages.last(where: { $0.role == .assistant && $0.toolCallJSON == nil })?.content
+            else { return nil }
+            let provider = HolyArchiveResearchProvider(rawValue: chat.backend) ?? .infer(chat.model)
+            let model: any HolyArchiveResearchModeling = self.model
+                ?? (provider == .anthropic
+                    ? HolyArchiveAnthropicResearchModel() as any HolyArchiveResearchModeling
+                    : HolyArchiveOpenAIResearchModel() as any HolyArchiveResearchModeling)
+            let response = try await model.respond(.init(
+                model: chat.model,
+                reasoningEffort: "default",
+                instructions: Self.titlePrompt,
+                input: [[
+                    "role": "user",
+                    "content": [["type": "input_text", "text": "Question:\n\(prompt)\n\nAnswer:\n\(answer)"]],
+                ]],
+                previousResponseID: nil,
+                tools: [],
+                allowTools: false,
+                stateJSON: "{}"
+            ))
+            guard let title = Self.cleanTitle(response.text) else { return nil }
+            // Title only: a turn may be saving state at the same moment.
+            try repository.renameChat(id: chatID, title: title)
+            return title
+        } catch {
+            return nil
+        }
+    }
+
+    static let titlePrompt = "Name this archive research conversation. Reply with the title only: at most six words, no quotes, no trailing period."
+
+    /// First non-blank line only, quotes and list marks stripped, whitespace
+    /// collapsed, clipped like the prompt-derived title.
+    static func cleanTitle(_ text: String) -> String? {
+        guard let line = text.split(whereSeparator: \.isNewline).map(String.init)
+            .first(where: { $0.holyArchiveNilIfBlank != nil }) else { return nil }
+        let marks = CharacterSet(charactersIn: "\"'\u{201C}\u{201D}\u{2018}\u{2019}`*#-\u{2013}\u{2014}.:! \t")
+        let stripped = line.trimmingCharacters(in: marks)
+        guard stripped.holyArchiveNilIfBlank != nil else { return nil }
+        let title = chatTitle(stripped)
+        return title == "New chat" ? nil : title
+    }
+
+    /// What the live status row says while a tool runs.
+    static func toolStatus(_ call: HolyArchiveResearchToolCall) -> String {
+        let arguments = (try? JSONSerialization.jsonObject(with: Data(call.argumentsJSON.utf8))) as? [String: Any] ?? [:]
+        let session = (arguments["session_id"] as? String).map { String($0.prefix(8)) }
+        func naming(_ verb: String) -> String { [verb, session].compactMap { $0 }.joined(separator: " ") }
+        switch call.name {
+        case "today": return "checking today's date"
+        case "list_projects": return "scoping projects"
+        case "list_tags": return "scoping tags"
+        case "find_sessions": return "listing sessions"
+        case "search_sessions":
+            if let query = (arguments["query"] as? String)?.holyArchiveNilIfBlank { return "searching \u{201C}\(query)\u{201D}" }
+            return "searching the archive"
+        case "get_session": return naming("opening session")
+        case "get_messages": return naming("reading messages of")
+        case "get_chunks": return naming("reading chunks of")
+        default: return "running \(call.name)"
         }
     }
 
@@ -730,7 +822,8 @@ actor HolyArchiveResearchAgent {
         return object["reasoning_effort"] as? String ?? "xhigh"
     }
 
-    private static func chatTitle(_ value: String) -> String {
+    /// The title a chat carries from its first prompt until the model names it.
+    static func chatTitle(_ value: String) -> String {
         let collapsed = value.split(whereSeparator: \Character.isWhitespace).joined(separator: " ")
         return collapsed.count > 60 ? String(collapsed.prefix(57)) + "..." : (collapsed.holyArchiveNilIfBlank ?? "New chat")
     }

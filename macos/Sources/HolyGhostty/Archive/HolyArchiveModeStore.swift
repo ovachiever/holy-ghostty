@@ -86,6 +86,10 @@ final class HolyArchiveModeStore: ObservableObject {
     @Published private(set) var researchModels: [HolyArchiveResearchProvider: [HolyArchiveResearchModelOption]] = [:]
     @Published private(set) var researchCatalogErrors: [HolyArchiveResearchProvider: String] = [:]
     @Published private(set) var loadingResearchCatalogs: Set<HolyArchiveResearchProvider> = []
+    /// What the researcher is doing right now, nil between turns.
+    @Published private(set) var researchStatus: String?
+    /// The open chat's row: its title heads the sheet.
+    @Published private(set) var selectedChat: HolyArchiveResearchChat?
     @Published var searchFocusNonce = 0
     @Published var researchFocusNonce = 0
     @Published var visibleTranscriptMessageID: String?
@@ -919,6 +923,32 @@ final class HolyArchiveModeStore: ObservableObject {
         return efforts.contains(reasoningEffort) ? efforts : efforts + [reasoningEffort]
     }
 
+    /// The sheet head: the model's title once it lands, the prompt until then,
+    /// "new chat" before anything is sent.
+    var researchTitle: String {
+        guard let title = selectedChat?.title.holyArchiveNilIfBlank, title != "New chat" else { return "new chat" }
+        return title
+    }
+
+    /// The newest top-tier model of every family each lab serves right now.
+    var researchShortlist: [HolyArchiveResearchShortlist.Group] {
+        HolyArchiveResearchShortlist.groups(
+            openAI: researchModels[.openai] ?? [], anthropic: researchModels[.anthropic] ?? []
+        )
+    }
+
+    var isLoadingResearchCatalogs: Bool { !loadingResearchCatalogs.isEmpty }
+
+    /// Both catalogs at once; a lab whose key is missing reports it in its own
+    /// menu section and never blocks the other.
+    func refreshResearchCatalogs() async {
+        await withTaskGroup(of: Void.self) { group in
+            for provider in HolyArchiveResearchProvider.allCases {
+                group.addTask { await self.refreshResearchModels(provider) }
+            }
+        }
+    }
+
     func selectResearchProvider(_ provider: HolyArchiveResearchProvider) {
         guard !isResearching, researchProvider != provider else { return }
         researchProvider = provider
@@ -928,8 +958,10 @@ final class HolyArchiveModeStore: ObservableObject {
         saveResearchSelection()
     }
 
-    func selectResearchModel(_ model: String) {
+    /// The lab follows the model: a shortlist pick names it, a typed id infers it.
+    func selectResearchModel(_ model: String, provider: HolyArchiveResearchProvider? = nil) {
         guard !isResearching else { return }
+        researchProvider = provider ?? .infer(model)
         researchModel = model
         if !researchModelOption.efforts.contains(reasoningEffort) { reasoningEffort = "default" }
         saveResearchSelection()
@@ -1017,7 +1049,9 @@ final class HolyArchiveModeStore: ObservableObject {
                     provider: provider
                 )
                 selectedChatID = chat.id
+                selectedChat = chat
                 researchMessages = []
+                researchStatus = nil
                 researchDraft = ""
                 chatHistoryIsPresented = false
                 refreshRecentChats()
@@ -1027,9 +1061,12 @@ final class HolyArchiveModeStore: ObservableObject {
         }
     }
 
+    /// Send: the message shows at once, the researcher's activity shows while
+    /// it works, the answer lands in place, and the first exchange names the
+    /// chat (Erik, 2026-10-28: "it should work much more like a chatbot").
     func submitResearch() {
         guard let researchAgent, let chatID = selectedChatID, !isResearching else { return }
-        let value = researchDraft.split(whereSeparator: \Character.isWhitespace).joined(separator: " ")
+        let value = researchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
         let model = researchModel
         let effort = reasoningEffort
@@ -1037,24 +1074,56 @@ final class HolyArchiveModeStore: ObservableObject {
         guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         researchDraft = ""
         isResearching = true
+        researchStatus = HolyArchiveResearchAgent.thinkingStatus
+        let firstTurn = !researchMessages.contains { $0.role == .user }
+        researchMessages.append(.pending(
+            chatID: chatID, sequence: (researchMessages.last?.sequence ?? -1) + 1, content: value
+        ))
+        if firstTurn, var chat = selectedChat {
+            chat.title = HolyArchiveResearchAgent.chatTitle(value)
+            selectedChat = chat
+        }
         Task {
             _ = await researchAgent.runTurn(
                 chatID: chatID, userText: value,
-                modelName: model, reasoningEffort: effort, provider: provider
+                modelName: model, reasoningEffort: effort, provider: provider,
+                onEvent: { [weak self] event in self?.applyResearchEvent(event, chatID: chatID) }
             )
             isResearching = false
+            researchStatus = nil
             loadChat(chatID)
             refreshRecentChats()
-            if let repository, let chat = try? repository.chat(id: chatID) {
-                selectedChatID = chat.id
-            }
             if let answer = researchMessages.last(where: { $0.role == .assistant && $0.toolCallJSON == nil }),
                let id = HolyArchiveResearchAgent.pickRecommendedSession(
                     text: answer.content, citedIDs: answer.citedSessionIDs
                ) {
                 selectRecommendedSession(id)
             }
+            if firstTurn { await generateResearchTitle(chatID) }
         }
+    }
+
+    private func applyResearchEvent(_ event: HolyArchiveResearchTurnEvent, chatID: String) {
+        guard selectedChatID == chatID else { return }
+        switch event {
+        case let .status(text):
+            researchStatus = text
+        case let .message(message):
+            if message.role == .user, let pending = researchMessages.lastIndex(where: \.isPending) {
+                researchMessages[pending] = message
+            } else if !researchMessages.contains(where: { $0.id == message.id }) {
+                researchMessages.append(message)
+            }
+        }
+    }
+
+    private func generateResearchTitle(_ chatID: String) async {
+        guard let researchAgent, let title = await researchAgent.generateTitle(chatID: chatID) else { return }
+        if selectedChatID == chatID, var chat = selectedChat {
+            chat.title = title
+            selectedChat = chat
+        }
+        refreshRecentChats()
     }
 
     func loadChat(_ id: String) {
@@ -1062,7 +1131,9 @@ final class HolyArchiveModeStore: ObservableObject {
         do {
             selectedChatID = id
             researchMessages = try repository.researchMessages(chatID: id)
+            researchStatus = nil
             if let chat = try repository.chat(id: id) {
+                selectedChat = chat
                 researchModel = chat.model
                 reasoningEffort = Self.effort(from: chat.metadataJSON)
                 researchProvider = HolyArchiveResearchProvider(rawValue: chat.backend) ?? .infer(chat.model)
@@ -1087,6 +1158,7 @@ final class HolyArchiveModeStore: ObservableObject {
         do {
             try repository.deleteChat(id: selectedChatID)
             self.selectedChatID = nil
+            selectedChat = nil
             researchMessages = []
             refreshRecentChats()
             newChat()
@@ -1099,7 +1171,7 @@ final class HolyArchiveModeStore: ObservableObject {
         let visible = researchMessages.filter { $0.role == .user || ($0.role == .assistant && $0.toolCallJSON == nil) }
             .map { "\($0.role == .user ? "You" : "Assistant")\n\($0.content)" }
             .joined(separator: "\n\n")
-        copy(visible, success: "Research transcript copied.")
+        copy(visible, success: "Ask transcript copied.")
     }
 
     func openCitation(_ id: String) {
@@ -1328,4 +1400,19 @@ final class HolyArchiveModeStore: ObservableObject {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "xhigh" }
         return object["reasoning_effort"] as? String ?? "xhigh"
     }
+}
+
+extension HolyArchiveResearchMessage {
+    /// The row shown the instant a message is sent, before the turn's own row
+    /// replaces it. A negative id never comes from the database.
+    static let pendingID: Int64 = -1
+
+    static func pending(chatID: String, sequence: Int, content: String) -> Self {
+        .init(
+            id: pendingID, chatID: chatID, sequence: sequence, role: .user, content: content,
+            toolCallJSON: nil, toolOutputJSON: nil, citedSessionIDs: [], createdAt: .now
+        )
+    }
+
+    var isPending: Bool { id == Self.pendingID }
 }

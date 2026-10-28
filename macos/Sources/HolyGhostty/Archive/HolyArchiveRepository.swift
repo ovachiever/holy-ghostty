@@ -1240,6 +1240,17 @@ struct HolyArchiveRepository: Sendable {
         return rows
     }
 
+    /// The title alone, so a turn saving conversation state at the same
+    /// moment keeps its state.
+    func renameChat(id: String, title: String) throws {
+        let database = try open()
+        try write(
+            "UPDATE archive_research_chats SET title = ? WHERE id = ?;",
+            bindings: [.text(title), .text(id)],
+            table: "archive_research_chats", verb: .update, in: database
+        )
+    }
+
     func deleteChat(id: String) throws {
         let database = try open()
         try write(

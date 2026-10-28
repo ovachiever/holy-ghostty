@@ -19,6 +19,13 @@ struct HolyArchiveResearchModelOption: Identifiable, Equatable, Sendable {
     var adaptiveThinking = false
     var budgetThinking = false
     var maxTokens = 16_384
+    /// Catalog provenance the shortlist reads: when the row was created, the
+    /// lab's own family name (Anthropic `line`), and retirement markers.
+    var createdAt: Date?
+    var line: String?
+    var lifecycle: String?
+    var deprecatedAt: Date?
+    var shutdownDate: Date?
 
     static let effortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
@@ -56,6 +63,19 @@ struct HolyArchiveResearchModelOption: Identifiable, Equatable, Sendable {
         return .init(id: id, title: id, efforts: ["default"] + efforts)
     }
 
+    /// A catalog row: the id's capabilities plus `created` and `shutdown_date`.
+    static func openAI(_ object: [String: Any]) throws -> Self {
+        guard let id = object["id"] as? String else {
+            throw HolyArchiveResearchError.invalidResponse("A catalog model had no ID.")
+        }
+        var option = openAI(id)
+        if let created = object["created"] as? NSNumber {
+            option.createdAt = Date(timeIntervalSince1970: created.doubleValue)
+        }
+        option.shutdownDate = (object["shutdown_date"] as? String).flatMap(Self.date)
+        return option
+    }
+
     static func anthropic(_ object: [String: Any]) throws -> Self {
         guard let id = object["id"] as? String else {
             throw HolyArchiveResearchError.invalidResponse("A catalog model had no ID.")
@@ -70,12 +90,29 @@ struct HolyArchiveResearchModelOption: Identifiable, Equatable, Sendable {
         let efforts = effortOrder.filter { supported(effort[$0]) }
         let adaptive = supported(types["adaptive"])
         let budget = !adaptive && supported(types["enabled"]) && efforts.isEmpty
-        return .init(
+        var option = Self(
             id: id, title: object["display_name"] as? String ?? id,
             efforts: ["default"] + (budget ? ["1024", "4096", "8192"] : efforts),
             adaptiveThinking: adaptive, budgetThinking: budget,
             maxTokens: min(object["max_tokens"] as? Int ?? 16_384, 64_000)
         )
+        option.createdAt = (object["created_at"] as? String).flatMap(Self.date)
+        option.deprecatedAt = (object["deprecated_at"] as? String).flatMap(Self.date)
+        option.line = object["line"] as? String
+        option.lifecycle = object["lifecycle"] as? String
+        return option
+    }
+
+    private static let timestampFormatter = ISO8601DateFormatter()
+    private static let dayFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate, .withDashSeparatorInDate]
+        return formatter
+    }()
+
+    /// Anthropic stamps `2026-10-07T18:00:00Z`; OpenAI's shutdown is a day, `2026-10-23`.
+    static func date(_ value: String) -> Date? {
+        timestampFormatter.date(from: value) ?? dayFormatter.date(from: value)
     }
 
     static func effortTitle(_ value: String) -> String {
@@ -144,10 +181,7 @@ struct HolyArchiveResearchAPI: Sendable {
                 throw HolyArchiveResearchError.invalidResponse("Model catalog data was missing.")
             }
             for row in rows {
-                guard let id = row["id"] as? String else {
-                    throw HolyArchiveResearchError.invalidResponse("Model catalog ID was missing.")
-                }
-                result.append(try provider == .openai ? .openAI(id) : .anthropic(row))
+                result.append(try provider == .openai ? .openAI(row) : .anthropic(row))
             }
             guard provider == .anthropic, payload["has_more"] as? Bool == true else { break }
             guard let cursor = payload["last_id"] as? String, cursors.insert(cursor).inserted else {
@@ -217,12 +251,14 @@ actor HolyArchiveAnthropicResearchModel: HolyArchiveResearchModeling {
         var body: [String: Any] = [
             "model": request.model, "max_tokens": option.maxTokens,
             "system": request.instructions, "messages": messages,
-            "tools": request.tools.map { tool in
+        ]
+        if !request.tools.isEmpty {
+            body["tools"] = request.tools.map { tool in
                 ["name": tool["name"] ?? "", "description": tool["description"] ?? "",
                  "input_schema": tool["parameters"] ?? [:]]
-            },
-            "tool_choice": ["type": request.allowTools ? "auto" : "none"],
-        ]
+            }
+            body["tool_choice"] = ["type": request.allowTools ? "auto" : "none"]
+        }
         if request.reasoningEffort != "default" {
             if option.budgetThinking, let budget = Int(request.reasoningEffort) {
                 guard budget < option.maxTokens else {

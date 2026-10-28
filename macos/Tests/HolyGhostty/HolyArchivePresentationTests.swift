@@ -86,6 +86,38 @@ struct HolyArchivePresentationTests {
         #expect(Present.detailTitle(for: ArchiveFixtures.session(id: "t", title: String(repeating: "x", count: 60))).count == 50)
     }
 
+    @Test func askRowsGroupIntoTurnsWithFoldedSteps() {
+        func row(_ id: Int64, _ role: HolyArchiveMessageRole, _ content: String, call: String? = nil) -> HolyArchiveResearchMessage {
+            .init(id: id, chatID: "c", sequence: Int(id), role: role, content: content, toolCallJSON: call,
+                  toolOutputJSON: nil, citedSessionIDs: [], createdAt: .now)
+        }
+        let search = #"{"call_id":"a","name":"search_sessions","arguments":"{\"query\": \"kernel zone\"}"}"#
+        let read = #"{"call_id":"b","name":"get_messages","arguments":"{\"session_id\": \"abc\"}"}"#
+        let rows = [
+            row(1, .user, "q1"), row(2, .assistant, "search_sessions(…)", call: search), row(3, .tool, "{}"),
+            row(4, .assistant, "get_messages(…)", call: read), row(5, .tool, "{}"), row(6, .assistant, "answer"),
+            row(7, .user, "q2"),
+        ]
+        let turns = HolyArchivePresentation.researchTurns(rows)
+        #expect(turns.map(\.id) == [1, 7])
+        #expect(turns[0].activity.map(\.id) == [2, 3, 4, 5])
+        #expect(turns[0].answer?.id == 6)
+        #expect(turns[1].answer == nil)
+        #expect(turns[1].activity.isEmpty)
+        #expect(HolyArchivePresentation.activitySummary(turns[0].activity) == "2 steps · searched \u{201C}kernel zone\u{201D} · read 1 session")
+        #expect(HolyArchivePresentation.researchTurns([row(9, .assistant, "legacy answer")]).map(\.id) == [9])
+    }
+
+    @Test func answersSplitAtFencesAndEffortsReadLowercase() {
+        let blocks = HolyArchivePresentation.answerBlocks("Resume with:\n```sh\ncodex resume abc\n```\nDone.")
+        #expect(blocks == [.prose("Resume with:"), .code("codex resume abc"), .prose("Done.")])
+        #expect(HolyArchivePresentation.answerBlocks("```\nopen") == [.code("open")])
+        #expect(HolyArchivePresentation.answerBlocks("plain") == [.prose("plain")])
+        #expect(HolyArchivePresentation.effortLabel("default") == "model default")
+        #expect(HolyArchivePresentation.effortLabel("4096") == "4096 thinking tokens")
+        #expect(HolyArchivePresentation.effortLabel("xhigh") == "xhigh")
+    }
+
     @Test func columnsFitTheirContentAndHeaders() {
         let sessions = [
             ArchiveFixtures.session(id: "a", projectName: "x"),

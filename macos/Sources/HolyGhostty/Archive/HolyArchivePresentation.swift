@@ -20,6 +20,26 @@ enum HolyArchiveMetrics {
     static let promptCharacters = 2_000 // first prompt / parent last response cap
     static let childResponseCharacters = 1_000 // child last response cap
     static let childTypeCharacters = 18 // sub-agent child_type padded to 18
+    /// The composer grows with its draft until it would crowd the transcript:
+    /// it takes at most the share the TUI gives the left column's secondary
+    /// pane (childPaneFraction), and scrolls inside past that.
+    static let composerHeightFraction = childPaneFraction
+}
+
+/// One exchange in the Ask chat: what you sent, the researcher's steps
+/// (tool calls and their outputs, in order), and its answer.
+struct HolyArchiveResearchTurn: Identifiable, Equatable {
+    let id: Int64
+    let user: HolyArchiveResearchMessage?
+    let activity: [HolyArchiveResearchMessage]
+    let answer: HolyArchiveResearchMessage?
+}
+
+/// An answer split at its fenced code blocks, so resume commands render as
+/// copyable blocks.
+enum HolyArchiveAnswerBlock: Equatable {
+    case prose(String)
+    case code(String)
 }
 
 struct HolyArchiveListHead: Equatable, Sendable {
@@ -213,9 +233,138 @@ enum HolyArchivePresentation {
         session.isChild ? HolyArchiveMetrics.childResponseCharacters : HolyArchiveMetrics.promptCharacters
     }
 
+    // MARK: Ask chat
+
+    /// Rows become turns: a user message opens one; tool calls and tool
+    /// outputs are its steps; the first plain assistant message closes it.
+    static func researchTurns(_ messages: [HolyArchiveResearchMessage]) -> [HolyArchiveResearchTurn] {
+        var turns: [HolyArchiveResearchTurn] = []
+        var user: HolyArchiveResearchMessage?
+        var activity: [HolyArchiveResearchMessage] = []
+        var answer: HolyArchiveResearchMessage?
+        var open = false
+        func flush() {
+            guard open else { return }
+            turns.append(.init(id: user?.id ?? activity.first?.id ?? answer?.id ?? Int64(turns.count), user: user, activity: activity, answer: answer))
+            user = nil
+            activity = []
+            answer = nil
+            open = false
+        }
+        for message in messages {
+            switch message.role {
+            case .user:
+                flush()
+                user = message
+                open = true
+            case .assistant where message.toolCallJSON == nil:
+                if answer != nil { flush() }
+                answer = message
+                open = true
+            default:
+                if answer != nil { flush() }
+                activity.append(message)
+                open = true
+            }
+        }
+        flush()
+        return turns
+    }
+
+    /// The folded steps line: "3 steps · scoped projects · searched “kernel zone” · read 2 sessions".
+    static func activitySummary(_ activity: [HolyArchiveResearchMessage]) -> String {
+        var scoped: [String] = []
+        var listed = false
+        var searches: [String] = []
+        var sessions: [String] = []
+        var others: [String] = []
+        var steps = 0
+        for message in activity where message.toolCallJSON != nil {
+            steps += 1
+            guard let call = toolCall(message) else { continue }
+            switch call.name {
+            case "today": continue
+            case "list_projects": if !scoped.contains("projects") { scoped.append("projects") }
+            case "list_tags": if !scoped.contains("tags") { scoped.append("tags") }
+            case "find_sessions": listed = true
+            case "search_sessions":
+                let query = (call.arguments["query"] as? String)?.holyArchiveNilIfBlank
+                let phrase = query.map { "searched \u{201C}\($0)\u{201D}" } ?? "searched the archive"
+                if !searches.contains(phrase) { searches.append(phrase) }
+            case "get_session", "get_messages", "get_chunks":
+                if let id = call.arguments["session_id"] as? String, !sessions.contains(id) { sessions.append(id) }
+            default:
+                if !others.contains(call.name) { others.append(call.name) }
+            }
+        }
+        var parts: [String] = []
+        if !scoped.isEmpty { parts.append("scoped " + scoped.joined(separator: " and ")) }
+        if listed { parts.append("listed sessions") }
+        parts += searches
+        if !sessions.isEmpty { parts.append("read \(sessions.count) session\(sessions.count == 1 ? "" : "s")") }
+        parts += others
+        let head = "\(steps) step\(steps == 1 ? "" : "s")"
+        return parts.isEmpty ? head : head + " · " + parts.joined(separator: " · ")
+    }
+
+    /// The recorded call behind a tool-call row: `{"call_id","name","arguments"}`,
+    /// arguments being the model's JSON text.
+    static func toolCall(_ message: HolyArchiveResearchMessage) -> (name: String, arguments: [String: Any])? {
+        guard let json = message.toolCallJSON,
+              let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let name = object["name"] as? String else { return nil }
+        let text = object["arguments"] as? String ?? "{}"
+        let arguments = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
+        return (name, arguments)
+    }
+
+    /// Fenced code blocks out, prose between them kept whole; an unterminated
+    /// fence still renders as code.
+    static func answerBlocks(_ text: String) -> [HolyArchiveAnswerBlock] {
+        var blocks: [HolyArchiveAnswerBlock] = []
+        var prose: [String] = []
+        var code: [String] = []
+        var inCode = false
+        func flushProse() {
+            let joined = prose.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if !joined.isEmpty { blocks.append(.prose(joined)) }
+            prose = []
+        }
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                if inCode {
+                    blocks.append(.code(code.joined(separator: "\n")))
+                    code = []
+                } else {
+                    flushProse()
+                }
+                inCode.toggle()
+                continue
+            }
+            if inCode { code.append(String(line)) } else { prose.append(String(line)) }
+        }
+        if inCode { blocks.append(.code(code.joined(separator: "\n"))) }
+        flushProse()
+        return blocks
+    }
+
+    /// Inline markdown (emphasis, code spans, links) for prose; the text
+    /// itself when it does not parse.
+    static func inlineMarkdown(_ text: String) -> AttributedString {
+        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(text)
+    }
+
+    /// The intelligence menu's words, in the cockpit's lowercase.
+    static func effortLabel(_ value: String) -> String {
+        if value == "default" { return "model default" }
+        if Int(value) != nil { return "\(value) thinking tokens" }
+        return value
+    }
+
     /// The footer's key legend, as the TUI prints it.
-    static let keyLegend = "enter copy · r resume · t transcript · / search · f filter · s sort · i reindex · ? research · ^t tag · ^n note · esc back"
-    static let remoteKeyLegend = "r resume on host · t transcript · / search · f filter · s sort · i reindex · ? research · esc back"
+    static let keyLegend = "enter copy · r resume · t transcript · / search · f filter · s sort · i reindex · ? ask · ^t tag · ^n note · esc back"
+    static let remoteKeyLegend = "r resume on host · t transcript · / search · f filter · s sort · i reindex · ? ask · esc back"
     static let transcriptLegend = "c copy all · / find · n next · esc back"
 
     // MARK: Columns
