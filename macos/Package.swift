@@ -4,7 +4,7 @@ import Foundation
 
 // Compile the real register validators alongside the wire without app startup.
 let sourceRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Sources/HolyGhostty")
-let includedDirectories = ["Remote", "AgentState", "Database"]
+let includedDirectories = ["Remote", "AgentState", "Database", "Workspace", "Tmux"]
 let agentSources = ["HolyAgentStateEnvelope.swift", "HolyHostStateMirror.swift", "HolyAgentStateBridge.swift", "HolyCodexNotifyConfiguration.swift"]
 func excludedFiles(_ directory: String, keeping: [String]) throws -> [String] {
     try FileManager.default.contentsOfDirectory(atPath: sourceRoot.appendingPathComponent(directory).path)
@@ -14,6 +14,8 @@ let excluded = try excludedFiles("", keeping: includedDirectories)
     + excludedFiles("Remote", keeping: ["HostLink"])
     + excludedFiles("AgentState", keeping: agentSources)
     + excludedFiles("Database", keeping: ["HolyDatabaseModels.swift"])
+    + excludedFiles("Workspace", keeping: ["HolyConvergePlanner.swift"])
+    + excludedFiles("Tmux", keeping: ["HolyTmuxModels.swift"])
 
 // Executes the production Host Link boundary code without launching the app.
 // The same Swift files are included by Xcode's Sources synchronized group.
@@ -28,7 +30,7 @@ let package = Package(
             exclude: excluded + ["Remote/HostLink/POLICY.md"],
             sources: (try FileManager.default.contentsOfDirectory(atPath: sourceRoot.appendingPathComponent("Remote/HostLink").path))
                 .filter { $0.hasSuffix(".swift") }.map { "Remote/HostLink/" + $0 }
-                + agentSources.map { "AgentState/" + $0 } + ["Database/HolyDatabaseModels.swift"],
+                + agentSources.map { "AgentState/" + $0 } + ["Database/HolyDatabaseModels.swift", "Workspace/HolyConvergePlanner.swift", "Tmux/HolyTmuxModels.swift"],
             resources: [.copy("Remote/HostLink/holy_host_bootstrap.py"), .copy("Remote/HostLink/holy_host_agent.py"), .copy("Remote/HostLink/holy_host_journal.py")]
         ),
         .testTarget(

@@ -799,16 +799,26 @@ final class HolyWorkspaceStore: ObservableObject {
         }
     }
 
-    private func repairAttachment(sessionID: UUID) async -> Bool {
+    private func repairAttachment(sessionID: UUID, remoteEvidence: HolyHostLinkEvidence? = nil) async -> Bool {
         guard let session = sessions.first(where: { $0.id == sessionID }),
               canReattachSession(session) else { return false }
-        let detachCommand = HolyTmuxClientDetachCommand.command(for: session.record.launchSpec)
+        if session.awaitsRemoteObservation, remoteEvidence == nil {
+            convergeRoster(reason: .manual)
+            return false
+        }
+        let intendedSpec = session.record.launchSpec
+        let detachCommand = session.awaitsRemoteObservation ? nil : HolyTmuxClientDetachCommand.command(for: session.record.launchSpec)
         if let detachCommand {
             _ = await Task.detached(priority: .utility) {
                 detachCommand.run()
             }.value
         }
+        if let remoteEvidence {
+            guard await HolyHostLinkHostsAdapter.routes.isCurrent(remoteEvidence, scope: session.record.launchSpec.tmux?.socketName ?? "default") else { return false }
+        }
         guard let currentSession = sessions.first(where: { $0.id == sessionID }),
+              currentSession.record.launchSpec.transport == intendedSpec.transport,
+              currentSession.record.launchSpec.tmux == intendedSpec.tmux,
               let result = sessionSupervisor.reattach(currentSession, in: currentSessionStoreState),
               result.state.sessions.first(where: { $0.id == sessionID })?.surfaceView.surface != nil else {
             return false
@@ -877,7 +887,7 @@ final class HolyWorkspaceStore: ObservableObject {
                 sessionID: session.id,
                 launchSpec: session.record.launchSpec,
                 title: session.title,
-                localProcessExited: session.surfaceView.processExited
+                localProcessExited: session.awaitsRemoteObservation || session.surfaceView.processExited
             )
         }
         let archivedSnapshots = archivedSessions
@@ -917,51 +927,68 @@ final class HolyWorkspaceStore: ObservableObject {
             var reachable: Set<String> = []
             var discoveredByMatchKey: [String: (session: HolyDiscoveredTmuxSession, host: HolyRemoteHostRecord?)] = [:]
             var successfulRemoteHostIDs: Set<UUID> = []
-            var localDiscoverySucceeded = false
+            var completedLocalScopes: Set<String> = []
             var unreachableHosts: [String] = []
+            var remoteFailures: [UUID: String] = [:]
+            var remoteEvidence: [String: HolyHostLinkEvidence] = [:]
 
-            await withTaskGroup(of: (HolyRemoteHostRecord?, [HolyDiscoveredTmuxSession]?, String?).self) { group in
+            do {
+                try await HolyHostLinkHostsAdapter.shared.retainEvidence(for: Array(remoteSweep.values))
+            } catch {
+                unreachableHosts.append("Remote demand could not be reconciled: \(error.localizedDescription)")
+            }
+
+            await withTaskGroup(of: (HolyRemoteHostRecord?, [HolyDiscoveredTmuxSession]?, HolyHostLinkEvidence?, String?, [String?]).self) { group in
                 // Every process is bounded. Local inspections are incremental;
                 // a healthy fleet may take longer than one process deadline.
                 // A failed sweep preserves its roster and is named in the report.
                 let timeout = Self.convergeDiscoveryTimeoutSeconds
                 for host in remoteSweep.values {
                     group.addTask {
+                        let sockets = HolyRemoteTmuxDiscoveryService.shared.probedSocketNames(for: host)
                         do {
-                            let sessions = try await HolyRemoteTmuxDiscoveryService.shared.discoverSessionsThrowing(
-                                for: host,
-                                timeout: timeout,
-                                includeHiddenSessions: true
-                            )
-                            return (host, sessions, nil)
+                            let evidence = try await HolyHostLinkHostsAdapter.shared.evidence(host: host, timeout: timeout)
+                            let scopes = sockets.map { $0 ?? "default" }
+                            let panes = evidence.completePanes.filter { scopes.contains($0.identity.socket) }
+                            let sessions = HolyHostLinkHostsAdapter.sessions(panes, host: host.normalized())
+                            let failures = scopes.compactMap { scope -> String? in
+                                guard !evidence.completeScopes.contains(scope) else { return nil }
+                                return "\(scope): \(evidence.snapshot.coverage[scope]?.reason ?? "not observed")"
+                            }
+                            return (host, sessions, evidence, failures.isEmpty ? nil : failures.joined(separator: "; "), sockets)
                         } catch {
-                            return (host, nil, error.localizedDescription)
+                            return (host, nil, nil, error.localizedDescription, sockets)
                         }
                     }
                 }
-                group.addTask {
+                for socket in HolyRemoteTmuxDiscoveryService.shared.localProbedSocketNames {
+                  group.addTask {
                     do {
                         let sessions = try await HolyRemoteTmuxDiscoveryService.shared.discoverLocalSessionsThrowing(
                             hostID: UUID(),
                             hostLabel: "This Mac",
+                            tmuxSocketName: socket ?? "default",
                             timeout: timeout,
                             includeHiddenSessions: true
                         )
-                        return (nil, sessions, nil)
+                        return (nil, sessions, nil, nil, [socket])
                     } catch {
-                        return (nil, nil, error.localizedDescription)
+                        return (nil, nil, nil, error.localizedDescription, [socket])
                     }
+                  }
                 }
 
-                for await (host, result, error) in group {
+                for await (host, result, evidence, error, probedSockets) in group {
+                    if let host, let error { remoteFailures[host.id] = error }
                     guard let sessions = result else {
                         unreachableHosts.append("\(host?.displayTitle ?? "This Mac"): \(error ?? "Discovery unavailable")")
                         continue
                     }
-                    if let host {
+                    if let error { unreachableHosts.append("\(host?.displayTitle ?? "This Mac"): \(error)") }
+                    if let host, error == nil {
                         successfulRemoteHostIDs.insert(host.id)
-                    } else {
-                        localDiscoverySucceeded = true
+                    } else if host == nil {
+                        completedLocalScopes.formUnion(probedSockets.map { $0 ?? "default" })
                     }
 
                     // Reachability = probe coverage, not the sockets we happened
@@ -970,18 +997,14 @@ final class HolyWorkspaceStore: ObservableObject {
                     // namespace, so mark reachable every socket the service
                     // probes on this host. The probe list is owned by the
                     // discovery service (single source of truth).
-                    let discoveryService = HolyRemoteTmuxDiscoveryService.shared
-                    let reachableDestination: String
-                    let probedSockets: [String?]
-                    if let host {
-                        reachableDestination = host.normalized().sshDestination
-                        probedSockets = discoveryService.probedSocketNames(for: host)
-                    } else {
-                        reachableDestination = "local"
-                        probedSockets = discoveryService.localProbedSocketNames
-                    }
+                    let reachableDestination = host?.normalized().sshDestination ?? "local"
                     for socketName in probedSockets {
-                        reachable.insert(Self.convergeHostKey(destination: reachableDestination, socketName: socketName))
+                        let key = Self.convergeHostKey(destination: reachableDestination, socketName: socketName)
+                        if let evidence {
+                            remoteEvidence[key] = evidence
+                            guard evidence.completeScopes.contains(socketName ?? "default") else { continue }
+                        }
+                        reachable.insert(key)
                     }
 
                     for discovered in sessions {
@@ -1037,6 +1060,28 @@ final class HolyWorkspaceStore: ObservableObject {
                 )
             }
 
+            // Positive membership and absence have different proof requirements.
+            // Saved legacy names can bind to a unique live session, but cannot
+            // authorize removal until an exact incarnation has been observed.
+            var protectedSessionIDs: Set<UUID> = []
+            for stored in rosterSnapshots where stored.launchSpec.transport.isRemote {
+                guard let tmux = stored.launchSpec.tmux,
+                      let route = stored.launchSpec.transport.normalized.sshDestination else {
+                    protectedSessionIDs.insert(stored.sessionID); continue
+                }
+                let candidate = activeMatches[stored.sessionID]?.liveIdentity
+                let scope = tmux.observedIdentity?.socket ?? candidate?.socket ?? tmux.socketName ?? "default"
+                let key = Self.convergeHostKey(destination: route, socketName: activeMatches[stored.sessionID]?.tmuxSocketName ?? tmux.socketName)
+                let requiredScopes = tmux.observedIdentity == nil && tmux.socketName == nil
+                    ? ["default", HolySessionTmuxSpec.defaultSocketName] : [scope]
+                guard let evidence = remoteEvidence[key],
+                      await HolyHostLinkHostsAdapter.routes.isCurrent(evidence, scopes: requiredScopes) else {
+                    protectedSessionIDs.insert(stored.sessionID); continue
+                }
+                if case .unknown = HolySessionSupervisor.remotePresence(launchSpec: stored.launchSpec, evidence: evidence, resolvedIdentity: candidate) {
+                    protectedSessionIDs.insert(stored.sessionID)
+                }
+            }
             let activeMatchKeys = Set(rosterEntries.compactMap(\.matchKey))
             var protectedArchiveIDs: Set<UUID> = []
             var archivedCandidatesByMatchKey: [String: [(archive: HolyArchivedSession, discovered: HolyDiscoveredTmuxSession)]] = [:]
@@ -1088,11 +1133,19 @@ final class HolyWorkspaceStore: ObservableObject {
                 guard !conflictsWithUnresolvedRoster else { continue }
                 archivedSessionIDByMatchKey[matchKey] = candidate.archive.id
             }
-            let uncoveredArchiveIDs = Set(archivedSnapshots.compactMap { archived -> UUID? in
-                Self.archiveDiscoveryCovered(archived, reachableHostKeys: reachable)
-                    ? nil
-                    : archived.id
-            })
+            var uncoveredArchiveIDs: Set<UUID> = []
+            for archived in archivedSnapshots {
+                let spec = archived.record.launchSpec
+                if let (key, scope) = Self.remoteEvidenceTarget(spec) {
+                    guard let evidence = remoteEvidence[key],
+                          await HolyHostLinkHostsAdapter.routes.isCurrent(evidence, scope: scope),
+                          case .absent = HolySessionSupervisor.remotePresence(launchSpec: spec, evidence: evidence) else {
+                        uncoveredArchiveIDs.insert(archived.id); continue
+                    }
+                } else if !Self.archiveDiscoveryCovered(archived, reachableHostKeys: reachable) {
+                    uncoveredArchiveIDs.insert(archived.id)
+                }
+            }
 
             let knownLaunchSpecs = rosterSnapshots.map(\.launchSpec) + archivedSnapshots.map { $0.record.launchSpec }
             let discoveredAdoptionMatchKeys = Set(discoveredByMatchKey.compactMap { key, found in
@@ -1103,19 +1156,47 @@ final class HolyWorkspaceStore: ObservableObject {
                 discovered: discoveredEntries,
                 reachableHostKeys: reachable,
                 adoptableMatchKeys: Set(archivedSessionIDByMatchKey.keys),
-                discoveredAdoptionMatchKeys: discoveredAdoptionMatchKeys
+                discoveredAdoptionMatchKeys: discoveredAdoptionMatchKeys,
+                protectedSessionIDs: protectedSessionIDs
             )
 
             if let self {
+                successfulRemoteHostIDs.subtract(remoteFailures.keys)
+                for host in remoteSweep.values where successfulRemoteHostIDs.contains(host.id) {
+                    let normalized = host.normalized()
+                    let key = Self.convergeHostKey(destination: normalized.sshDestination, socketName: normalized.tmuxSocketName)
+                    let scopes = HolyRemoteTmuxDiscoveryService.shared.probedSocketNames(for: normalized).map { $0 ?? "default" }
+                    guard let evidence = remoteEvidence[key],
+                          await HolyHostLinkHostsAdapter.routes.isCurrent(evidence, scopes: scopes) else {
+                        successfulRemoteHostIDs.remove(host.id)
+                        remoteFailures[host.id] = "Remote observation changed during Sync."
+                        continue
+                    }
+                }
                 self.publishConvergeDiscoveries(
                     discoveredByMatchKey,
-                    localDiscoverySucceeded: localDiscoverySucceeded,
+                    localDiscoverySucceeded: Set(HolyRemoteTmuxDiscoveryService.shared.localProbedSocketNames.map { $0 ?? "default" }).isSubset(of: completedLocalScopes),
                     successfulRemoteHostIDs: successfulRemoteHostIDs
                 )
+                for (hostID, failure) in remoteFailures {
+                    self.remoteDiscoveryErrorsByHostID[hostID] = failure
+                }
                 var identityChanged = false
                 for (sessionID, discovered) in reconciledIdentityBySessionID {
-                    if let session = self.sessions.first(where: { $0.id == sessionID }) {
+                    guard let expected = rosterSnapshots.first(where: { $0.sessionID == sessionID })?.launchSpec else { continue }
+                    if expected.transport.isRemote {
+                        let key = Self.convergeHostKey(destination: discovered.hostDestination, socketName: discovered.tmuxSocketName)
+                        let scopes = expected.tmux?.observedIdentity == nil && expected.tmux?.socketName == nil
+                            ? ["default", HolySessionTmuxSpec.defaultSocketName] : [discovered.tmuxSocketName ?? "default"]
+                        guard let evidence = remoteEvidence[key],
+                              await HolyHostLinkHostsAdapter.routes.isCurrent(evidence, scopes: scopes) else { continue }
+                    }
+                    if let session = self.sessions.first(where: { $0.id == sessionID }),
+                       session.record.launchSpec.transport == expected.transport,
+                       session.record.launchSpec.tmux == expected.tmux,
+                       !protectedSessionIDs.contains(sessionID) {
                         identityChanged = session.applyDiscoveredTmuxIdentity(discovered) || identityChanged
+                        guard discovered.isMetadataComplete else { continue }
                         let discoveredSpec: HolySessionLaunchSpec
                         if session.record.launchSpec.transport.isRemote,
                            let host = discoveredByMatchKey.values.first(where: {
@@ -1139,8 +1220,16 @@ final class HolyWorkspaceStore: ObservableObject {
                     rosterMatchKeys: Dictionary(uniqueKeysWithValues: rosterEntries.compactMap { entry in
                         entry.matchKey.map { (entry.sessionID, $0) }
                     }),
-                    unreachableHosts: unreachableHosts
+                    unreachableHosts: unreachableHosts,
+                    proof: (remoteEvidence, Dictionary(uniqueKeysWithValues: rosterSnapshots.map { ($0.sessionID, $0.launchSpec) }))
                 )
+                for archived in archivedSnapshots {
+                    if let (key, scope) = Self.remoteEvidenceTarget(archived.record.launchSpec),
+                       let evidence = remoteEvidence[key],
+                       !(await HolyHostLinkHostsAdapter.routes.isCurrent(evidence, scope: scope)) {
+                        uncoveredArchiveIDs.insert(archived.id)
+                    }
+                }
                 let retentionChanged = self.applyArchiveRetention(
                     protectedArchiveIDs: protectedArchiveIDs.union(uncoveredArchiveIDs)
                 )
@@ -1158,8 +1247,10 @@ final class HolyWorkspaceStore: ObservableObject {
         discoveredByMatchKey: [String: (session: HolyDiscoveredTmuxSession, host: HolyRemoteHostRecord?)],
         archivedSessionIDByMatchKey: [String: UUID],
         rosterMatchKeys: [UUID: String],
-        unreachableHosts: [String]
+        unreachableHosts: [String],
+        proof: (evidence: [String: HolyHostLinkEvidence], expectedSpecs: [UUID: HolySessionLaunchSpec])
     ) async -> HolyConvergeReport {
+        let (remoteEvidence, expectedSpecs) = proof
         var report = HolyConvergeReport(unreachableHosts: unreachableHosts)
         for (key, found) in discoveredByMatchKey {
             report.entries[key] = .init(
@@ -1169,11 +1260,45 @@ final class HolyWorkspaceStore: ObservableObject {
             )
         }
         for action in actions {
+            // Recheck after every awaited action. User edits, link loss and a
+            // newer changed census revoke decisions from this sweep.
+            let target: (String, String)?
+            let intended: (UUID, HolySessionLaunchSpec)?
+            switch action {
+            case let .archive(id), let .repair(id):
+                guard let current = sessions.first(where: { $0.id == id }), let expected = expectedSpecs[id],
+                      current.record.launchSpec.transport == expected.transport,
+                      current.record.launchSpec.tmux?.observedIdentity == (reconciledIdentity(expected: expected, discoveries: discoveredByMatchKey)) else { continue }
+                target = Self.remoteEvidenceTarget(current.record.launchSpec)
+                intended = (id, current.record.launchSpec)
+            case let .adoptArchived(key), let .adoptDiscovered(key), let .surfaceOrphan(key):
+                intended = nil
+                target = discoveredByMatchKey[key].flatMap { found in
+                    found.host.map { (Self.convergeHostKey(destination: $0.sshDestination, socketName: found.session.tmuxSocketName), found.session.tmuxSocketName ?? "default") }
+                }
+            }
+            if let (key, scope) = target {
+                guard let evidence = remoteEvidence[key],
+                      await HolyHostLinkHostsAdapter.routes.isCurrent(evidence, scope: scope) else {
+                    report.unreachableHosts.append("Remote evidence changed during Sync")
+                    continue
+                }
+            }
+            if let (id, spec) = intended {
+                guard let current = sessions.first(where: { $0.id == id }),
+                      current.record.launchSpec.transport == spec.transport,
+                      current.record.launchSpec.tmux == spec.tmux else { continue }
+            }
             switch action {
             case let .adoptArchived(matchKey):
                 guard let found = discoveredByMatchKey[matchKey],
                       let archivedSessionID = archivedSessionIDByMatchKey[matchKey],
-                      let archivedSession = archivedSessions.first(where: { $0.id == archivedSessionID }) else {
+                      let archivedSession = archivedSessions.first(where: { $0.id == archivedSessionID }),
+                      case .matched = HolyTmuxIdentityResolver.resolve(launchSpec: archivedSession.record.launchSpec, among: [found.session]),
+                      !sessions.contains(where: {
+                          HolyTmuxIdentityResolver.couldRefer(launchSpec: $0.record.launchSpec, to: found.session)
+                              || HolyTmuxIdentityResolver.resolve(launchSpec: $0.record.launchSpec, among: [found.session]) == .matched(found.session)
+                      }) else {
                     report.entries[matchKey]?.outcome = .skipped("history changed during Sync")
                     break
                 }
@@ -1231,7 +1356,7 @@ final class HolyWorkspaceStore: ObservableObject {
                 report.entries[matchKey]?.outcome = .skipped(isHoly ? "ambiguous saved identity" : "not Holy-born")
             case let .repair(sessionID):
                 // Await the actual repair before reporting it as completed.
-                let repaired = await repairAttachment(sessionID: sessionID)
+                let repaired = await repairAttachment(sessionID: sessionID, remoteEvidence: target.flatMap { remoteEvidence[$0.0] })
                 if let matchKey = rosterMatchKeys[sessionID] {
                     report.entries[matchKey]?.outcome = repaired ? .repaired : .skipped("attachment repair failed")
                 }
@@ -1244,6 +1369,21 @@ final class HolyWorkspaceStore: ObservableObject {
         }
         updatePowerAssertion()
         return report
+    }
+
+    private func reconciledIdentity(
+        expected: HolySessionLaunchSpec,
+        discoveries: [String: (session: HolyDiscoveredTmuxSession, host: HolyRemoteHostRecord?)]
+    ) -> HolyHostLinkSessionIdentity? {
+        if let identity = expected.tmux?.observedIdentity { return identity }
+        guard case let .matched(found) = HolyTmuxIdentityResolver.resolve(launchSpec: expected, among: discoveries.values.map(\.session)) else { return nil }
+        return found.liveIdentity
+    }
+
+    nonisolated private static func remoteEvidenceTarget(_ spec: HolySessionLaunchSpec) -> (String, String)? {
+        guard spec.transport.isRemote, let route = spec.transport.normalized.sshDestination else { return nil }
+        let socket = spec.tmux?.socketName
+        return (convergeHostKey(destination: route, socketName: socket), socket ?? "default")
     }
 
     private func publishConvergeDiscoveries(
@@ -1343,11 +1483,13 @@ final class HolyWorkspaceStore: ObservableObject {
     // Both the roster snapshot and the discovery loop build identity keys here
     // so a session is keyed identically on both sides. The identity socket is
     // always the SESSION's own socket, normalized the same way everywhere:
-    // blank -> nil -> "auto", with named socket case preserved.
+    // blank and tmux's explicit "default" share the default namespace;
+    // other named socket case is preserved.
 
     nonisolated private static func convergeHostKey(destination: String, socketName: String?) -> String {
         let scheme = destination == "local" ? "local" : "ssh"
-        let normalizedSocket = socketName?.nilIfBlank ?? "auto"
+        let socket = socketName?.nilIfBlank
+        let normalizedSocket = socket == "default" ? "auto" : socket ?? "auto"
         return [scheme, destination.lowercased(), normalizedSocket].joined(separator: "|")
     }
 
@@ -1416,7 +1558,7 @@ final class HolyWorkspaceStore: ObservableObject {
         }
 
         let socketName = tmux.socketName?.nilIfBlank
-        let couldBeHidden = socketName == nil || HolyDiscoveredTmuxSession.rosterEntryCouldBeHiddenFromDiscovery(
+        let legacyCouldBeHidden = socketName == nil || HolyDiscoveredTmuxSession.rosterEntryCouldBeHiddenFromDiscovery(
             sessionName: sessionName,
             title: snapshot.title,
             workingDirectory: spec.workingDirectory,
@@ -1427,7 +1569,7 @@ final class HolyWorkspaceStore: ObservableObject {
             destination: destination,
             socketName: socketName,
             sessionName: sessionName,
-            couldBeHidden: couldBeHidden,
+            couldBeHidden: spec.transport.isRemote && tmux.observedIdentity != nil ? false : legacyCouldBeHidden,
             localProcessExited: snapshot.localProcessExited
         )
     }
@@ -2349,7 +2491,7 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     func deleteRemoteHost(_ host: HolyRemoteHostRecord) {
-        Task { await HolyHostLinkHostsAdapter.shared.remove(hostID: host.id) }
+        Task { await HolyHostLinkHostsAdapter.shared.remove(hostID: host.id, destination: host.normalized().sshDestination) }
         remoteHosts.removeAll { $0.id == host.id }
         discoveredRemoteSessionsByHostID.removeValue(forKey: host.id)
         remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
@@ -3830,7 +3972,8 @@ final class HolyWorkspaceStore: ObservableObject {
                 tmux: .init(
                     socketName: session.tmuxSocketName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank,
                     sessionName: session.sessionName,
-                    createIfMissing: false
+                    createIfMissing: false,
+                    observedIdentity: session.liveIdentity
                 ),
                 workingDirectory: session.workingDirectory,
                 command: session.bootstrapCommand,

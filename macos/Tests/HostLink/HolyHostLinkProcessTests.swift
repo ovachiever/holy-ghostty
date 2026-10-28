@@ -250,6 +250,16 @@ struct HolyHostLinkProcessTests {
             #expect(retained > 64 * 1024 * 1024)
             let first = try JSONSerialization.jsonObject(with: #require(result.rows.first)) as? [String: String]
             #expect(first?["title"]?.count == 200_000)
+            let observation = HolyHostLinkObservation(state: .ready, snapshot: result, observedAt: .now,
+                                                      isFresh: true, revision: UUID())
+            let evidence = try HolyHostLinkEvidence(route: "synthetic", observation: observation)
+            let start = ContinuousClock.now
+            for index in 0..<1000 {
+                #expect(evidence.remainsCurrent(in: observation, scope: "synthetic"))
+                #expect(evidence.presence(scope: "synthetic", name: "session-\(index)", expected: nil)
+                    == .present(.init(socket: "synthetic", serverEpoch: String(repeating: "e", count: 64), sessionID: "$\(index)", created: "1")))
+            }
+            print("P3 SYNTHETIC: 1000 current-evidence checks + indexed identity lookups over 4000 panes in \(start.duration(to: .now))")
             let counts = await child.metrics()
             print("P1 SYNTHETIC: 1000 sessions / 4000 panes, retained=\(retained) wire=\(counts.receivedBytes), processes=\(counts.started), requests=\(counts.requests)")
         } catch { await child.stop(); throw error }

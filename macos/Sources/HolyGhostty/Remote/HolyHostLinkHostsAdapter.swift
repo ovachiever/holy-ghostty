@@ -14,6 +14,7 @@ actor HolyHostLinkHostsAdapter {
         var cache = HolyHostLinkInventoryCache()
     }
     private var entries: [UUID: Entry] = [:]
+    private var evidenceOwners: [String: String] = [:]
     private var wakeObserver: NSObjectProtocol?
 
     func refresh(
@@ -21,17 +22,8 @@ actor HolyHostLinkHostsAdapter {
         timeout: TimeInterval,
         onProgress: @escaping HolyRemoteTmuxDiscoveryService.HostsProgress
     ) async throws -> [HolyDiscoveredTmuxSession] {
-        observeWake()
-        let scopes = host.tmuxSocketName.map { [$0] } ?? ["default", HolySessionTmuxSpec.defaultSocketName]
-        if let entry = entries[host.id], entry.destination != host.sshDestination || entry.scopes != scopes
-            || entry.configurationRevision != host.updatedAt {
-            await remove(hostID: host.id)
-        }
-        if entries[host.id] == nil {
-            entries[host.id] = .init(token: UUID(), destination: host.sshDestination,
-                                     configurationRevision: host.updatedAt, scopes: scopes)
-        }
-        guard let entry = entries[host.id] else { throw HolyHostLinkFailure(code: "route_retired", stage: "route") }
+        let entry = try await prepare(host: host)
+        let scopes = entry.scopes
         let observation = try await Self.routes.read(route: host.sshDestination, owner: "hosts:" + host.id.uuidString,
             scopes: scopes, budgetMilliseconds: Int(timeout * 1000), retryBlocked: true) { observation in
                 await self.publish(observation, host: host, token: entry.token, onProgress: onProgress)
@@ -47,9 +39,58 @@ actor HolyHostLinkHostsAdapter {
         return Self.sessions(current.cache.panes.filter { current.scopes.contains($0.identity.socket) }, host: host)
     }
 
-    func remove(hostID: UUID) async {
+    private func prepare(host: HolyRemoteHostRecord) async throws -> Entry {
+        observeWake()
+        let scopes = host.tmuxSocketName.map { [$0] } ?? ["default", HolySessionTmuxSpec.defaultSocketName]
+        if let entry = entries[host.id], entry.destination != host.sshDestination || entry.scopes != scopes
+            || entry.configurationRevision != host.updatedAt {
+            await remove(hostID: host.id)
+        }
+        if entries[host.id] == nil {
+            entries[host.id] = .init(token: UUID(), destination: host.sshDestination,
+                                     configurationRevision: host.updatedAt, scopes: scopes)
+        }
+        guard let entry = entries[host.id] else { throw HolyHostLinkFailure(code: "route_retired", stage: "route") }
+        return entry
+    }
+
+    func evidence(host: HolyRemoteHostRecord, timeout: TimeInterval) async throws -> HolyHostLinkEvidence {
+        let host = host.normalized()
+        observeWake()
+        let scopes = host.tmuxSocketName.map { [$0] } ?? ["default", HolySessionTmuxSpec.defaultSocketName]
+        // Inferred hosts have ephemeral UUIDs. Demand belongs to the route and
+        // scopes, so repeated sweeps cannot accumulate one owner per UUID.
+        let owner = try evidenceOwner(host)
+        evidenceOwners[owner] = host.sshDestination
+        let observation = try await Self.routes.read(route: host.sshDestination, owner: owner,
+            scopes: scopes, budgetMilliseconds: Int(timeout * 1000), retryBlocked: true)
+        guard evidenceOwners[owner] == host.sshDestination else {
+            throw HolyHostLinkFailure(code: "route_retired", stage: "reconcile")
+        }
+        return try .init(route: host.sshDestination, observation: observation)
+    }
+
+    func retainEvidence(for hosts: [HolyRemoteHostRecord]) async throws {
+        let retained = try Set(hosts.map { try evidenceOwner($0.normalized()) })
+        for owner in Array(evidenceOwners.keys) where !retained.contains(owner) {
+            evidenceOwners[owner] = nil
+            await Self.routes.release(owner: owner)
+        }
+    }
+
+    private func evidenceOwner(_ host: HolyRemoteHostRecord) throws -> String {
+        let scopes = host.tmuxSocketName.map { [$0] } ?? ["default", HolySessionTmuxSpec.defaultSocketName]
+        return "sync:" + String(bytes: try JSONEncoder().encode([host.sshDestination] + scopes), encoding: .utf8)!
+    }
+
+    func remove(hostID: UUID, destination: String? = nil) async {
+        let route = destination ?? entries[hostID]?.destination
         entries.removeValue(forKey: hostID)
         await Self.routes.release(owner: "hosts:" + hostID.uuidString)
+        for owner in Array(evidenceOwners.keys) where evidenceOwners[owner] == route {
+            evidenceOwners[owner] = nil
+            await Self.routes.release(owner: owner)
+        }
     }
 
     private func observeWake() {
@@ -150,6 +191,7 @@ actor HolyHostLinkHostsAdapter {
                 windowCount: Int(pane["session_windows"]) ?? 0, discoveredAt: .now
             )
             session.liveIdentity = pane.identity
+            session.isMetadataComplete = false
             return session
         }
     }

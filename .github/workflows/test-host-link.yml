@@ -11,6 +11,12 @@ on:
       - "macos/Sources/HolyGhostty/Database/HolyDatabaseModels.swift"
       - "macos/Sources/HolyGhostty/Remote/HolyHostLinkHostsAdapter.swift"
       - "macos/Sources/HolyGhostty/Remote/HolyRemoteTmuxDiscoveryService.swift"
+      - "macos/Sources/HolyGhostty/Workspace/Holy*Converge*.swift"
+      - "macos/Sources/HolyGhostty/Workspace/HolyWorkspaceStore.swift"
+      - "macos/Sources/HolyGhostty/Supervisor/HolySessionSupervisor.swift"
+      - "macos/Sources/HolyGhostty/Session/HolySession.swift"
+      - "macos/Sources/HolyGhostty/Tmux/HolyTmuxModels.swift"
+      - "macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift"
       - "macos/Tests/HostLink/**"
   push:
     branches: [main, "wip/**"]
@@ -22,6 +28,12 @@ on:
       - "macos/Sources/HolyGhostty/Database/HolyDatabaseModels.swift"
       - "macos/Sources/HolyGhostty/Remote/HolyHostLinkHostsAdapter.swift"
       - "macos/Sources/HolyGhostty/Remote/HolyRemoteTmuxDiscoveryService.swift"
+      - "macos/Sources/HolyGhostty/Workspace/Holy*Converge*.swift"
+      - "macos/Sources/HolyGhostty/Workspace/HolyWorkspaceStore.swift"
+      - "macos/Sources/HolyGhostty/Supervisor/HolySessionSupervisor.swift"
+      - "macos/Sources/HolyGhostty/Session/HolySession.swift"
+      - "macos/Sources/HolyGhostty/Tmux/HolyTmuxModels.swift"
+      - "macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift"
       - "macos/Tests/HostLink/**"
 
 permissions:

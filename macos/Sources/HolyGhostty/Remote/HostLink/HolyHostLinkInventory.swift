@@ -1,6 +1,6 @@
 import Foundation
 
-struct HolyHostLinkSessionIdentity: Equatable, Hashable, Sendable {
+struct HolyHostLinkSessionIdentity: Codable, Equatable, Hashable, Sendable {
     let socket: String
     let serverEpoch: String
     let sessionID: String

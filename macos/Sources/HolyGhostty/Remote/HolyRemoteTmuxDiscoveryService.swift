@@ -36,7 +36,8 @@ actor HolyRemoteTmuxDiscoveryService {
         let normalizedHost = host.normalized()
         guard !normalizedHost.sshDestination.isEmpty else { return [] }
 
-        return try await HolySSHAdmissionController.shared.withControlPermit(
+        let before = try await HolyHostLinkHostsAdapter.shared.evidence(host: normalizedHost, timeout: timeout ?? 30)
+        let details = try await HolySSHAdmissionController.shared.withControlPermit(
             for: normalizedHost.sshDestination,
             operation: .discovery
         ) {
@@ -50,6 +51,20 @@ actor HolyRemoteTmuxDiscoveryService {
                 )
                 return await self.runRemoteDiscovery(for: normalizedHost, script: script, timeout: timeout)
             }
+        }
+        let after = try await HolyHostLinkHostsAdapter.shared.evidence(host: normalizedHost, timeout: timeout ?? 30)
+        let scopes = probedSocketNames(for: normalizedHost).map { $0 ?? "default" }
+        guard scopes.allSatisfy({ before.agrees(with: after, scope: $0) }) else {
+            throw HolyTmuxDiscoveryExecutionError.incomplete("Remote identity changed during metadata inspection.")
+        }
+        return try details.map { detail in
+            var detail = detail
+            let scope = detail.tmuxSocketName ?? "default"
+            guard case let .present(identity) = after.presence(scope: scope, name: detail.sessionName, expected: nil) else {
+                throw HolyTmuxDiscoveryExecutionError.incomplete("Metadata identity was not observed on the same server.")
+            }
+            detail.liveIdentity = identity
+            return detail
         }
     }
 
@@ -936,10 +951,6 @@ actor HolyRemoteTmuxDiscoveryService {
         inventory=$("${tmux_cmd[@]}" list-sessions -F $'#{session_name}\\t#{session_attached}\\t#{session_windows}' 2>&1)
         inventory_status=$?
         if (( inventory_status != 0 )); then
-          lowered="${inventory:l}"
-          if [[ "$lowered" == *"no server running"* || "$lowered" == *"no such file or directory"* || "$lowered" == *"connection refused"* ]]; then
-            exit 0
-          fi
           printf '%s' "$inventory" >&2
           exit "$inventory_status"
         fi
@@ -1042,10 +1053,6 @@ actor HolyRemoteTmuxDiscoveryService {
         sessions=$("${tmux_cmd[@]}" list-sessions -F "$format" 2>&1)
         exit_status=$?
         if (( exit_status != 0 )); then
-          lowered="${sessions:l}"
-          if [[ "$lowered" == *"no server running"* || "$lowered" == *"no such file or directory"* || "$lowered" == *"connection refused"* ]]; then
-            exit 0
-          fi
           printf '%s' "$sessions" >&2
           exit "$exit_status"
         fi

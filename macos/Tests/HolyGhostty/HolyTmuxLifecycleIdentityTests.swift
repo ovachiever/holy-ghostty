@@ -278,15 +278,14 @@ struct HolyTmuxLifecycleIdentityTests {
         spec.tmux = .init(socketName: nil, sessionName: "known-name", createIfMissing: true)
         let record = HolySessionRecord(launchSpec: spec)
 
-        #expect(HolySessionSupervisor.preflightRestoredRecordForTesting(
+        let retained = HolySessionSupervisor.preflightRestoredRecordForTesting(
             record,
             discoveredLocalSessions: []
-        ) == nil)
-
-        let quarantine = HolySessionSupervisor.quarantinedRestoreRecordForTesting(record)
-        #expect(quarantine.archivedSession.sourceSessionID == record.id)
-        #expect(quarantine.archivedSession.record == record)
-        #expect(quarantine.pendingEvent.eventType == .recovered)
+        )
+        #expect(retained == record)
+        // Startup retains this row without a terminal process. Shared async
+        // evidence must resolve it before it can cross the surface boundary.
+        #expect(retained?.launchSpec.tmux?.socketName == nil)
     }
 
     @Test func restorePreflightPartitionsEveryRecordWithoutLossOrSynthesis() throws {

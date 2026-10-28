@@ -94,6 +94,11 @@ enum HolyTmuxIdentityResolver {
             return .notFound
         }
 
+        if launchSpec.transport.isRemote, let expected = storedTmux.observedIdentity {
+            return uniqueResolution(discoveredSessions.filter {
+                transportMatches(launchSpec.transport, discovered: $0) && $0.liveIdentity == expected
+            })
+        }
         let candidates = discoveredSessions.filter {
             couldRefer(launchSpec: launchSpec, to: $0)
         }
@@ -153,7 +158,7 @@ enum HolyTmuxIdentityResolver {
         }
 
         if let storedSocket = storedTmux.socketName?.holyLifecycleTrimmed.nilIfEmpty,
-           storedSocket != (discovered.tmuxSocketName?.holyLifecycleTrimmed.nilIfEmpty ?? "") {
+           storedSocket != (discovered.tmuxSocketName?.holyLifecycleTrimmed.nilIfEmpty ?? "default") {
             return false
         }
 
@@ -183,6 +188,9 @@ enum HolyTmuxIdentityResolver {
         let destination = normalizedTransport.isRemote
             ? session.hostDestination.holyLifecycleTrimmed.lowercased()
             : "local"
+        if let identity = session.liveIdentity {
+            return [scheme, destination, identity.socket, identity.serverEpoch, identity.sessionID, identity.created].joined(separator: "|")
+        }
         let socket = session.tmuxSocketName?.holyLifecycleTrimmed.nilIfEmpty ?? "<default>"
         return [scheme, destination, socket, session.sessionName.holyLifecycleTrimmed]
             .joined(separator: "|")

@@ -153,6 +153,7 @@ struct HolyTmuxModelLabelDeliveryState {
 final class HolySession: ObservableObject, Identifiable {
     let id: UUID
     let surfaceView: Ghostty.SurfaceView
+    let awaitsRemoteObservation: Bool
 
     @Published private(set) var record: HolySessionRecord
     @Published private(set) var phase: HolySessionPhase = .active
@@ -211,11 +212,14 @@ final class HolySession: ObservableObject, Identifiable {
 
     init(
         record: HolySessionRecord,
-        app: ghostty_app_t
+        app: ghostty_app_t,
+        deferRemoteAttachment: Bool = false
     ) {
         self.id = record.id
         self.record = record
-        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: record.launchSpec.surfaceConfiguration, uuid: record.id)
+        self.awaitsRemoteObservation = deferRemoteAttachment
+        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: deferRemoteAttachment ? nil : record.launchSpec.surfaceConfiguration,
+            uuid: record.id, startImmediately: !deferRemoteAttachment)
         self.activityAt = record.updatedAt
         surfaceView.setFrameSize(Self.detachedSurfaceFallbackSize)
         surfaceView.sizeDidChange(Self.detachedSurfaceFallbackSize)
@@ -630,6 +634,17 @@ final class HolySession: ObservableObject, Identifiable {
     func applyDiscoveredTmuxIdentity(_ discoveredSession: HolyDiscoveredTmuxSession) -> Bool {
         guard var tmux = record.launchSpec.tmux?.normalized else { return false }
 
+        if record.launchSpec.transport.isRemote, let expected = tmux.observedIdentity {
+            guard discoveredSession.liveIdentity == expected else { return false }
+            // A rename of this exact incarnation is safe; a reused name is not.
+            guard tmux.sessionName != discoveredSession.sessionName else { return false }
+            tmux.sessionName = discoveredSession.sessionName
+            record.launchSpec.tmux = tmux
+            markUpdated()
+            objectWillChange.send()
+            return true
+        }
+
         let discoveredName = discoveredSession.sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !discoveredName.isEmpty else { return false }
 
@@ -642,11 +657,16 @@ final class HolySession: ObservableObject, Identifiable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let discoveredSocket = trimmedDiscoveredSocket?.isEmpty == false ? trimmedDiscoveredSocket : nil
         if let storedSocket = tmux.socketName,
-           storedSocket != (discoveredSocket ?? "") {
+           storedSocket != (discoveredSocket ?? "default") {
             return false
         }
 
         var changed = false
+        if record.launchSpec.transport.isRemote, let identity = discoveredSession.liveIdentity {
+            tmux.observedIdentity = identity
+            tmux.createIfMissing = false
+            changed = true
+        }
         if tmux.sessionName == nil {
             tmux.sessionName = discoveredName
             changed = true
@@ -897,6 +917,10 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     func refreshDerivedState(forceGitRefresh: Bool = false) {
+        guard !awaitsRemoteObservation else {
+            preview = "Waiting to verify the remote session. Run Sync to check again."
+            return
+        }
         let now = Date()
         lastDerivedStateRefreshAt = now
         let previousPreview = preview
@@ -1050,6 +1074,7 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     private func requestTmuxModelLabel(_ label: String?) {
+        guard !awaitsRemoteObservation else { return }
         let trimmedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedLabel = trimmedLabel?.isEmpty == false ? trimmedLabel : nil
         // Fail closed before entering the retry loop. Incomplete stored tmux
@@ -1121,6 +1146,7 @@ final class HolySession: ObservableObject, Identifiable {
         includeTodayPin: Bool = false,
         includeTitle: Bool = false
     ) {
+        guard !awaitsRemoteObservation else { return }
         // Invalid or over-cap notes produce no note payload, and incomplete
         // identity produces no command. Both fail closed without redirecting
         // user metadata to an inferred/default tmux server.

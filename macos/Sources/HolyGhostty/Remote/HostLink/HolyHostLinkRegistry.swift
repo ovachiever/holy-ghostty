@@ -22,6 +22,12 @@ actor HolyHostLinkRegistry {
         var demand: [String: Demand] = [:]
         var flight: Flight?
         var lastReadUptime: TimeInterval?
+        var proofs: [String: Proof] = [:]
+    }
+    private struct Proof {
+        let evidenceRevision: UUID
+        let currentRevision: UUID
+        let agrees: Bool
     }
     private let launch: Launch
     private let policy: HolyHostLinkPolicy
@@ -110,6 +116,8 @@ actor HolyHostLinkRegistry {
     func release(owner: String) async {
         for route in Array(entries.keys) {
             guard var entry = entries[route], entry.demand.removeValue(forKey: owner) != nil else { continue }
+            let scopes = Set(entry.demand.values.flatMap(\.scopes))
+            entry.proofs = entry.proofs.filter { scopes.contains($0.key) }
             entries[route] = entry
             if entry.demand.isEmpty { _ = await remove(route: route) }
         }
@@ -132,6 +140,29 @@ actor HolyHostLinkRegistry {
     }
 
     func metrics(route: String) async -> HolyHostLinkProcessMetrics? { await entries[route]?.link.metrics() }
+
+    func isCurrent(_ evidence: HolyHostLinkEvidence, scope: String) async -> Bool {
+        await isCurrent(evidence, scopes: [scope])
+    }
+
+    func isCurrent(_ evidence: HolyHostLinkEvidence, scopes: [String]) async -> Bool {
+        guard let entry = entries[evidence.route] else { return false }
+        let observation = await entry.link.observation()
+        guard entries[evidence.route]?.token == entry.token, observation.state == .ready else { return false }
+        for scope in scopes {
+            if let old = evidence.revision, let current = observation.revision {
+                if let proof = entries[evidence.route]?.proofs[scope],
+                   proof.evidenceRevision == old, proof.currentRevision == current {
+                    if !proof.agrees { return false }
+                    continue
+                }
+                let agrees = evidence.remainsCurrent(in: observation, scope: scope)
+                entries[evidence.route]?.proofs[scope] = .init(evidenceRevision: old, currentRevision: current, agrees: agrees)
+                if !agrees { return false }
+            } else if !evidence.remainsCurrent(in: observation, scope: scope) { return false }
+        }
+        return true
+    }
 
     private func publish(_ observation: HolyHostLinkObservation, route: String, token: UUID) async {
         guard let entry = entries[route], entry.token == token else { return }

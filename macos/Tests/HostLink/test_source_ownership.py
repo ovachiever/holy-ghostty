@@ -39,6 +39,27 @@ class SourceOwnershipTests(unittest.TestCase):
         helper = (REMOTE / "HostLink/holy_host_agent.py").read_text()
         self.assertIn("journal_sync(rows, self.restore", helper)
 
+    def test_sync_and_remote_supervisor_have_no_independent_ssh_probe(self):
+        source = (ROOT / "macos/Sources/HolyGhostty/Workspace/HolyWorkspaceStore.swift").read_text()
+        sync = source.split("    func convergeRoster(reason:", 1)[1].split("    private func applyConvergeActions(", 1)[0]
+        self.assertIn("HolyHostLinkHostsAdapter.shared.evidence(host:", sync)
+        self.assertIn("HolySessionSupervisor.remotePresence(", sync)
+        self.assertIn("routes.isCurrent(", sync)
+        self.assertNotIn("discoverSessionsThrowing(", sync)
+        self.assertNotIn("lastDiscoveredAt =", sync)
+        supervisor = (ROOT / "macos/Sources/HolyGhostty/Supervisor/HolySessionSupervisor.swift").read_text()
+        for legacy in ("HolySSHTransportManager", "/usr/bin/ssh", "remoteSessionListResult"):
+            self.assertNotIn(legacy, supervisor)
+
+    def test_remote_restore_waits_before_starting_io_or_writing_metadata(self):
+        session = (ROOT / "macos/Sources/HolyGhostty/Session/HolySession.swift").read_text()
+        self.assertIn("deferRemoteAttachment ? nil : record.launchSpec.surfaceConfiguration", session)
+        for function in ("requestTmuxModelLabel(", "requestTmuxSessionMetadataSync("):
+            body = session.split("    private func " + function, 1)[1]
+            self.assertIn("guard !awaitsRemoteObservation else { return }", body.split("\n    }", 1)[0])
+        surface = (ROOT / "macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift").read_text()
+        self.assertLess(surface.index("guard startImmediately else { return }"), surface.index("ghostty_surface_new(app"))
+
 
 if __name__ == "__main__":
     unittest.main()

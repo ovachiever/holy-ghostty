@@ -12,6 +12,8 @@ struct HolyHostLinkObservation: Sendable {
     let observedAt: Date?
     let isFresh: Bool
     var journal: HolyHostLinkJournalStatus?
+    /// Local publication identity, never supplied by the remote peer.
+    var revision: UUID?
 }
 
 /// The route's lifetime is demand; individual refreshes are not connections.
@@ -26,6 +28,7 @@ actor HolyHostLink {
     private var generation: UInt64 = 0
     private var state = HolyHostLinkState.stopped
     private var snapshot: HolyHostLinkSnapshot?
+    private var snapshotRevision: UUID?
     private var observedAt: Date?
     private var observer: Observer?
     private var waiters: [UUID: CheckedContinuation<HolyHostLinkSnapshot, any Error>] = [:]
@@ -106,7 +109,8 @@ actor HolyHostLink {
 
     func observation() -> HolyHostLinkObservation {
         .init(state: state, snapshot: snapshot, observedAt: observedAt,
-              isFresh: state == .ready && snapshot?.coverage.values.allSatisfy(\.isComplete) == true, journal: journal)
+              isFresh: state == .ready && snapshot?.coverage.values.allSatisfy(\.isComplete) == true,
+              journal: journal, revision: snapshotRevision)
     }
 
     func metrics() async -> HolyHostLinkProcessMetrics {
@@ -180,6 +184,7 @@ actor HolyHostLink {
         switch result {
         case let .success(value):
             snapshot = value
+            snapshotRevision = UUID()
             observedAt = .now
             state = .ready
             if readyAt == nil { readyAt = ProcessInfo.processInfo.systemUptime }

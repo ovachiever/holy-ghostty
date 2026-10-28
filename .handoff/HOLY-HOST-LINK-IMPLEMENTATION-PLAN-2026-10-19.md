@@ -34,15 +34,19 @@ P4 proceeds consumer by consumer. Pane launch-status feasibility belongs to P5. 
 6. Record exact source/runtime, commands and actual executed counts. Keep compilation, isolated execution and installed acceptance distinct. Do not close phases or the parent with required tests missing.
 7. Standalone false-empty repair `mn-92f3fc` remains open outside this chain with no blockers. It is not implemented merely by changing these orders.
 
-## Build progress, 2026-10-22
+## Build progress, 2026-10-28
 
 G0, P0 and P1 are done. P0's boundary increment is `d6afbd369`. P1 is committed as `c2366ecfe`: owned foreground SSH, verified read-only helper, exact inventory identity, partial/stale presentation and remote Hosts cutover. Its canonical `mn-26dc3e` handoff records 31 passing Swift test functions (54 parameterized invocations), 31 passing Python tests on each of 3.9.6 and 3.15.0, real isolated SSH recovery, a 1,000-session/4,000-pane synthetic inventory over 64 MiB, and the resolved Python shutdown crash.
 
 ReleaseLocal app build and strict signature verification passed. The app test bundle compiled in Debug; zero app-hosted tests executed. No app was launched or installed on either Mac, no MacBook rebuild occurred, and no live SSH/tmux session was interrupted. Build products and detailed receipts are under `.dev/host-link-p1/`.
 
-Manna marked `mn-26dc3e` done using commit evidence and unblocked P2. Erik then explicitly requested P2 `mn-fc9773`; it is claimed and its shared monitor/journal implementation passes 34 Swift test functions (57 invocations), 41 Python tests per runtime, strict lint, the ReleaseLocal build and signature verification. The Debug app test bundle also compiles successfully; zero app-hosted tests executed. Its handoff records real two-viewer SSH/producer/reconnect evidence and the exact source hashes. Disposition of one backed-up synthetic journal row remains in the P2 closeout. The fixture error that inserted that row is corrected; removal awaits Erik's answer. No installed app changed.
+P2 is committed as `e1e16f04f` and is done on the canonical board (transition recorded 2026-10-27). Its original receipt records 34 Swift functions / 57 invocations, 41 Python tests per runtime, real two-viewer SSH/producer/reconnect evidence, a ReleaseLocal build and Debug test-bundle compilation. Its older handoff still describes the backed-up synthetic journal row; P3 did not delete or resolve that historical row.
 
-P2 remains `in_progress` until its closeout is recorded; P3 `mn-72ffc6` is next. The separate false-empty fix and P7's installed/fleet/soak acceptance remain pending. The dependency table records design prerequisites; eight active blocker edges remain after normal completion of G0, P0 and P1.
+P3 `mn-72ffc6` is implemented and verified. Sync and remote startup recovery share current per-socket evidence and persistent exact session identities. Failed observations, reused names and changed server incarnations preserve saved rows. Restored remote rows wait without starting terminal I/O until verified. Core inventory cannot impersonate complete rich metadata or advance `remote_hosts.last_discovered_at`.
+
+P3 evidence: 42 standalone Swift test functions / 65 invocations; 43 Python tests on each of 3.9.6 and 3.15.2; real isolated SSH/tmux complete/partial reconciliation, rename/reuse/restart and reconnect; two owned SSH processes reaped with zero retained descriptors. Final arm64 ReleaseLocal build, strict signature verification and Debug app-test compilation pass. No new lint violations; two existing style warnings are explicitly retained. No app-hosted tests were executed, and neither machine's installed app changed. Receipts: `.dev/host-link-p3/`; return: the `mn-72ffc6` handoff. Manna records completion after the owned local commit.
+
+P0 through P3 constitute the delivered source phases. The broader rework remains open: P4 typed operations and remaining consumers, P5 pane pooling, P6 cleanup, and P7 installed/fleet/soak certification. The separate false-empty lifecycle repair `mn-92f3fc` and installed field checks remain open. This return stops at P3 as requested.
 
 ## Propagation receipt
 
@@ -50,4 +54,4 @@ All ten implementation records point to R3 `7039113e1ffc8449a1fad392be0b6756c886
 
 The prior R2 review and document history remain in git and spec section 18.1. R3 does not claim an independent reviewer signed the new bytes; it records the supplied reviews and Erik's explicit instruction to update the orders and begin. Canonical handoff paths may change under board presentation sync, so use IDs to retrieve them.
 
-**TL;DR (12th grade):** P1 is done. P2 is built and passes its isolated monitoring/journal tests, with final closeout recorded in its handoff. No installed app changed. P3 follows P2; final two-machine and large-fleet certification remains P7 work.
+**TL;DR (12th grade):** P3 is built and verified. Holy now uses the shared connection to decide whether a remote session still exists, and failed checks preserve saved sessions. Nothing was installed on either Mac. The full rework still has P4 through P7 remaining.

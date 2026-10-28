@@ -1489,9 +1489,14 @@ private struct HolySessionGridTile: View {
             header
 
             HolyGhosttySurfaceFrame(halo: isSelected) {
-                Ghostty.SurfaceWrapper(surfaceView: session.surfaceView, isSplit: true)
-                    .environmentObject(ghosttyApp)
-                    .id(ObjectIdentifier(session))
+                if session.awaitsRemoteObservation {
+                    HolyGhosttyEmptyStateView(title: "Waiting for remote session",
+                        subtitle: "Run Sync to check again.", symbol: "network")
+                } else {
+                    Ghostty.SurfaceWrapper(surfaceView: session.surfaceView, isSplit: true)
+                        .environmentObject(ghosttyApp)
+                        .id(ObjectIdentifier(session))
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 

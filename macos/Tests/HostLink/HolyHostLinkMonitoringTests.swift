@@ -9,6 +9,85 @@ import Testing
 
 // The process suite serializes descriptor-accounting tests across both files.
 extension HolyHostLinkProcessTests {
+    @Test func syncEvidenceSurvivesPartialScopesRenameReuseAndReconnect() async throws {
+        let fixture = try MonitoringSSHFixture()
+        var policy = HolyHostLinkPolicy.production
+        policy.retryBaseSeconds = 0.05
+        policy.retryMaxSeconds = 0.1
+        let launch = try fixture.launch()
+        let registry = HolyHostLinkRegistry(policy: policy, launch: { _ in launch })
+        func census() async throws -> HolyHostLinkEvidence {
+            try await .init(route: fixture.route, observation: fixture.read(registry, owner: "sync", journal: false))
+        }
+        do {
+            let original = try await census()
+            let identity = try #require(original.panes.first?.identity)
+            #expect(await registry.isCurrent(original, scope: fixture.socket))
+            _ = try await census()
+            for _ in 0..<1000 { #expect(await registry.isCurrent(original, scope: fixture.socket)) }
+            _ = try fixture.tmux(["rename-session", "-t", identity.sessionID, "renamed"])
+            let renamed = try await census()
+            #expect(renamed.presence(scope: fixture.socket, name: "preserved", expected: identity) == .present(identity))
+            #expect(!(await registry.isCurrent(original, scope: fixture.socket)))
+
+            let missing = "holy-p3-missing-" + UUID().uuidString
+            let partial = try await HolyHostLinkEvidence(route: fixture.route, observation: registry.read(
+                route: fixture.route, owner: "partial", scopes: [fixture.socket, missing], budgetMilliseconds: 1200))
+            #expect(partial.completeScopes.contains(fixture.socket))
+            #expect(!partial.completeScopes.contains(missing))
+            #expect(partial.snapshot.coverage[missing]?.reason?.isEmpty == false)
+            #expect(partial.presence(scope: fixture.socket, name: "renamed", expected: identity) == .present(identity))
+            let preserved = UUID(), unknown = UUID()
+            let actions = HolyConvergePlanner.plan(roster: [
+                .init(sessionID: preserved, matchKey: "present", hostKey: fixture.socket, localProcessExited: true),
+                .init(sessionID: unknown, matchKey: "missing", hostKey: missing, localProcessExited: true),
+            ], discovered: [.init(matchKey: "present", hostKey: fixture.socket, attachedClientCount: 0)],
+                reachableHostKeys: partial.completeScopes, protectedSessionIDs: [unknown])
+            #expect(actions == [.repair(sessionID: preserved)])
+            await registry.release(owner: "partial")
+
+            // Keep this fixture's server alive to distinguish verified session
+            // absence from the unavailability caused by stopping the server.
+            _ = try fixture.tmux(["new-session", "-d", "-s", "keeper", "sleep 600"])
+            _ = try fixture.tmux(["kill-session", "-t", identity.sessionID])
+            let absent = try await census()
+            #expect(absent.presence(scope: fixture.socket, name: "renamed", expected: identity) == .absent)
+            _ = try fixture.tmux(["new-session", "-d", "-s", "renamed", "sleep 600"])
+            let reused = try await census()
+            #expect(reused.presence(scope: fixture.socket, name: "renamed", expected: identity) == .unknown("session_name_reused"))
+
+            _ = try fixture.tmux(["kill-server"])
+            let stopped = try await census()
+            #expect(!stopped.completeScopes.contains(fixture.socket))
+            if case .unknown = stopped.presence(scope: fixture.socket, name: "renamed", expected: identity) {} else {
+                Issue.record("Stopped server authorized absence")
+            }
+            _ = try fixture.tmux(["-f", "/dev/null", "new-session", "-d", "-s", "renamed", "sleep 600"])
+            let restarted = try await census()
+            #expect(restarted.presence(scope: fixture.socket, name: "renamed", expected: identity) == .unknown("server_identity_changed"))
+            let restartedIdentity = try #require(restarted.panes.first?.identity)
+            #expect(restartedIdentity.sessionID == identity.sessionID)
+            let running = try #require(await registry.metrics(route: fixture.route))
+            #expect(running.started == 1)
+            #expect(try fixture.sshSessionCount() == 1)
+            #expect(kill(try #require(running.foregroundPID), SIGKILL) == 0)
+            let recovered = try await fixture.eventually(registry) { $0.snapshot?.identity != restarted.snapshot.identity }
+            #expect(!(await registry.isCurrent(restarted, scope: fixture.socket)))
+            let fresh = try HolyHostLinkEvidence(route: fixture.route, observation: recovered)
+            #expect(fresh.presence(scope: fixture.socket, name: "renamed", expected: restartedIdentity) == .present(restartedIdentity))
+            let retired = try #require(await registry.remove(route: fixture.route))
+            #expect(retired.started == 2 && retired.reaped == 2 && retired.openDescriptors == 0)
+            #expect(retired.cleanExits == 1 && retired.signaledExits == 1)
+            #expect(try fixture.sshSessionCount() == 2)
+            print("P3 REAL SSH: partial/complete Sync, rename, absence, name reuse, stopped/restarted server with reused ID, lost link; 2 SSH sessions, MaxSessions=1, 0 retained descriptors")
+        } catch {
+            await registry.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        try await fixture.close()
+    }
+
     @Test func journalStatusRejectsInvalidCountersAndOverflowWithoutTrapping() throws {
         let healthy: [String: Any] = [
             "state": "healthy", "error": "", "last_success_ms": NSNull(), "lag_ms": 0,

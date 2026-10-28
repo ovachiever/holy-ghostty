@@ -150,13 +150,13 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
     let windowCount: Int
     let discoveredAt: Date
     var liveIdentity: HolyHostLinkSessionIdentity?
+    var isMetadataComplete = true
 
     var id: String {
         if let identity = liveIdentity {
             return [hostID.uuidString, identity.socket, identity.serverEpoch, identity.sessionID, identity.created].joined(separator: ":")
         }
-        return
-        [
+        return [
             hostID.uuidString,
             tmuxSocketName?.holyTrimmed.nilIfEmpty ?? "default",
             sessionName,
@@ -642,5 +642,16 @@ private extension String {
 
     var nilIfEmpty: String? {
         isEmpty ? nil : self
+    }
+}
+
+extension HolyConvergePlanner {
+    static func canAdoptDiscovered(
+        _ session: HolyDiscoveredTmuxSession,
+        knownLaunchSpecs: [HolySessionLaunchSpec]
+    ) -> Bool {
+        session.hasHolyProvenance && !knownLaunchSpecs.contains {
+            HolyTmuxIdentityResolver.couldRefer(launchSpec: $0, to: session)
+        }
     }
 }

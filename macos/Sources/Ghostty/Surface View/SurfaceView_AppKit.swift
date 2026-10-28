@@ -294,7 +294,7 @@ extension Ghostty {
         // We need to support being a first responder so that we can get input events
         override var acceptsFirstResponder: Bool { !holyModeOwnsKeyboard }
 
-        init(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil, uuid: UUID? = nil) {
+        init(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil, uuid: UUID? = nil, startImmediately: Bool = true) {
             self.markedText = NSMutableAttributedString()
             self.id = uuid ?? .init()
 
@@ -456,6 +456,9 @@ extension Ghostty {
             ) { [weak self] event in self?.localEventHandler(event) }
 
             // Setup our surface. This will also initialize all the terminal IO.
+            // A saved remote row can exist while its session identity is
+            // unverified. Its owner replaces this view after confirmation.
+            guard startImmediately else { return }
             let surface_cfg = baseConfig ?? SurfaceConfiguration()
             let surface = surface_cfg.withCValue(view: self) { surface_cfg_c in
                 ghostty_surface_new(app, &surface_cfg_c)

@@ -28,21 +28,13 @@ enum HolyConvergeAction: Equatable {
 }
 
 enum HolyConvergePlanner {
-    static func canAdoptDiscovered(
-        _ session: HolyDiscoveredTmuxSession,
-        knownLaunchSpecs: [HolySessionLaunchSpec]
-    ) -> Bool {
-        session.hasHolyProvenance && !knownLaunchSpecs.contains {
-            HolyTmuxIdentityResolver.couldRefer(launchSpec: $0, to: session)
-        }
-    }
-
     static func plan(
         roster: [HolyConvergeRosterEntry],
         discovered: [HolyConvergeDiscoveredEntry],
         reachableHostKeys: Set<String>,
         adoptableMatchKeys: Set<String> = [],
-        discoveredAdoptionMatchKeys: Set<String> = []
+        discoveredAdoptionMatchKeys: Set<String> = [],
+        protectedSessionIDs: Set<UUID> = []
     ) -> [HolyConvergeAction] {
         var actions: [HolyConvergeAction] = []
         let discoveredByKey = Dictionary(
@@ -64,6 +56,7 @@ enum HolyConvergePlanner {
         }
 
         for entry in roster {
+            guard !protectedSessionIDs.contains(entry.sessionID) else { continue }
             guard let matchKey = entry.matchKey, let hostKey = entry.hostKey else { continue }
 
             if let discoveredEntry = discoveredByKey[matchKey] {

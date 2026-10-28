@@ -130,6 +130,48 @@ Journal accounting is `staged = completed + failed + coalesced + pending_scopes
 their retained-scope count is reported separately. Core freshness is never
 inferred from journal success or a transport heartbeat.
 
+## P3 Sync and supervisor evidence
+
+Remote Sync and startup recovery use `HolyHostLinkEvidence` from the same route
+registry as Hosts and monitoring. Authority is per socket, never a merged
+presentation cache. Exact bindings persist as an optional field in the existing
+launch-spec JSON: socket, server epoch, tmux session ID and creation time. No SQL
+migration is introduced. Older records can acquire a binding from unique positive
+evidence; an unbound name cannot prove absence. A legacy missing socket requires
+complete default and `holy` coverage before resolving a candidate.
+
+A rename preserves an exact binding. Reusing a name, changing server incarnation,
+failed/missing socket coverage, malformed identity or a lost link cannot authorize
+removal or replacement. A local publication UUID identifies an already validated
+observation; it is never taken from the wire. Identity lookup is indexed, and
+the registry retains at most one comparison per demanded socket, keyed by the
+old/current publication UUIDs. Changed state or publication invalidates that
+comparison. Sync checks the current generation, socket membership and
+relevant identity metadata again before applying a decision and after awaited
+work. Conflicting names/identities fail validation. Proven absence requires a
+complete census of the previously bound incarnation. Healthy sockets continue
+independently while unavailable scopes retain their rows and named error.
+
+Saved remote rows start without terminal I/O, implicit creation or metadata writes.
+They remain visible while shared evidence resolves them. Manual reconnect of a
+waiting row requests Sync; it cannot bypass the evidence boundary. A verified
+positive match uses the existing attach-only pane path. This phase introduces no
+new mutation protocol: the atomic remote write/kill/create boundary, remaining
+legacy metadata transport, and pane pooling remain P4/P5 work.
+
+Sync demand is keyed by route and socket scopes rather than ephemeral inferred
+host UUIDs. Each sweep releases demand no longer represented by its saved, active
+or archived hosts. Removing a saved host releases its route's Sync demand while
+other registry consumers retain their ownership.
+
+Core inventory does not stamp `remote_hosts.last_discovered_at` or become rich
+metadata completion. The remaining rich reader fences its details with complete
+shared observations before and after collection, attaching exact identities only
+when those observations agree. Local execution stays local; its existing
+census/detail results are accounted per socket in Sync. Legacy census scripts
+preserve nonzero tmux failures instead of converting them into successful empty
+results. The wider lifecycle predicate repair remains `mn-92f3fc`.
+
 ## Tests and primary contracts
 
 From repository root:
@@ -146,8 +188,9 @@ an isolated loopback sshd with generated keys, private configuration/home and
 They launch no Holy app and never use production SSH keys or tmux namespaces.
 Private fixture keys stay ignored in `.dev` and are excluded from exports.
 
-The source gate owns remote Hosts, removal of remote monitor SSH builders,
-continued independent producer persistence, and separation from pane masters.
+The source gate owns remote Hosts, removal of monitor/Sync/supervisor SSH probes,
+continued independent producer persistence, deferred restore I/O, and separation
+from pane masters.
 
 Primary contracts checked: [tmux 3.8 q: codec](https://raw.githubusercontent.com/tmux/tmux/3.8/format.c),
 [tmux flags and formats](https://raw.githubusercontent.com/tmux/tmux/3.8/tmux.1),

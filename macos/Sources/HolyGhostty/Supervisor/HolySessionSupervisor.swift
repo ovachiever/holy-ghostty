@@ -245,7 +245,8 @@ final class HolySessionSupervisor {
         }
 
         let restoredSessions = Self.inRosterOrder(presentRecords).map { record in
-            HolySession(record: record, app: app)
+            HolySession(record: record, app: app,
+                deferRemoteAttachment: record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil)
         }
         let retainedArchivedSessions = snapshot.archivedSessions
             .filter { !revivedArchiveIDs.contains($0.id) }
@@ -579,18 +580,16 @@ final class HolySessionSupervisor {
             return .restore(record)
         }
 
+        // Keep remote rows in the roster, with no terminal process, until
+        // asynchronous shared evidence can resolve their exact identity.
+        if launchSpec.transport.isRemote { return .restore(record) }
+
         let missingSessionName = tmux.sessionName?.holyTrimmed.nilIfEmpty == nil
         let missingSocketName = tmux.socketName?.holyTrimmed.nilIfEmpty == nil
         let missingRemoteDestination = launchSpec.transport.isRemote
             && launchSpec.transport.normalized.sshDestination?.holyTrimmed.nilIfEmpty == nil
         guard missingSessionName || missingSocketName || missingRemoteDestination else {
             return .restore(record)
-        }
-
-        if launchSpec.transport.isRemote {
-            return .quarantine(
-                reason: "Restore deferred this remote session because its saved tmux identity is incomplete. Holy will re-adopt it only after remote discovery confirms the exact socket and session name."
-            )
         }
 
         // The synchronous launch probe intentionally covers only Holy's
@@ -1062,6 +1061,13 @@ final class HolySessionSupervisor {
                 continue
             }
 
+            if record.launchSpec.transport.isRemote, record.launchSpec.tmux != nil {
+                var retained = record
+                retained.launchSpec.tmux?.createIfMissing = false
+                restorableRecords.append(retained)
+                continue
+            }
+
             let evaluation = recoveryEvaluation(for: record)
             guard let reason = evaluation.issue else {
                 restorableRecords.append(record)
@@ -1083,6 +1089,19 @@ final class HolySessionSupervisor {
             pendingEvents: pendingEvents,
             deferredTmuxIdentityRecordIDs: preflight.deferredTmuxIdentityRecordIDs
         )
+    }
+
+    /// Startup retains remote rows and defers absence to the same current
+    /// evidence used by Sync. No synchronous per-host SSH probe is permitted.
+    nonisolated static func remotePresence(
+        launchSpec: HolySessionLaunchSpec,
+        evidence: HolyHostLinkEvidence,
+        resolvedIdentity: HolyHostLinkSessionIdentity? = nil
+    ) -> HolyHostLinkEvidence.Presence {
+        guard launchSpec.transport.isRemote,
+              launchSpec.transport.normalized.sshDestination == evidence.route,
+              let tmux = launchSpec.tmux?.normalized else { return .unknown("route_or_identity_missing") }
+        return evidence.presence(tmux: tmux, resolvedIdentity: resolvedIdentity)
     }
 
     private func recoveryEvaluation(for record: HolySessionRecord) -> HolyWorktreeRecoveryEvaluation {
@@ -1328,11 +1347,6 @@ private final class HolyTmuxRecoveryValidator {
         let socketName: String?
     }
 
-    private struct RemoteServerKey: Hashable {
-        let sshDestination: String
-        let socketName: String?
-    }
-
     private struct CommandResult {
         let stdout: String
         let stderr: String
@@ -1340,7 +1354,6 @@ private final class HolyTmuxRecoveryValidator {
     }
 
     private var localSessionListCache: [LocalServerKey: SessionListResult] = [:]
-    private var remoteSessionListCache: [RemoteServerKey: SessionListResult] = [:]
 
     func recoveryIssue(for launchSpec: HolySessionLaunchSpec) -> String? {
         let realizedLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
@@ -1375,20 +1388,8 @@ private final class HolyTmuxRecoveryValidator {
     ) -> SessionListResult {
         let socketName = tmux.socketName?.holyTrimmed.nilIfEmpty
 
-        if transport.isRemote {
-            guard let sshDestination = transport.sshDestination?.holyTrimmed.nilIfEmpty else {
-                return .unavailable("Missing SSH destination.")
-            }
-
-            let key = RemoteServerKey(sshDestination: sshDestination, socketName: socketName)
-            if let cached = remoteSessionListCache[key] {
-                return cached
-            }
-
-            let result = remoteSessionListResult(sshDestination: sshDestination, socketName: socketName)
-            remoteSessionListCache[key] = result
-            return result
-        }
+        // Remote recovery is handled asynchronously by Host Link/Sync.
+        if transport.isRemote { return .unavailable("Remote evidence must come from Host Link.") }
 
         let key = LocalServerKey(socketName: socketName)
         if let cached = localSessionListCache[key] {
@@ -1406,31 +1407,6 @@ private final class HolyTmuxRecoveryValidator {
             arguments: ["-lc", tmuxListScript(socketName: socketName)]
         ) else {
             return .unavailable("Failed to launch local tmux probe.")
-        }
-
-        return sessionListResult(from: result)
-    }
-
-    private func remoteSessionListResult(sshDestination: String, socketName: String?) -> SessionListResult {
-        let remoteCommand = "zsh -lc \(posixQuote(tmuxListScript(socketName: socketName)))"
-        guard let transport = try? HolySSHTransportManager.shared.command(
-            destination: sshDestination,
-            purpose: .control,
-            options: [
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=3",
-                "-o", "ServerAliveInterval=3",
-                "-o", "ServerAliveCountMax=1",
-            ],
-            remoteCommand: [remoteCommand]
-        ) else {
-            return .unavailable("Invalid SSH destination.")
-        }
-        guard let result = runCommand(
-            executablePath: transport.executablePath,
-            arguments: transport.arguments
-        ) else {
-            return .unavailable("Failed to launch SSH tmux probe.")
         }
 
         return sessionListResult(from: result)
