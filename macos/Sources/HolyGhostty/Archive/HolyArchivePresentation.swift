@@ -366,6 +366,7 @@ enum HolyArchivePresentation {
     static let keyLegend = "enter copy · r resume · t transcript · / search · f filter · s sort · i reindex · ? ask · ^t tag · ^n note · esc back"
     static let remoteKeyLegend = "r resume on host · t transcript · / search · f filter · s sort · i reindex · ? ask · esc back"
     static let transcriptLegend = "c copy all · / find · n next · esc back"
+    static let askLegend = "return send · shift-return newline · esc sessions"
 
     // MARK: Columns
 

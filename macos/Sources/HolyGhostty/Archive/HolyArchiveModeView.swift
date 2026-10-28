@@ -644,30 +644,38 @@ struct HolyArchiveModeView: View {
         .padding(.trailing, Metrics.s4)
     }
 
+    /// Turns fill the sheet from the top, pinned to its leading edge (a
+    /// ScrollView centres content narrower than itself, so the measure frame
+    /// sits inside a full-width one). An empty chat shows its invitation
+    /// beside the composer instead, where the eye already is.
+    @ViewBuilder
     private var researchTranscript: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                let turns = Present.researchTurns(store.researchMessages)
-                LazyVStack(alignment: .leading, spacing: Metrics.s4) {
-                    if turns.isEmpty {
-                        researchEmptyState
+        let turns = Present.researchTurns(store.researchMessages)
+        if turns.isEmpty {
+            Spacer(minLength: 0)
+            researchEmptyState
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: Metrics.s4) {
+                        ForEach(turns) { turn in
+                            HolyArchiveResearchTurnView(
+                                turn: turn,
+                                status: store.isResearching && turn.id == turns.last?.id ? store.researchStatus : nil,
+                                onCitation: store.openCitation
+                            )
+                            .id(turn.id)
+                        }
+                        Color.clear.frame(height: 1).id(researchBottomAnchor)
                     }
-                    ForEach(turns) { turn in
-                        HolyArchiveResearchTurnView(
-                            turn: turn,
-                            status: store.isResearching && turn.id == turns.last?.id ? store.researchStatus : nil,
-                            onCitation: store.openCitation
-                        )
-                        .id(turn.id)
-                    }
-                    Color.clear.frame(height: 1).id(researchBottomAnchor)
+                    .padding(.vertical, Metrics.s3)
+                    .frame(maxWidth: Metrics.measure, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.vertical, Metrics.s3)
-                .frame(maxWidth: Metrics.measure, alignment: .leading)
+                .onChange(of: store.researchMessages.count) { _ in scrollResearch(proxy) }
+                .onChange(of: store.researchStatus) { _ in scrollResearch(proxy) }
+                .onChange(of: store.selectedChatID) { _ in scrollResearch(proxy, animated: false) }
             }
-            .onChange(of: store.researchMessages.count) { _ in scrollResearch(proxy) }
-            .onChange(of: store.researchStatus) { _ in scrollResearch(proxy) }
-            .onChange(of: store.selectedChatID) { _ in scrollResearch(proxy, animated: false) }
         }
     }
 
@@ -682,74 +690,45 @@ struct HolyArchiveModeView: View {
     }
 
     private var researchEmptyState: some View {
-        VStack(alignment: .leading, spacing: Metrics.s2) {
+        VStack(alignment: .leading, spacing: Metrics.s1) {
             Text("ask across the archive").foregroundStyle(Palette.text)
-            Text("The researcher scopes projects and tags, searches content, reads whole transcripts, follows pagination, and answers with exact citations and resume commands. The first exchange names the chat.")
+            Text("Answers cite the sessions they rest on and end with resume commands. The first exchange names the chat.")
                 .foregroundStyle(Palette.muted)
                 .lineSpacing(Metrics.bodySize * (Metrics.bodyLineHeight - 1))
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.bottom, Metrics.s3)
     }
 
-    /// A field that grows with the draft and scrolls past its share of the
-    /// sheet; Return sends; the model line sits beneath as one sentence.
+    /// The field is the search field's height when empty, grows with the
+    /// draft, and scrolls past its share of the sheet. The cap goes on before
+    /// `fixedSize`: the other order fills the cap and centres the draft in it
+    /// (hosting-view probe, 2026-10-28). Return sends; the footer row keeps
+    /// the model line and `[send]` together under the field.
     private func researchComposer(sheetHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: Metrics.s2) {
-            HStack(alignment: .bottom, spacing: Metrics.s2) {
-                ScrollView {
-                    TextField("ask the archive", text: $store.researchDraft, axis: .vertical)
-                        .textFieldStyle(.plain)
-                        .lineLimit(1...)
-                        .focused($researchFocused)
-                        .onSubmit { store.submitResearch() }
-                        .modifier(HolyArchiveReturnSends { store.submitResearch() })
-                        .disabled(store.isResearching)
-                        .padding(.horizontal, Metrics.s2)
-                        .padding(.vertical, Metrics.s1)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxHeight: sheetHeight * HolyArchiveMetrics.composerHeightFraction)
-                .background(Palette.surface)
-                .overlay(Rectangle().stroke(researchFocused ? Palette.blue : Palette.line, lineWidth: 1))
-                Button {
-                    store.submitResearch()
-                } label: {
-                    Text("[send]").foregroundStyle(store.canSubmitResearch ? Palette.green : Palette.faint)
-                }
-                .buttonStyle(.plain)
-                .disabled(!store.canSubmitResearch)
-                .padding(.bottom, Metrics.s1)
+            ScrollView {
+                TextField("ask the archive", text: $store.researchDraft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...)
+                    .focused($researchFocused)
+                    .onSubmit { store.submitResearch() }
+                    .modifier(HolyArchiveReturnSends { store.submitResearch() })
+                    .disabled(store.isResearching)
+                    .padding(.horizontal, Metrics.s2)
+                    .padding(.vertical, Metrics.s1)
+                    .frame(minHeight: Metrics.grepFieldHeight)
             }
-            researchModelLine
-        }
-        .padding(.vertical, Metrics.s2)
-        .overlay(alignment: .top) { rule }
-    }
-
-    /// `model gpt-6.1-sol ▾ · intelligence xhigh ▾`: the menus hang off the
-    /// values, the labels are words beside them, nothing is stranded at the
-    /// far edge (Erik, 2026-10-28).
-    private var researchModelLine: some View {
-        VStack(alignment: .leading, spacing: Metrics.s1) {
-            HStack(spacing: Metrics.s1) {
-                Text("model").foregroundStyle(Palette.muted)
-                if modelIDDraft != nil {
-                    researchModelIDField
-                } else {
-                    researchModelMenu
-                }
-                separator("·")
-                Text("intelligence").foregroundStyle(Palette.muted)
-                researchEffortMenu
-                if store.isLoadingResearchCatalogs {
-                    separator("·")
-                    spinner
-                    Text("loading catalogs").foregroundStyle(Palette.faint)
-                }
-                Spacer(minLength: 0)
+            .frame(maxHeight: sheetHeight * HolyArchiveMetrics.composerHeightFraction)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(Palette.surface)
+            .overlay(Rectangle().stroke(researchFocused ? Palette.blue : Palette.line, lineWidth: 1))
+            HStack(alignment: .firstTextBaseline, spacing: Metrics.s1) {
+                researchModelLine
+                Spacer(minLength: Metrics.s3)
+                actButton("send", enabled: store.canSubmitResearch) { store.submitResearch() }
             }
             .lineLimit(1)
-            .disabled(store.isResearching)
             if let error = store.researchCatalogErrors[store.researchProvider] {
                 Text(error)
                     .foregroundStyle(Palette.red)
@@ -757,12 +736,37 @@ struct HolyArchiveModeView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .padding(.vertical, Metrics.s2)
+        .overlay(alignment: .top) { rule }
         .task {
             if store.researchShortlist.isEmpty { await store.refreshResearchCatalogs() }
         }
         .task(id: "\(store.researchProvider.rawValue):\(store.researchModel)") {
             await store.resolveResearchModel()
         }
+    }
+
+    /// `model gpt-6.1-sol ▾ · intelligence xhigh ▾`: the menus hang off the
+    /// values, the labels are words beside them, nothing is stranded at the
+    /// far edge (Erik, 2026-10-28).
+    private var researchModelLine: some View {
+        HStack(spacing: Metrics.s1) {
+            Text("model").foregroundStyle(Palette.muted)
+            if modelIDDraft != nil {
+                researchModelIDField
+            } else {
+                researchModelMenu
+            }
+            separator("·")
+            Text("intelligence").foregroundStyle(Palette.muted)
+            researchEffortMenu
+            if store.isLoadingResearchCatalogs {
+                separator("·")
+                spinner
+                Text("loading catalogs").foregroundStyle(Palette.faint)
+            }
+        }
+        .disabled(store.isResearching)
     }
 
     private var researchModelLabel: String {
@@ -1228,9 +1232,11 @@ struct HolyArchiveModeView: View {
             Text(
                 store.transcriptIsPresented
                     ? Present.transcriptLegend
-                    : (store.selectedSession?.isRemoteArchiveSession == true
-                        ? Present.remoteKeyLegend
-                        : Present.keyLegend)
+                    : store.chatIsPresented
+                        ? Present.askLegend
+                        : (store.selectedSession?.isRemoteArchiveSession == true
+                            ? Present.remoteKeyLegend
+                            : Present.keyLegend)
             )
                 .foregroundStyle(Palette.faint)
                 .lineLimit(1)
@@ -1692,19 +1698,36 @@ private struct HolyArchiveCodeBlockView: View {
 /// Return sends, Shift-Return breaks the line: the chat convention, taken
 /// ahead of the vertical field's own Return handling where the OS allows a
 /// key-press hook; older systems keep the field's submit.
+/// Return sends. Shift-Return and Option-Return put a line break at the
+/// caret through the field editor: `insertNewlineIgnoringFieldEditor:` is the
+/// one command the vertical field honours, `insertNewline:` submits, and a
+/// handler keyed on `.return` never sees Shift-Return at all (hosting-view
+/// probe with synthesized key events, 2026-10-28).
 private struct HolyArchiveReturnSends: ViewModifier {
     let send: () -> Void
 
     func body(content: Content) -> some View {
         if #available(macOS 14.0, *) {
-            content.onKeyPress(.return, phases: .down) { press in
-                guard !press.modifiers.contains(.shift) else { return .ignored }
-                send()
+            content.onKeyPress(phases: .down) { press in
+                guard press.key == .return else { return .ignored }
+                if press.modifiers.isDisjoint(with: [.shift, .option]) {
+                    send()
+                    return .handled
+                }
+                guard let editor = Self.fieldEditor else { return .ignored }
+                editor.insertNewlineIgnoringFieldEditor(nil)
                 return .handled
             }
         } else {
             content
         }
+    }
+
+    /// The field editor of the focused field, found through the key window
+    /// first and then any window, since the key window is nil under a test host.
+    private static var fieldEditor: NSTextView? {
+        let windows = [NSApp.keyWindow].compactMap { $0 } + NSApp.windows
+        return windows.lazy.compactMap { $0.firstResponder as? NSTextView }.first(where: \.isFieldEditor)
     }
 }
 
