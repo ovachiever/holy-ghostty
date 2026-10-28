@@ -20,7 +20,7 @@ Commit `1508aba69` (`feat(archive): make Ask work like a chat`), item mn-082eae 
 
 ## Not yet verified in the installed app
 
-Zoom Workplace was frontmost for the whole session (Erik in a meeting), so the Ask surface was not exercised by hand. An accessibility press on the rail's `Archive` button did not open the face while Holy was in the background. To check:
+Zoom Workplace was frontmost for most of the session (Erik in a meeting). Once Holy was frontmost, `agent-do macos click` on the rail's `Archive` button was refused: live local-control approval is required for scope `desktop` (snapshots are allowed, presses are not). An earlier press while Holy was in the background reported success and changed nothing. The check is filed as its own field-check item on the board. To check:
 
 1. Archive → ask. Expect the head to read `$ new chat`, the model line under the field, no native pickers.
 2. Type a question, press Return. Expect the message block at once, the spinner line, folded steps, the answer, then the head retitled within a few seconds.
