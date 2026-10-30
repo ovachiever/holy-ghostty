@@ -256,3 +256,47 @@ Real SSH exercises the durable intent path and verifies the hosted session after
 helper retirement. The full suite exposed and now guards two races: a suspended
 registry read overwriting an operation lane, and SSH stdin closing before its
 host-key/authentication diagnostic could be collected.
+
+## P4 Board and Archive increment
+
+Board state/estate use canonical `agent-do manna state --json` and `estate --json`.
+Actions admit only the existing UI vocabulary (claim, done, abandon, promote,
+delete, unblock, sync, safe reconcile). A fresh explicit confirmation receives
+an action nonce. Durable intent blocks replay of an earlier ambiguous action;
+canonical Board state can prove claim/done/release/promote/delete/unblock results.
+Sync and safe-reconcile lost replies remain unknown because there is no unique
+observable completion predicate. No arbitrary CLI/shell capability is exposed.
+
+Before mutation, the helper reports authenticated UID, host boot identity and
+repository device/inode. An opened directory descriptor pins the child cwd through
+rename, and each mutation verifies the recorded coordinates. Per-child environment
+copies remove inherited Manna/Claude/Codex identities; only a mutation's own child
+receives its claimant ID/token. Tokens do not enter persisted intent, argv,
+diagnostics or cached receipts. Board's existing 8 MiB stdout/stderr contract and
+90 s state / 60 s estate/action budgets remain.
+
+Archive's existing query implementation is now the fixed bundled
+`holy_host_archive.py`, executed with an explicit request file on stdin. Its bound
+SQL, schema check, mode=ro/query_only, page size (1-500 rows), offsets and 16 MiB
+response cap remain. The helper rejects excess stdout before retaining it; error
+responses preserve a bounded diagnostic and the CLI exit status. The client also
+checks its consumer limit. The wire's JSON string representation is bounded by
+six times the consumer bytes plus one frame for fields/diagnostics, accounting
+for the maximum JSON escape expansion rather than inventing a fleet limit.
+
+Archive is the first consumer of chunked input. `request_start` declares exact
+bytes and SHA-256, `request_part` carries consecutive base64 parts no larger than
+half a frame of raw bytes, and `request_commit` proves count and digest before any
+worker starts. The helper owns one disk spool per admitted operation lane; actual
+storage/allocation errors fail that request. Size follows the caller's declared
+request, not a total-fleet cap. Upload and queue time consume the existing request
+budget. Cancellation, truncation and bad digest close the spool without executing
+it. The client queues one part at a time, allowing control/inventory work between
+parts. Result parts similarly publish only after their terminal digest validates.
+
+Fixtures execute the real Manna CLI in private repositories/HOME, instrument only
+the child environment (including recursive CLI invocations), and verify replay,
+restart reconciliation, directory replacement and no token in returned data.
+SQLite fixtures check immutable database hashes, literal query values, paging,
+schema/refusal and oversized-page recovery. Real isolated SSH transfers both a
+multi-frame query and reply concurrently with census on one server session.

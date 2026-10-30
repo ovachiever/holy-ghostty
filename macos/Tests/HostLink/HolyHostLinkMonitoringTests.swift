@@ -40,6 +40,40 @@ extension HolyHostLinkProcessTests {
         try await fixture.close()
     }
 
+    @Test func archiveBodiesAndRepliesCrossFramesOnTheRealSharedSSHLink() async throws {
+        let fixture = try MonitoringSSHFixture()
+        try fixture.prepareArchive()
+        let launch = try fixture.launch()
+        let registry = HolyHostLinkRegistry(launch: { _ in launch })
+        do {
+            _ = try await fixture.read(registry, owner: "archive-test", journal: false)
+            let body = try JSONSerialization.data(withJSONObject: [
+                "operation": "messages", "session_id": "fixture", "limit": 1, "offset": 0,
+                "supported_schema_version": 1, "bundle_identifiers": ["org.holyghostty.app"],
+                "text": String(repeating: "query data ' \n雪", count: 12_000),
+            ])
+            #expect(body.count > HolyHostLinkPolicy.production.frameBytes)
+            async let query = registry.perform(route: fixture.route, operation: .init(
+                kind: .archiveQuery, arguments: [:], budgetMilliseconds: 15_000, body: body))
+            async let census = fixture.read(registry, owner: "archive-test", journal: false)
+            let (reply, inventory) = try await (query, census)
+            let raw = try reply.require("stdout")
+            #expect(raw.utf8.count > HolyHostLinkPolicy.production.frameBytes)
+            let page = try #require(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+            #expect(page["total"] as? Int == 1)
+            #expect(inventory.snapshot?.coverage[fixture.socket]?.isComplete == true)
+            #expect(try fixture.sshSessionCount() == 1)
+            let ended = try #require(await registry.remove(route: fixture.route))
+            #expect(ended.started == ended.reaped && ended.openDescriptors == 0)
+            #expect(ended.requests == ended.completed + ended.failed)
+        } catch {
+            await registry.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        try await fixture.close()
+    }
+
     @Test func durableMetadataUsesRealSSHAndPreservesHostedSession() async throws {
         let fixture = try MonitoringSSHFixture()
         let launch = try fixture.launch()
@@ -357,6 +391,16 @@ private final class MonitoringSSHFixture: @unchecked Sendable {
         let address = try tmux(["display-message", "-p", "-t", "preserved", "#{socket_path},#{pid},0"])
         _ = try run("/bin/sh", [folder.appendingPathComponent("producer.sh").path] + arguments,
                     extra: ["TMUX": address, "TMUX_PANE": pane, "HOLY_AGENT_STATE_TTY": folder.appendingPathComponent("osc").path])
+    }
+
+    func prepareArchive() throws {
+        let database = folder.appendingPathComponent("Library/Application Support/org.holyghostty.app/HolyGhostty/holy-archive.sqlite3")
+        try FileManager.default.createDirectory(at: database.deletingLastPathComponent(), withIntermediateDirectories: true)
+        _ = try run("/usr/bin/sqlite3", [database.path, """
+            CREATE TABLE archive_messages(id TEXT, session_id TEXT, role TEXT, content TEXT, timestamp REAL, sequence INTEGER);
+            INSERT INTO archive_messages VALUES('one', 'fixture', 'assistant', hex(randomblob(65536)), NULL, 0);
+            PRAGMA user_version=1;
+            """])
     }
 
     private func run(_ executable: String, _ arguments: [String], extra: [String: String] = [:]) throws -> String {

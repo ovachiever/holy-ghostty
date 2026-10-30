@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[3]
 AGENT = ROOT / "macos/Sources/HolyGhostty/Remote/HostLink/holy_host_agent.py"
 BOOTSTRAP = AGENT.with_name("holy_host_bootstrap.py")
 def helper_source():
-    return AGENT.with_name("holy_host_journal.py").read_bytes() + b"\n" + AGENT.read_bytes()
+    return (AGENT.with_name("holy_host_journal.py").read_bytes() + b"\nARCHIVE_PROGRAM = "
+            + repr(AGENT.with_name("holy_host_archive.py").read_text()).encode() + b"\n" + AGENT.read_bytes())
 
 
 agent = types.ModuleType("holy_host_agent")

@@ -7,6 +7,16 @@ REMOTE = ROOT / "macos/Sources/HolyGhostty/Remote"
 
 
 class SourceOwnershipTests(unittest.TestCase):
+    def test_p4_migrated_consumers_cannot_construct_control_ssh(self):
+        sources = ROOT / "macos/Sources/HolyGhostty"
+        for name in ("Board/HolyMannaBoardClient.swift", "Board/HolyMannaBoardWorker.swift",
+                     "Archive/HolyArchiveRemoteQuery.swift", "Tmux/HolyTmuxSessionMetadata.swift",
+                     "Git/HolyGitClient.swift", "Inbox/HolyGitHubInboxSource.swift"):
+            path = sources / name
+            text = path.read_text()
+            for legacy in ("HolySSHTransportManager", '"/usr/bin/ssh"', "sshArguments"):
+                self.assertNotIn(legacy, text, name)
+
     def test_remote_hosts_uses_one_owned_adapter_without_legacy_fallback(self):
         source = (REMOTE / "HolyRemoteTmuxDiscoveryService.swift").read_text()
         entry = source.split("    func discoverHostsSessions(", 1)[1].split("    private func discoverHostsInventory(", 1)[0]

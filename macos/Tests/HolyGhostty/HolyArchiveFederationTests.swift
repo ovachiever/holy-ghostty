@@ -3,30 +3,18 @@ import Testing
 @testable import Ghostty
 
 struct HolyArchiveFederationTests {
-    @Test func managedTransportIsControlLaneAndRemoteProgramIsReadOnly() throws {
-        let root = URL(
-            fileURLWithPath: "/private/tmp/hg-\(UUID().uuidString.prefix(8))",
-            isDirectory: true
-        )
-        defer { try? FileManager.default.removeItem(at: root) }
-        let manager = HolySSHTransportManager(controlDirectoryURL: root)
-        let client = HolyArchiveRemoteSSHQueryClient(transportManager: manager)
-        let host = HolyArchiveRemoteHost(
-            id: UUID(),
-            label: "Studio",
-            sshDestination: "studio.tailnet"
-        )
-
-        let command = try client.transportCommand(for: host)
-
-        #expect(command.lane == .control)
-        #expect(command.executablePath == "/bin/zsh")
-        #expect(command.arguments.joined(separator: " ").contains("ProxyCommand=/usr/bin/false"))
-        #expect(HolyArchiveRemoteSSHQueryClient.pythonProgram.contains("?mode=ro"))
-        #expect(HolyArchiveRemoteSSHQueryClient.pythonProgram.contains("PRAGMA query_only = ON"))
-        #expect(!HolyArchiveRemoteSSHQueryClient.pythonProgram.contains("INSERT INTO"))
-        #expect(!HolyArchiveRemoteSSHQueryClient.pythonProgram.contains("UPDATE archive_"))
-        #expect(!HolyArchiveRemoteSSHQueryClient.pythonProgram.contains("DELETE FROM archive_"))
+    @Test func typedRemoteProgramIsReadOnly() throws {
+        let client = HolyArchiveRemoteSSHQueryClient()
+        let payload = Data("{\"operation\":\"parents\"}".utf8)
+        let operation = client.operation(requestData: payload)
+        #expect(operation.kind == .archiveQuery)
+        #expect(operation.body == payload)
+        let program = try HolyArchiveRemoteSSHQueryClient.pythonProgram
+        #expect(program.contains("?mode=ro"))
+        #expect(program.contains("PRAGMA query_only = ON"))
+        #expect(!program.contains("INSERT INTO"))
+        #expect(!program.contains("UPDATE archive_"))
+        #expect(!program.contains("DELETE FROM archive_"))
     }
 
     @Test func cachedPagesNamespaceIdentityCarryProvenanceAndGoStaleOffline() async throws {
@@ -387,7 +375,7 @@ struct HolyArchiveFederationTests {
         let input = try encoder.encode(request)
         let result = await HolyRestoreProcessRunner.run(
             executablePath: "/usr/bin/python3",
-            arguments: ["-c", HolyArchiveRemoteSSHQueryClient.pythonProgram],
+            arguments: ["-c", try HolyArchiveRemoteSSHQueryClient.pythonProgram],
             timeout: 10,
             environment: ["HOME": homeDirectory.path],
             stdinData: input

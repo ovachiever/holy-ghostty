@@ -31,13 +31,13 @@ let package = Package(
             sources: (try FileManager.default.contentsOfDirectory(atPath: sourceRoot.appendingPathComponent("Remote/HostLink").path))
                 .filter { $0.hasSuffix(".swift") }.map { "Remote/HostLink/" + $0 }
                 + agentSources.map { "AgentState/" + $0 } + ["Database/HolyDatabaseModels.swift", "Workspace/HolyConvergePlanner.swift", "Tmux/HolyTmuxModels.swift"],
-            resources: [.copy("Remote/HostLink/holy_host_bootstrap.py"), .copy("Remote/HostLink/holy_host_agent.py"), .copy("Remote/HostLink/holy_host_journal.py")]
+            resources: [.copy("Remote/HostLink/holy_host_bootstrap.py"), .copy("Remote/HostLink/holy_host_agent.py"), .copy("Remote/HostLink/holy_host_journal.py"), .copy("Remote/HostLink/holy_host_archive.py")]
         ),
         .testTarget(
             name: "HolyHostLinkCoreTests",
             dependencies: ["HolyHostLinkCore"],
             path: "Tests/HostLink",
-            exclude: ["test_bootstrap.py", "test_agent.py", "test_journal.py", "test_source_ownership.py", "test_operations.py", "ssh_fixture.py"]
+            exclude: ["test_bootstrap.py", "test_agent.py", "test_journal.py", "test_source_ownership.py", "test_operations.py", "test_board_archive.py", "ssh_fixture.py"]
         ),
     ]
 )

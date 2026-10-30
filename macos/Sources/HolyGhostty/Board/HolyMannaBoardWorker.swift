@@ -277,11 +277,11 @@ struct HolyMannaWorkerDispatch: Equatable {
         guard HolyMannaWorkerExecutableResolver.isAbsoluteExecutablePath(executablePath) else {
             throw HolyMannaWorkerLaunchError.runtimeMissing(profile.runtime, host: context.remoteHost)
         }
-        if context.remoteHost != nil {
+        if let host = context.remoteHost {
             // Reuse canonical SSH validation, including option-injection rejection.
-            _ = try HolyMannaBoardClient.remoteInvocation(
-                arguments: ["manna", "state", "--json"], context: context, needsBoardRoot: true, identity: nil
-            )
+            guard HolyMannaBoardClient.isValidRemoteHost(host) else {
+                throw HolyMannaBoardClientError.launchFailed("invalid remote host")
+            }
         }
         // Title = the repository folder (roster ruling 2026-08-22); the item id
         // rides in the objective and note. Never the board's display name.

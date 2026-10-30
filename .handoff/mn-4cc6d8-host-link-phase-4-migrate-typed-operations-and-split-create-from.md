@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:0705ccc3bb83adf4bd2b7c1579d1c3b416d9a7aa7d8d14db299b251a48131571
+binding: sha256:9f09f1a6104555f9d45f8f2b1c9772d8af2551b21384913aba751652d9d10100
 ---
 
 # Handoff: [HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach
@@ -127,3 +127,31 @@ lane; both are fixed and the full test run passes. Existing app-wide lint warnin
 remain outside this increment. App-hosted tests have not run. Board, Archive,
 bridge, rich discovery, lifecycle, exact detach and create/attach separation still
 remain; this increment is not P4 completion.
+
+## P4 continuation, 2026-10-30: Board and Archive increment
+
+P4 remains **in progress**. Remote Board state/estate/actions and read-only Archive
+now use typed Host Link operations. Worker preflight was already migrated. Removed
+their control SSH construction. Preserved local Board execution and canonical CLI
+semantics, private child credentials, Archive SQL/paging/read-only/schema behavior.
+Added checked chunked request upload with Archive as its first consumer.
+
+Evidence under `.dev/host-link-p4/`:
+- `swift-board-archive-final.log`: 48 Swift functions / 71 parameter invocations,
+  pass, including a real SSH request and reply spanning multiple frames.
+- `python-board-archive-all.log`: 54 Apple Python tests, pass.
+- `python-board-archive-315.log`: three consumer tests on Python 3.15.2, pass.
+- `python-board-boot-fence.log` and `python-board-archive-errors.log`: focused
+  reruns after host-identity and error-reporting refinements, checked before commit.
+- `lint-board-archive.log`: strict lint on changed core, Board/Archive adapters
+  and their tests, pass.
+- `build-board-archive-errors.log`: final ReleaseLocal build, checked before commit.
+
+The first fixture runs exposed incorrect fixture assumptions about canonical
+estate shape and recursive CLI environment probes; failing logs remain. The tests
+now check canonical fields and count actual top-level dispatches, while the real
+CLI still executes. Board lost-reply recovery is proved after the fixture helper
+exits, and wrong-root/changed-payload actions fail before another CLI dispatch.
+No app-hosted tests, installs, live session changes or pushes. Bridge transactions,
+rich discovery, verified lifecycle, exact viewer detach and create/attach separation
+remain. This is not P4 completion.

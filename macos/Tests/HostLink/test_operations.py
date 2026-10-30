@@ -14,7 +14,17 @@ from test_agent import AgentProcess, TmuxFixture, agent, helper_source
 
 def operation_result(helper, number, op, args, budget=5000, operation_id=None, order=None):
     identity = {} if operation_id is None else {"operation_id": operation_id, "operation_order": str(order)}
-    helper.send("request", request_id=str(number), op=op, args=args, budget_ms=budget, **identity)
+    if op == "archive.query":
+        body = base64.b64decode(args["request"], validate=True)
+        helper.send("request_start", request_id=str(number), op=op, args={}, budget_ms=budget,
+                    body_bytes=str(len(body)), body_sha256=hashlib.sha256(body).hexdigest(), **identity)
+        parts = 0
+        for offset in range(0, len(body), 32768):
+            helper.send("request_part", request_id=str(number), index=str(parts), data=base64.b64encode(body[offset:offset+32768]).decode())
+            parts += 1
+        helper.send("request_commit", request_id=str(number), parts=str(parts))
+    else:
+        helper.send("request", request_id=str(number), op=op, args=args, budget_ms=budget, **identity)
     raw, parts = bytearray(), 0
     while True:
         frame, _ = helper.frame()

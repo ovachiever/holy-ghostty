@@ -23,6 +23,7 @@ import glob
 import contextlib
 import fcntl
 import uuid
+import tempfile
 
 FRAME_BYTES = 65536
 JSON_DEPTH = 3  # envelope -> rows/coverage array -> flat row object
@@ -147,15 +148,26 @@ class Children:
             return {"started": str(self.started), "reaped": str(self.reaped),
                     "live": str(len(self.live))}
 
-    def run(self, argv, cancel, budget, on_bytes, env=None, total_budget=False):
+    def run(self, argv, cancel, budget, on_bytes, env=None, total_budget=False,
+            input_data=None, input_file=None, pass_fds=(), check=True, diagnostic_limit=DIAGNOSTIC_BYTES):
         """Drain both pipes, hold ownership until reap, never inherit protocol stdin."""
         if cancel.is_set():
             raise LinkError("canceled_before_start", "child")
         with self.lock:
             if self.cleanup_failed:
                 raise LinkError("child_cleanup_failed", "cleanup")
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, start_new_session=True, close_fds=True, env=env)
+        input_stream = tempfile.TemporaryFile() if input_data is not None else None
+        try:
+            if input_stream:
+                input_stream.write(input_data)
+                input_stream.seek(0)
+            process = subprocess.Popen(argv, stdin=input_file or input_stream or subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, start_new_session=True, close_fds=True, env=env,
+                                       pass_fds=pass_fds)
+        except BaseException:
+            if input_stream:
+                input_stream.close()
+            raise
         with self.lock:
             self.started += 1
             self.live.add(process.pid)
@@ -181,14 +193,18 @@ class Children:
                         # size deadline. Cancellation/lease expiry remain active.
                         if not total_budget:
                             deadline = time.monotonic() + budget
-                    elif len(diagnostic) < DIAGNOSTIC_BYTES:
-                        diagnostic.extend(block[:DIAGNOSTIC_BYTES - len(diagnostic)])
+                    else:
+                        if diagnostic_limit != DIAGNOSTIC_BYTES and len(diagnostic) + len(block) > diagnostic_limit:
+                            raise LinkError("response_too_large", "child")
+                        if len(diagnostic) < diagnostic_limit:
+                            diagnostic.extend(block[:diagnostic_limit - len(diagnostic)])
             try:
                 code = process.wait(timeout=max(0.001, deadline - time.monotonic()))
             except subprocess.TimeoutExpired as error:
                 raise LinkError("read_timed_out", "child") from error
-            if code != 0:
+            if code != 0 and check:
                 raise LinkError("tmux_exit_" + str(code), "child", diagnostic.decode("utf-8", "replace"))
+            return code, bytes(diagnostic)
         finally:
             # Do not poll/reap early: an exited leader holding inherited pipes
             # remains our unreaped child, preventing its PID/group from reuse.
@@ -225,6 +241,8 @@ class Children:
                 selector.close()
                 process.stdout.close()
                 process.stderr.close()
+                if input_stream:
+                    input_stream.close()
                 if process.returncode is not None:
                     with self.lock:
                         self.live.remove(process.pid)
@@ -570,12 +588,12 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile"}
-    WRITES = {"metadata.compareAndSet", "modelLabel.update"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query"}
+    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action"}
     TARGET_KEYS = {"socket", "server_epoch", "session_id", "created", "uid"}
 
     @staticmethod
-    def validate(request):
+    def validate(request, has_body=False):
         args = request.get("args")
         if request.get("op") not in Operation.READS | Operation.WRITES or not isinstance(args, dict) \
                 or any(not isinstance(value, str) or "\x00" in value for value in args.values()) \
@@ -588,9 +606,19 @@ class Operation:
                     raise ValueError("invalid order")
             except (KeyError, ValueError, TypeError, AttributeError):
                 raise LinkError("invalid_operation_identity", "admission")
-        if request["op"] in Operation.WRITES or request["op"] == "mutation.reconcile":
+        original = args.get("original_op") if request["op"] == "mutation.reconcile" else request["op"]
+        if original in ("metadata.compareAndSet", "modelLabel.update"):
             Operation.validate_target(args)
             return
+        if original in ("board.state", "board.estate", "board.action"):
+            Operation.board_command(args, original, reconcile=request["op"] == "mutation.reconcile")
+            return
+        if request["op"] == "archive.query":
+            if args or not has_body:
+                raise LinkError("invalid_archive_request", "admission")
+            return
+        if request["op"] == "mutation.reconcile":
+            raise LinkError("unsupported_reconciliation", "admission")
         if request["op"] in ("git.snapshot", "repo.origin"):
             if set(args) != {"directory"} or not os.path.isabs(args["directory"]):
                 raise LinkError("invalid_directory", "admission")
@@ -607,7 +635,7 @@ class Operation:
                 or not args["created"].isdecimal() or args["uid"] != str(os.getuid()):
             raise LinkError("invalid_target", "admission")
 
-    def __init__(self, request, collector, wake, frame_bytes, history=None, cached=None):
+    def __init__(self, request, collector, wake, frame_bytes, history=None, cached=None, body=None):
         self.request_id, self.request = request["request_id"], request
         self.collector, self.wake = collector, wake
         self.cancel = threading.Event()
@@ -616,6 +644,7 @@ class Operation:
         self.deadline = time.monotonic() + request["budget_ms"] / 1000
         self.history, self.cached, self.dispatched = history, cached, False
         self.finished_execution = False
+        self.body = body
         self.thread = threading.Thread(target=self.run, name="holy-operation")
         self.thread.start()
 
@@ -641,6 +670,114 @@ class Operation:
         self.collector.children.run(arguments, self.cancel, remaining, result.extend,
                                     self.collector.environment, total_budget=True)
         return result.decode("utf-8", "strict")
+
+    @staticmethod
+    def board_command(args, op, reconcile=False):
+        allowed = {"directory"}
+        if "directory" in args and not os.path.isabs(args["directory"]):
+            raise LinkError("invalid_directory", "admission")
+        if op == "board.estate":
+            command = ["manna", "estate", "--json"]
+        elif op == "board.state":
+            if not args.get("directory"):
+                raise LinkError("missing_board", "admission")
+            command = ["manna", "state", "--json"]
+        else:
+            allowed |= {"argv", "action_id", "claimant_id", "claimant_token", "root_device", "root_inode", "uid", "host_boot_id"}
+            try:
+                command = json.loads(args["argv"])
+                uuid.UUID(args["action_id"])
+                uuid.UUID(args["host_boot_id"])
+                if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", args["claimant_id"]):
+                    raise ValueError()
+                if not reconcile and not args.get("claimant_token"):
+                    raise ValueError()
+                if args["uid"] != str(os.getuid()) or not args["root_device"].isdecimal() or not args["root_inode"].isdecimal():
+                    raise ValueError()
+                if not isinstance(command, list) or any(not isinstance(word, str) for word in command):
+                    raise ValueError()
+                issue = lambda word: re.fullmatch(r"mn-[a-zA-Z0-9]+", word) is not None
+                valid = (len(command) == 3 and command[0] == "manna"
+                         and command[1] in ("claim", "done", "abandon", "delete") and issue(command[2]))
+                valid |= len(command) == 4 and command[:2] == ["manna", "unblock"] and all(issue(word) for word in command[2:])
+                valid |= len(command) == 5 and command[:2] == ["manna", "update"] and issue(command[2]) and command[3:] == ["--type", "item"]
+                valid |= command in (["manna", "sync"], ["manna", "reconcile", "--fix", "--json"])
+                if not valid or not args.get("directory"):
+                    raise ValueError()
+            except (KeyError, ValueError, TypeError, AttributeError):
+                raise LinkError("invalid_board_action", "admission")
+        if reconcile:
+            allowed.add("original_op")
+        if set(args) - allowed:
+            raise LinkError("invalid_board_arguments", "admission")
+        return command
+
+    def bounded_process(self, argv, limit, input_data=None, environment=None, descriptor=None, mutation=False, input_file=None,
+                        diagnostic_limit=DIAGNOSTIC_BYTES):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0 or self.cancel.is_set():
+            raise LinkError("deadline_before_start", "admission")
+        output = bytearray()
+        def accept(block):
+            if len(output) + len(block) > limit:
+                raise LinkError("response_too_large", "child")
+            output.extend(block)
+        if descriptor is not None:
+            # fchdir pins the already-open directory through rename/replacement.
+            # preexec_fn is deliberately avoided in this threaded helper.
+            argv = [sys.executable, "-c", "import os,sys; f=int(sys.argv[1]); os.fchdir(f); os.close(f); os.execve(sys.argv[2],sys.argv[2:],os.environ)", str(descriptor)] + argv
+        if mutation:
+            self.dispatched = True
+        code, diagnostic = self.collector.children.run(argv, self.cancel, remaining, accept,
+            self.collector.environment if environment is None else environment, total_budget=True,
+            input_data=input_data, input_file=input_file, pass_fds=() if descriptor is None else (descriptor,), check=False, diagnostic_limit=diagnostic_limit)
+        return {"stdout": output.decode("utf-8", "strict"), "stderr": diagnostic.decode("utf-8", "replace"), "exit_code": str(code)}
+
+    def board(self, reconcile=False):
+        args = self.request["args"]
+        op = args.get("original_op") if reconcile else self.request["op"]
+        command = self.board_command(args, op, reconcile)
+        binary = self.executable("agent-do")
+        if not binary:
+            raise LinkError("dependency_missing", "agent-do")
+        directory = args.get("directory", os.path.expanduser("~"))
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(descriptor)
+            identity = {"root_device": str(info.st_dev), "root_inode": str(info.st_ino), "uid": str(os.getuid()), "host_boot_id": self.collector.boot}
+            if op != "board.estate":
+                board = os.open(".manna", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                os.close(board)
+            if op == "board.action" and any(args[key] != value for key, value in identity.items()):
+                raise LinkError("board_identity_changed", "precondition")
+            environment = dict(self.collector.environment)
+            for key in ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"):
+                environment.pop(key, None)
+            if op == "board.action" and not reconcile:
+                environment.update(MANNA_SESSION_ID=args["claimant_id"], MANNA_SESSION_TOKEN=args["claimant_token"])
+            result = self.bounded_process([binary] + (["manna", "state", "--json"] if reconcile else command),
+                8 * 1024 * 1024, environment=environment, descriptor=descriptor, mutation=op == "board.action" and not reconcile,
+                diagnostic_limit=8 * 1024 * 1024)
+            if reconcile:
+                state = json.loads(result["stdout"])
+                if result["exit_code"] != "0" or state.get("success") is not True:
+                    return {"status": "unknown"}
+                item = next((item for item in state.get("all", []) if item.get("id") == command[2]), None) if len(command) > 2 else None
+                verb = command[1]
+                applied = (verb == "delete" and item is None)
+                if item:
+                    applied |= verb == "claim" and item.get("status") == "in_progress" and item.get("claimed_by") == args["claimant_id"]
+                    applied |= verb == "done" and item.get("status") == "done"
+                    applied |= verb == "abandon" and item.get("status") == "open" and not item.get("claimed_by")
+                    applied |= verb == "update" and item.get("kind", item.get("type")) == "item"
+                    applied |= verb == "unblock" and command[3] not in item.get("blocked_by", [])
+                # Sync and reconcile --fix have no unique observable postcondition.
+                # Keep their lost replies unknown; never rerun them automatically.
+                return {"status": "applied" if applied else "unknown", "stdout": "Verified from canonical Manna state" if applied else "", "stderr": "", "exit_code": "0" if applied else "1"}
+            result.update(identity)
+            return result
+        finally:
+            os.close(descriptor)
 
     @staticmethod
     def executable(name):
@@ -678,7 +815,8 @@ class Operation:
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
                 raise LinkError("unsafe_lock_file", "precondition")
             args = self.request["args"]
-            key = encode([args["socket"], args["server_epoch"], args["session_id"], args["created"]])
+            key = encode(["board", args["root_device"], args["root_inode"]]) if "root_inode" in args else encode(
+                [args["socket"], args["server_epoch"], args["session_id"], args["created"]])
             offset = int.from_bytes(hashlib.sha256(key).digest()[:7], "big")
             while True:
                 if self.cancel.is_set() or time.monotonic() >= self.deadline:
@@ -855,7 +993,13 @@ class Operation:
             return self.cached
         if op in self.WRITES or op == "mutation.reconcile":
             with self.target_lock():
+                if op == "board.action" or args.get("original_op") == "board.action":
+                    return self.board(reconcile=op == "mutation.reconcile")
                 return self.metadata(reconcile=op == "mutation.reconcile")
+        if op in ("board.state", "board.estate"):
+            return self.board()
+        if op == "archive.query":
+            return self.bounded_process([sys.executable, "-c", ARCHIVE_PROGRAM], 16 * 1024 * 1024, input_file=self.body)
         if op == "worker.preflight":
             if "directory" in args:
                 return {"exists": "true" if os.path.isdir(args["directory"]) else "false"}
@@ -903,6 +1047,45 @@ class Operation:
         self.thread.join(TERM_SECONDS + REAP_SECONDS + 0.25)
         if self.thread.is_alive():
             raise LinkError("operation_cleanup_failed", "cleanup")
+        if self.body:
+            self.body.close()
+
+
+class OperationUpload:
+    """One disk spool per admitted lane; no input-sized queue in the I/O loop."""
+    def __init__(self, request):
+        self.request = request
+        length, digest = request.get("body_bytes"), request.get("body_sha256")
+        if not isinstance(length, str) or not re.fullmatch(r"[0-9]{1,19}", length) \
+                or int(length) > (1 << 63) - 1 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise LinkError("invalid_body", "admission")
+        if request["op"] != "archive.query":
+            raise LinkError("unsupported_body", "admission")
+        self.length, self.digest = int(length), digest
+        self.count, self.parts, self.hash = 0, 0, hashlib.sha256()
+        self.deadline = time.monotonic() + request["budget_ms"] / 1000
+        self.file = tempfile.TemporaryFile()
+
+    def part(self, frame):
+        if frame.get("index") != str(self.parts):
+            raise LinkError("invalid_body_part", "admission")
+        raw = base64.b64decode(frame.get("data", ""), validate=True)
+        if not raw or self.count + len(raw) > self.length:
+            raise LinkError("invalid_body_length", "admission")
+        self.file.write(raw)
+        self.count += len(raw)
+        self.parts += 1
+        self.hash.update(raw)
+
+    def commit(self, frame):
+        if frame.get("parts") != str(self.parts) or self.count != self.length or self.hash.hexdigest() != self.digest:
+            raise LinkError("invalid_body_digest", "admission")
+        remaining = int((self.deadline - time.monotonic()) * 1000)
+        if remaining <= 0:
+            raise LinkError("deadline_before_start", "admission")
+        self.request["budget_ms"] = remaining
+        self.file.seek(0)
+        return self.file
 
 
 class Agent:
@@ -916,6 +1099,7 @@ class Agent:
         self.operation = None
         self.mutation = None
         self.mutations = MutationHistory()
+        self.uploads = {}
         self.next_output_lane = 0
         self.journal = None
         self.seen_request = 0
@@ -1025,9 +1209,17 @@ class Agent:
             if self.mutation and value.get("request_id") == self.mutation.request_id:
                 self.mutation.cancel.set()
                 matched = True
+            upload = self.uploads.pop(value.get("request_id"), None)
+            if upload:
+                upload.file.close()
+                matched = True
+                self.enqueue("error", request_id=value["request_id"], code="canceled_before_start", stage="admission", retry="none")
             self.enqueue("cancel_result", request_id=value.get("request_id"), canceled=matched)
             return
-        if kind != "request":
+        if kind in ("request_part", "request_commit"):
+            self.upload_frame(value)
+            return
+        if kind not in ("request", "request_start"):
             raise LinkError("unsupported_frame", "protocol")
         request_id = value.get("request_id", "")
         # A monotonic request sequence gives bounded duplicate protection without
@@ -1035,6 +1227,16 @@ class Agent:
         if not isinstance(request_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", request_id) or int(request_id) <= self.seen_request:
             raise LinkError("invalid_request_id", "protocol")
         self.seen_request = int(request_id)
+        if kind == "request_start":
+            try:
+                Operation.validate(value, has_body=True)
+                mutation = value["op"] in Operation.WRITES
+                if (self.mutation if mutation else self.operation) or any((item.request["op"] in Operation.WRITES) == mutation for item in self.uploads.values()):
+                    raise LinkError("overloaded", "admission")
+                self.uploads[request_id] = OperationUpload(value)
+            except Exception as error:
+                self.upload_error(request_id, error)
+            return
         if value.get("op") != "inventory.read":
             self.admit_operation(value)
             return
@@ -1063,22 +1265,48 @@ class Agent:
             self.enqueue("snapshot_begin", request_id=request_id, snapshot_id=request_id, component="inventory",
                          schema="inventory.v1", started_at_ns=str(time.monotonic_ns()), scopes=scopes)
 
-    def admit_operation(self, value):
+    def upload_error(self, request_id, error):
+        upload = self.uploads.pop(request_id, None)
+        if upload:
+            upload.file.close()
+        failure = error if isinstance(error, LinkError) else LinkError(type(error).__name__, "admission")
+        self.enqueue("error", request_id=request_id, code=failure.code, stage=failure.stage, retry="none")
+
+    def upload_frame(self, value):
+        request_id = value.get("request_id")
+        if not isinstance(request_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", request_id) or int(request_id) > self.seen_request:
+            raise LinkError("invalid_request_id", "protocol")
+        upload = self.uploads.get(request_id)
+        if not upload:
+            return  # Parts already in flight after a rejected/canceled upload.
+        try:
+            if value["kind"] == "request_part":
+                upload.part(value)
+            else:
+                body = upload.commit(value)
+                del self.uploads[request_id]
+                self.admit_operation(upload.request, body)
+        except Exception as error:
+            self.upload_error(request_id, error)
+
+    def admit_operation(self, value, body=None):
         request_id = value["request_id"]
         try:
-            Operation.validate(value)
+            Operation.validate(value, has_body=body is not None)
             mutation = value["op"] in Operation.WRITES
-            if (self.mutation if mutation else self.operation):
+            if (self.mutation if mutation else self.operation) or any((item.request["op"] in Operation.WRITES) == mutation for item in self.uploads.values()):
                 raise LinkError("overloaded", "admission")
             history = self.mutations if mutation else None
             cached = history.admit(value) if history else None
-            operation = Operation(value, self.collector, self.wake, self.frame_bytes, history, cached)
+            operation = Operation(value, self.collector, self.wake, self.frame_bytes, history, cached, body)
             if mutation:
                 self.mutation = operation
             else:
                 self.operation = operation
             self.enqueue("accepted", request_id=request_id)
         except LinkError as error:
+            if body:
+                body.close()
             self.enqueue("error", request_id=request_id, code=error.code, stage=error.stage, retry="none")
 
     def operation_frame(self, mutation=False):
@@ -1146,6 +1374,9 @@ class Agent:
         try:
             while not self.closed.is_set():
                 now = time.monotonic()
+                for request_id, upload in list(self.uploads.items()):
+                    if now >= upload.deadline:
+                        self.upload_error(request_id, LinkError("deadline_before_start", "admission"))
                 if now - self.last_input > SILENCE_SECONDS:
                     raise LinkError("client_silent", "transport")
                 input_progress = self.read_input()
@@ -1197,6 +1428,9 @@ class Agent:
                 self.operation.close()
             if self.mutation:
                 self.mutation.close()
+            for upload in self.uploads.values():
+                upload.file.close()
+            self.uploads.clear()
             if self.journal:
                 self.journal.close()
             self.selector.close()

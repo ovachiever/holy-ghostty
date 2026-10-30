@@ -245,56 +245,31 @@ struct HolyMannaBoardClient: Sendable {
             throw HolyMannaBoardClientError.noFocusedBoard
         }
 
-        let sshArguments = [
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=5",
-            "-o", "ServerAliveInterval=5",
-            "-o", "ServerAliveCountMax=1",
-        ]
-        let command = (["agent-do"] + arguments).map(posixQuote).joined(separator: " ")
-        let rootedCommand = context.boardRoot.map { "cd -- \(posixQuote($0)) && exec \(command)" } ?? "exec \(command)"
-
-        if let identity {
-            // Send the private proof through SSH stdin, never argv or logs.
-            let script = """
-            set -eu
-            export MANNA_SESSION_ID=\(posixQuote(identity.sessionID))
-            export MANNA_SESSION_TOKEN=\(posixQuote(identity.token))
-            \(rootedCommand)
-            """
-            let transport = try HolySSHTransportManager.shared.command(
-                destination: remoteHost,
-                purpose: .control,
-                options: sshArguments,
-                remoteCommand: ["zsh -l -s"]
-            )
-            return .init(
-                executablePath: transport.executablePath,
-                arguments: transport.arguments,
-                currentDirectoryPath: nil,
-                environment: [:],
-                stdin: Data(script.utf8),
-                displayCommand: "\(remoteHost): agent-do \(arguments.joined(separator: " "))"
-            )
+        let kind: HolyHostLinkOperation.Kind
+        let timeout: TimeInterval
+        var payload: [String: String] = [:]
+        if let root = context.boardRoot { payload["directory"] = root }
+        if arguments == ["manna", "state", "--json"] {
+            kind = .boardState
+            timeout = Self.stateTimeout
+        } else if arguments == ["manna", "estate", "--json"] {
+            kind = .boardEstate
+            timeout = Self.estateTimeout
+        } else {
+            guard let identity else { throw HolyMannaBoardClientError.launchFailed("missing mutation identity") }
+            kind = .boardAction
+            timeout = Self.mutationTimeout
+            payload["argv"] = String(data: try JSONEncoder().encode(arguments), encoding: .utf8)
+            payload["action_id"] = UUID().uuidString
+            payload["claimant_id"] = identity.sessionID
+            payload["claimant_token"] = identity.token
         }
-
-        let transport = try HolySSHTransportManager.shared.command(
-            destination: remoteHost,
-            purpose: .control,
-            options: sshArguments,
-            remoteCommand: ["zsh -lc \(posixQuote(rootedCommand))"]
-        )
-        return .init(
-            executablePath: transport.executablePath,
-            arguments: transport.arguments,
-            currentDirectoryPath: nil,
-            environment: [:],
-            stdin: nil,
-            displayCommand: "\(remoteHost): agent-do \(arguments.joined(separator: " "))"
-        )
+        return .init(executablePath: "", arguments: [], currentDirectoryPath: nil, environment: [:], stdin: nil,
+            displayCommand: "\(remoteHost): agent-do \(arguments.joined(separator: " "))", remoteHost: remoteHost,
+            remoteOperation: .init(kind: kind, arguments: payload, budgetMilliseconds: Int(timeout * 1000)))
     }
 
-    private static func isValidRemoteHost(_ value: String) -> Bool {
+    static func isValidRemoteHost(_ value: String) -> Bool {
         guard let first = value.utf8.first,
               (48...57).contains(first)
                 || (65...90).contains(first)
@@ -429,7 +404,29 @@ enum HolyMannaProcessRunner {
         _ timeout: TimeInterval
     ) async throws -> HolyMannaProcessOutput {
         if let host = invocation.remoteHost, let operation = invocation.remoteOperation {
-            let reply = try await HolyHostLinkHostsAdapter.routes.perform(route: host, operation: operation)
+            let reply: HolyHostLinkOperationResult
+            if operation.kind == .boardAction {
+                let deadline = ProcessInfo.processInfo.systemUptime + timeout
+                guard let root = operation.arguments["directory"] else { throw HolyMannaBoardClientError.noFocusedBoard }
+                let identity = try await HolyHostLinkHostsAdapter.routes.perform(route: host, operation: .init(
+                    kind: .boardState, arguments: ["directory": root], budgetMilliseconds: Int(timeout * 1000)))
+                guard try identity.require("exit_code") == "0" else {
+                    return .init(stdout: try identity.require("stdout"), stderr: try identity.require("stderr"), exitCode: 1)
+                }
+                var request = operation
+                for field in ["root_device", "root_inode", "uid", "host_boot_id"] { request.arguments[field] = try identity.require(field) }
+                request.budgetMilliseconds = Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000)
+                guard request.budgetMilliseconds > 0 else { throw HolyHostLinkFailure(code: "deadline_before_start", stage: "admission") }
+                // One recovery slot per board/action. A later explicit confirmation
+                // has a new action_id; unresolved prior intent must reconcile first.
+                let coordinates = ["route": host, "directory": root, "argv": request.arguments["argv"] ?? ""]
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let key = "host_link_board_" + HolyHostLinkLaunch.hash(try encoder.encode(coordinates))
+                reply = try await HolyHostLinkOperationsAdapter.mutate(route: host, operation: request, key: key)
+            } else {
+                reply = try await HolyHostLinkHostsAdapter.routes.perform(route: host, operation: operation)
+            }
             if operation.kind == .workerPreflight {
                 if operation.arguments["directory"] != nil {
                     return .init(stdout: "", stderr: "", exitCode: try reply.require("exists") == "true" ? 0 : 1)
@@ -437,7 +434,11 @@ enum HolyMannaProcessRunner {
                 let path = try reply.require("path")
                 return .init(stdout: path.isEmpty ? "" : "HOLY_WORKER_EXECUTABLE=\(path)\n", stderr: "", exitCode: path.isEmpty ? 1 : 0)
             }
-            throw HolyHostLinkFailure(code: "unsupported_operation", stage: "board")
+            guard [.boardState, .boardEstate, .boardAction].contains(operation.kind),
+                  let code = Int32(try reply.require("exit_code")) else {
+                throw HolyHostLinkFailure(code: "invalid_response", stage: "board")
+            }
+            return .init(stdout: try reply.require("stdout"), stderr: try reply.require("stderr"), exitCode: code)
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: invocation.executablePath)

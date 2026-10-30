@@ -8,6 +8,10 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         case workerPreflight = "worker.preflight"
         case metadata = "metadata.compareAndSet"
         case modelLabel = "modelLabel.update"
+        case boardState = "board.state"
+        case boardEstate = "board.estate"
+        case boardAction = "board.action"
+        case archiveQuery = "archive.query"
         case reconcile = "mutation.reconcile"
     }
 
@@ -16,8 +20,19 @@ struct HolyHostLinkOperation: Sendable, Equatable {
     var budgetMilliseconds: Int
     var operationID: UUID?
     var operationOrder: UInt64?
+    var body: Data?
 
-    var isMutation: Bool { kind == .metadata || kind == .modelLabel }
+    var isMutation: Bool { [.metadata, .modelLabel, .boardAction].contains(kind) }
+
+    var maximumResultBytes: Int? {
+        switch kind {
+        case .archiveQuery, .boardState, .boardEstate, .boardAction:
+            // Existing 16 MiB Archive page / two 8 MiB Board streams, at
+            // worst six JSON bytes per input byte plus one envelope frame.
+            6 * 16 * 1_024 * 1_024 + 65_536
+        default: nil
+        }
+    }
 }
 
 /// One bounded wire part at a time, published only after count and digest agree.
@@ -35,14 +50,16 @@ final class HolyHostLinkOperationReply {
     let continuation: CheckedContinuation<HolyHostLinkOperationResult, any Error>
     let token: UUID
     let isMutation: Bool
+    let maximumBytes: Int?
     var bytes = Data()
     var nextPart = 0
     var started = false
 
-    init(_ continuation: CheckedContinuation<HolyHostLinkOperationResult, any Error>, token: UUID, isMutation: Bool) {
+    init(_ continuation: CheckedContinuation<HolyHostLinkOperationResult, any Error>, token: UUID, isMutation: Bool, maximumBytes: Int? = nil) {
         self.continuation = continuation
         self.token = token
         self.isMutation = isMutation
+        self.maximumBytes = maximumBytes
     }
 
     func consume(_ frame: [String: Any]) throws -> HolyHostLinkOperationResult? {
@@ -56,6 +73,9 @@ final class HolyHostLinkOperationReply {
                   let encoded = frame["data"] as? String,
                   let part = Data(base64Encoded: encoded), !part.isEmpty else {
                 throw HolyHostLinkWireError.invalidEnvelope
+            }
+            if let maximumBytes, bytes.count > maximumBytes - part.count {
+                throw HolyHostLinkFailure(code: "response_too_large", stage: "operation")
             }
             bytes.append(part)
             nextPart += 1

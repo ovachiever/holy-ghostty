@@ -50,19 +50,22 @@ struct HolyHostLinkLaunch: Sendable {
             throw HolyHostLinkFailure(code: "bundled_helper_missing", stage: "bootstrap", blocked: true)
         }
         return (try String(contentsOf: loader, encoding: .utf8),
-                try Data((journalSource() + "\n").utf8) + Data(contentsOf: agent))
+                try Data((journalSource() + "\nARCHIVE_PROGRAM = __import__('base64').b64decode('"
+                    + Data(bundledProgram("holy_host_archive").utf8).base64EncodedString() + "').decode('utf-8')\n").utf8) + Data(contentsOf: agent))
     }
 
-    static func journalSource() throws -> String {
+    static func journalSource() throws -> String { try bundledProgram("holy_host_journal") }
+
+    static func bundledProgram(_ name: String) throws -> String {
         #if SWIFT_PACKAGE
         let bundle = Bundle.module
         #else
         let bundle = Bundle.main
         #endif
-        guard let journal = bundle.url(forResource: "holy_host_journal", withExtension: "py") else {
-            throw HolyHostLinkFailure(code: "bundled_journal_missing", stage: "bootstrap", blocked: true)
+        guard let resource = bundle.url(forResource: name, withExtension: "py") else {
+            throw HolyHostLinkFailure(code: "bundled_resource_missing", stage: "bootstrap", blocked: true, evidence: name)
         }
-        return try String(contentsOf: journal, encoding: .utf8)
+        return try String(contentsOf: resource, encoding: .utf8)
     }
 
     static func isValidDestination(_ destination: String) -> Bool {
@@ -152,6 +155,12 @@ final class HolyHostLinkProcess: @unchecked Sendable {
     private var requestNumber = 0
     private var inventoryRequestID = ""
     private var operationReplies: [String: HolyHostLinkOperationReply] = [:]
+    private struct Upload {
+        let data: Data
+        var offset = 0
+        var index = 0
+    }
+    private var uploads: [String: Upload] = [:]
     private var requestToken: UUID?
     private var requestedScopes = Set<String>()
     private var authenticatedUID: String?
@@ -239,14 +248,22 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                     }
                     self.requestNumber += 1
                     let id = String(self.requestNumber)
-                    self.operationReplies[id] = .init(continuation, token: token, isMutation: operation.isMutation)
+                    self.operationReplies[id] = .init(continuation, token: token, isMutation: operation.isMutation,
+                                                       maximumBytes: operation.maximumResultBytes)
                     self.counters.requests += 1
                     do {
                         var payload: [String: Any] = ["request_id": id, "op": operation.kind.rawValue,
                                                     "args": operation.arguments, "budget_ms": operation.budgetMilliseconds]
                         if let operationID = operation.operationID { payload["operation_id"] = operationID.uuidString }
                         if let order = operation.operationOrder { payload["operation_order"] = String(order) }
-                        try self.send("request", payload)
+                        if let body = operation.body {
+                            payload["body_bytes"] = String(body.count)
+                            payload["body_sha256"] = HolyHostLinkLaunch.hash(body)
+                            self.uploads[id] = Upload(data: body)
+                            try self.send("request_start", payload)
+                        } else {
+                            try self.send("request", payload)
+                        }
                     } catch { self.close(self.protocolFailure(error)) }
                 }
             }
@@ -254,6 +271,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             cancellation.cancel()
             self.queue.async {
                 guard let id = self.operationReplies.first(where: { $0.value.token == token })?.key else { return }
+                self.uploads.removeValue(forKey: id)
                 do { try self.send("cancel", ["request_id": id]) } catch { self.close(self.protocolFailure(error)) }
             }
         }
@@ -366,7 +384,10 @@ final class HolyHostLinkProcess: @unchecked Sendable {
         if written > 0 {
             counters.sentBytes += written
             output.removeFirst(written)
-            if output.isEmpty { writer?.suspend(); writerResumed = false }
+            if output.isEmpty {
+                do { try sendNextBodyPart() } catch { close(protocolFailure(error)); return }
+                if output.isEmpty { writer?.suspend(); writerResumed = false }
+            }
         } else if written < 0 && errno != EAGAIN && errno != EINTR {
             if errno == EPIPE, !welcomed {
                 // SSH can close stdin before its exit callback and stderr are
@@ -380,6 +401,21 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             }
             close(.init(code: "write_failed", stage: "transport", evidence: "errno=\(errno)"))
         }
+    }
+
+    private func sendNextBodyPart() throws {
+        guard let id = uploads.keys.sorted().first, var upload = uploads[id] else { return }
+        if upload.offset == upload.data.count {
+            uploads.removeValue(forKey: id)
+            try send("request_commit", ["request_id": id, "parts": String(upload.index)])
+            return
+        }
+        let end = min(upload.data.count, upload.offset + policy.frameBytes / 2)
+        let data = upload.data.subdata(in: upload.offset..<end)
+        try send("request_part", ["request_id": id, "index": String(upload.index), "data": data.base64EncodedString()])
+        upload.offset = end
+        upload.index += 1
+        uploads[id] = upload
     }
 
     private func read(_ handle: FileHandle, diagnostic: Bool) {
@@ -428,6 +464,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
            frame["kind"] as? String != "cancel_result" {
             if frame["kind"] as? String == "error" {
                 counters.failed += 1
+                uploads.removeValue(forKey: id)
                 operationReplies.removeValue(forKey: id)
                 reply.continuation.resume(throwing: HolyHostLinkFailure(
                     code: frame["code"] as? String ?? "remote_error", stage: frame["stage"] as? String ?? "operation"))
@@ -562,6 +599,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                 ? HolyHostLinkFailure(code: "outcome_unknown", stage: "transport") : error)
         }
         operationReplies.removeAll()
+        uploads.removeAll()
         output.removeAll()
         sources.forEach { $0.cancel() }
         if !writerResumed { writer?.resume(); writerResumed = true }

@@ -46,13 +46,10 @@ struct HolyMannaBoardTests {
             identity: nil
         )
 
-        let wrapper = try #require(invocation.arguments.last)
-        #expect(invocation.executablePath == "/bin/zsh")
-        #expect(wrapper.contains("'/usr/bin/ssh'"))
-        #expect(wrapper.contains("zsystem flock -e"))
-        #expect(wrapper.contains("holy_ssh_error_file="))
-        #expect(wrapper.components(separatedBy: "'ControlMaster=no'").count == 2)
-        #expect(wrapper.contains("'--' 'builder@[2001:db8::1]'"))
+        #expect(invocation.executablePath.isEmpty && invocation.arguments.isEmpty)
+        #expect(invocation.remoteHost == "builder@[2001:db8::1]")
+        #expect(invocation.remoteOperation?.kind == .boardState)
+        #expect(invocation.remoteOperation?.arguments == ["directory": "/srv/holy-ghostty"])
 
         #expect(throws: HolyMannaBoardClientError.launchFailed("invalid remote host")) {
             _ = try HolyMannaBoardClient.remoteInvocation(
@@ -67,7 +64,7 @@ struct HolyMannaBoardTests {
         }
     }
 
-    @Test func remoteMutationsUseHolyProofOnStdinAndNeverRetry() async throws {
+    @Test func remoteMutationsUsePrivateTypedPayloadAndNeverRetry() async throws {
         let directory = try temporaryDirectory(named: "holy-board-identity")
         defer { try? FileManager.default.removeItem(at: directory) }
         let identityStore = HolyMannaActorIdentityStore(
@@ -88,20 +85,14 @@ struct HolyMannaBoardTests {
 
         #expect(receipts.count == 2)
         #expect(invocations.count == 2)
-        #expect(invocations[0].stdin.flatMap { String(bytes: $0, encoding: .utf8) }?.contains(identity.token) == true)
-        #expect(invocations[1].stdin.flatMap { String(bytes: $0, encoding: .utf8) }?.contains(identity.token) == true)
-        #expect(invocations.allSatisfy { !$0.arguments.joined().contains(identity.token) })
+        #expect(invocations.allSatisfy { $0.stdin == nil && $0.arguments.isEmpty })
+        #expect(invocations.allSatisfy { $0.remoteOperation?.kind == .boardAction })
+        #expect(invocations.allSatisfy { $0.remoteOperation?.arguments["claimant_token"] == identity.token })
         #expect(invocations.allSatisfy { !$0.displayCommand.contains(identity.token) })
-        #expect(
-            invocations[0].stdin
-                .flatMap { String(bytes: $0, encoding: .utf8) }?
-                .contains("'manna' 'claim' 'mn-live001'") == true
-        )
-        #expect(
-            invocations[1].stdin
-                .flatMap { String(bytes: $0, encoding: .utf8) }?
-                .contains("'manna' 'done' 'mn-live001'") == true
-        )
+        let commands = try invocations.map { invocation in
+            try JSONDecoder().decode([String].self, from: Data(#require(invocation.remoteOperation?.arguments["argv"]).utf8))
+        }
+        #expect(commands == [["manna", "claim", "mn-live001"], ["manna", "done", "mn-live001"]])
     }
 
     @Test func holyActorIdentityIsStableAndPrivate() async throws {
