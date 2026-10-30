@@ -23,6 +23,12 @@ actor HolyHostLinkRegistry {
         var flight: Flight?
         var lastReadUptime: TimeInterval?
         var proofs: [String: Proof] = [:]
+        var enrichment: OperationFlight?
+    }
+    private struct OperationFlight {
+        let id: UUID
+        let operation: HolyHostLinkOperation
+        let task: Task<HolyHostLinkOperationResult, any Error>
     }
     private struct Proof {
         let evidenceRevision: UUID
@@ -123,11 +129,52 @@ actor HolyHostLinkRegistry {
         }
     }
 
+    /// Coalesce identical enrichment and serialize different reads. Inventory
+    /// uses its reserved path while enrichment waits or a tool is stalled.
+    func perform(route: String, operation: HolyHostLinkOperation) async throws -> HolyHostLinkOperationResult {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(operation.budgetMilliseconds) / 1000
+        let owner = "operations:" + route
+        let observation = await entries[route]?.link.observation()
+        if observation?.state != .ready && observation?.state != .synchronizing {
+            _ = try await read(route: route, owner: owner, scopes: ["default", "holy"],
+                               budgetMilliseconds: operation.budgetMilliseconds, minimumInterval: 1)
+        }
+        guard let token = entries[route]?.token else { throw retired() }
+        while true {
+            try Task.checkCancellation()
+            guard let entry = entries[route], entry.token == token else { throw retired() }
+            if let flight = entry.enrichment {
+                if flight.operation == operation { return try await flight.task.value }
+                _ = try? await flight.task.value
+                if entries[route]?.token == token, entries[route]?.enrichment?.id == flight.id { entries[route]?.enrichment = nil }
+                continue
+            }
+            let remaining = Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000)
+            guard remaining > 0 else { throw HolyHostLinkFailure(code: "deadline_before_start", stage: "admission") }
+            var dispatched = operation
+            dispatched.budgetMilliseconds = remaining
+            let id = UUID()
+            let task = Task { try await entry.link.perform(dispatched) }
+            entries[route]?.enrichment = .init(id: id, operation: operation, task: task)
+            do {
+                let result = try await withTaskCancellationHandler {
+                    try await task.value
+                } onCancel: { task.cancel() }
+                if entries[route]?.token == token, entries[route]?.enrichment?.id == id { entries[route]?.enrichment = nil }
+                return result
+            } catch {
+                if entries[route]?.token == token, entries[route]?.enrichment?.id == id { entries[route]?.enrichment = nil }
+                throw error
+            }
+        }
+    }
+
     @discardableResult
     func remove(route: String) async -> HolyHostLinkProcessMetrics? {
         if let retiring = retirements[route] { return await retiring.value }
         guard let entry = entries.removeValue(forKey: route) else { return nil }
         entry.flight?.task.cancel()
+        entry.enrichment?.task.cancel()
         let task = Task { await entry.link.stop(); return await entry.link.metrics() }
         retirements[route] = task
         let metrics = await task.value

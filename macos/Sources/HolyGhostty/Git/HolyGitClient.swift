@@ -9,7 +9,7 @@ actor HolyGitClient {
         category: "HolyGitClient"
     )
 
-    func snapshot(for directory: String?, transport: HolySessionTransportSpec = .local) -> HolyGitSnapshot? {
+    func snapshot(for directory: String?, transport: HolySessionTransportSpec = .local) async -> HolyGitSnapshot? {
         guard let directory = directory?.holyTrimmed, !directory.isEmpty else {
             return nil
         }
@@ -18,7 +18,7 @@ actor HolyGitClient {
         case .local:
             return localSnapshot(for: directory)
         case .ssh:
-            return remoteSnapshot(for: directory, transport: transport.normalized)
+            return await remoteSnapshot(for: directory, transport: transport.normalized)
         }
     }
 
@@ -42,69 +42,24 @@ actor HolyGitClient {
         )
     }
 
-    private func remoteSnapshot(for directory: String, transport: HolySessionTransportSpec) -> HolyGitSnapshot? {
-        guard let destination = transport.sshDestination?.holyTrimmed.nilIfEmpty,
-              let result = runRemoteGitSnapshot(directory: directory, destination: destination),
-              result.exitCode == 0 else {
+    private func remoteSnapshot(for directory: String, transport: HolySessionTransportSpec) async -> HolyGitSnapshot? {
+        guard let destination = transport.sshDestination?.holyTrimmed.nilIfEmpty else { return nil }
+        do {
+            let result = try await HolyHostLinkHostsAdapter.routes.perform(route: destination, operation: .init(
+                kind: .gitSnapshot, arguments: ["directory": directory], budgetMilliseconds: 30_000))
+            let worktree = try result.require("worktree")
+            let common = try result.require("common_directory")
+            return parseStatusOutput(try result.require("status"),
+                repositoryRoot: repositoryRoot(from: common, fallback: worktree),
+                worktreePath: worktree, commonGitDirectory: common)
+        } catch {
+            logger.error("Host Link git read failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
-
-        let components = result.stdout
-            .split(separator: "\u{1F}", maxSplits: 2, omittingEmptySubsequences: false)
-            .map(String.init)
-        guard components.count == 3,
-              let worktreePath = components[0].holyTrimmed.nilIfEmpty,
-              let commonGitDirectory = components[1].holyTrimmed.nilIfEmpty else {
-            return nil
-        }
-
-        return parseStatusOutput(
-            components[2],
-            repositoryRoot: repositoryRoot(from: commonGitDirectory, fallback: worktreePath),
-            worktreePath: worktreePath,
-            commonGitDirectory: commonGitDirectory
-        )
     }
 
     private func runGit(arguments: [String]) -> HolyGitCommandResult? {
         runProcess(executablePath: "/usr/bin/git", arguments: arguments)
-    }
-
-    private func runRemoteGitSnapshot(directory: String, destination: String) -> HolyGitCommandResult? {
-        let script = """
-        setopt pipefail
-        working_directory=\(posixQuote(directory))
-        worktree_path=$(git -C "$working_directory" rev-parse --show-toplevel 2>/dev/null) || exit 1
-        common_git_directory=$(git -C "$working_directory" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 1
-        status_output=$(git -C "$working_directory" status --porcelain=v1 --branch --untracked-files=all 2>/dev/null) || exit 1
-        printf '%s\\x1f%s\\x1f%s' "$worktree_path" "$common_git_directory" "$status_output"
-        """
-
-        guard let command = try? HolySSHTransportManager.shared.command(
-            destination: destination,
-            purpose: .control,
-            options: [
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                "-o",
-                "ServerAliveInterval=5",
-                "-o",
-                "ServerAliveCountMax=1",
-            ],
-            remoteCommand: [
-                "zsh",
-                "-lc",
-                script,
-            ]
-        ) else {
-            return nil
-        }
-        return runProcess(
-            executablePath: command.executablePath,
-            arguments: command.arguments
-        )
     }
 
     private func runProcess(executablePath: String, arguments: [String]) -> HolyGitCommandResult? {

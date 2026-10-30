@@ -193,20 +193,12 @@ struct HolyGitHubStageTests {
 
     // MARK: - Remote slug rail
 
-    @Test func remoteSlugQueryRidesTheManagedBatchModeRailWithAQuotedRoot() throws {
-        let command = try HolyGitHubRepoSlugResolver.sshCommand(
-            destination: "erik@studio",
-            root: "/Users/erik/Custom Coding/vms.io"
-        )
-        let script = try #require(command.arguments.last)
-        #expect(command.executablePath == "/bin/zsh")
-        #expect(command.lane == .control)
-        #expect(script.contains("'BatchMode=yes'"))
-        #expect(script.contains("'ConnectTimeout=3'"))
-        #expect(script.contains("'--' 'erik@studio'"))
-        #expect(script.contains("/Users/erik/Custom Coding/vms.io"))
-        #expect(script.contains("remote get-url origin"))
-        #expect(!script.contains("git -C /Users/erik/Custom Coding/vms.io"))
+    @Test func remoteSlugQueryUsesTypedDataAndValidatesDestination() throws {
+        let root = "/Users/erik/Custom Coding/vms.io;$(touch forbidden)"
+        let operation = HolyHostLinkOperation(kind: .repositoryOrigin, arguments: ["directory": root], budgetMilliseconds: 10_000)
+        #expect(operation.arguments["directory"] == root)
+        #expect(HolyHostLinkLaunch.isValidDestination("erik@studio"))
+        #expect(!HolyHostLinkLaunch.isValidDestination("-oProxyCommand=bad"))
     }
 
     // MARK: - Pinned live capture (2026-08-13)

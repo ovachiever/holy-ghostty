@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import glob
 
 FRAME_BYTES = 65536
 JSON_DEPTH = 3  # envelope -> rows/coverage array -> flat row object
@@ -143,7 +144,7 @@ class Children:
             return {"started": str(self.started), "reaped": str(self.reaped),
                     "live": str(len(self.live))}
 
-    def run(self, argv, cancel, budget, on_bytes, env=None):
+    def run(self, argv, cancel, budget, on_bytes, env=None, total_budget=False):
         """Drain both pipes, hold ownership until reap, never inherit protocol stdin."""
         if cancel.is_set():
             raise LinkError("canceled_before_start", "child")
@@ -175,7 +176,8 @@ class Children:
                         # This is a per-read idle budget. Queue backpressure and
                         # continuing inventory output are progress, not a fleet
                         # size deadline. Cancellation/lease expiry remain active.
-                        deadline = time.monotonic() + budget
+                        if not total_budget:
+                            deadline = time.monotonic() + budget
                     elif len(diagnostic) < DIAGNOSTIC_BYTES:
                         diagnostic.extend(block[:DIAGNOSTIC_BYTES - len(diagnostic)])
             try:
@@ -533,6 +535,112 @@ class Inventory:
             raise LinkError("child_cleanup_failed", "cleanup")
 
 
+class Operation:
+    """Enrichment owns a worker and one output part, independent of census/I/O."""
+    READS = {"git.snapshot", "repo.origin", "worker.preflight"}
+
+    @staticmethod
+    def validate(request):
+        args = request.get("args")
+        if request.get("op") not in Operation.READS or not isinstance(args, dict) \
+                or any(not isinstance(value, str) or "\x00" in value for value in args.values()) \
+                or type(request.get("budget_ms")) is not int or not 0 < request["budget_ms"] <= (1 << 31) - 1:
+            raise LinkError("invalid_request", "admission")
+        if request["op"] in ("git.snapshot", "repo.origin"):
+            if set(args) != {"directory"} or not os.path.isabs(args["directory"]):
+                raise LinkError("invalid_directory", "admission")
+        elif set(args) not in ({"directory"}, {"executable"}) \
+                or ("directory" in args and not os.path.isabs(args["directory"])) \
+                or ("executable" in args and args["executable"] not in ("claude", "codex")):
+            raise LinkError("invalid_preflight", "admission")
+
+    def __init__(self, request, collector, wake, frame_bytes):
+        self.request_id, self.request = request["request_id"], request
+        self.collector, self.wake = collector, wake
+        self.cancel = threading.Event()
+        self.output = queue.Queue(1)
+        self.part_bytes = frame_bytes // 2
+        self.deadline = time.monotonic() + request["budget_ms"] / 1000
+        self.thread = threading.Thread(target=self.run, name="holy-operation")
+        self.thread.start()
+
+    def emit(self, kind, **values):
+        while not self.cancel.is_set():
+            try:
+                self.output.put((kind, values), timeout=0.05)
+                self.wake()
+                return
+            except queue.Full:
+                pass
+        raise LinkError("canceled", "operation")
+
+    def command(self, arguments):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise LinkError("deadline_before_start", "operation")
+        result = bytearray()
+        self.collector.children.run(arguments, self.cancel, remaining, result.extend,
+                                    self.collector.environment, total_budget=True)
+        return result.decode("utf-8", "strict")
+
+    @staticmethod
+    def executable(name):
+        # The helper already runs under the SSH account's login-shell PATH.
+        home = os.path.expanduser("~")
+        versions = glob.glob(os.path.join(home, ".nvm/versions/node/v*"))
+        versions.sort(key=lambda path: tuple(int(n) for n in re.findall(r"[0-9]+", os.path.basename(path))), reverse=True)
+        candidates = [shutil.which(name)] + [os.path.join(path, "bin", name) for path in versions]
+        candidates += [os.path.join(home, folder, name) for folder in (
+            ".volta/bin", ".bun/bin", ".opencode/bin", ".pyenv/shims", ".local/bin")]
+        candidates += [os.path.join(folder, name) for folder in ("/opt/homebrew/bin", "/usr/local/bin")]
+        candidates += [os.path.join(home, folder, name) for folder in (".npm-global/bin", ".npm/bin")]
+        return next((path for path in candidates if path and os.path.isabs(path)
+                     and os.path.isfile(path) and os.access(path, os.X_OK)
+                     and not any(ord(char) < 32 or ord(char) == 127 for char in path)), "")
+
+    def execute(self):
+        op, args = self.request["op"], self.request["args"]
+        if op == "worker.preflight":
+            if "directory" in args:
+                return {"exists": "true" if os.path.isdir(args["directory"]) else "false"}
+            return {"path": self.executable(args["executable"])}
+        git = shutil.which("git")
+        if not git:
+            raise LinkError("dependency_missing", "git")
+        prefix = [git, "-C", args["directory"]]
+        if op == "repo.origin":
+            return {"origin": self.command(prefix + ["remote", "get-url", "origin"]).rstrip("\n")}
+        return {"worktree": self.command(prefix + ["rev-parse", "--show-toplevel"]).rstrip("\n"),
+                "common_directory": self.command(prefix + ["rev-parse", "--path-format=absolute", "--git-common-dir"]).rstrip("\n"),
+                "status": self.command(prefix + ["status", "--porcelain=v1", "--branch", "--untracked-files=all"])}
+
+    def run(self):
+        try:
+            raw = encode(self.execute())
+            self.emit("result_begin")
+            count = 0
+            for offset in range(0, len(raw), self.part_bytes):
+                self.emit("result_part", index=str(count), data=base64.b64encode(raw[offset:offset + self.part_bytes]).decode("ascii"))
+                count += 1
+            self.emit("result_end", parts=str(count), bytes=str(len(raw)), sha256=hashlib.sha256(raw).hexdigest())
+        except Exception as error:
+            failure = error if isinstance(error, LinkError) else LinkError(type(error).__name__, "operation")
+            # The terminal response owns the one queue slot even after cancel.
+            while True:
+                try:
+                    self.output.get_nowait()
+                except queue.Empty:
+                    break
+            self.output.put(("error", {"code": failure.code, "stage": failure.stage, "retry": "none"}))
+            self.wake()
+
+    def close(self):
+        self.cancel.set()
+        self.thread.join(TERM_SECONDS + REAP_SECONDS + 0.25)
+        if self.thread.is_alive():
+            raise LinkError("operation_cleanup_failed", "cleanup")
+
+
 class Agent:
     def __init__(self, stream, output, digest):
         self.stream, self.output, self.digest = stream, output, digest
@@ -541,6 +649,8 @@ class Agent:
         self.control = []
         self.identity = None
         self.inventory = None
+        self.operation = None
+        self.prefer_operation = False
         self.journal = None
         self.seen_request = 0
         self.frame_bytes = FRAME_BYTES
@@ -625,7 +735,7 @@ class Agent:
             self.enqueue("welcome", minor=0, helper_sha256=self.digest, uid=str(os.getuid()),
                          boot_id=boot, python=sys.executable, python_version=sys.version.split()[0],
                          tmux=self.collector.tmux, tmux_version=version.decode().strip(),
-                         capabilities=["inventory.v1", "inventory.row_parts", "registers.v1", "journal.v1", "cancel", "heartbeat"],
+                         capabilities=["inventory.v1", "inventory.row_parts", "registers.v1", "journal.v1", "operations.v1", "cancel", "heartbeat"],
                          limits={"frame_bytes": self.frame_bytes, "json_depth": JSON_DEPTH})
             return
         if type(value.get("v")) is not int or value["v"] != 1 \
@@ -643,6 +753,9 @@ class Agent:
                 self.inventory.close()
                 self.inventory = None
                 self.enqueue("error", request_id=value["request_id"], code="canceled", stage="inventory", retry="none")
+            if self.operation and value.get("request_id") == self.operation.request_id:
+                self.operation.cancel.set()
+                matched = True
             self.enqueue("cancel_result", request_id=value.get("request_id"), canceled=matched)
             return
         if kind != "request":
@@ -653,6 +766,9 @@ class Agent:
         if not isinstance(request_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", request_id) or int(request_id) <= self.seen_request:
             raise LinkError("invalid_request_id", "protocol")
         self.seen_request = int(request_id)
+        if value.get("op") != "inventory.read":
+            self.admit_operation(value)
+            return
         args = value.get("args")
         scopes = args.get("scopes") if isinstance(args, dict) else None
         journal_timeout = args.get("journal_timeout_ms") if isinstance(args, dict) else None
@@ -677,6 +793,30 @@ class Agent:
             self.enqueue("accepted", request_id=request_id)
             self.enqueue("snapshot_begin", request_id=request_id, snapshot_id=request_id, component="inventory",
                          schema="inventory.v1", started_at_ns=str(time.monotonic_ns()), scopes=scopes)
+
+    def admit_operation(self, value):
+        request_id = value["request_id"]
+        try:
+            Operation.validate(value)
+            if self.operation:
+                raise LinkError("overloaded", "admission")
+            self.operation = Operation(value, self.collector, self.wake, self.frame_bytes)
+            self.enqueue("accepted", request_id=request_id)
+        except LinkError as error:
+            self.enqueue("error", request_id=request_id, code=error.code, stage=error.stage, retry="none")
+
+    def operation_frame(self):
+        if not self.operation:
+            return b""
+        try:
+            kind, values = self.operation.output.get_nowait()
+        except queue.Empty:
+            return b""
+        result = self.frame(kind, request_id=self.operation.request_id, **values)
+        if kind in ("result_end", "error"):
+            self.operation.close()
+            self.operation = None
+        return result
 
     def inventory_frame(self):
         work = self.inventory
@@ -735,7 +875,14 @@ class Agent:
                     self.enqueue("heartbeat", children=self.children.counts(), journal=self.journal.status() if self.journal else None)
                     self.last_heartbeat = now
                 if not self.pending:
-                    self.pending = self.control.pop(0) if self.control else self.inventory_frame()
+                    if self.control:
+                        self.pending = self.control.pop(0)
+                    elif self.prefer_operation:
+                        self.pending = self.operation_frame() or self.inventory_frame()
+                        self.prefer_operation = False
+                    else:
+                        self.pending = self.inventory_frame() or self.operation_frame()
+                        self.prefer_operation = True
                 if self.pending:
                     try:
                         written = os.write(self.output, self.pending)
@@ -761,6 +908,8 @@ class Agent:
             self.closed.set()
             if self.inventory:
                 self.inventory.close()
+            if self.operation:
+                self.operation.close()
             if self.journal:
                 self.journal.close()
             self.selector.close()

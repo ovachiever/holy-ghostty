@@ -219,24 +219,6 @@ actor HolyGitHubRepoSlugResolver {
 
     private var cache: [Key: String?] = [:]
 
-    /// The exact managed remote invocation: single-quoted root survives
-    /// spaces; BatchMode never prompts; a dead host fails in 3s.
-    nonisolated static func sshCommand(
-        destination: String,
-        root: String
-    ) throws -> HolySSHTransportCommand {
-        let quotedRoot = "'" + root.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-        return try HolySSHTransportManager.shared.command(
-            destination: destination,
-            purpose: .control,
-            options: [
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=3",
-            ],
-            remoteCommand: ["git -C \(quotedRoot) remote get-url origin"]
-        )
-    }
-
     private static let logger = Logger(
         subsystem: "org.holyghostty.app",
         category: "HolyRepoSlug"
@@ -250,15 +232,14 @@ actor HolyGitHubRepoSlugResolver {
 
         let result: HolyRestoreProcessResult
         if let sshDestination {
-            guard let command = try? Self.sshCommand(destination: sshDestination, root: root) else {
-                Self.logger.error("slug query rejected an invalid SSH destination")
+            do {
+                let reply = try await HolyHostLinkHostsAdapter.routes.perform(route: sshDestination, operation: .init(
+                    kind: .repositoryOrigin, arguments: ["directory": root], budgetMilliseconds: 10_000))
+                result = .success(.init(stdout: try reply.require("origin"), stderr: "", exitCode: 0))
+            } catch {
+                Self.logger.error("Host Link origin query failed: \(error.localizedDescription, privacy: .public)")
                 return nil
             }
-            result = await HolyRestoreProcessRunner.run(
-                executablePath: command.executablePath,
-                arguments: command.arguments,
-                timeout: 10
-            )
         } else {
             result = await HolyRestoreProcessRunner.run(
                 executablePath: "/usr/bin/git",

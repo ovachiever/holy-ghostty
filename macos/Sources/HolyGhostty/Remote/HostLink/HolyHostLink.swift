@@ -119,6 +119,13 @@ actor HolyHostLink {
         return result
     }
 
+    func perform(_ operation: HolyHostLinkOperation) async throws -> HolyHostLinkOperationResult {
+        guard enabled, retirement == nil, let process, state == .ready || state == .synchronizing else {
+            throw HolyHostLinkFailure(code: "not_ready", stage: "admission")
+        }
+        return try await process.perform(operation)
+    }
+
     private func cancel(_ id: UUID) {
         waiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
         if waiters.isEmpty { operation?.cancel() }

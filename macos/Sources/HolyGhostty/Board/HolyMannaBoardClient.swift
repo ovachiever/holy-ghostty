@@ -7,6 +7,8 @@ struct HolyMannaProcessInvocation: Equatable, Sendable {
     let environment: [String: String]
     let stdin: Data?
     let displayCommand: String
+    var remoteHost: String?
+    var remoteOperation: HolyHostLinkOperation?
 }
 
 struct HolyMannaProcessOutput: Equatable, Sendable {
@@ -426,6 +428,17 @@ enum HolyMannaProcessRunner {
         _ invocation: HolyMannaProcessInvocation,
         _ timeout: TimeInterval
     ) async throws -> HolyMannaProcessOutput {
+        if let host = invocation.remoteHost, let operation = invocation.remoteOperation {
+            let reply = try await HolyHostLinkHostsAdapter.routes.perform(route: host, operation: operation)
+            if operation.kind == .workerPreflight {
+                if operation.arguments["directory"] != nil {
+                    return .init(stdout: "", stderr: "", exitCode: try reply.require("exists") == "true" ? 0 : 1)
+                }
+                let path = try reply.require("path")
+                return .init(stdout: path.isEmpty ? "" : "HOLY_WORKER_EXECUTABLE=\(path)\n", stderr: "", exitCode: path.isEmpty ? 1 : 0)
+            }
+            throw HolyHostLinkFailure(code: "unsupported_operation", stage: "board")
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: invocation.executablePath)
         process.arguments = invocation.arguments

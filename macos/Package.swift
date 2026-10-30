@@ -37,7 +37,7 @@ let package = Package(
             name: "HolyHostLinkCoreTests",
             dependencies: ["HolyHostLinkCore"],
             path: "Tests/HostLink",
-            exclude: ["test_bootstrap.py", "test_agent.py", "test_journal.py", "test_source_ownership.py", "ssh_fixture.py"]
+            exclude: ["test_bootstrap.py", "test_agent.py", "test_journal.py", "test_source_ownership.py", "test_operations.py", "ssh_fixture.py"]
         ),
     ]
 )

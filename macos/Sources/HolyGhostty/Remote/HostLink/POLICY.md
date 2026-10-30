@@ -174,6 +174,28 @@ results. The wider lifecycle predicate repair remains `mn-92f3fc`.
 
 ## Tests and primary contracts
 
+## P4 typed read operations (first increment)
+
+`git.snapshot`, `repo.origin`, and `worker.preflight` use the route registry's
+owned connection. Identical concurrent reads coalesce; different enrichment
+requests serialize while inventory and journal keep their reserved workers.
+The helper admits one enrichment worker and retains one queued result part.
+Control frames take priority; inventory and enrichment alternate output parts.
+Each part retains the existing half-frame raw-byte bound. Results publish only
+after ordered parts, byte count, SHA-256 and strict JSON validation succeed.
+Directory/executable arguments are data and never become shell syntax.
+
+Origin keeps its existing 10 s operation budget; worker preflight retains 15 s.
+Git snapshot now uses the existing Hosts enrichment budget of 30 s rather than
+an unbounded wait. Queue/connection time counts before dispatch, and each child
+uses the remaining total budget. Read cancellation reaps only owned transient
+groups; lookup never launches the resolved provider. The runtime search retains
+login PATH, all nvm versions, volta, bun, opencode, pyenv, local, Homebrew and npm
+locations. The returned absolute executable remains pinned by the worker launcher.
+
+This increment is not mutation support or P4 completion. Mutation recovery,
+remaining consumers and create/attach separation are still required.
+
 From repository root:
 
 ```sh

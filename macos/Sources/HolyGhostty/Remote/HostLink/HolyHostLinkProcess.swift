@@ -150,6 +150,8 @@ final class HolyHostLinkProcess: @unchecked Sendable {
     private var welcome: CheckedContinuation<Void, any Error>?
     private var request: CheckedContinuation<HolyHostLinkSnapshot, any Error>?
     private var requestNumber = 0
+    private var inventoryRequestID = ""
+    private var operationReplies: [String: HolyHostLinkOperationReply] = [:]
     private var requestToken: UUID?
     private var requestedScopes = Set<String>()
     private var authenticatedUID: String?
@@ -198,6 +200,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                         return
                     }
                     self.requestNumber += 1
+                    self.inventoryRequestID = String(self.requestNumber)
                     self.requestedScopes = Set(scopes)
                     self.counters.requests += 1
                     self.request = continuation
@@ -208,7 +211,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                             args["journal_timeout_ms"] = journalTimeoutMilliseconds
                             self.journalTimeoutMilliseconds = journalTimeoutMilliseconds
                         }
-                        try self.send("request", ["request_id": String(self.requestNumber), "op": "inventory.read",
+                        try self.send("request", ["request_id": self.inventoryRequestID, "op": "inventory.read",
                                                   "args": args, "budget_ms": budgetMilliseconds])
                     } catch { self.close(self.protocolFailure(error)) }
                 }
@@ -217,7 +220,38 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             cancellation.cancel()
             self.queue.async {
                 guard self.request != nil, self.requestToken == token else { return }
-                do { try self.send("cancel", ["request_id": String(self.requestNumber)]) } catch { self.close(self.protocolFailure(error)) }
+                do { try self.send("cancel", ["request_id": self.inventoryRequestID]) } catch { self.close(self.protocolFailure(error)) }
+            }
+        }
+    }
+
+    func perform(_ operation: HolyHostLinkOperation) async throws -> HolyHostLinkOperationResult {
+        let cancellation = HostLinkCancellation()
+        let token = UUID()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    guard !cancellation.isCanceled else { continuation.resume(throwing: CancellationError()); return }
+                    guard self.welcomed, !self.closing, !self.stopRequested else {
+                        continuation.resume(throwing: self.failure ?? HolyHostLinkFailure(code: "not_ready", stage: "admission"))
+                        return
+                    }
+                    self.requestNumber += 1
+                    let id = String(self.requestNumber)
+                    self.operationReplies[id] = .init(continuation, token: token)
+                    self.counters.requests += 1
+                    do {
+                        try self.send("request", ["request_id": id, "op": operation.kind.rawValue,
+                                                  "args": operation.arguments, "budget_ms": operation.budgetMilliseconds])
+                    } catch { self.close(self.protocolFailure(error)) }
+                }
+            }
+        } onCancel: {
+            cancellation.cancel()
+            self.queue.async {
+                guard let id = self.operationReplies.first(where: { $0.value.token == token })?.key else { return }
+                do { try self.send("cancel", ["request_id": id]) } catch { self.close(self.protocolFailure(error)) }
             }
         }
     }
@@ -377,11 +411,25 @@ final class HolyHostLinkProcess: @unchecked Sendable {
         if let journal = frame["journal"] as? [String: Any] {
             onJournal?(try HolyHostLinkJournalStatus(journal))
         }
+        if let id = frame["request_id"] as? String, let reply = operationReplies[id],
+           frame["kind"] as? String != "cancel_result" {
+            if frame["kind"] as? String == "error" {
+                counters.failed += 1
+                operationReplies.removeValue(forKey: id)
+                reply.continuation.resume(throwing: HolyHostLinkFailure(
+                    code: frame["code"] as? String ?? "remote_error", stage: frame["stage"] as? String ?? "operation"))
+            } else if let value = try reply.consume(frame) {
+                counters.completed += 1
+                operationReplies.removeValue(forKey: id)
+                reply.continuation.resume(returning: value)
+            }
+            return
+        }
         switch frame["kind"] as? String {
         case "welcome":
             guard !welcomed, frame["helper_sha256"] as? String == launch.digest,
                   let capabilities = frame["capabilities"] as? [String],
-                  ["inventory.v1", "inventory.row_parts", "registers.v1", "journal.v1", "cancel", "heartbeat"].allSatisfy(capabilities.contains),
+                  ["inventory.v1", "inventory.row_parts", "registers.v1", "journal.v1", "operations.v1", "cancel", "heartbeat"].allSatisfy(capabilities.contains),
                   let limits = frame["limits"] as? [String: Int], limits["frame_bytes"] == policy.frameBytes,
                   limits["json_depth"] == policy.jsonDepth,
                   let uid = frame["uid"] as? String, UInt32(uid) != nil,
@@ -396,14 +444,14 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             welcome = nil
         case "heartbeat": break
         case "accepted":
-            guard frame["request_id"] as? String == String(requestNumber) else { throw HolyHostLinkWireError.invalidEnvelope }
+            guard frame["request_id"] as? String == inventoryRequestID else { throw HolyHostLinkWireError.invalidEnvelope }
         case "cancel_result":
             // A canceled caller may already have submitted its next request
             // when the preceding cancellation acknowledgement reaches us.
             guard let id = frame["request_id"] as? String, HolyHostLinkIdentity.isCounter(id),
                   let number = Int(id), number > 0, number <= requestNumber else { throw HolyHostLinkWireError.invalidEnvelope }
         case "snapshot_begin", "snapshot_chunk", "snapshot_row_part", "snapshot_end":
-            guard welcomed, request != nil, frame["request_id"] as? String == String(requestNumber) else {
+            guard welcomed, request != nil, frame["request_id"] as? String == inventoryRequestID else {
                 throw HolyHostLinkWireError.invalidEnvelope
             }
             if frame["kind"] as? String == "snapshot_begin" {
@@ -426,7 +474,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                                               stage: frame["stage"] as? String ?? "protocol",
                                               blocked: frame["retry"] as? String == "blocked")
             if !welcomed { close(failure) } else {
-                guard request != nil, frame["request_id"] as? String == String(requestNumber) else {
+                guard request != nil, frame["request_id"] as? String == inventoryRequestID else {
                     throw HolyHostLinkWireError.invalidEnvelope
                 }
                 assembler.interrupted()
@@ -495,6 +543,9 @@ final class HolyHostLinkProcess: @unchecked Sendable {
         if request != nil { counters.failed += 1 }
         request?.resume(throwing: error)
         request = nil
+        counters.failed += operationReplies.count
+        operationReplies.values.forEach { $0.continuation.resume(throwing: error) }
+        operationReplies.removeAll()
         output.removeAll()
         sources.forEach { $0.cancel() }
         if !writerResumed { writer?.resume(); writerResumed = true }

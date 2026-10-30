@@ -9,6 +9,37 @@ import Testing
 
 // The process suite serializes descriptor-accounting tests across both files.
 extension HolyHostLinkProcessTests {
+    @Test func typedReadsShareTheRealSSHLinkAndInventory() async throws {
+        let fixture = try MonitoringSSHFixture()
+        let launch = try fixture.launch()
+        let registry = HolyHostLinkRegistry(launch: { _ in launch })
+        do {
+            _ = try await fixture.read(registry, owner: "operations-test", journal: false)
+            let operation = HolyHostLinkOperation(kind: .workerPreflight,
+                arguments: ["directory": fixture.folder.path], budgetMilliseconds: 15_000)
+            async let first = registry.perform(route: fixture.route, operation: operation)
+            async let second = registry.perform(route: fixture.route, operation: operation)
+            async let census = fixture.read(registry, owner: "operations-test", journal: false)
+            let replies = try await (first, second, census)
+            #expect(try replies.0.require("exists") == "true")
+            #expect(try replies.1.require("exists") == "true")
+            #expect(replies.2.snapshot?.coverage[fixture.socket]?.isComplete == true)
+            let missing = try await registry.perform(route: fixture.route, operation: .init(
+                kind: .workerPreflight, arguments: ["directory": fixture.folder.appendingPathComponent("missing").path],
+                budgetMilliseconds: 15_000))
+            #expect(try missing.require("exists") == "false")
+            #expect(try fixture.sshSessionCount() == 1)
+            let ended = try #require(await registry.remove(route: fixture.route))
+            #expect(ended.started == 1 && ended.reaped == 1 && ended.openDescriptors == 0)
+            #expect(ended.requests == ended.completed + ended.failed)
+        } catch {
+            await registry.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        try await fixture.close()
+    }
+
     @Test func syncEvidenceSurvivesPartialScopesRenameReuseAndReconnect() async throws {
         let fixture = try MonitoringSSHFixture()
         var policy = HolyHostLinkPolicy.production

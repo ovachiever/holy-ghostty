@@ -75,19 +75,13 @@ struct HolyMannaWorkerDirectoryProbe: Sendable {
     }
 
     static func remoteInvocation(path: String, remoteHost: String) throws -> HolyMannaProcessInvocation {
-        // Keep the board's destination validation and managed SSH routing.
-        _ = try HolyMannaBoardClient.remoteInvocation(
-            arguments: [], context: .init(boardRoot: path, remoteHost: remoteHost), needsBoardRoot: true, identity: nil
-        )
-        let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let transport = try HolySSHTransportManager.shared.command(
-            destination: remoteHost, purpose: .control,
-            options: HolyMannaWorkerExecutableResolver.sshProbeOptions,
-            remoteCommand: ["test -d \(quoted)"]
-        )
-        return .init(executablePath: transport.executablePath, arguments: transport.arguments,
-                     currentDirectoryPath: nil, environment: [:], stdin: nil,
-                     displayCommand: "\(remoteHost): test -d \(path)")
+        guard HolyHostLinkLaunch.isValidDestination(remoteHost) else {
+            throw HolyMannaBoardClientError.launchFailed("invalid remote host")
+        }
+        return .init(executablePath: "", arguments: [], currentDirectoryPath: nil, environment: [:], stdin: nil,
+            displayCommand: "\(remoteHost): test -d \(path)", remoteHost: remoteHost,
+            remoteOperation: .init(kind: .workerPreflight, arguments: ["directory": path],
+                                   budgetMilliseconds: Int(HolyMannaWorkerExecutableResolver.probeTimeout * 1000)))
     }
 
     private static func exists(path: String, remoteHost: String?) async throws -> Bool {
@@ -96,9 +90,7 @@ struct HolyMannaWorkerDirectoryProbe: Sendable {
             return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
         }
         let invocation = try remoteInvocation(path: path, remoteHost: host)
-        let output = try await HolySSHAdmissionController.shared.withControlPermit(for: host, operation: .metadata) {
-            try await HolyMannaProcessRunner.run(invocation, HolyMannaWorkerExecutableResolver.probeTimeout)
-        }
+        let output = try await HolyMannaProcessRunner.run(invocation, HolyMannaWorkerExecutableResolver.probeTimeout)
         // test(1): 0 = a directory, 1 = not one. Anything else (ssh's 255)
         // is a transport failure, never proof that the directory is absent.
         switch output.exitCode {
@@ -191,18 +183,13 @@ actor HolyMannaWorkerExecutableResolver {
     static func probeInvocation(runtime: HolySessionRuntime, remoteHost: String?) throws -> HolyMannaProcessInvocation {
         let script = probeScript(runtime: runtime)
         if let host = remoteHost {
-            // Keep the board's destination validation and managed SSH routing.
-            _ = try HolyMannaBoardClient.remoteInvocation(
-                arguments: [], context: .init(boardRoot: nil, remoteHost: host), needsBoardRoot: false, identity: nil
-            )
-            let transport = try HolySSHTransportManager.shared.command(
-                destination: host, purpose: .control,
-                options: sshProbeOptions,
-                remoteCommand: ["/bin/zsh -lc " + "'" + script.replacingOccurrences(of: "'", with: "'\\''") + "'"]
-            )
-            return .init(executablePath: transport.executablePath, arguments: transport.arguments,
-                         currentDirectoryPath: nil, environment: [:], stdin: nil,
-                         displayCommand: "\(host): locate \(runtime.rawValue)")
+            guard HolyHostLinkLaunch.isValidDestination(host) else {
+                throw HolyMannaBoardClientError.launchFailed("invalid remote host")
+            }
+            return .init(executablePath: "", arguments: [], currentDirectoryPath: nil, environment: [:], stdin: nil,
+                displayCommand: "\(host): locate \(runtime.rawValue)", remoteHost: host,
+                remoteOperation: .init(kind: .workerPreflight, arguments: ["executable": runtime.rawValue],
+                                       budgetMilliseconds: Int(probeTimeout * 1000)))
         }
         return .init(executablePath: "/bin/zsh", arguments: ["-lc", script],
                      currentDirectoryPath: nil, environment: [:], stdin: nil,
@@ -211,14 +198,7 @@ actor HolyMannaWorkerExecutableResolver {
 
     private static func locate(runtime: HolySessionRuntime, remoteHost: String?) async throws -> String? {
         let invocation = try probeInvocation(runtime: runtime, remoteHost: remoteHost)
-        let output: HolyMannaProcessOutput
-        if let host = remoteHost {
-            output = try await HolySSHAdmissionController.shared.withControlPermit(for: host, operation: .metadata) {
-                try await HolyMannaProcessRunner.run(invocation, probeTimeout)
-            }
-        } else {
-            output = try await HolyMannaProcessRunner.run(invocation, probeTimeout)
-        }
+        let output = try await HolyMannaProcessRunner.run(invocation, probeTimeout)
         if output.exitCode == 1 { return nil }
         guard output.exitCode == 0 else {
             throw HolyMannaBoardClientError.commandFailed(

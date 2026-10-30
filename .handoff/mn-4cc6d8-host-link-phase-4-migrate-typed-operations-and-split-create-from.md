@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:94a4c3fafe56b092419864efa8063c7507f917100fa5c278fb22f010caede863
+binding: sha256:ed3078d5f9c79ebe4d96aaefb3e977016737baf84beddff86cdb8f96f8df9212
 ---
 
 # Handoff: [HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach
@@ -76,3 +76,31 @@ Applicable scenarios: T7, T8, T9, T10, T11, T16. Run focused safety cases for th
 ## R3 authority and propagation
 
 Pinned to `7039113e1ffc8449a1fad392be0b6756c8869e5f`, sha256 `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Erik authorized implementation and excluded historical-leak investigation. Dependencies are preserved; P1/P2 share the first useful milestone. Supersedes the R2 work-order wording, without claiming independent signature or installed acceptance.
+
+## P4 continuation, 2026-10-30: typed read increment
+
+P4 is claimed by `codex-01a1551127cc74a2` and remains in progress. Baseline
+`5466aa6843abaa8d8445fea85949013b445a225a`; spec hash still matches R3.
+Foreign dirt is recorded in `.dev/host-link-p4/baseline.json` and is preserved.
+The concurrent Board path concern is resolved by canonical `mn-9eb053` being
+already done and committed; its live working-directory behavior is retained.
+
+Implemented first consumers: git snapshot, repository origin and worker
+preflight use typed requests on the shared Host Link, with bounded wire parts,
+strict completed-result validation, owned cancellation and independent inventory.
+Local execution remains local. No writes or create/attach cutover are claimed.
+
+Executed receipts under `.dev/host-link-p4/`: `swift-reads-all.log` reports 43
+Swift test functions (66 parameterized invocations), `python-reads-all.log`
+reports 47 tests on Apple Python 3.9.6, and `python-operations-315.log` reports the
+4 new operation cases on Python 3.15.2. `swift-operations-2.log` repeats the real
+SSH coalescing/inventory case after the final strict-result/queue-budget change.
+`build-reads.log` is a successful arm64 ReleaseLocal build. No app-hosted tests,
+app launches, installs, production mutations, MacBook rebuilds or pushes ran.
+The first operation test failure assumed a globally installed tool was absent;
+the isolated missing-executable fixture corrected that assumption and passed.
+
+Next required work: durable mutation intent in the existing recovery model,
+exact identity/conditional metadata and lifecycle actions, create/attach split,
+Board/Archive/bridge adapters, remaining rich discovery, complete operation
+inventory, T7-T11/T16 and final build/source gates. Do not close P4 early.

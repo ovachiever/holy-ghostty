@@ -216,8 +216,8 @@ struct HolyMannaBoardActionsTests {
     @Test func remoteDirectoryCheckRunsOnTheHostQuotedAndNamesTheHost() async throws {
         let path = "/srv/it's a board; touch forbidden"
         let invocation = try HolyMannaWorkerDirectoryProbe.remoteInvocation(path: path, remoteHost: "worker@example.com")
-        let wrapper = try #require(invocation.arguments.last)
-        #expect(wrapper.contains("worker@example.com"))
+        #expect(invocation.remoteHost == "worker@example.com")
+        #expect(invocation.remoteOperation?.arguments == ["directory": path])
         #expect(invocation.displayCommand == "worker@example.com: test -d \(path)")
         #expect(throws: (any Error).self) {
             try HolyMannaWorkerDirectoryProbe.remoteInvocation(path: path, remoteHost: "-oProxyCommand=bad")
@@ -249,17 +249,10 @@ struct HolyMannaBoardActionsTests {
         #expect(local.arguments.first == "-lc")
         #expect(local.arguments.last?.contains("command -v \(runtime.rawValue)") == true)
         let remote = try HolyMannaWorkerExecutableResolver.probeInvocation(runtime: runtime, remoteHost: "worker@example.com")
-        // Holy's SSH manager executes a local admission/control wrapper. Its
-        // local control-socket path is distinct from the remote tool lookup.
-        #expect(remote.executablePath == "/bin/zsh")
-        let wrapper = try #require(remote.arguments.last)
-        #expect(wrapper.contains("worker@example.com"))
-        #expect(wrapper.contains("ProxyCommand=/usr/bin/false"))
-        #expect(wrapper.contains("/bin/zsh -lc"))
-        #expect(wrapper.contains("$HOME"))
-        let localHome = FileManager.default.homeDirectoryForCurrentUser.path
-        #expect(!wrapper.contains(localHome + "/.nvm"))
-        #expect(!wrapper.contains(localHome + "/.local/bin"))
+        #expect(remote.executablePath.isEmpty && remote.arguments.isEmpty)
+        #expect(remote.remoteHost == "worker@example.com")
+        #expect(remote.remoteOperation?.kind == .workerPreflight)
+        #expect(remote.remoteOperation?.arguments == ["executable": runtime.rawValue])
         #expect(throws: (any Error).self) {
             try HolyMannaWorkerExecutableResolver.probeInvocation(runtime: runtime, remoteHost: "-oProxyCommand=bad")
         }
