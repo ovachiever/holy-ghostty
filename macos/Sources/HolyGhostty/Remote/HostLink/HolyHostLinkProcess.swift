@@ -239,11 +239,14 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                     }
                     self.requestNumber += 1
                     let id = String(self.requestNumber)
-                    self.operationReplies[id] = .init(continuation, token: token)
+                    self.operationReplies[id] = .init(continuation, token: token, isMutation: operation.isMutation)
                     self.counters.requests += 1
                     do {
-                        try self.send("request", ["request_id": id, "op": operation.kind.rawValue,
-                                                  "args": operation.arguments, "budget_ms": operation.budgetMilliseconds])
+                        var payload: [String: Any] = ["request_id": id, "op": operation.kind.rawValue,
+                                                    "args": operation.arguments, "budget_ms": operation.budgetMilliseconds]
+                        if let operationID = operation.operationID { payload["operation_id"] = operationID.uuidString }
+                        if let order = operation.operationOrder { payload["operation_order"] = String(order) }
+                        try self.send("request", payload)
                     } catch { self.close(self.protocolFailure(error)) }
                 }
             }
@@ -365,6 +368,16 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             output.removeFirst(written)
             if output.isEmpty { writer?.suspend(); writerResumed = false }
         } else if written < 0 && errno != EAGAIN && errno != EINTR {
+            if errno == EPIPE, !welcomed {
+                // SSH can close stdin before its exit callback and stderr are
+                // delivered. Preserve the actual host-key/auth/bootstrap reason.
+                // The existing handshake deadline still bounds a child which
+                // closes stdin but does not exit.
+                output.removeAll(keepingCapacity: false)
+                writer?.suspend()
+                writerResumed = false
+                return
+            }
             close(.init(code: "write_failed", stage: "transport", evidence: "errno=\(errno)"))
         }
     }
@@ -544,7 +557,10 @@ final class HolyHostLinkProcess: @unchecked Sendable {
         request?.resume(throwing: error)
         request = nil
         counters.failed += operationReplies.count
-        operationReplies.values.forEach { $0.continuation.resume(throwing: error) }
+        operationReplies.values.forEach {
+            $0.continuation.resume(throwing: $0.isMutation
+                ? HolyHostLinkFailure(code: "outcome_unknown", stage: "transport") : error)
+        }
         operationReplies.removeAll()
         output.removeAll()
         sources.forEach { $0.cancel() }

@@ -23,7 +23,7 @@ policies are named constants in `holy_host_agent.py` and negotiated in hello.
 | Bootstrap source length equals bundled bytes | App already knows the exact source size and digest; no speculative source-size constant | Loader checks length before allocation and SHA-256 before execution. Header bound derives from its grammar: `HL1 `, 20 digits, space, 64 hex characters, LF. |
 | 16,384-byte I/O quantum; 4,096-byte diagnostic prefix | Keep per-turn copying and diagnostic retention independent of fleet size and noisy stderr | Both child pipes continue draining after diagnostic retention fills. Saturated output does not block input/cancellation. Diagnostics never include request bodies. |
 | One active inventory, no waiting RPC queue; one producer per requested socket | Hosts and monitoring coalesce route demand; a consumer joining an in-flight read waits and adds missing scope/journal capability on the same connection. Socket isolation prevents a hung namespace from hiding a healthy one | Busy RPC gets `overloaded`. Existing automatic scope is default plus holy; explicit configuration selects one socket. The shared registry unions current consumers' explicit scopes. Worker count follows those configured sockets, not session count; scope arguments remain frame-bounded. |
-| One queued part per socket, at most half a frame of raw row bytes per part | Bounds queued output; retains at most one currently encoded row per producer | Slow-reader, overload and cancellation test runs the production scheduler. Four control-frame slots cover welcome/accepted, terminal result, cancellation acknowledgement and heartbeat; overflow retires the link. |
+| One queued part per socket, at most half a frame of raw row bytes per part | Bounds queued output; retains at most one currently encoded row per producer | Slow-reader, overload and cancellation test runs the production scheduler. Eight control-frame slots cover welcome, three accepted requests, snapshot begin, terminal cancellation, cancellation acknowledgement and heartbeat; overflow retires the link. |
 | App output bound: source bytes plus four frames | Source must precede hello; thereafter control work is small and bounded | Send rejects overflow. The helper reads at most one frame per loop; bootstrap-buffered bytes stay on the same nonblocking stream. No daemon reader survives shutdown. |
 | 5 s SSH connect; 30 s default collection idle budget | Retain the existing control connect and Hosts per-read budget. Neither is a whole-fleet completion deadline | Output progress resets the local read budget; queue backpressure does not consume it. Cancellation and the connection lease still apply. |
 | 1 s heartbeat, 10 s peer/output silence | Detect a dead owner independently of any slow RPC while tolerating multiple delayed heartbeat turns | Live fixtures complete ordinary reads well below one heartbeat. Slow-reader cancellation, client death and fresh-generation recovery execute. These are adjustable liveness policies, not claims of measured production latency. |
@@ -65,8 +65,8 @@ destructive signal is sent after reap, when PID reuse becomes possible.
 
 All frames are JSON objects plus LF, with `v: 1`, `kind`, `connection_id` and
 decimal-string `generation`. Hello verifies source digest, limits, capabilities,
-runtime paths, authenticated UID and boot identity. Only `inventory.read`,
-`cancel`, `heartbeat` and `shutdown` are implemented. Monitoring enables the
+runtime paths, authenticated UID and boot identity. The initial operations are `inventory.read`,
+`cancel`, `heartbeat` and `shutdown`; P4 typed operations are listed below. Monitoring enables the
 journal with `args.journal_timeout_ms` taken from the app database policy.
 Welcome additionally requires `registers.v1` and `journal.v1`; heartbeat and
 snapshot end carry independent journal status. Control stdout contains no
@@ -219,3 +219,40 @@ Primary contracts checked: [tmux 3.8 q: codec](https://raw.githubusercontent.com
 [OpenSSH options](https://man.openbsd.org/ssh_config),
 [CPython buffered shutdown lock](https://raw.githubusercontent.com/python/cpython/v3.9.6/Modules/_io/bufferedio.c),
 [XNU process-group signaling](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/kern/kern_sig.c).
+
+## P4 metadata mutation increment
+
+Title/note/pin/seen and model-label writers now use typed operations on the same
+route. Local execution stays local. An operation holds a demand lease through
+its terminal response. Inventory, enrichment and mutation output take turns one
+frame at a time after control frames, so a large reply cannot starve core rows.
+
+Original intent and UUID/order are saved in the existing `app_state` table using
+its durable writer before dispatch. Credentials are excluded. Only the current
+intent per target/kind is retained. Unknown dispatched outcomes must reconcile
+against the exact remote target; they never get a new identity and blind replay.
+A completed receipt describes that operation, not the present state of a target
+which an external writer may have changed later.
+
+One mutation worker per helper and the existing eight-operation control admission
+budget bound concurrent work, not session count. The app serializes route order;
+queue/connection/reconciliation time consumes the caller's existing budget. The
+helper keeps one receipt plus a high-water mark; an evicted old operation cannot
+execute again. A new helper requires app-side reconciliation.
+
+A private mode-0700 `~/.holy-host-link` directory holds one mode-0600 lock file.
+Cooperating helpers lock a byte range derived from the exact target. The fixed
+file avoids accumulating a lock file per departed session. Every tmux write also
+checks account, socket/server incarnation and immutable session coordinates,
+then compares register versions inside tmux's synchronous conditional command
+queue. External writers therefore participate through the actual compare/write
+boundary, not a cooperating-process lock. Seen persistence uses the existing host
+journal. Failure after dispatch reports unknown, including a failed journal save.
+
+Metadata/model-label child groups contain transient tmux CLIs only. Fixtures
+exercise two helpers, an external writer, replay conflicts, lost replies, helper
+restart, same-ID server replacement and provider-owned model-label preservation.
+Real SSH exercises the durable intent path and verifies the hosted session after
+helper retirement. The full suite exposed and now guards two races: a suspended
+registry read overwriting an operation lane, and SSH stdin closing before its
+host-key/authentication diagnostic could be collected.

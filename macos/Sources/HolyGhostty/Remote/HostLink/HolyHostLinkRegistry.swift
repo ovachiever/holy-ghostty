@@ -24,6 +24,7 @@ actor HolyHostLinkRegistry {
         var lastReadUptime: TimeInterval?
         var proofs: [String: Proof] = [:]
         var enrichment: OperationFlight?
+        var mutation: OperationFlight?
     }
     private struct OperationFlight {
         let id: UUID
@@ -76,9 +77,10 @@ actor HolyHostLinkRegistry {
             let timeout = current.demand.values.compactMap(\.journalTimeoutMilliseconds).first
             if current.flight == nil {
                 let observation = await current.link.observation()
-                guard entries[route]?.token == token else { throw retired() }
+                guard let resumed = entries[route], resumed.token == token else { throw retired() }
+                current = resumed
                 // Do not overwrite a flight started during the observation await.
-                if entries[route]?.flight != nil { continue }
+                if current.flight != nil { continue }
                 if minimumInterval > 0, let last = current.lastReadUptime,
                    ProcessInfo.processInfo.systemUptime - last < minimumInterval,
                    observation.state == .ready, let snapshot = observation.snapshot,
@@ -132,8 +134,24 @@ actor HolyHostLinkRegistry {
     /// Coalesce identical enrichment and serialize different reads. Inventory
     /// uses its reserved path while enrichment waits or a tool is stalled.
     func perform(route: String, operation: HolyHostLinkOperation) async throws -> HolyHostLinkOperationResult {
+        let owner = "operation:" + UUID().uuidString
+        do {
+            let result = try await performOwned(route: route, owner: owner, operation: operation)
+            await release(owner: owner)
+            return result
+        } catch {
+            await release(owner: owner)
+            throw error
+        }
+    }
+
+    private func performOwned(route: String, owner: String, operation: HolyHostLinkOperation) async throws -> HolyHostLinkOperationResult {
         let deadline = ProcessInfo.processInfo.systemUptime + Double(operation.budgetMilliseconds) / 1000
-        let owner = "operations:" + route
+        // Hold demand before the first suspension. An inventory owner releasing
+        // its view must not retire a connection underneath an active operation.
+        if entries[route] != nil {
+            entries[route]?.demand[owner] = .init(scopes: [], journalTimeoutMilliseconds: nil)
+        }
         let observation = await entries[route]?.link.observation()
         if observation?.state != .ready && observation?.state != .synchronizing {
             _ = try await read(route: route, owner: owner, scopes: ["default", "holy"],
@@ -143,10 +161,10 @@ actor HolyHostLinkRegistry {
         while true {
             try Task.checkCancellation()
             guard let entry = entries[route], entry.token == token else { throw retired() }
-            if let flight = entry.enrichment {
-                if flight.operation == operation { return try await flight.task.value }
+            if let flight = operation.isMutation ? entry.mutation : entry.enrichment {
+                if !operation.isMutation, flight.operation == operation { return try await flight.task.value }
                 _ = try? await flight.task.value
-                if entries[route]?.token == token, entries[route]?.enrichment?.id == flight.id { entries[route]?.enrichment = nil }
+                clearOperation(route: route, token: token, id: flight.id, mutation: operation.isMutation)
                 continue
             }
             let remaining = Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000)
@@ -155,18 +173,25 @@ actor HolyHostLinkRegistry {
             dispatched.budgetMilliseconds = remaining
             let id = UUID()
             let task = Task { try await entry.link.perform(dispatched) }
-            entries[route]?.enrichment = .init(id: id, operation: operation, task: task)
+            let flight = OperationFlight(id: id, operation: operation, task: task)
+            if operation.isMutation { entries[route]?.mutation = flight } else { entries[route]?.enrichment = flight }
             do {
                 let result = try await withTaskCancellationHandler {
                     try await task.value
                 } onCancel: { task.cancel() }
-                if entries[route]?.token == token, entries[route]?.enrichment?.id == id { entries[route]?.enrichment = nil }
+                clearOperation(route: route, token: token, id: id, mutation: operation.isMutation)
                 return result
             } catch {
-                if entries[route]?.token == token, entries[route]?.enrichment?.id == id { entries[route]?.enrichment = nil }
+                clearOperation(route: route, token: token, id: id, mutation: operation.isMutation)
                 throw error
             }
         }
+    }
+
+    private func clearOperation(route: String, token: UUID, id: UUID, mutation: Bool) {
+        guard entries[route]?.token == token else { return }
+        if mutation, entries[route]?.mutation?.id == id { entries[route]?.mutation = nil }
+        if !mutation, entries[route]?.enrichment?.id == id { entries[route]?.enrichment = nil }
     }
 
     @discardableResult
@@ -175,6 +200,7 @@ actor HolyHostLinkRegistry {
         guard let entry = entries.removeValue(forKey: route) else { return nil }
         entry.flight?.task.cancel()
         entry.enrichment?.task.cancel()
+        entry.mutation?.task.cancel()
         let task = Task { await entry.link.stop(); return await entry.link.metrics() }
         retirements[route] = task
         let metrics = await task.value

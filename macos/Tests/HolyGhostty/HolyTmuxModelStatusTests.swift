@@ -78,7 +78,7 @@ struct HolyTmuxModelStatusTests {
         )
     }
 
-    @Test func remoteUpdateIsBoundedAndPassedAsOneQuotedCommand() throws {
+    @Test func remoteUpdateCarriesTypedIntentWithoutAnSSHCommand() throws {
         var launchSpec = HolySessionLaunchSpec.interactiveTmuxShell()
         launchSpec.transport = .init(
             kind: .ssh,
@@ -97,17 +97,10 @@ struct HolyTmuxModelStatusTests {
                 label: "Opus 4.8 · max"
             )
         )
-        let wrapper = try #require(command.arguments.last)
+        #expect(command.arguments.isEmpty)
+        #expect(command.remoteSpec == launchSpec)
+        #expect(command.remoteLabel == "Opus 4.8 · max")
 
-        #expect(command.executableURL.path == "/bin/zsh")
-        #expect(wrapper.contains("'BatchMode=yes'"))
-        #expect(wrapper.contains("'ConnectTimeout=5'"))
-        #expect(wrapper.contains("'ServerAliveInterval=5'"))
-        #expect(wrapper.contains("'ServerAliveCountMax=1'"))
-        #expect(wrapper.contains("'--' 'erik@studio'"))
-        #expect(wrapper.contains("'zsh -lc "))
-        #expect(wrapper.contains("@holy_model_label"))
-        #expect(wrapper.contains("=remote-model-session:"))
     }
 
     @Test func terminalControlCharactersCannotEnterTmuxFormatValue() throws {

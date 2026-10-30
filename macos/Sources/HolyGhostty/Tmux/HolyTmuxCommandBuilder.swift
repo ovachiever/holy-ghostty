@@ -535,6 +535,8 @@ struct HolyTmuxDetachedCreateCommand: Sendable, Equatable {
 struct HolyTmuxModelLabelUpdateCommand: Sendable, Equatable {
     let executableURL: URL
     let arguments: [String]
+    var remoteSpec: HolySessionLaunchSpec?
+    var remoteLabel: String?
 
     static func command(
         for launchSpec: HolySessionLaunchSpec,
@@ -547,6 +549,12 @@ struct HolyTmuxModelLabelUpdateCommand: Sendable, Equatable {
               let socketName = tmux.socketName?.holyTrimmed.nilIfEmpty,
               let sessionName = tmux.sessionName?.holyTrimmed.nilIfEmpty else {
             return nil
+        }
+
+        if launchSpec.transport.isRemote {
+            guard let route = launchSpec.transport.sshDestination, HolyHostLinkLaunch.isValidDestination(route) else { return nil }
+            return .init(executableURL: URL(fileURLWithPath: "/"), arguments: [], remoteSpec: launchSpec,
+                         remoteLabel: sanitizedLabel(label))
         }
 
         let tmuxArguments = ["tmux", "-L", socketName]
@@ -604,31 +612,6 @@ struct HolyTmuxModelLabelUpdateCommand: Sendable, Equatable {
         }
 
         let tmuxScript = commandScripts.joined(separator: "; ")
-        if launchSpec.transport.isRemote {
-            guard let destination = launchSpec.transport.sshDestination?.holyTrimmed.nilIfEmpty else {
-                return nil
-            }
-
-            guard let command = try? HolySSHTransportManager.shared.command(
-                destination: destination,
-                purpose: .control,
-                options: [
-                    "-o", "BatchMode=yes",
-                    "-o", "ConnectTimeout=5",
-                    "-o", "ConnectionAttempts=1",
-                    "-o", "ServerAliveInterval=5",
-                    "-o", "ServerAliveCountMax=1",
-                ],
-                remoteCommand: ["zsh -lc \(posixQuote(tmuxScript))"]
-            ) else {
-                return nil
-            }
-            return .init(
-                executableURL: command.executableURL,
-                arguments: command.arguments
-            )
-        }
-
         return .init(
             executableURL: URL(fileURLWithPath: "/bin/zsh"),
             arguments: [
@@ -638,8 +621,22 @@ struct HolyTmuxModelLabelUpdateCommand: Sendable, Equatable {
         )
     }
 
+    func deliver(timeout: TimeInterval = 10) async throws -> Bool {
+        guard let spec = remoteSpec else {
+            return await Task.detached(priority: .utility) { run(timeout: timeout) }.value
+        }
+        let target = try await HolyHostLinkOperationsAdapter.target(spec)
+        var arguments = target.arguments
+        arguments["label"] = remoteLabel ?? ""
+        let key = try HolyHostLinkOperationsAdapter.key(route: target.route, kind: .modelLabel, target: target.arguments)
+        let result = try await HolyHostLinkOperationsAdapter.mutate(route: target.route,
+            operation: .init(kind: .modelLabel, arguments: arguments, budgetMilliseconds: Int(timeout * 1000)), key: key)
+        return ["applied", "preserved_provider_label"].contains(result.values["status"] ?? "")
+    }
+
     @discardableResult
     func run(timeout: TimeInterval = 10) -> Bool {
+        guard remoteSpec == nil else { return false }
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments

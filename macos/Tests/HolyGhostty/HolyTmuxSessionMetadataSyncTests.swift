@@ -256,14 +256,10 @@ struct HolyTmuxSessionMetadataSyncTests {
         let remoteCommand = try #require(
             HolyTmuxSessionMetadataUpdateCommand.command(for: remote, payload: payload)
         )
-        let wrapper = try #require(remoteCommand.arguments.last)
-        #expect(remoteCommand.executableURL.path == "/bin/zsh")
-        #expect(wrapper.contains("'BatchMode=yes'"))
-        #expect(wrapper.contains("'ConnectTimeout=5'"))
-        #expect(wrapper.contains("'ConnectionAttempts=1'"))
-        #expect(wrapper.contains("'ServerAliveInterval=5'"))
-        #expect(wrapper.contains("'ServerAliveCountMax=1'"))
-        #expect(wrapper.contains("'--' 'studio'"))
+        #expect(remoteCommand.arguments.isEmpty)
+        #expect(remoteCommand.remoteSpec == remote)
+        #expect(remoteCommand.remotePayload == payload)
+
     }
 
     @Test(.enabled(if: holyTmuxAvailableForSessionMetadataTests))

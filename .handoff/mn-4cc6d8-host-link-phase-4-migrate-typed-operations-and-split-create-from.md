@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:ed3078d5f9c79ebe4d96aaefb3e977016737baf84beddff86cdb8f96f8df9212
+binding: sha256:0705ccc3bb83adf4bd2b7c1579d1c3b416d9a7aa7d8d14db299b251a48131571
 ---
 
 # Handoff: [HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach
@@ -104,3 +104,26 @@ Next required work: durable mutation intent in the existing recovery model,
 exact identity/conditional metadata and lifecycle actions, create/attach split,
 Board/Archive/bridge adapters, remaining rich discovery, complete operation
 inventory, T7-T11/T16 and final build/source gates. Do not close P4 early.
+
+## P4 continuation, 2026-10-30: metadata mutation increment
+
+P4 remains **in progress**. Added durable original intent in existing `app_state`,
+stable mutation UUID/order, one owned mutation lane, exact-target queue guards,
+metadata/model-label adapters and lost-reply reconciliation. Local paths remain
+local. The journal is still the existing producer-owned journal. No schema,
+installation, app launch, live session interruption or SSH configuration change.
+
+Executed evidence under `.dev/host-link-p4/`:
+- `swift-metadata-final.log`: 47 Swift functions, 70 parameter invocations, pass.
+  Includes a real isolated SSH metadata mutation and durable intent fixture.
+- `python-metadata-all.log`: 50 tests on Apple Python 3.9.6, pass.
+- `python-metadata-315.log`: seven operation tests on Python 3.15.2, pass.
+- `lint-metadata-final.log`: strict lint on core/adapters/new tests, pass.
+- `build-metadata-final.log`: final ReleaseLocal build receipt, checked before commit.
+
+The earlier failing logs are retained. Full tests exposed an SSH bootstrap
+EPIPE/diagnostic race and a registry actor reentry race that lost its operation
+lane; both are fixed and the full test run passes. Existing app-wide lint warnings
+remain outside this increment. App-hosted tests have not run. Board, Archive,
+bridge, rich discovery, lifecycle, exact detach and create/attach separation still
+remain; this increment is not P4 completion.

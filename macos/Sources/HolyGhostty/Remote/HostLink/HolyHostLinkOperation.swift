@@ -6,11 +6,18 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         case gitSnapshot = "git.snapshot"
         case repositoryOrigin = "repo.origin"
         case workerPreflight = "worker.preflight"
+        case metadata = "metadata.compareAndSet"
+        case modelLabel = "modelLabel.update"
+        case reconcile = "mutation.reconcile"
     }
 
     let kind: Kind
     var arguments: [String: String]
     var budgetMilliseconds: Int
+    var operationID: UUID?
+    var operationOrder: UInt64?
+
+    var isMutation: Bool { kind == .metadata || kind == .modelLabel }
 }
 
 /// One bounded wire part at a time, published only after count and digest agree.
@@ -27,13 +34,15 @@ struct HolyHostLinkOperationResult: Sendable {
 final class HolyHostLinkOperationReply {
     let continuation: CheckedContinuation<HolyHostLinkOperationResult, any Error>
     let token: UUID
+    let isMutation: Bool
     var bytes = Data()
     var nextPart = 0
     var started = false
 
-    init(_ continuation: CheckedContinuation<HolyHostLinkOperationResult, any Error>, token: UUID) {
+    init(_ continuation: CheckedContinuation<HolyHostLinkOperationResult, any Error>, token: UUID, isMutation: Bool) {
         self.continuation = continuation
         self.token = token
+        self.isMutation = isMutation
     }
 
     func consume(_ frame: [String: Any]) throws -> HolyHostLinkOperationResult? {

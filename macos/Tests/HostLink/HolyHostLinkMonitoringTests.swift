@@ -40,6 +40,46 @@ extension HolyHostLinkProcessTests {
         try await fixture.close()
     }
 
+    @Test func durableMetadataUsesRealSSHAndPreservesHostedSession() async throws {
+        let fixture = try MonitoringSSHFixture()
+        let launch = try fixture.launch()
+        let registry = HolyHostLinkRegistry(launch: { _ in launch })
+        let storage = try IntentFixture()
+        let recovery = storage.recovery()
+        do {
+            let observation = try await fixture.read(registry, owner: "metadata-test", journal: false)
+            let pane = try HolyHostLinkPane(#require(observation.snapshot?.rows.first))
+            let operation = HolyHostLinkOperation(kind: .metadata, arguments: [
+                "socket": pane.identity.socket, "server_epoch": pane.identity.serverEpoch,
+                "session_id": pane.identity.sessionID, "created": pane.identity.created,
+                "uid": pane["socket_owner"], "note": Data("literal ' $() 雪".utf8).base64EncodedString(),
+                "note_stamp": "100",
+            ], budgetMilliseconds: 10_000)
+            let result = try await recovery.perform(key: "intent", route: fixture.route, operation: operation,
+                dispatch: { intent, budget in
+                    #expect(try storage.load("intent")?.state == .dispatched)
+                    var request = operation
+                    request.operationID = intent.id
+                    request.operationOrder = intent.order
+                    request.budgetMilliseconds = budget
+                    return try await registry.perform(route: fixture.route, operation: request)
+                }, reconcile: { _, _ in nil })
+            #expect(result.values["status"] == "applied")
+            #expect(try fixture.tmux(["show-option", "-v", "-t", pane.identity.sessionID, "@holy_note_v1"]) == operation.arguments["note"])
+            let completed = try storage.load("intent")
+            #expect(completed?.state == .completed)
+            #expect(try fixture.sshSessionCount() == 1)
+            let ended = try #require(await registry.remove(route: fixture.route))
+            #expect(ended.started == ended.reaped && ended.openDescriptors == 0)
+            #expect(try fixture.tmux(["display-message", "-p", "-t", pane.identity.sessionID, "#{session_id}"]) == pane.identity.sessionID)
+        } catch {
+            await registry.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        try await fixture.close()
+    }
+
     @Test func syncEvidenceSurvivesPartialScopesRenameReuseAndReconnect() async throws {
         let fixture = try MonitoringSSHFixture()
         var policy = HolyHostLinkPolicy.production

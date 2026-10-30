@@ -1129,8 +1129,8 @@ final class HolySession: ObservableObject, Identifiable {
             return
         }
 
-        let work = Task.detached(priority: .utility) {
-            command.run()
+        let work = Task {
+            do { return try await command.deliver() } catch { return false }
         }
         tmuxModelLabelSyncTask = Task { [weak self] in
             let succeeded = await work.value
@@ -1202,11 +1202,11 @@ final class HolySession: ObservableObject, Identifiable {
 
         tmuxSessionMetadataRetryTask?.cancel()
         tmuxSessionMetadataRetryTask = nil
-        let work = Task.detached(priority: .utility) {
-            command.run()
+        let work = Task { () -> (Bool, String?) in
+            do { return (try await command.deliver(), nil) } catch { return (false, error.localizedDescription) }
         }
         tmuxSessionMetadataSyncTask = Task { [weak self] in
-            let succeeded = await work.value
+            let (succeeded, failure) = await work.value
             guard let self else { return }
             self.tmuxSessionMetadataSyncTask = nil
             self.tmuxSessionMetadataDelivery.complete(attempt, succeeded: succeeded)
@@ -1214,7 +1214,7 @@ final class HolySession: ObservableObject, Identifiable {
                 self.refreshMetadataConflictMessage()
                 self.startTmuxSessionMetadataSyncIfNeeded()
             } else {
-                self.metadataSyncIssue = "Metadata sync was refused or unavailable. Local edits are saved. Run Sync to inspect the host values."
+                self.metadataSyncIssue = "Metadata sync: \(failure ?? "refused or unavailable"). Local edits are saved. Run Sync to inspect the host values."
                 self.scheduleTmuxSessionMetadataRetryIfNeeded()
             }
         }

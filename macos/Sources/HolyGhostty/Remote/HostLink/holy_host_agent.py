@@ -20,6 +20,9 @@ import sys
 import threading
 import time
 import glob
+import contextlib
+import fcntl
+import uuid
 
 FRAME_BYTES = 65536
 JSON_DEPTH = 3  # envelope -> rows/coverage array -> flat row object
@@ -29,7 +32,7 @@ HEARTBEAT_SECONDS = 1.0
 SILENCE_SECONDS = 10.0
 TERM_SECONDS = 0.25
 REAP_SECONDS = 1.0
-CONTROL_FRAMES = 4  # welcome/accepted, terminal reply, cancel acknowledgement, heartbeat
+CONTROL_FRAMES = 8  # hello, 3 accepted jobs, snapshot begin, terminal cancel, cancel ack, heartbeat
 FIELDS = (
     "session_id", "session_created", "session_name", "session_attached", "session_windows",
     "window_id", "window_active", "pane_id", "pane_active", "pane_current_path",
@@ -535,17 +538,59 @@ class Inventory:
             raise LinkError("child_cleanup_failed", "cleanup")
 
 
+class MutationHistory:
+    """One completed receipt plus a high-water mark, not an unbounded ID set.
+
+    Replays older than the retained receipt are unknown and never dispatched.
+    The app persists the original operation order and never invents a new one
+    for a retry. New helpers do not claim cross-reconnect exactly-once behavior.
+    """
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.order, self.identity, self.digest, self.result = 0, None, None, None
+
+    def admit(self, request):
+        order = int(request["operation_order"])
+        digest = hashlib.sha256(encode([request["op"], request["args"]])).hexdigest()
+        with self.lock:
+            if request["operation_id"] == self.identity:
+                if digest != self.digest or order != self.order:
+                    raise LinkError("conflict", "precondition")
+                return self.result
+            if order <= self.order:
+                raise LinkError("outcome_unknown", "replay")
+            self.order, self.identity, self.digest = order, request["operation_id"], digest
+            self.result = LinkError("outcome_unknown", "operation")
+        return None
+
+    def finish(self, result):
+        with self.lock:
+            self.result = result
+
+
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile"}
+    WRITES = {"metadata.compareAndSet", "modelLabel.update"}
+    TARGET_KEYS = {"socket", "server_epoch", "session_id", "created", "uid"}
 
     @staticmethod
     def validate(request):
         args = request.get("args")
-        if request.get("op") not in Operation.READS or not isinstance(args, dict) \
+        if request.get("op") not in Operation.READS | Operation.WRITES or not isinstance(args, dict) \
                 or any(not isinstance(value, str) or "\x00" in value for value in args.values()) \
                 or type(request.get("budget_ms")) is not int or not 0 < request["budget_ms"] <= (1 << 31) - 1:
             raise LinkError("invalid_request", "admission")
+        if request["op"] in Operation.WRITES:
+            try:
+                uuid.UUID(request["operation_id"])
+                if not re.fullmatch(r"[1-9][0-9]{0,19}", request["operation_order"]):
+                    raise ValueError("invalid order")
+            except (KeyError, ValueError, TypeError, AttributeError):
+                raise LinkError("invalid_operation_identity", "admission")
+        if request["op"] in Operation.WRITES or request["op"] == "mutation.reconcile":
+            Operation.validate_target(args)
+            return
         if request["op"] in ("git.snapshot", "repo.origin"):
             if set(args) != {"directory"} or not os.path.isabs(args["directory"]):
                 raise LinkError("invalid_directory", "admission")
@@ -554,13 +599,23 @@ class Operation:
                 or ("executable" in args and args["executable"] not in ("claude", "codex")):
             raise LinkError("invalid_preflight", "admission")
 
-    def __init__(self, request, collector, wake, frame_bytes):
+    @staticmethod
+    def validate_target(args):
+        if not Operation.TARGET_KEYS.issubset(args) or not args["socket"] or "/" in args["socket"] \
+                or not re.fullmatch(r"[a-f0-9]{64}", args["server_epoch"]) \
+                or not re.fullmatch(r"\$[0-9]+", args["session_id"]) \
+                or not args["created"].isdecimal() or args["uid"] != str(os.getuid()):
+            raise LinkError("invalid_target", "admission")
+
+    def __init__(self, request, collector, wake, frame_bytes, history=None, cached=None):
         self.request_id, self.request = request["request_id"], request
         self.collector, self.wake = collector, wake
         self.cancel = threading.Event()
         self.output = queue.Queue(1)
         self.part_bytes = frame_bytes // 2
         self.deadline = time.monotonic() + request["budget_ms"] / 1000
+        self.history, self.cached, self.dispatched = history, cached, False
+        self.finished_execution = False
         self.thread = threading.Thread(target=self.run, name="holy-operation")
         self.thread.start()
 
@@ -574,10 +629,14 @@ class Operation:
                 pass
         raise LinkError("canceled", "operation")
 
-    def command(self, arguments):
+    def command(self, arguments, mutation=False):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise LinkError("deadline_before_start", "operation")
+        if self.cancel.is_set():
+            raise LinkError("canceled_before_start", "admission")
+        if mutation:
+            self.dispatched = True
         result = bytearray()
         self.collector.children.run(arguments, self.cancel, remaining, result.extend,
                                     self.collector.environment, total_budget=True)
@@ -598,8 +657,205 @@ class Operation:
                      and os.path.isfile(path) and os.access(path, os.X_OK)
                      and not any(ord(char) < 32 or ord(char) == 127 for char in path)), "")
 
+    @contextlib.contextmanager
+    def target_lock(self):
+        # Byte-range locks give distinct targets independent ordering without
+        # retaining one lock file per departed session. A hash collision only
+        # serializes two unrelated targets; it cannot merge their identities.
+        directory = os.path.expanduser("~/.holy-host-link")
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        descriptor = None
+        try:
+            info = os.fstat(parent)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise LinkError("unsafe_lock_directory", "precondition")
+            descriptor = os.open("operations.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise LinkError("unsafe_lock_file", "precondition")
+            args = self.request["args"]
+            key = encode([args["socket"], args["server_epoch"], args["session_id"], args["created"]])
+            offset = int.from_bytes(hashlib.sha256(key).digest()[:7], "big")
+            while True:
+                if self.cancel.is_set() or time.monotonic() >= self.deadline:
+                    raise LinkError("deadline_before_start", "admission")
+                try:
+                    fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
+                    break
+                except BlockingIOError:
+                    self.cancel.wait(0.02)
+            yield
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            os.close(parent)
+
+    def target_row(self):
+        args = self.request["args"]
+        fields = list(dict.fromkeys(FIELDS + IDENTITY_FIELDS + ("@holy_model_label", "@holy_model_source")))
+        decoder = TmuxDecoder()
+        fmt = "\t".join("#{q:" + field + "}" for field in fields)
+        prefix = [self.collector.tmux, "-N", "-L", args["socket"]]
+        raw = self.command(prefix + ["display-message", "-p", "-t", args["session_id"] + ":", fmt])
+        rows = list(decoder.feed(raw.encode("utf-8")))
+        decoder.finish()
+        if len(rows) != 1 or len(rows[0]) != len(fields):
+            raise LinkError("identity_changed", "precondition")
+        row = dict(zip(fields, rows[0]))
+        info = os.stat(row["socket_path"])
+        epoch = hashlib.sha256(encode([self.collector.boot, row["pid"], row["start_time"], row["socket_path"],
+            str(info.st_dev), str(info.st_ino), str(info.st_ctime_ns), row["uid"]])).hexdigest()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or row["uid"] != args["uid"] \
+                or epoch != args["server_epoch"] or row["session_id"] != args["session_id"] \
+                or row["session_created"] != args["created"]:
+            raise LinkError("identity_changed", "precondition")
+        return row
+
+    @staticmethod
+    def conjunction(conditions):
+        result = "1"
+        for condition in conditions:
+            result = "#{&&:" + condition + "," + result + "}"
+        return result
+
+    @staticmethod
+    def identity_conditions(row):
+        conditions = []
+        for key in ("pid", "start_time", "session_id", "session_created", "pane_id"):
+            if not re.fullmatch(r"[$%]?[0-9]+", row[key]):
+                raise LinkError("invalid_target", "precondition")
+            conditions.append("#{==:#{" + key + "}," + row[key] + "}")
+        return conditions
+
+    def metadata(self, reconcile=False):
+        args = self.request["args"]
+        row = self.target_row()
+        op = args.get("original_op") if reconcile else self.request["op"]
+        conditions = self.identity_conditions(row)
+        commands = []
+        expected = {}
+        allowed = set(self.TARGET_KEYS) | {"original_op"}
+        target = row["session_id"]
+        if op == "metadata.compareAndSet":
+            for field, option, stamp_option in (
+                ("title", "@holy_title_v1", "@holy_title_updated_at_v1"),
+                ("note", "@holy_note_v1", "@holy_note_updated_at_v1"),
+                ("pin", "@holy_today_pin_v1", "@holy_today_pin_updated_at_v1")):
+                allowed.update((field, field + "_stamp"))
+                if field not in args:
+                    if field + "_stamp" in args:
+                        raise LinkError("invalid_metadata", "admission")
+                    continue
+                value, stamp = args[field], args.get(field + "_stamp", "")
+                if not re.fullmatch(r"[0-9]{1,19}", stamp) or int(stamp) > (1 << 63) - 1:
+                    raise LinkError("invalid_metadata", "admission")
+                if field == "pin":
+                    if value not in ("0", "1"):
+                        raise LinkError("invalid_metadata", "admission")
+                else:
+                    try:
+                        decoded = base64.b64decode(value, validate=True)
+                        text = decoded.decode("utf-8", "strict")
+                        if len(decoded) > 4096 or "\x00" in text or (field == "title" and not text):
+                            raise ValueError("invalid field")
+                    except (ValueError, UnicodeError):
+                        raise LinkError("invalid_metadata", "admission")
+                expected.update({option: value, stamp_option: stamp})
+                previous, previous_stamp = row[option], row[stamp_option]
+                same = previous == value and previous_stamp == stamp
+                absent = not previous_stamp and (not previous or previous == value)
+                newer = previous_stamp.isdecimal() and int(previous_stamp) < int(stamp)
+                if not reconcile and not (same or absent or newer):
+                    raise LinkError("conflict", "precondition")
+                # Base64/digits are safe format operands; values are quoted for
+                # tmux's own command parser and are never expanded with -F.
+                remote_stamp, remote_value = "#{" + stamp_option + "}", "#{" + option + "}"
+                condition = "#{||:#{&&:#{==:" + remote_stamp + ",},#{||:#{==:" + remote_value + ",},#{==:" + remote_value + "," + value + "}}},"
+                condition += "#{||:#{&&:#{m/r:^[0-9]+$," + remote_stamp + "},#{e|<:" + remote_stamp + "," + stamp + "}},"
+                condition += "#{&&:#{==:" + remote_stamp + "," + stamp + "},#{==:" + remote_value + "," + value + "}}}}"
+                conditions.append(condition)
+                commands.extend(["set-option -t " + target + " " + option + " " + journal_quote(value),
+                                 "set-option -t " + target + " " + stamp_option + " " + stamp])
+                if field == "title":
+                    commands.append("set-option -t " + target + " @holy_title " + journal_quote(text))
+            allowed.update(("seen", "journal_timeout_ms"))
+            if "seen" in args:
+                value = args["seen"]
+                previous = row["@holy_seen_v1"]
+                if not journal_valid("@holy_seen_v1", value):
+                    raise LinkError("invalid_metadata", "admission")
+                if previous and not journal_valid("@holy_seen_v1", previous):
+                    raise LinkError("conflict", "precondition")
+                if not reconcile and previous and (journal_stamp(previous), journal_canonical(previous)) > (journal_stamp(value), journal_canonical(value)):
+                    raise LinkError("conflict", "precondition")
+                expected["@holy_seen_v1"] = value
+                conditions.append("#{==:#{@holy_seen_v1}," + previous + "}")
+                commands.append("set-option -t " + target + " @holy_seen_v1 " + journal_quote(value))
+        elif op == "modelLabel.update":
+            allowed.add("label")
+            label = args.get("label")
+            if label is None or len(label) > 64 or any(ord(char) < 32 or ord(char) == 127 or char == "#" for char in label):
+                raise LinkError("invalid_model_label", "admission")
+            target = row["pane_id"]
+            if label:
+                expected.update({"@holy_model_label": label, "@holy_model_source": "app"})
+                commands.extend(["set-option -p -t " + target + " @holy_model_label " + journal_quote(label),
+                                 "set-option -p -t " + target + " @holy_model_source app"])
+            elif row["@holy_model_source"] == "claude":
+                return {"status": "preserved_provider_label"}
+            else:
+                conditions.append("#{!=:#{@holy_model_source},claude}")
+                expected.update({"@holy_model_label": "", "@holy_model_source": ""})
+                commands.extend(["set-option -pu -t " + target + " @holy_model_label",
+                                 "set-option -pu -t " + target + " @holy_model_source"])
+            if args["socket"] == "holy":
+                for name, value in (("status-left-length", "68"),
+                                    ("status-left", '[#{=40:session_name}] "#{=21:pane_title}" '),
+                                    ("status-right-length", "96"),
+                                    ("status-right", "#{?@holy_usage_v1,#{E:@holy_usage_v1} · ,}%H:%M %d-%b-%y")):
+                    commands.append("set-option -gq " + name + " " + journal_quote(value))
+        else:
+            raise LinkError("unsupported_operation", "admission")
+        if "seen" in args:
+            timeout = args.get("journal_timeout_ms", "")
+            if not timeout.isdecimal() or not 0 < int(timeout) <= (1 << 31) - 1:
+                raise LinkError("invalid_journal_timeout", "admission")
+        if set(args) - allowed or not expected:
+            raise LinkError("invalid_metadata", "admission")
+        if reconcile:
+            matches = all(row[key] == value for key, value in expected.items())
+            if matches and "seen" in args:
+                journal_sync([row], self.collector.tmux, int(args["journal_timeout_ms"]) / 1000,
+                             restore=False, canceled=self.cancel.is_set)
+            return {"status": "applied" if matches else "unknown"}
+        command = "; ".join(commands + ["display-message -p HOLY_APPLIED"])
+        output = self.command([self.collector.tmux, "-N", "-L", args["socket"], "if-shell", "-F", "-t", row["pane_id"],
+            self.conjunction(conditions), command, "display-message -p HOLY_CONFLICT"], mutation=True)
+        if output.strip() != "HOLY_APPLIED":
+            raise LinkError("conflict", "precondition")
+        if "seen" in args:
+            fresh = self.target_row()
+            # Keep the existing host-owned journal and timeout, including
+            # producer merge rules. A failed journal commit is not success.
+            timeout = int(args.get("journal_timeout_ms", "0"))
+            if timeout <= 0 or timeout > (1 << 31) - 1:
+                raise LinkError("invalid_journal_timeout", "admission")
+            journal_sync([fresh], self.collector.tmux, timeout / 1000, restore=False, canceled=self.cancel.is_set)
+        return {"status": "applied"}
+
     def execute(self):
         op, args = self.request["op"], self.request["args"]
+        if self.cached is not None:
+            if isinstance(self.cached, Exception):
+                raise self.cached
+            return self.cached
+        if op in self.WRITES or op == "mutation.reconcile":
+            with self.target_lock():
+                return self.metadata(reconcile=op == "mutation.reconcile")
         if op == "worker.preflight":
             if "directory" in args:
                 return {"exists": "true" if os.path.isdir(args["directory"]) else "false"}
@@ -616,7 +872,11 @@ class Operation:
 
     def run(self):
         try:
-            raw = encode(self.execute())
+            result = self.execute()
+            self.finished_execution = True
+            if self.history:
+                self.history.finish(result)
+            raw = encode(result)
             self.emit("result_begin")
             count = 0
             for offset in range(0, len(raw), self.part_bytes):
@@ -625,6 +885,10 @@ class Operation:
             self.emit("result_end", parts=str(count), bytes=str(len(raw)), sha256=hashlib.sha256(raw).hexdigest())
         except Exception as error:
             failure = error if isinstance(error, LinkError) else LinkError(type(error).__name__, "operation")
+            if self.request["op"] in self.WRITES and self.dispatched and failure.stage != "precondition":
+                failure = LinkError("outcome_unknown", "operation")
+            if self.history and not self.finished_execution:
+                self.history.finish(failure)
             # The terminal response owns the one queue slot even after cancel.
             while True:
                 try:
@@ -650,7 +914,9 @@ class Agent:
         self.identity = None
         self.inventory = None
         self.operation = None
-        self.prefer_operation = False
+        self.mutation = None
+        self.mutations = MutationHistory()
+        self.next_output_lane = 0
         self.journal = None
         self.seen_request = 0
         self.frame_bytes = FRAME_BYTES
@@ -756,6 +1022,9 @@ class Agent:
             if self.operation and value.get("request_id") == self.operation.request_id:
                 self.operation.cancel.set()
                 matched = True
+            if self.mutation and value.get("request_id") == self.mutation.request_id:
+                self.mutation.cancel.set()
+                matched = True
             self.enqueue("cancel_result", request_id=value.get("request_id"), canceled=matched)
             return
         if kind != "request":
@@ -798,24 +1067,35 @@ class Agent:
         request_id = value["request_id"]
         try:
             Operation.validate(value)
-            if self.operation:
+            mutation = value["op"] in Operation.WRITES
+            if (self.mutation if mutation else self.operation):
                 raise LinkError("overloaded", "admission")
-            self.operation = Operation(value, self.collector, self.wake, self.frame_bytes)
+            history = self.mutations if mutation else None
+            cached = history.admit(value) if history else None
+            operation = Operation(value, self.collector, self.wake, self.frame_bytes, history, cached)
+            if mutation:
+                self.mutation = operation
+            else:
+                self.operation = operation
             self.enqueue("accepted", request_id=request_id)
         except LinkError as error:
             self.enqueue("error", request_id=request_id, code=error.code, stage=error.stage, retry="none")
 
-    def operation_frame(self):
-        if not self.operation:
+    def operation_frame(self, mutation=False):
+        operation = self.mutation if mutation else self.operation
+        if not operation:
             return b""
         try:
-            kind, values = self.operation.output.get_nowait()
+            kind, values = operation.output.get_nowait()
         except queue.Empty:
             return b""
-        result = self.frame(kind, request_id=self.operation.request_id, **values)
+        result = self.frame(kind, request_id=operation.request_id, **values)
         if kind in ("result_end", "error"):
-            self.operation.close()
-            self.operation = None
+            operation.close()
+            if mutation:
+                self.mutation = None
+            else:
+                self.operation = None
         return result
 
     def inventory_frame(self):
@@ -877,12 +1157,17 @@ class Agent:
                 if not self.pending:
                     if self.control:
                         self.pending = self.control.pop(0)
-                    elif self.prefer_operation:
-                        self.pending = self.operation_frame() or self.inventory_frame()
-                        self.prefer_operation = False
                     else:
-                        self.pending = self.inventory_frame() or self.operation_frame()
-                        self.prefer_operation = True
+                        # One frame per class per turn. A large Board/Archive
+                        # result cannot monopolize the inventory or journal link.
+                        lanes = (self.inventory_frame, self.operation_frame,
+                                 lambda: self.operation_frame(mutation=True))
+                        for advance in range(len(lanes)):
+                            lane = (self.next_output_lane + advance) % len(lanes)
+                            self.pending = lanes[lane]()
+                            if self.pending:
+                                self.next_output_lane = (lane + 1) % len(lanes)
+                                break
                 if self.pending:
                     try:
                         written = os.write(self.output, self.pending)
@@ -910,6 +1195,8 @@ class Agent:
                 self.inventory.close()
             if self.operation:
                 self.operation.close()
+            if self.mutation:
+                self.mutation.close()
             if self.journal:
                 self.journal.close()
             self.selector.close()
