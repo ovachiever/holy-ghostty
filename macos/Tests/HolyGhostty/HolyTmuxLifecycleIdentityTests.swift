@@ -57,6 +57,17 @@ struct HolyTmuxLifecycleIdentityTests {
         #expect(identity.sessionName == "holy-shell-35-shell-CDF0B8FC")
     }
 
+    @Test func remoteLifecycleRetainsTheObservedIncarnationAndRefusesAnUnboundName() throws {
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Remote")
+        spec.transport = .init(kind: .ssh, hostLabel: "Remote", sshDestination: "fixture")
+        spec.tmux = .init(socketName: "holy", sessionName: "same-name", createIfMissing: false)
+        #expect(HolyTmuxLiveIdentity(exactLaunchSpec: spec) == nil)
+        let binding = HolyHostLinkSessionIdentity(socket: "holy", serverEpoch: String(repeating: "a", count: 64),
+                                                 sessionID: "$12", created: "123")
+        spec.tmux?.observedIdentity = binding
+        #expect(try #require(HolyTmuxLiveIdentity(exactLaunchSpec: spec)).observedIdentity == binding)
+    }
+
     @Test func incompletePersistedIdentityStillRequiresLiveDiscovery() {
         var missingName = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
         missingName.tmux = .init(socketName: "holy", sessionName: nil, createIfMissing: true)

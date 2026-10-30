@@ -18,9 +18,9 @@ enum HolyTmuxCommandBuilder {
         return copy
     }
 
-    static func surfaceConfiguration(for launchSpec: HolySessionLaunchSpec) -> Ghostty.SurfaceConfiguration {
+    static func surfaceConfiguration(for launchSpec: HolySessionLaunchSpec, viewerID: UUID? = nil) -> Ghostty.SurfaceConfiguration {
         let realizedLaunchSpec = realizedLaunchSpec(launchSpec)
-        let launchCommand = command(for: realizedLaunchSpec)
+        let launchCommand = command(for: realizedLaunchSpec, viewerID: viewerID)
 
         var config = Ghostty.SurfaceConfiguration()
         config.workingDirectory = realizedLaunchSpec.transport.isRemote ? nil : realizedLaunchSpec.workingDirectory
@@ -49,8 +49,8 @@ enum HolyTmuxCommandBuilder {
         return "holy-\(stem)-\(suffix)"
     }
 
-    static func command(for launchSpec: HolySessionLaunchSpec) -> String? {
-        launchScript(for: launchSpec)
+    static func command(for launchSpec: HolySessionLaunchSpec, viewerID: UUID? = nil) -> String? {
+        launchScript(for: launchSpec, viewerID: viewerID)
     }
 
     /// Create-only variant for the crash-restore engine: identical tmux
@@ -73,7 +73,7 @@ enum HolyTmuxCommandBuilder {
         )
     }
 
-    private static func launchScript(for launchSpec: HolySessionLaunchSpec) -> String? {
+    private static func launchScript(for launchSpec: HolySessionLaunchSpec, viewerID: UUID?) -> String? {
         guard let localScript = localLaunchScript(for: launchSpec, attach: true) else {
             return launchSpec.command?.holyTrimmed.nilIfEmpty
         }
@@ -90,7 +90,7 @@ enum HolyTmuxCommandBuilder {
             guard let remoteWrapper = try? remoteLaunchWrapper(
                 destination: destination,
                 sessionKey: sessionKey,
-                localScript: localScript
+                localScript: "export HOLY_VIEWER_ID=\(posixQuote((viewerID ?? UUID()).uuidString)); \(localScript)"
             ) else {
                 return nil
             }

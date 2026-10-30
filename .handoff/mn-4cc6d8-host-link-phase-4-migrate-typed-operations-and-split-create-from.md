@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:ab65362544b069a5be09b4932fe4ca8ff8fe86b08073001acb683aab55de69b4
+binding: sha256:e1d0f12e2f35c9522d32f08b19716cd3d7d8363db2c4b8331aca5e395097eef8
 ---
 
 # Handoff: [HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach
@@ -172,3 +172,27 @@ in `lint-bridge.log`; final ReleaseLocal build in `build-bridge-final.log`.
 Earlier failed Swift fixture compilation is retained in `swift-bridge-1.log`.
 No app-hosted tests, installs, live session interruption or pushes. Rich discovery,
 verified lifecycle, exact viewer detach and detached-create/exact-attach remain.
+
+## P4 continuation, 2026-10-30: discovery and session action increment
+
+P4 remains **in progress**. Typed rich discovery now completes the Hosts detail
+pass; remote lifecycle retains immutable observed identity; viewer repair detaches
+only its own terminal UUID. Removed their per-call SSH paths and unused broad
+session detach/title shell builders. Local discovery/classification shares the
+fixed inspector resource. Local lifecycle remains local. tmux versions before 3.8
+explicitly refuse viewer detach because they cannot prove per-client token
+ownership with I/e; no upgrades or live changes occurred.
+
+Evidence under `.dev/host-link-p4/`: `python-session-all.log` has 65 passing Apple
+Python tests; `python-session-315.log` has six passing Python 3.15 session tests;
+`swift-session-all.log` has 51 passing Swift functions / 74 parameter invocations;
+`python-session-source.log` has six passing ownership gates; `lint-session-final.log`
+is strict lint for new/changed boundaries and tests; `lint-session-existing.log`
+records existing warnings in the large session/store files. `build-session-2.log`
+is the successful ReleaseLocal build, including the bundled zsh resource.
+
+Retained failures include the fixture's unsupported ping command, a real tmux
+L: outer-context race caught by the external-viewer-move test, and an app compile
+error referencing a locally scoped error callback. All were corrected and checked.
+No app-hosted tests or installs. Detached creation, exact attach-only retry,
+complete operation inventory and final P4 acceptance still remain.

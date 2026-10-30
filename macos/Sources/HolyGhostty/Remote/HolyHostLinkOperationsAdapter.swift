@@ -41,6 +41,25 @@ enum HolyHostLinkOperationsAdapter {
                         "session_id": identity.sessionID, "created": identity.created, "uid": pane["socket_owner"]])
     }
 
+    static func lifecycleTarget(_ identity: HolyTmuxLiveIdentity, timeout: TimeInterval) async throws -> (String, [String: String]) {
+        guard let route = identity.transport.sshDestination, let expected = identity.observedIdentity,
+              expected.socket == (identity.socketName ?? "default") else {
+            throw HolyHostLinkFailure(code: "identity_not_bound", stage: "precondition")
+        }
+        let host = HolyRemoteHostRecord(label: identity.transport.hostLabel ?? route,
+                                       sshDestination: route, tmuxSocketName: identity.socketName)
+        let evidence = try await HolyHostLinkHostsAdapter.shared.evidence(host: host, timeout: timeout)
+        switch evidence.presence(scope: expected.socket, name: identity.sessionName, expected: expected) {
+        case .present, .absent: break
+        case let .unknown(reason): throw HolyHostLinkFailure(code: reason, stage: "precondition")
+        }
+        guard let pane = evidence.completePanes.first(where: { $0.identity.serverEpoch == expected.serverEpoch }) else {
+            throw HolyHostLinkFailure(code: "server_identity_unavailable", stage: "precondition")
+        }
+        return (route, ["socket": expected.socket, "server_epoch": expected.serverEpoch,
+                        "session_id": expected.sessionID, "created": expected.created, "uid": pane["socket_owner"]])
+    }
+
     static func key(route: String, kind: HolyHostLinkOperation.Kind, target: [String: String]) throws -> String {
         let coordinates = target.filter { ["socket", "server_epoch", "session_id", "created", "uid"].contains($0.key) }
         let data = try JSONSerialization.data(withJSONObject: ["route": route, "kind": kind.rawValue, "target": coordinates], options: [.sortedKeys])

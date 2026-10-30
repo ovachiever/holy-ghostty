@@ -40,6 +40,38 @@ extension HolyHostLinkProcessTests {
         try await fixture.close()
     }
 
+    @Test func richInspectionAndVerifiedKillShareSSHAndPreserveOtherSessions() async throws {
+        let fixture = try MonitoringSSHFixture()
+        let launch = try fixture.launch()
+        let registry = HolyHostLinkRegistry(launch: { _ in launch })
+        do {
+            _ = try fixture.tmux(["new-session", "-d", "-s", "typed-victim", "sleep 600"])
+            let observation = try await fixture.read(registry, owner: "lifecycle", journal: false)
+            let panes = try #require(observation.snapshot).rows.map(HolyHostLinkPane.init)
+            let pane = try #require(panes.first { $0["session_name"] == "typed-victim" })
+            let args = ["socket": fixture.socket, "server_epoch": pane.identity.serverEpoch,
+                        "session_id": pane.identity.sessionID, "created": pane.identity.created, "uid": pane["socket_owner"]]
+            let rich = try await registry.perform(route: fixture.route, operation: .init(
+                kind: .sessionInspect, arguments: args, budgetMilliseconds: 5_000))
+            #expect(try rich.require("stdout").hasPrefix("typed-victim\u{1F}"))
+            let killed = try await registry.perform(route: fixture.route, operation: .init(
+                kind: .sessionKill, arguments: args, budgetMilliseconds: 5_000, operationID: UUID(), operationOrder: 1))
+            #expect(killed.values["outcome"] == "killed")
+            let probe = try await registry.perform(route: fixture.route, operation: .init(
+                kind: .sessionProbe, arguments: args, budgetMilliseconds: 5_000))
+            #expect(probe.values["status"] == "absent")
+            #expect(try fixture.tmux(["display-message", "-p", "-t", "=preserved:", "#{session_id}"]) == "$0")
+            #expect(try fixture.sshSessionCount() == 1)
+            let retired = try #require(await registry.remove(route: fixture.route))
+            #expect(retired.started == 1 && retired.reaped == 1 && retired.openDescriptors == 0)
+        } catch {
+            await registry.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        try await fixture.close()
+    }
+
     @Test func actualBridgeManifestInstallsAndRemovesOverRealSSHWithoutTouchingTheHostedSession() async throws {
         let fixture = try MonitoringSSHFixture()
         let launch = try fixture.launch()

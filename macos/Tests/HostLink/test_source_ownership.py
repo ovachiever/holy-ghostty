@@ -11,7 +11,8 @@ class SourceOwnershipTests(unittest.TestCase):
         sources = ROOT / "macos/Sources/HolyGhostty"
         for name in ("Board/HolyMannaBoardClient.swift", "Board/HolyMannaBoardWorker.swift",
                      "Archive/HolyArchiveRemoteQuery.swift", "Tmux/HolyTmuxSessionMetadata.swift",
-                     "Remote/HolyRemoteAgentStateBridgeService.swift",
+                     "Remote/HolyRemoteAgentStateBridgeService.swift", "Remote/HolyRemoteTmuxDiscoveryService.swift",
+                     "Tmux/HolyTmuxLifecycleService.swift", "Workspace/HolyWorkspaceStore.swift",
                      "Git/HolyGitClient.swift", "Inbox/HolyGitHubInboxSource.swift"):
             path = sources / name
             text = path.read_text()
@@ -22,7 +23,8 @@ class SourceOwnershipTests(unittest.TestCase):
         source = (REMOTE / "HolyRemoteTmuxDiscoveryService.swift").read_text()
         entry = source.split("    func discoverHostsSessions(", 1)[1].split("    private func discoverHostsInventory(", 1)[0]
         self.assertEqual(entry.count("HolyHostLinkHostsAdapter.shared.refresh("), 1)
-        self.assertIn("return try await HolyHostLinkHostsAdapter.shared.refresh(", entry)
+        self.assertIn("discoverSessionsThrowing(for: host, timeout: timeout", entry)
+        self.assertIn("await onProgress(details, progress)", entry)
         for legacy in ("acquireControl", "runSSH", "runRemote", "controlCommand", "catch"):
             self.assertNotIn(legacy, entry)
         self.assertIn("runLocalDiscovery", entry)
@@ -64,7 +66,7 @@ class SourceOwnershipTests(unittest.TestCase):
 
     def test_remote_restore_waits_before_starting_io_or_writing_metadata(self):
         session = (ROOT / "macos/Sources/HolyGhostty/Session/HolySession.swift").read_text()
-        self.assertIn("deferRemoteAttachment ? nil : record.launchSpec.surfaceConfiguration", session)
+        self.assertIn("deferRemoteAttachment ? nil : HolyTmuxCommandBuilder.surfaceConfiguration", session)
         for function in ("requestTmuxModelLabel(", "requestTmuxSessionMetadataSync("):
             body = session.split("    private func " + function, 1)[1]
             self.assertIn("guard !awaitsRemoteObservation else { return }", body.split("\n    }", 1)[0])

@@ -807,11 +807,18 @@ final class HolyWorkspaceStore: ObservableObject {
             return false
         }
         let intendedSpec = session.record.launchSpec
-        let detachCommand = session.awaitsRemoteObservation ? nil : HolyTmuxClientDetachCommand.command(for: session.record.launchSpec)
-        if let detachCommand {
-            _ = await Task.detached(priority: .utility) {
-                detachCommand.run()
-            }.value
+        if !session.awaitsRemoteObservation, intendedSpec.transport.isRemote {
+            do {
+                let (route, target) = try await HolyHostLinkOperationsAdapter.target(intendedSpec)
+                var arguments = target
+                arguments["viewer_id"] = session.viewerID.uuidString
+                _ = try await HolyHostLinkOperationsAdapter.mutate(route: route,
+                    operation: .init(kind: .viewerDetach, arguments: arguments, budgetMilliseconds: 12_000),
+                    key: "host_link_viewer_" + session.viewerID.uuidString)
+            } catch {
+                session.remoteAttachmentIssue = "Could not safely detach this terminal: \(error.localizedDescription)"
+                return false
+            }
         }
         if let remoteEvidence {
             guard await HolyHostLinkHostsAdapter.routes.isCurrent(remoteEvidence, scope: session.record.launchSpec.tmux?.socketName ?? "default") else { return false }
@@ -5300,148 +5307,6 @@ private struct HolyCoordinationSummaryContext {
     let runtimeActivityKind: HolySessionActivityKind
 }
 
-private struct HolyTmuxClientDetachCommand: Sendable {
-    let executableURL: URL
-    let arguments: [String]
-
-    static func command(for launchSpec: HolySessionLaunchSpec) -> Self? {
-        let realizedLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
-        guard realizedLaunchSpec.transport.isRemote,
-              let destination = realizedLaunchSpec.transport.sshDestination?.holyTerminatorTrimmed.nilIfEmpty,
-              let tmux = realizedLaunchSpec.tmux?.normalized,
-              let sessionName = tmux.sessionName?.holyTerminatorTrimmed.nilIfEmpty else {
-            return nil
-        }
-
-        return make(destination: destination, socketName: tmux.socketName?.holyTerminatorTrimmed.nilIfEmpty, sessionName: sessionName)
-    }
-
-    static func make(destination: String, socketName: String?, sessionName: String) -> Self? {
-        var tmuxArguments = ["tmux"]
-        if let socketName {
-            tmuxArguments += ["-L", socketName]
-        }
-        tmuxArguments += ["detach-client", "-s", sessionName]
-
-        guard let command = try? HolySSHTransportManager.shared.command(
-            destination: destination,
-            purpose: .control,
-            options: [
-                "-o", "ConnectTimeout=5",
-                "-o", "BatchMode=yes",
-            ],
-            remoteCommand: ["zsh", "-lc", shellCommand(tmuxArguments)]
-        ) else {
-            return nil
-        }
-        return Self(
-            executableURL: command.executableURL,
-            arguments: command.arguments
-        )
-    }
-
-    func run() -> Bool {
-        let process = Process()
-        process.executableURL = executableURL
-        process.arguments = arguments
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            return false
-        }
-    }
-
-    private static func shellCommand(_ arguments: [String]) -> String {
-        arguments.map(posixQuote).joined(separator: " ")
-    }
-
-    private static func posixQuote(_ value: String) -> String {
-        if value.isEmpty {
-            return "''"
-        }
-
-        let escaped = value.replacingOccurrences(of: "'", with: "'\"'\"'")
-        return "'\(escaped)'"
-    }
-}
-
-private struct HolyTmuxSessionTitleUpdateCommand: Sendable {
-    let executableURL: URL
-    let arguments: [String]
-
-    static func command(for launchSpec: HolySessionLaunchSpec, title: String) -> Self? {
-        let realizedLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
-        guard let tmux = realizedLaunchSpec.tmux?.normalized,
-              let sessionName = tmux.sessionName?.holyTerminatorTrimmed.nilIfEmpty,
-              let title = title.holyTerminatorTrimmed.nilIfEmpty else {
-            return nil
-        }
-
-        var tmuxArguments = ["tmux"]
-        if let socketName = tmux.socketName?.holyTerminatorTrimmed.nilIfEmpty {
-            tmuxArguments += ["-L", socketName]
-        }
-        tmuxArguments += ["set-option", "-q", "-t", sessionName, "@holy_title", title]
-
-        if realizedLaunchSpec.transport.isRemote {
-            guard let destination = realizedLaunchSpec.transport.sshDestination?.holyTerminatorTrimmed.nilIfEmpty else {
-                return nil
-            }
-
-            guard let command = try? HolySSHTransportManager.shared.command(
-                destination: destination,
-                purpose: .control,
-                remoteCommand: ["zsh", "-lc", shellCommand(tmuxArguments)]
-            ) else {
-                return nil
-            }
-            return Self(
-                executableURL: command.executableURL,
-                arguments: command.arguments
-            )
-        }
-
-        return Self(
-            executableURL: URL(fileURLWithPath: "/usr/bin/env"),
-            arguments: tmuxArguments
-        )
-    }
-
-    func run() -> Bool {
-        let process = Process()
-        process.executableURL = executableURL
-        process.arguments = arguments
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            return false
-        }
-    }
-
-    private static func shellCommand(_ arguments: [String]) -> String {
-        arguments.map(posixQuote).joined(separator: " ")
-    }
-
-    private static func posixQuote(_ value: String) -> String {
-        if value.isEmpty {
-            return "''"
-        }
-
-        let escaped = value.replacingOccurrences(of: "'", with: "'\"'\"'")
-        return "'\(escaped)'"
-    }
-}
-
 private extension String {
     var holyTerminatorTrimmed: String {
         trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5579,18 +5444,6 @@ private extension HolySessionActivityKind {
 
 #if DEBUG
 extension HolyWorkspaceStore {
-    static func detachCommandArgumentsForTesting(
-        destination: String,
-        socketName: String?,
-        sessionName: String
-    ) -> [String] {
-        HolyTmuxClientDetachCommand.make(
-            destination: destination,
-            socketName: socketName,
-            sessionName: sessionName
-        )?.arguments ?? []
-    }
-
     static func terminationCommandForTesting(
         launchSpec: HolySessionLaunchSpec
     ) -> (executablePath: String, arguments: [String])? {

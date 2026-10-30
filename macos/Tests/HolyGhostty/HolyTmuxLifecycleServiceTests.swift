@@ -155,7 +155,7 @@ struct HolyTmuxLifecycleServiceTests {
         #expect(posix.contains("Resource temporarily unavailable"))
     }
 
-    @Test func remoteKillCommandTargetsExactIdentityOverSSH() throws {
+    @Test func remoteLifecycleCannotUseTheLegacyShellRenderer() throws {
         let identity = try #require(HolyTmuxLiveIdentity(
             transport: .init(kind: .ssh, hostLabel: "Remote", sshDestination: "erik@example-host"),
             socketName: "holy",
@@ -164,14 +164,8 @@ struct HolyTmuxLifecycleServiceTests {
         let command = HolyTmuxLifecycleCommand.killCommand(for: identity)
 
         #expect(command.isRemote)
-        #expect(command.executablePath == "/bin/zsh")
-        let script = command.arguments.last ?? ""
-        #expect(script.contains("'/usr/bin/ssh'"))
-        #expect(script.contains("zsystem flock -e -t 0"))
-        #expect(script.contains("'--' 'erik@example-host'"))
-        #expect(script.contains("kill-session"))
-        #expect(script.contains("=demo"))
-        #expect(script.contains("-L"))
+        #expect(command.executablePath == "/usr/bin/false")
+        #expect(command.arguments.isEmpty)
     }
 
     // MARK: - Live integration on isolated sockets

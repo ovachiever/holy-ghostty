@@ -978,7 +978,7 @@ private struct HolyRosterRow: View {
                     .help(killError)
             }
 
-            if let issue = session.metadataSyncIssue {
+            if let issue = session.remoteAttachmentIssue ?? session.metadataSyncIssue {
                 Label(issue, systemImage: "exclamationmark.triangle")
                     .font(.system(size: 9))
                     .foregroundStyle(HolyGhosttyTheme.danger)

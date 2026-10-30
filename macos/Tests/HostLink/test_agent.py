@@ -19,7 +19,7 @@ AGENT = ROOT / "macos/Sources/HolyGhostty/Remote/HostLink/holy_host_agent.py"
 BOOTSTRAP = AGENT.with_name("holy_host_bootstrap.py")
 def helper_source():
     source = AGENT.with_name("holy_host_journal.py").read_bytes() + b"\n"
-    for name, symbol in (("holy_host_archive.py", "ARCHIVE_PROGRAM"), ("holy_host_bridge.py", "BRIDGE_PROGRAM")):
+    for name, symbol in (("holy_host_archive.py", "ARCHIVE_PROGRAM"), ("holy_host_bridge.py", "BRIDGE_PROGRAM"), ("holy_host_inspect.zsh", "INSPECT_PROGRAM")):
         source += symbol.encode() + b" = " + repr(AGENT.with_name(name).read_text()).encode() + b"\n"
     return source + AGENT.read_bytes()
 

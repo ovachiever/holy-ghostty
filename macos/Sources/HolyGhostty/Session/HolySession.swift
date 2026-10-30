@@ -154,6 +154,7 @@ final class HolySession: ObservableObject, Identifiable {
     let id: UUID
     let surfaceView: Ghostty.SurfaceView
     let awaitsRemoteObservation: Bool
+    let viewerID = UUID()
 
     @Published private(set) var record: HolySessionRecord
     @Published private(set) var phase: HolySessionPhase = .active
@@ -175,6 +176,7 @@ final class HolySession: ObservableObject, Identifiable {
     /// directory Holy recorded at creation.
     @Published private(set) var observedWorkingDirectory: String?
     @Published private(set) var metadataSyncIssue: String?
+    @Published var remoteAttachmentIssue: String?
     private var metadataConflicts: Set<HolyTmuxSessionMetadataMerge.Field> = []
     private var discoveredMetadata: HolyTmuxSessionMetadataSnapshot = .empty
     /// Shared identity used by roster, board/coord joins, archive, and restore.
@@ -218,7 +220,7 @@ final class HolySession: ObservableObject, Identifiable {
         self.id = record.id
         self.record = record
         self.awaitsRemoteObservation = deferRemoteAttachment
-        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: deferRemoteAttachment ? nil : record.launchSpec.surfaceConfiguration,
+        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: deferRemoteAttachment ? nil : HolyTmuxCommandBuilder.surfaceConfiguration(for: record.launchSpec, viewerID: viewerID),
             uuid: record.id, startImmediately: !deferRemoteAttachment)
         self.activityAt = record.updatedAt
         surfaceView.setFrameSize(Self.detachedSurfaceFallbackSize)

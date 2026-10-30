@@ -71,24 +71,6 @@ struct HolyTmuxCommandFlagTests {
         #expect(!wrapper.contains("BatchMode"))
     }
 
-    // Detach commands are headless; without ConnectTimeout+BatchMode one
-    // unreachable host stalls Sync for the full kernel TCP timeout per
-    // session (the old minutes-long hang).
-    @MainActor
-    @Test func detachCommandFailsFast() {
-        let arguments = HolyWorkspaceStore.detachCommandArgumentsForTesting(
-            destination: "erik@example-host",
-            socketName: "holy",
-            sessionName: "demo"
-        )
-        let wrapper = arguments.last ?? ""
-        #expect(arguments.first == "-c")
-        #expect(wrapper.contains("'ConnectTimeout=5'"))
-        #expect(wrapper.contains("'BatchMode=yes'"))
-        #expect(wrapper.contains("'/usr/bin/ssh'"))
-        #expect(wrapper.contains("'--' 'erik@example-host'"))
-    }
-
     // A Dock/Finder launch does not inherit Homebrew's bin directory. Local
     // termination must resolve tmux through the same login shell used by local
     // session launch instead of relying on the GUI process PATH.
@@ -143,15 +125,8 @@ struct HolyTmuxCommandFlagTests {
             socketName: nil,
             sessionName: "demo"
         )
-        let remoteScript = command?.arguments.last ?? ""
-
-        #expect(command?.executablePath == "/bin/zsh")
-        #expect(remoteScript.contains("'/usr/bin/ssh'"))
-        #expect(remoteScript.contains("'--' 'remote.example'"))
-        #expect(remoteScript.contains("unset TMUX TMUX_PANE"))
-        #expect(!remoteScript.contains("unset TMUX TMUX_PANE TMUX_TMPDIR"))
-        #expect(remoteScript.contains("kill-session"))
-        #expect(remoteScript.contains("=demo"))
+        #expect(command?.executablePath == "/usr/bin/false")
+        #expect(command?.arguments.isEmpty == true)
     }
 
     @MainActor

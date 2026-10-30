@@ -588,8 +588,8 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe"}
-    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe"}
+    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach"}
     TARGET_KEYS = {"socket", "server_epoch", "session_id", "created", "uid"}
 
     @staticmethod
@@ -627,6 +627,22 @@ class Operation:
                     uuid.UUID(args["original_operation_id"])
             except (TypeError, ValueError, AttributeError):
                 raise LinkError("invalid_bridge_identity", "admission")
+            return
+        if original == "viewer.detach":
+            Operation.validate_target(args)
+            allowed = Operation.TARGET_KEYS | {"viewer_id"} | ({"original_op"} if request["op"] == "mutation.reconcile" else set())
+            if set(args) != allowed or has_body:
+                raise LinkError("invalid_viewer_arguments", "admission")
+            try:
+                uuid.UUID(args["viewer_id"])
+            except (TypeError, ValueError, AttributeError):
+                raise LinkError("invalid_viewer_identity", "admission")
+            return
+        if original in ("session.inspect", "session.probe", "session.killVerified"):
+            Operation.validate_target(args)
+            allowed = Operation.TARGET_KEYS | ({"original_op"} if request["op"] == "mutation.reconcile" else set())
+            if set(args) != allowed or has_body:
+                raise LinkError("invalid_session_arguments", "admission")
             return
         if original in ("metadata.compareAndSet", "modelLabel.update"):
             Operation.validate_target(args)
@@ -882,7 +898,7 @@ class Operation:
 
     def target_row(self):
         args = self.request["args"]
-        fields = list(dict.fromkeys(FIELDS + IDENTITY_FIELDS + ("@holy_model_label", "@holy_model_source")))
+        fields = list(dict.fromkeys(FIELDS + IDENTITY_FIELDS + ("@holy_model_label", "@holy_model_source", "pane_pid", "version")))
         decoder = TmuxDecoder()
         fmt = "\t".join("#{q:" + field + "}" for field in fields)
         prefix = [self.collector.tmux, "-N", "-L", args["socket"]]
@@ -916,6 +932,92 @@ class Operation:
                 raise LinkError("invalid_target", "precondition")
             conditions.append("#{==:#{" + key + "}," + row[key] + "}")
         return conditions
+
+    def viewer_detach(self, reconcile=False):
+        args = self.request["args"]
+        if not self.session_presence():
+            return {"status": "applied", "outcome": "already_detached"}
+        row = self.target_row()
+        version = re.match(r"([0-9]+)\.([0-9]+)", row["version"])
+        if not version or tuple(map(int, version.groups())) < (3, 8):
+            # I/e exposes each terminal client's own environment from 3.8.
+            # Older servers cannot prove token ownership; never broad-detach.
+            raise LinkError("viewer_identity_unsupported", "precondition")
+        prefix = [self.collector.tmux, "-N", "-L", args["socket"]]
+        decoder = TmuxDecoder()
+        fields = ("client_name", "client_pid", "client_created", "session_id")
+        fmt = "\t".join("#{q:" + key + "}" for key in fields) + "\t#{q:#{I/e:HOLY_VIEWER_ID}}"
+        raw = self.command(prefix + ["list-clients", "-F", fmt])
+        clients = list(decoder.feed(raw.encode("utf-8")))
+        decoder.finish()
+        if any(len(client) != 5 for client in clients):
+            raise LinkError("invalid_viewer_identity", "precondition")
+        matching = [client for client in clients if client[3] == args["session_id"] and client[4] == args["viewer_id"]]
+        if len(matching) > 1:
+            raise LinkError("ambiguous_viewer", "precondition")
+        if not matching:
+            return {"status": "applied", "outcome": "already_detached"}
+        if reconcile:
+            return {"status": "unknown"}
+        name, pid, created, session_id, token = matching[0]
+        if not re.fullmatch(r"/dev/[A-Za-z0-9/_-]+", name) or not pid.isdecimal() or not created.isdecimal():
+            raise LinkError("invalid_viewer_identity", "precondition")
+        own_client = self.conjunction(["#{==:#{client_name}," + name + "}",
+            "#{==:#{client_pid}," + pid + "}", "#{==:#{client_created}," + created + "}",
+            # L: retains the outer target's session context. client_session
+            # is the actual loop client's current session, including moves.
+            "#{==:#{client_session},#{session_name}}", "#{==:#{I/e:HOLY_VIEWER_ID}," + token + "}"])
+        owns = "#{==:#{L:#{?" + own_client + ",OWNED,}},OWNED}"
+        condition = self.conjunction(self.identity_conditions(row) + [owns])
+        output = self.command(prefix + ["if-shell", "-F", "-t", row["pane_id"], condition,
+            "detach-client -t " + journal_quote(name) + " ; display-message -p HOLY_DETACHED",
+            "display-message -p HOLY_CONFLICT"], mutation=True)
+        if output.strip() != "HOLY_DETACHED":
+            raise LinkError("conflict", "precondition")
+        return {"status": "applied", "outcome": "detached"}
+
+    def session_presence(self):
+        args = self.request["args"]
+        epoch, members, _ = self.collector.census(args["socket"], self.cancel, self.deadline - time.monotonic())
+        if epoch != args["server_epoch"]:
+            raise LinkError("identity_changed", "precondition")
+        # A complete same-incarnation census can prove exact absence. A dead
+        # socket or permission error cannot and propagates as unknown.
+        return any(member[0] == args["session_id"] and member[1] == args["created"] for member in members)
+
+    def session(self, reconcile=False):
+        args = self.request["args"]
+        op = args.get("original_op") if reconcile else self.request["op"]
+        present = self.session_presence()
+        if reconcile:
+            return {"status": "unknown" if present else "applied", "outcome": "already_absent"}
+        if op == "session.probe":
+            return {"status": "present" if present else "absent"}
+        if not present:
+            if op == "session.killVerified":
+                return {"status": "applied", "outcome": "already_absent"}
+            raise LinkError("identity_changed", "precondition")
+        row = self.target_row()
+        if op == "session.inspect":
+            # Fixed classifier shared with local discovery. Target names are
+            # data; every query uses the immutable ID. Publish only if the
+            # target and selected pane still match the before observation.
+            output = self.command(["/bin/zsh", "-c", INSPECT_PROGRAM, "holy-session-inspect",
+                args["socket"], row["session_name"], "1", args["session_id"]])
+            after = self.target_row()
+            if any(row[key] != after[key] for key in ("session_name", "pane_id", "pane_current_path", "pane_pid")):
+                raise LinkError("identity_changed", "precondition")
+            return {"stdout": output}
+        output = self.command([self.collector.tmux, "-N", "-L", args["socket"], "if-shell", "-F", "-t", row["pane_id"],
+            self.conjunction(self.identity_conditions(row)),
+            "kill-session -t " + row["session_id"] + " ; display-message -p HOLY_KILLED",
+            "display-message -p HOLY_CONFLICT"], mutation=True)
+        # kill-session destroys synchronously. This marker is queued after
+        # destruction, even when the last session causes server shutdown.
+        # Lost marker/reply remains unknown; never infer absence from stderr.
+        if output.strip() != "HOLY_KILLED":
+            raise LinkError("conflict", "precondition")
+        return {"status": "applied", "outcome": "killed"}
 
     def metadata(self, reconcile=False):
         args = self.request["args"]
@@ -1043,10 +1145,16 @@ class Operation:
             return {"home": os.path.realpath(os.path.expanduser("~")), "uid": str(os.getuid()), "host_boot_id": self.collector.boot}
         if op in ("bridge.probe", "bridge.install", "bridge.remove") or args.get("original_op") in ("bridge.install", "bridge.remove"):
             return self.bridge(reconcile=op == "mutation.reconcile")
+        if op in ("session.inspect", "session.probe"):
+            return self.session()
         if op in self.WRITES or op == "mutation.reconcile":
             with self.target_lock():
                 if op == "board.action" or args.get("original_op") == "board.action":
                     return self.board(reconcile=op == "mutation.reconcile")
+                if op == "viewer.detach" or args.get("original_op") == "viewer.detach":
+                    return self.viewer_detach(reconcile=op == "mutation.reconcile")
+                if op == "session.killVerified" or args.get("original_op") == "session.killVerified":
+                    return self.session(reconcile=op == "mutation.reconcile")
                 return self.metadata(reconcile=op == "mutation.reconcile")
         if op in ("board.state", "board.estate"):
             return self.board()

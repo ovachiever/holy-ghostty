@@ -323,3 +323,35 @@ helper recovery, foreign edits, cancellation waiting for the account lock and
 same-ID changed-payload rejection. A real isolated SSH test uses the production
 manifest and preserves its hosted tmux session. Uploads rotate between admitted
 lanes; control frames keep priority over body parts.
+
+## P4 rich inspection, lifecycle and exact viewer detach
+
+Remote rich discovery uses typed `session.inspect` requests on the shared link.
+The existing classifier is a fixed bundled zsh resource, also used locally;
+arguments are data and per-session reads use immutable IDs. Core inventory
+publishes first, and only a complete identity-checked enrichment pass publishes
+full detail/timestamps. The existing Hosts 30-second request budget applies per
+inspection; no whole-fleet deadline was introduced.
+
+Remote probe/kill retain observed server incarnation and immutable session ID.
+A complete same-incarnation census can prove absence; socket errors cannot.
+Kill's synchronous tmux queue guard verifies identity before destruction and
+prints its completion marker after destruction, including the last-session case.
+Lost replies reconcile, never replay against a reused name. Local lifecycle
+execution remains local. Remote shell lifecycle rendering fails closed.
+
+Every terminal instance has a fresh viewer UUID, separate from persisted session
+identity. `viewer.detach` checks that UUID in the actual client's environment,
+plus name/PID/creation time and current session, inside tmux's command queue.
+It never uses session-wide detach. The existing 12-second lifecycle budget also
+bounds detach. Failed/ambiguous repair is visible on the session row.
+This ownership proof uses tmux 3.8's I/e format; older servers report
+`viewer_identity_unsupported` without detaching anyone. No remote upgrade occurs.
+The [official format table](https://github.com/tmux/tmux/wiki/Formats) identifies
+that capability's version. The L: loop retains the outer session context, so the
+guard uses client_session to catch a viewer moving between inspect and detach.
+
+Fixtures cover two helpers, external replacement/move, exact client preservation,
+kill reply loss, helper restart, dead/new server refusal, last-session positive
+receipt, and real SSH inspection/kill on one control channel. No live user session
+is part of these tests.

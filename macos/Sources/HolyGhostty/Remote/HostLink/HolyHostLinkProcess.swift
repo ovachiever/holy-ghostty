@@ -50,22 +50,22 @@ struct HolyHostLinkLaunch: Sendable {
             throw HolyHostLinkFailure(code: "bundled_helper_missing", stage: "bootstrap", blocked: true)
         }
         var programs = try journalSource() + "\n"
-        for (name, symbol) in [("holy_host_archive", "ARCHIVE_PROGRAM"), ("holy_host_bridge", "BRIDGE_PROGRAM")] {
+        for (name, ext, symbol) in [("holy_host_archive", "py", "ARCHIVE_PROGRAM"), ("holy_host_bridge", "py", "BRIDGE_PROGRAM"), ("holy_host_inspect", "zsh", "INSPECT_PROGRAM")] {
             programs += symbol + " = __import__('base64').b64decode('"
-                + (try Data(bundledProgram(name).utf8)).base64EncodedString() + "').decode('utf-8')\n"
+                + (try Data(bundledProgram(name, extension: ext).utf8)).base64EncodedString() + "').decode('utf-8')\n"
         }
         return (try String(contentsOf: loader, encoding: .utf8), try Data(programs.utf8) + Data(contentsOf: agent))
     }
 
     static func journalSource() throws -> String { try bundledProgram("holy_host_journal") }
 
-    static func bundledProgram(_ name: String) throws -> String {
+    static func bundledProgram(_ name: String, extension resourceExtension: String = "py") throws -> String {
         #if SWIFT_PACKAGE
         let bundle = Bundle.module
         #else
         let bundle = Bundle.main
         #endif
-        guard let resource = bundle.url(forResource: name, withExtension: "py") else {
+        guard let resource = bundle.url(forResource: name, withExtension: resourceExtension) else {
             throw HolyHostLinkFailure(code: "bundled_resource_missing", stage: "bootstrap", blocked: true, evidence: name)
         }
         return try String(contentsOf: resource, encoding: .utf8)

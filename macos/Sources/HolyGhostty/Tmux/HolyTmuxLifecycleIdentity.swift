@@ -6,11 +6,13 @@ struct HolyTmuxLiveIdentity: Equatable {
     let transport: HolySessionTransportSpec
     let socketName: String?
     let sessionName: String
+    let observedIdentity: HolyHostLinkSessionIdentity?
 
     init?(
         transport: HolySessionTransportSpec,
         socketName: String?,
-        sessionName: String
+        sessionName: String,
+        observedIdentity: HolyHostLinkSessionIdentity? = nil
     ) {
         let normalizedTransport = transport.normalized
         let normalizedSessionName = sessionName.holyLifecycleTrimmed
@@ -23,6 +25,7 @@ struct HolyTmuxLiveIdentity: Equatable {
         self.transport = normalizedTransport
         self.socketName = socketName?.holyLifecycleTrimmed.nilIfEmpty
         self.sessionName = normalizedSessionName
+        self.observedIdentity = observedIdentity
     }
 
     init?(
@@ -43,14 +46,14 @@ struct HolyTmuxLiveIdentity: Equatable {
         self.init(
             transport: normalizedTransport,
             socketName: discoveredSession.tmuxSocketName,
-            sessionName: sessionName
+            sessionName: sessionName,
+            observedIdentity: discoveredSession.liveIdentity
         )
     }
 
-    /// Returns the exact persisted identity only when both tmux coordinates
-    /// are present. A complete socket + session name is already the precise
-    /// target tmux accepts; lifecycle commands must not make that operation
-    /// depend on a broader server inventory scan.
+    /// Local callers retain their existing exact name contract. Remote
+    /// callers require the persisted immutable binding; legacy rows first
+    /// resolve against fresh inventory and retain that observation.
     init?(exactLaunchSpec launchSpec: HolySessionLaunchSpec) {
         guard let tmux = launchSpec.tmux?.normalized,
               let socketName = tmux.socketName?.holyLifecycleTrimmed.nilIfEmpty,
@@ -58,10 +61,12 @@ struct HolyTmuxLiveIdentity: Equatable {
             return nil
         }
 
+        guard !launchSpec.transport.isRemote || tmux.observedIdentity != nil else { return nil }
         self.init(
             transport: launchSpec.transport,
             socketName: socketName,
-            sessionName: sessionName
+            sessionName: sessionName,
+            observedIdentity: tmux.observedIdentity
         )
     }
 }

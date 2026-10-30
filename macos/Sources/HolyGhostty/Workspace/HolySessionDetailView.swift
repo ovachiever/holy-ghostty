@@ -99,7 +99,7 @@ struct HolySessionDetailView: View {
     private func activeSurface(session: HolySession) -> some View {
         if session.awaitsRemoteObservation {
             HolyGhosttyEmptyStateView(title: "Waiting for remote session",
-                subtitle: "Holy will reconnect after verifying this session. Run Sync to check again.", symbol: "network")
+                subtitle: session.remoteAttachmentIssue ?? "Holy will reconnect after verifying this session. Run Sync to check again.", symbol: "network")
         } else if let ghosttyApp {
             Ghostty.SurfaceWrapper(surfaceView: session.surfaceView, isSplit: splitSurface)
                 .environmentObject(ghosttyApp)

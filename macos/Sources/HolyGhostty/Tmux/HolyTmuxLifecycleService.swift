@@ -112,6 +112,19 @@ enum HolyTmuxLifecycleService {
         _ identity: HolyTmuxLiveIdentity,
         timeout: TimeInterval = defaultKillTimeout
     ) async -> Result<HolyTmuxKillOutcome, HolyTmuxLifecycleFailure> {
+        if identity.transport.isRemote {
+            do {
+                let (route, args) = try await HolyHostLinkOperationsAdapter.lifecycleTarget(identity, timeout: timeout)
+                let result = try await HolyHostLinkOperationsAdapter.mutate(route: route,
+                    operation: .init(kind: .sessionKill, arguments: args, budgetMilliseconds: Int(timeout * 1000)),
+                    key: HolyHostLinkOperationsAdapter.key(route: route, kind: .sessionKill, target: args))
+                guard result.values["status"] == "applied", let outcome = result.values["outcome"],
+                      ["killed", "already_absent"].contains(outcome) else {
+                    throw HolyHostLinkFailure(code: "outcome_unknown", stage: "reconciliation")
+                }
+                return .success(outcome == "killed" ? .killed : .alreadyAbsent)
+            } catch { return .failure(remoteFailure(error, identity: identity, stage: .kill)) }
+        }
         let command = HolyTmuxLifecycleCommand.killCommand(for: identity)
         let outcome = await run(command: command, identity: identity, timeout: timeout)
 
@@ -139,6 +152,18 @@ enum HolyTmuxLifecycleService {
         _ identity: HolyTmuxLiveIdentity,
         timeout: TimeInterval = defaultProbeTimeout
     ) async -> HolyTmuxLiveness {
+        if identity.transport.isRemote {
+            do {
+                let (route, args) = try await HolyHostLinkOperationsAdapter.lifecycleTarget(identity, timeout: timeout)
+                let result = try await HolyHostLinkHostsAdapter.routes.perform(route: route,
+                    operation: .init(kind: .sessionProbe, arguments: args, budgetMilliseconds: Int(timeout * 1000)))
+                switch result.values["status"] {
+                case "present": return .present
+                case "absent": return .absent
+                default: throw HolyHostLinkFailure(code: "outcome_unknown", stage: "reconciliation")
+                }
+            } catch { return .undetermined(remoteFailure(error, identity: identity, stage: .probe)) }
+        }
         let command = HolyTmuxLifecycleCommand.probeCommand(for: identity)
         let outcome = await run(command: command, identity: identity, timeout: timeout)
 
@@ -191,6 +216,12 @@ enum HolyTmuxLifecycleService {
         return lastObserved
     }
 
+    private static func remoteFailure(_ error: any Error, identity: HolyTmuxLiveIdentity,
+                                      stage: HolyTmuxLifecycleStage) -> HolyTmuxLifecycleFailure {
+        .init(stage: stage, socketName: identity.socketName, target: identity.sessionName,
+              stderr: nil, underlyingDescription: error.localizedDescription)
+    }
+
     // MARK: - Process transport
 
     private struct CommandResult {
@@ -206,23 +237,7 @@ enum HolyTmuxLifecycleService {
         identity: HolyTmuxLiveIdentity,
         timeout: TimeInterval
     ) async -> RunOutcome {
-        guard command.isRemote,
-              let destination = identity.transport.sshDestination?.holyLifecycleServiceTrimmed.nilIfEmpty else {
-            return await runAdmitted(command: command, timeout: timeout)
-        }
-
-        do {
-            return try await HolySSHAdmissionController.shared.withControlPermit(
-                for: destination,
-                operation: .lifecycle
-            ) {
-                await runAdmitted(command: command, timeout: timeout)
-            }
-        } catch {
-            return .launchFailed(
-                description: "SSH lifecycle work was cancelled while waiting for reserved capacity."
-            )
-        }
+        await runAdmitted(command: command, timeout: timeout)
     }
 
     private static func runAdmitted(
@@ -472,29 +487,10 @@ struct HolyTmuxLifecycleCommand: Sendable {
     }
 
     private static func command(for identity: HolyTmuxLiveIdentity, script: String) -> Self {
+        // Remote lifecycle is a typed operation. This local renderer must
+        // never become an alternate SSH fallback or retarget by name.
         if identity.transport.isRemote {
-            let destination = identity.transport.sshDestination?.holyLifecycleServiceTrimmed.nilIfEmpty ?? ""
-            guard let transport = try? HolySSHTransportManager.shared.command(
-                destination: destination,
-                purpose: .control,
-                controlOperation: .lifecycle,
-                options: [
-                    "-o", "BatchMode=yes",
-                    "-o", "ConnectTimeout=5",
-                ],
-                remoteCommand: ["zsh", "-lc", posixQuote(script)]
-            ) else {
-                return .init(
-                    executablePath: "/usr/bin/false",
-                    arguments: [],
-                    isRemote: true
-                )
-            }
-            return .init(
-                executablePath: transport.executablePath,
-                arguments: transport.arguments,
-                isRemote: true
-            )
+            return .init(executablePath: "/usr/bin/false", arguments: [], isRemote: true)
         }
 
         return .init(
