@@ -725,6 +725,10 @@ final class HolySessionSupervisor {
     ) -> HolySessionCreationResult? {
         guard let app = ghostty.app else { return nil }
         var realizedLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
+        if realizedLaunchSpec.transport.isRemote, realizedLaunchSpec.tmux?.createIfMissing == true,
+           realizedLaunchSpec.tmux?.observedIdentity == nil, realizedLaunchSpec.tmux?.pendingCreateID == nil {
+            realizedLaunchSpec.tmux?.pendingCreateID = UUID()
+        }
         let record: HolySessionRecord
         if let archivedSession {
             guard !state.sessions.contains(where: { $0.id == archivedSession.sourceSessionID }) else { return nil }
@@ -862,6 +866,7 @@ final class HolySessionSupervisor {
 
         var record = session.record
         record.updatedAt = .now
+        if record.launchSpec.transport.isRemote { record.launchSpec.initialInput = nil }
 
         var nextState = state
         nextState.sessions[index] = HolySession(record: record, app: app)
@@ -1063,7 +1068,10 @@ final class HolySessionSupervisor {
 
             if record.launchSpec.transport.isRemote, record.launchSpec.tmux != nil {
                 var retained = record
-                retained.launchSpec.tmux?.createIfMissing = false
+                if retained.launchSpec.tmux?.pendingCreateID == nil {
+                    retained.launchSpec.tmux?.createIfMissing = false
+                    retained.launchSpec.initialInput = nil
+                }
                 restorableRecords.append(retained)
                 continue
             }
@@ -1101,6 +1109,7 @@ final class HolySessionSupervisor {
         guard launchSpec.transport.isRemote,
               launchSpec.transport.normalized.sshDestination == evidence.route,
               let tmux = launchSpec.tmux?.normalized else { return .unknown("route_or_identity_missing") }
+        guard tmux.pendingCreateID == nil else { return .unknown("creation_pending") }
         return evidence.presence(tmux: tmux, resolvedIdentity: resolvedIdentity)
     }
 

@@ -1,8 +1,9 @@
-"""Host Link v1 inventory and host journal. Python 3.9+, stdlib only.
+"""Host Link inventory, journal and typed operations. Python 3.9+, stdlib only.
 
 Only the protocol thread writes stdout. Each configured socket owns one bounded
-producer queue and transient tmux CLI process group. No tmux server is started,
-attached to, signalled, or used as a cleanup group. See POLICY.md for bounds.
+producer queue and transient tmux CLI process group. Only explicit typed actions
+may create or kill a hosted session. Cleanup never owns a tmux server or pane.
+See POLICY.md for authority, cancellation and bounds.
 """
 import base64
 import hashlib
@@ -142,6 +143,36 @@ class Children:
         self.lock = threading.Lock()
         self.started, self.reaped, self.live = 0, 0, set()
         self.cleanup_failed = False
+        self.boot = None
+
+    def require_mutation(self):
+        # A failed cleanup is an ownership fault, not a reason to blind core
+        # inventory. Persist the block across helper replacement on this boot.
+        with self.lock:
+            failed = self.cleanup_failed
+        if failed:
+            raise LinkError("mutation_cleanup_unresolved", "admission")
+        if self.boot:
+            with private_state_directory() as directory:
+                try:
+                    os.stat("cleanup-blocked-" + self.boot, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    return
+                raise LinkError("mutation_cleanup_unresolved", "admission")
+
+    def block_mutations(self, pid):
+        with self.lock:
+            self.cleanup_failed = True
+        if self.boot:
+            with private_state_directory() as directory:
+                name = "cleanup-blocked-" + self.boot
+                try:
+                    descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+                except FileExistsError:
+                    return
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(encode({"boot": self.boot, "unresolved_child_pid": str(pid)}))
+                    stream.flush(); os.fsync(stream.fileno())
 
     def counts(self):
         with self.lock:
@@ -153,9 +184,6 @@ class Children:
         """Drain both pipes, hold ownership until reap, never inherit protocol stdin."""
         if cancel.is_set():
             raise LinkError("canceled_before_start", "child")
-        with self.lock:
-            if self.cleanup_failed:
-                raise LinkError("child_cleanup_failed", "cleanup")
         input_stream = tempfile.TemporaryFile() if input_data is not None else None
         try:
             if input_stream:
@@ -234,8 +262,7 @@ class Children:
                         else:
                             process.wait(timeout=grace)
             except (OSError, subprocess.TimeoutExpired) as error:
-                with self.lock:
-                    self.cleanup_failed = True
+                self.block_mutations(process.pid)
                 raise LinkError("child_cleanup_failed", "cleanup", type(error).__name__) from error
             finally:
                 selector.close()
@@ -252,6 +279,23 @@ class Children:
 def clean_environment():
     return {key: value for key, value in os.environ.items()
             if key not in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")}
+
+
+@contextlib.contextmanager
+def private_state_directory():
+    path = os.path.expanduser("~/.holy-host-link")
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise LinkError("unsafe_lock_directory", "precondition")
+        yield descriptor
+    finally:
+        os.close(descriptor)
 
 
 def boot_identity(children):
@@ -271,6 +315,7 @@ def boot_identity(children):
 class Collector:
     def __init__(self, tmux, boot, children):
         self.tmux, self.boot, self.children = tmux, boot, children
+        children.boot = boot
         self.environment = clean_environment()
 
     def rows(self, scope, fields, cancel, budget, consume):
@@ -414,6 +459,7 @@ class JournalWorker:
     def restore(self, row, option, saved):
         # The journal key intentionally survives a tmux restart; the mutation
         # target must still be the incarnation observed by this helper.
+        self.collector.children.require_mutation()
         scope = row["socket_id"]
         epoch, members, _ = self.collector.census(scope, self.cancel, self.timeout)
         member = tuple(row[key] for key in IDENTITY_FIELDS[4:])
@@ -588,8 +634,8 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe"}
-    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext"}
+    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach", "session.create"}
     TARGET_KEYS = {"socket", "server_epoch", "session_id", "created", "uid"}
 
     @staticmethod
@@ -607,7 +653,7 @@ class Operation:
             except (KeyError, ValueError, TypeError, AttributeError):
                 raise LinkError("invalid_operation_identity", "admission")
         original = args.get("original_op") if request["op"] == "mutation.reconcile" else request["op"]
-        if original == "bridge.home":
+        if original in ("bridge.home", "session.createContext"):
             if args or has_body:
                 raise LinkError("invalid_bridge_request", "admission")
             return
@@ -627,6 +673,21 @@ class Operation:
                     uuid.UUID(args["original_operation_id"])
             except (TypeError, ValueError, AttributeError):
                 raise LinkError("invalid_bridge_identity", "admission")
+            return
+        if original == "session.create":
+            allowed = {"socket", "name", "uid", "host_boot_id", "creation_id", "holy_session_id"}
+            if request["op"] == "mutation.reconcile":
+                allowed |= {"original_op", "original_operation_id"}
+            if set(args) != allowed or not has_body or not args["socket"] or "/" in args["socket"] or not args["name"] \
+                    or any(char in args["name"] for char in (":", ".")) or args["uid"] != str(os.getuid()):
+                raise LinkError("invalid_creation_identity", "admission")
+            try:
+                for key in ("creation_id", "holy_session_id", "host_boot_id"):
+                    uuid.UUID(args[key])
+                if "original_operation_id" in args:
+                    uuid.UUID(args["original_operation_id"])
+            except (TypeError, ValueError, AttributeError):
+                raise LinkError("invalid_creation_identity", "admission")
             return
         if original == "viewer.detach":
             Operation.validate_target(args)
@@ -702,11 +763,22 @@ class Operation:
         if self.cancel.is_set():
             raise LinkError("canceled_before_start", "admission")
         if mutation:
+            self.collector.children.require_mutation()
             self.dispatched = True
         result = bytearray()
         self.collector.children.run(arguments, self.cancel, remaining, result.extend,
                                     self.collector.environment, total_budget=True)
         return result.decode("utf-8", "strict")
+
+    @staticmethod
+    def require_receipt(output, expected):
+        if output.strip() == expected:
+            return
+        if output.strip() == "HOLY_CONFLICT":
+            raise LinkError("conflict", "precondition")
+        # A zero CLI exit without its positive marker does not prove either
+        # completion or rejection. Preserve the durable unresolved intent.
+        raise LinkError("outcome_unknown", "operation")
 
     @staticmethod
     def board_command(args, op, reconcile=False):
@@ -764,6 +836,7 @@ class Operation:
             # preexec_fn is deliberately avoided in this threaded helper.
             argv = [sys.executable, "-c", "import os,sys; f=int(sys.argv[1]); os.fchdir(f); os.close(f); os.execve(sys.argv[2],sys.argv[2:],os.environ)", str(descriptor)] + argv
         if mutation:
+            self.collector.children.require_mutation()
             self.dispatched = True
         code, diagnostic = self.collector.children.run(argv, self.cancel, remaining, accept,
             self.collector.environment if environment is None else environment, total_budget=True,
@@ -820,6 +893,8 @@ class Operation:
         args = self.request["args"]
         op = args.get("original_op") if reconcile else self.request["op"]
         home = os.path.realpath(os.path.expanduser("~"))
+        if op != "bridge.probe":
+            self.collector.children.require_mutation()  # Reconciliation may roll back configuration.
         if args["expected_home"] != home or args["uid"] != str(os.getuid()) or args["host_boot_id"] != self.collector.boot:
             raise LinkError("bridge_identity_changed", "precondition")
         raw = self.body.read(1024 * 1024 + 1)
@@ -879,17 +954,24 @@ class Operation:
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
                 raise LinkError("unsafe_lock_file", "precondition")
             args = self.request["args"]
-            key = encode(["board", args["root_device"], args["root_inode"]]) if "root_inode" in args else encode(
-                [args["socket"], args["server_epoch"], args["session_id"], args["created"]])
-            offset = int.from_bytes(hashlib.sha256(key).digest()[:7], "big")
-            while True:
-                if self.cancel.is_set() or time.monotonic() >= self.deadline:
-                    raise LinkError("deadline_before_start", "admission")
-                try:
-                    fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
-                    break
-                except BlockingIOError:
-                    self.cancel.wait(0.02)
+            if "creation_id" in args:
+                operation_id = args.get("original_operation_id", self.request.get("operation_id"))
+                keys = [encode(["creation", args["host_boot_id"], args["creation_id"]]),
+                        encode(["creation-operation", args["host_boot_id"], operation_id])]
+            elif "root_inode" in args:
+                keys = [encode(["board", args["root_device"], args["root_inode"]])]
+            else:
+                keys = [encode([args["socket"], args["server_epoch"], args["session_id"], args["created"]])]
+            offsets = sorted({int.from_bytes(hashlib.sha256(key).digest()[:7], "big") for key in keys})
+            for offset in offsets:
+                while True:
+                    if self.cancel.is_set() or time.monotonic() >= self.deadline:
+                        raise LinkError("deadline_before_start", "admission")
+                    try:
+                        fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
+                        break
+                    except BlockingIOError:
+                        self.cancel.wait(0.02)
             yield
         finally:
             if descriptor is not None:
@@ -972,8 +1054,7 @@ class Operation:
         output = self.command(prefix + ["if-shell", "-F", "-t", row["pane_id"], condition,
             "detach-client -t " + journal_quote(name) + " ; display-message -p HOLY_DETACHED",
             "display-message -p HOLY_CONFLICT"], mutation=True)
-        if output.strip() != "HOLY_DETACHED":
-            raise LinkError("conflict", "precondition")
+        self.require_receipt(output, "HOLY_DETACHED")
         return {"status": "applied", "outcome": "detached"}
 
     def session_presence(self):
@@ -1015,8 +1096,7 @@ class Operation:
         # kill-session destroys synchronously. This marker is queued after
         # destruction, even when the last session causes server shutdown.
         # Lost marker/reply remains unknown; never infer absence from stderr.
-        if output.strip() != "HOLY_KILLED":
-            raise LinkError("conflict", "precondition")
+        self.require_receipt(output, "HOLY_KILLED")
         return {"status": "applied", "outcome": "killed"}
 
     def metadata(self, reconcile=False):
@@ -1026,6 +1106,7 @@ class Operation:
         conditions = self.identity_conditions(row)
         commands = []
         expected = {}
+        current_or_newer = []
         allowed = set(self.TARGET_KEYS) | {"original_op"}
         target = row["session_id"]
         if op == "metadata.compareAndSet":
@@ -1057,6 +1138,7 @@ class Operation:
                 same = previous == value and previous_stamp == stamp
                 absent = not previous_stamp and (not previous or previous == value)
                 newer = previous_stamp.isdecimal() and int(previous_stamp) < int(stamp)
+                current_or_newer.append(same or (previous_stamp.isdecimal() and int(previous_stamp) > int(stamp)))
                 if not reconcile and not (same or absent or newer):
                     raise LinkError("conflict", "precondition")
                 # Base64/digits are safe format operands; values are quoted for
@@ -1081,6 +1163,8 @@ class Operation:
                 if not reconcile and previous and (journal_stamp(previous), journal_canonical(previous)) > (journal_stamp(value), journal_canonical(value)):
                     raise LinkError("conflict", "precondition")
                 expected["@holy_seen_v1"] = value
+                current_or_newer.append(previous == value or (bool(previous) and
+                    (journal_stamp(previous), journal_canonical(previous)) > (journal_stamp(value), journal_canonical(value))))
                 conditions.append("#{==:#{@holy_seen_v1}," + previous + "}")
                 commands.append("set-option -t " + target + " @holy_seen_v1 " + journal_quote(value))
         elif op == "modelLabel.update":
@@ -1116,15 +1200,15 @@ class Operation:
             raise LinkError("invalid_metadata", "admission")
         if reconcile:
             matches = all(row[key] == value for key, value in expected.items())
-            if matches and "seen" in args:
+            superseded = op == "metadata.compareAndSet" and bool(current_or_newer) and all(current_or_newer) and not matches
+            if (matches or superseded) and "seen" in args:
                 journal_sync([row], self.collector.tmux, int(args["journal_timeout_ms"]) / 1000,
                              restore=False, canceled=self.cancel.is_set)
-            return {"status": "applied" if matches else "unknown"}
+            return {"status": "applied" if matches else ("superseded" if superseded else "unknown")}
         command = "; ".join(commands + ["display-message -p HOLY_APPLIED"])
         output = self.command([self.collector.tmux, "-N", "-L", args["socket"], "if-shell", "-F", "-t", row["pane_id"],
             self.conjunction(conditions), command, "display-message -p HOLY_CONFLICT"], mutation=True)
-        if output.strip() != "HOLY_APPLIED":
-            raise LinkError("conflict", "precondition")
+        self.require_receipt(output, "HOLY_APPLIED")
         if "seen" in args:
             fresh = self.target_row()
             # Keep the existing host-owned journal and timeout, including
@@ -1141,7 +1225,7 @@ class Operation:
             if isinstance(self.cached, Exception):
                 raise self.cached
             return self.cached
-        if op == "bridge.home":
+        if op in ("bridge.home", "session.createContext"):
             return {"home": os.path.realpath(os.path.expanduser("~")), "uid": str(os.getuid()), "host_boot_id": self.collector.boot}
         if op in ("bridge.probe", "bridge.install", "bridge.remove") or args.get("original_op") in ("bridge.install", "bridge.remove"):
             return self.bridge(reconcile=op == "mutation.reconcile")
@@ -1149,6 +1233,8 @@ class Operation:
             return self.session()
         if op in self.WRITES or op == "mutation.reconcile":
             with self.target_lock():
+                if op == "session.create" or args.get("original_op") == "session.create":
+                    return host_session_create(self, reconcile=op == "mutation.reconcile")
                 if op == "board.action" or args.get("original_op") == "board.action":
                     return self.board(reconcile=op == "mutation.reconcile")
                 if op == "viewer.detach" or args.get("original_op") == "viewer.detach":
@@ -1220,7 +1306,8 @@ class OperationUpload:
                 or int(length) > (1 << 63) - 1 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise LinkError("invalid_body", "admission")
         bridge = request["op"].startswith("bridge.") or request["args"].get("original_op", "").startswith("bridge.")
-        if request["op"] != "archive.query" and not bridge:
+        create = request["op"] == "session.create" or request["args"].get("original_op") == "session.create"
+        if request["op"] != "archive.query" and not bridge and not create:
             raise LinkError("unsupported_body", "admission")
         if bridge and int(length) > 1024 * 1024:
             raise LinkError("bridge_request_too_large", "admission")

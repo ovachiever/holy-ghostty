@@ -6,6 +6,8 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         case gitSnapshot = "git.snapshot"
         case repositoryOrigin = "repo.origin"
         case workerPreflight = "worker.preflight"
+        case sessionCreateContext = "session.createContext"
+        case sessionCreate = "session.create"
         case sessionInspect = "session.inspect"
         case sessionProbe = "session.probe"
         case sessionKill = "session.killVerified"
@@ -30,7 +32,7 @@ struct HolyHostLinkOperation: Sendable, Equatable {
     var operationOrder: UInt64?
     var body: Data?
 
-    var isMutation: Bool { [.metadata, .modelLabel, .boardAction, .bridgeInstall, .bridgeRemove, .sessionKill, .viewerDetach].contains(kind) }
+    var isMutation: Bool { [.metadata, .modelLabel, .boardAction, .bridgeInstall, .bridgeRemove, .sessionKill, .viewerDetach, .sessionCreate].contains(kind) }
 
     var maximumResultBytes: Int? {
         switch kind {

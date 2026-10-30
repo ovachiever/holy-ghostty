@@ -1827,6 +1827,9 @@ struct HolySessionLaunchSpec: Codable, Equatable {
         copy.workingDirectory = nil
         copy.tmux = copy.tmux?.normalized
         copy.tmux?.sessionName = nil
+        copy.tmux?.observedIdentity = nil
+        copy.tmux?.pendingCreateID = nil
+        if copy.transport.isRemote { copy.tmux?.createIfMissing = true }
         if var workspace = copy.workspace {
             workspace.repositoryRoot = nil
             workspace.branchName = nil

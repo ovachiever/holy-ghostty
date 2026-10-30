@@ -23,6 +23,17 @@ struct HolySessionMetadataLifecycleTests {
               archivedAt: record.updatedAt)
     }
 
+    @Test func remoteTemplateCreatesANewIdentityInsteadOfReusingASavedAttachment() {
+        var launch = spec(remote: true)
+        launch.tmux?.observedIdentity = .init(socket: "metadata-fixture", serverEpoch: String(repeating: "a", count: 64),
+                                             sessionID: "$4", created: "10")
+        launch.tmux?.pendingCreateID = UUID()
+        let template = launch.normalizedForTemplate
+        #expect(template.tmux?.sessionName == nil)
+        #expect(template.tmux?.observedIdentity == nil && template.tmux?.pendingCreateID == nil)
+        #expect(template.tmux?.createIfMissing == true)
+    }
+
     @Test(arguments: [false, true])
     func archiveReadoptionAndRecoveryPreserveNewerEditsAndIdentity(remote: Bool) throws {
         let record = HolySessionRecord(launchSpec: spec(remote: remote), harnessSessionID: "provider-identity")

@@ -82,6 +82,8 @@ final class HolyWorkspaceStore: ObservableObject {
     )
     @Published private(set) var isConverging = false
     private var lastConvergeStartedAt: Date?
+    private var remoteCreationsInFlight = Set<UUID>()
+    private var remoteCreationsAttempted = Set<UUID>()
     /// Existing inspection deadline: remote rich discovery uses it per socket;
     /// local discovery uses it per census/session, so fleet size is not a cap.
     /// Hosts has a separate deadline that also includes SSH admission.
@@ -802,9 +804,20 @@ final class HolyWorkspaceStore: ObservableObject {
     private func repairAttachment(sessionID: UUID, remoteEvidence: HolyHostLinkEvidence? = nil) async -> Bool {
         guard let session = sessions.first(where: { $0.id == sessionID }),
               canReattachSession(session) else { return false }
+        if session.record.launchSpec.tmux?.pendingCreateID != nil {
+            await prepareRemoteCreation(sessionID: sessionID)
+            return sessions.first(where: { $0.id == sessionID })?.awaitsRemoteObservation == false
+        }
         if session.awaitsRemoteObservation, remoteEvidence == nil {
             convergeRoster(reason: .manual)
             return false
+        }
+        if session.record.launchSpec.transport.isRemote {
+            persist()
+            do { try HolyHostLinkOperationsAdapter.requirePersisted(session.record) } catch {
+                session.remoteAttachmentIssue = error.localizedDescription
+                return false
+            }
         }
         let intendedSpec = session.record.launchSpec
         if !session.awaitsRemoteObservation, intendedSpec.transport.isRemote {
@@ -2002,8 +2015,15 @@ final class HolyWorkspaceStore: ObservableObject {
             return
         }
 
+        var relaunchDraft = makeDraft(from: archivedSession.record.launchSpec)
+        if relaunchDraft.transportKind == .ssh, relaunchDraft.useTmuxBacking {
+            // Relaunch is an explicit new hosted execution. Existing archived
+            // sessions are re-adopted by Hosts/Sync using their exact identity.
+            relaunchDraft.tmuxCreateIfMissing = true
+            relaunchDraft.tmuxSessionName = ""
+        }
         attemptLaunch(
-            using: makeDraft(from: archivedSession.record.launchSpec),
+            using: relaunchDraft,
             origin: .archiveRelaunch,
             relaunchedFrom: archivedSession
         )
@@ -3331,6 +3351,42 @@ final class HolyWorkspaceStore: ObservableObject {
         reconcileExternalTasks()
         scheduleSelectedSessionSeenMark()
         updatePowerAssertion()
+        for session in sessions where session.record.launchSpec.transport.isRemote {
+            guard let pendingID = session.record.launchSpec.tmux?.pendingCreateID,
+                  remoteCreationsAttempted.insert(pendingID).inserted else { continue }
+            Task { [weak self] in await self?.prepareRemoteCreation(sessionID: session.id) }
+        }
+    }
+
+    private func prepareRemoteCreation(sessionID: UUID) async {
+        guard let session = sessions.first(where: { $0.id == sessionID }),
+              let pendingID = session.record.launchSpec.tmux?.pendingCreateID,
+              remoteCreationsInFlight.insert(pendingID).inserted else { return }
+        defer { remoteCreationsInFlight.remove(pendingID) }
+        session.remoteAttachmentIssue = nil
+        persist()
+        let record = session.record
+        do {
+            let result = try await HolyHostLinkOperationsAdapter.create(record)
+            let identity = try HolyHostLinkSessionIdentity(socket: result.require("socket"), serverEpoch: result.require("server_epoch"),
+                sessionID: result.require("session_id"), created: result.require("created"))
+            guard let current = sessions.first(where: { $0.id == sessionID }),
+                  current.completeRemoteCreation(identity, name: try result.require("name"), pendingID: pendingID) else { return }
+            persist()
+            try HolyHostLinkOperationsAdapter.requirePersisted(current.record)
+            let host = HolyRemoteHostRecord(label: record.launchSpec.transport.hostLabel ?? "Remote",
+                sshDestination: record.launchSpec.transport.sshDestination ?? "", tmuxSocketName: identity.socket)
+            let evidence = try await HolyHostLinkHostsAdapter.shared.evidence(host: host, timeout: 30)
+            guard case .present = evidence.presence(scope: identity.socket, name: current.record.launchSpec.tmux?.sessionName, expected: identity) else {
+                throw HolyHostLinkFailure(code: "created_session_not_observed", stage: "attachment")
+            }
+            _ = await repairAttachment(sessionID: sessionID, remoteEvidence: evidence)
+            if result.values["journal_issue"]?.isEmpty == false {
+                sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue = "Session created; the host journal could not be restored."
+            }
+        } catch {
+            sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue = "Remote session preparation: \(error.localizedDescription). Reattach to reconcile."
+        }
     }
 
     private func refreshSessionPresentationState() {

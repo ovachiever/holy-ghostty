@@ -9,6 +9,46 @@ import Testing
 
 // The process suite serializes descriptor-accounting tests across both files.
 extension HolyHostLinkProcessTests {
+    @Test func detachedCreationUsesSharedSSHAndRecoveryReturnsTheOriginalIdentity() async throws {
+        let fixture = try MonitoringSSHFixture()
+        let launch = try fixture.launch()
+        let registry = HolyHostLinkRegistry(launch: { _ in launch })
+        do {
+            _ = try await fixture.read(registry, owner: "create", journal: false)
+            let context = try await registry.perform(route: fixture.route,
+                operation: .init(kind: .sessionCreateContext, arguments: [:], budgetMilliseconds: 5_000))
+            let args = ["socket": fixture.socket, "name": "typed-created", "uid": try context.require("uid"),
+                        "host_boot_id": try context.require("host_boot_id"), "creation_id": UUID().uuidString,
+                        "holy_session_id": UUID().uuidString]
+            let payload: [String: Any] = ["runtime": "shell", "command": "sleep 600", "initial_input": "", "directory": fixture.folder.path,
+                "title": "Typed created", "objective": "", "task_title": "", "task_source": "", "transport_target": "fixture",
+                "note": "", "note_stamp": "", "journal_timeout_ms": "5000", "environment": ["HOME": fixture.folder.path]]
+            let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            let operationID = UUID()
+            let created = try await registry.perform(route: fixture.route, operation: .init(kind: .sessionCreate,
+                arguments: args, budgetMilliseconds: 10_000, operationID: operationID, operationOrder: 1, body: body))
+            #expect(created.values["status"] == "applied" && created.values["journal_issue"] == "")
+            let census = try await fixture.read(registry, owner: "create", journal: false)
+            let panes = try #require(census.snapshot).rows.map(HolyHostLinkPane.init)
+            let createdPane = try #require(panes.first { $0["session_name"] == "typed-created" })
+            #expect(createdPane.identity.sessionID == created.values["session_id"])
+            #expect(createdPane["session_attached"] == "0" && createdPane["@holy_agent_state_owner_v1"] == "holy")
+            let recovered = try await registry.perform(route: fixture.route, operation: .init(kind: .reconcile,
+                arguments: args.merging(["original_op": "session.create", "original_operation_id": operationID.uuidString]) { _, new in new },
+                budgetMilliseconds: 5_000, body: body))
+            #expect(recovered.values == created.values)
+            #expect(try fixture.sshSessionCount() == 1)
+            let retired = try #require(await registry.remove(route: fixture.route))
+            #expect(retired.started == retired.reaped && retired.openDescriptors == 0)
+            #expect(try fixture.tmux(["display-message", "-p", "-t", "=typed-created:", "#{pane_dead}"]) == "0")
+        } catch {
+            await registry.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        try await fixture.close()
+    }
+
     @Test func typedReadsShareTheRealSSHLinkAndInventory() async throws {
         let fixture = try MonitoringSSHFixture()
         let launch = try fixture.launch()

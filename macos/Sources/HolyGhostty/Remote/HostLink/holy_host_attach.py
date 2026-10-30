@@ -1,0 +1,59 @@
+"""Foreground pane attachment only. No create, bootstrap, metadata or journal writes."""
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+
+def attach():
+    target = json.loads(sys.argv[1])
+    if set(target) != {"socket", "server_epoch", "session_id", "created", "viewer_id"} or any(not isinstance(value, str) or "\x00" in value for value in target.values()):
+        raise ValueError("invalid attachment identity")
+    if not target["socket"] or "/" in target["socket"] or not re.fullmatch(r"\$[0-9]+", target["session_id"]) \
+            or not target["created"].isdecimal() or not re.fullmatch(r"[a-f0-9]{64}", target["server_epoch"]) \
+            or not re.fullmatch(r"[A-Fa-f0-9-]{36}", target["viewer_id"]):
+        raise ValueError("invalid attachment identity")
+    for key in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR"):
+        os.environ.pop(key, None)
+    binary = shutil.which("tmux")
+    if not binary:
+        raise ValueError("tmux is unavailable")
+    prefix = [binary, "-N", "-L", target["socket"]]
+    def read(fmt):
+        return subprocess.check_output(prefix + ["display-message", "-p", "-t", target["session_id"] + ":", fmt],
+            stderr=subprocess.PIPE, timeout=5).decode("utf-8").removesuffix("\n")
+    values = read("#{pid}\t#{start_time}\t#{uid}\t#{session_id}\t#{session_created}").split("\t")
+    if len(values) != 5 or not all(value.isdecimal() for value in values[:3] + values[4:]) \
+            or values[3] != target["session_id"] or values[4] != target["created"] or values[2] != str(os.getuid()):
+        raise ValueError("session identity changed")
+    path = read("#{socket_path}")
+    info = os.stat(path)
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError("socket identity changed")
+    if sys.platform == "darwin":
+        boot = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], timeout=5).decode().strip()
+    else:
+        with open("/proc/sys/kernel/random/boot_id") as stream:
+            boot = stream.read().strip()
+    coordinates = [boot, values[0], values[1], path, str(info.st_dev), str(info.st_ino), str(info.st_ctime_ns), values[2]]
+    epoch = hashlib.sha256(json.dumps(coordinates, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    if epoch != target["server_epoch"]:
+        raise ValueError("server identity changed")
+    condition = "1"
+    for key, value in zip(("pid", "start_time", "uid", "session_id", "session_created"), values):
+        condition = "#{&&:#{==:#{" + key + "}," + value + "}," + condition + "}"
+    os.environ["HOLY_VIEWER_ID"] = target["viewer_id"]
+    os.execv(binary, prefix + ["if-shell", "-F", "-t", target["session_id"] + ":", condition,
+        "attach-session -t " + target["session_id"],
+        "display-message -p HOLY_ATTACH_IDENTITY_CHANGED ; run-shell 'exit 1'"])
+
+
+try:
+    attach()
+except Exception as error:
+    print("HOLY_ATTACH_REFUSED: " + str(error), file=sys.stderr)
+    raise SystemExit(1)

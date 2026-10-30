@@ -7,6 +7,27 @@ REMOTE = ROOT / "macos/Sources/HolyGhostty/Remote"
 
 
 class SourceOwnershipTests(unittest.TestCase):
+    def test_only_the_control_owner_and_pane_transport_can_construct_ssh(self):
+        sources = ROOT / "macos/Sources/HolyGhostty"
+        permitted = {"Remote/HostLink/HolyHostLinkProcess.swift", "Remote/HolySSHTransportManager.swift",
+                     "Tmux/HolyTmuxCommandBuilder.swift", "Automation/HolyAutomationURLGate.swift"}
+        for path in sources.rglob("*.swift"):
+            if str(path.relative_to(sources)) not in permitted:
+                text = path.read_text()
+                self.assertNotIn('"/usr/bin/ssh"', text, str(path))
+                self.assertNotIn("HolySSHTransportManager", text, str(path))
+
+    def test_remote_create_is_durable_and_foreground_retry_has_no_bootstrap(self):
+        adapter = (REMOTE / "HolyHostLinkOperationsAdapter.swift").read_text()
+        create = adapter.split("    static func create(", 1)[1].split("    /// Workspace", 1)[0]
+        self.assertLess(create.index("try requirePersisted(record)"), create.index("return try await mutate("))
+        attach = (REMOTE / "HostLink/holy_host_attach.py").read_text()
+        for forbidden in ("new-session", "set-option", "journal_main", "send-keys"):
+            self.assertNotIn(forbidden, attach)
+        supervisor = (ROOT / "macos/Sources/HolyGhostty/Supervisor/HolySessionSupervisor.swift").read_text()
+        repair = supervisor.split("    func reattach(", 1)[1].split("    func archive(", 1)[0]
+        self.assertIn("record.launchSpec.initialInput = nil", repair)
+
     def test_p4_migrated_consumers_cannot_construct_control_ssh(self):
         sources = ROOT / "macos/Sources/HolyGhostty"
         for name in ("Board/HolyMannaBoardClient.swift", "Board/HolyMannaBoardWorker.swift",
@@ -66,7 +87,7 @@ class SourceOwnershipTests(unittest.TestCase):
 
     def test_remote_restore_waits_before_starting_io_or_writing_metadata(self):
         session = (ROOT / "macos/Sources/HolyGhostty/Session/HolySession.swift").read_text()
-        self.assertIn("deferRemoteAttachment ? nil : HolyTmuxCommandBuilder.surfaceConfiguration", session)
+        self.assertIn("shouldDefer ? nil : HolyTmuxCommandBuilder.surfaceConfiguration", session)
         for function in ("requestTmuxModelLabel(", "requestTmuxSessionMetadataSync("):
             body = session.split("    private func " + function, 1)[1]
             self.assertIn("guard !awaitsRemoteObservation else { return }", body.split("\n    }", 1)[0])

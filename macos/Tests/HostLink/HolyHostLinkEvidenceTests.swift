@@ -111,9 +111,13 @@ struct HolyHostLinkEvidenceTests {
 
     @Test func observedIdentitySurvivesLaunchSpecJSONAndLegacyDecodesUnbound() throws {
         let old = try JSONDecoder().decode(HolySessionTmuxSpec.self, from: Data(#"{"socketName":"holy","sessionName":"same","createIfMissing":false}"#.utf8))
-        #expect(old.observedIdentity == nil)
+        #expect(old.observedIdentity == nil && old.pendingCreateID == nil)
         var bound = old
         bound.observedIdentity = identity
         #expect(try JSONDecoder().decode(HolySessionTmuxSpec.self, from: JSONEncoder().encode(bound)).normalized == bound)
+        var pending = old
+        pending.createIfMissing = true
+        pending.pendingCreateID = UUID()
+        #expect(try JSONDecoder().decode(HolySessionTmuxSpec.self, from: JSONEncoder().encode(pending)).normalized == pending)
     }
 }

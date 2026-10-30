@@ -95,7 +95,7 @@ enum HolyTmuxIdentityResolver {
         launchSpec: HolySessionLaunchSpec,
         among discoveredSessions: [HolyDiscoveredTmuxSession]
     ) -> HolyTmuxIdentityResolution {
-        guard let storedTmux = launchSpec.tmux?.normalized else {
+        guard let storedTmux = launchSpec.tmux?.normalized, storedTmux.pendingCreateID == nil else {
             return .notFound
         }
 

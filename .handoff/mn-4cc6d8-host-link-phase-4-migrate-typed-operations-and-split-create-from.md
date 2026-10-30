@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:e1d0f12e2f35c9522d32f08b19716cd3d7d8363db2c4b8331aca5e395097eef8
+binding: sha256:00e662699e5df0d2fec1dff1dabf9604d83426603cbb548159eafced4a47defb
 ---
 
 # Handoff: [HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach
@@ -196,3 +196,75 @@ L: outer-context race caught by the external-viewer-move test, and an app compil
 error referencing a locally scoped error callback. All were corrected and checked.
 No app-hosted tests or installs. Detached creation, exact attach-only retry,
 complete operation inventory and final P4 acceptance still remain.
+
+
+## P4 completion, 2026-10-30
+
+All scoped implementation and focused phase gates are complete. Final source
+increment separates persisted detached creation from guarded attach-only pane
+commands. Pending creation UUIDs use existing launch-spec JSON; original bodies
+and operation IDs use existing app_state. No database migration or dependency.
+The app checks the actual saved row before dispatch and persists the returned
+exact identity before attachment. Unknown replies reconcile the original marker;
+changed payloads cannot authorize a second creation. Initial input is delivered
+once by creation and removed from reconnect/startup recovery. Remote templates
+and explicit archive Relaunch obtain a new creation intent; Hosts/Sync retains
+exact re-adoption of running sessions.
+
+The fixed helper verifies ready state and returns exact coordinates. Fresh-server
+cleanup tests prove its tmux server/hosted program survive transient CLI cleanup.
+Journal failure is visible and does not stop the program. Two helpers, external
+rename/replacement, cancellation, lost replies, same/different payloads, helper
+restart and real PTY attach execute in fixtures. A missing positive mutation
+receipt is unknown even if its CLI exits zero. Proven newer metadata can retire
+a superseded intent without replaying it. Unresolved cleanup blocks mutations
+across helper restart while inventory continues; bridge rollback and journal
+restore honor the same ownership block.
+
+Every section 16.1 control site is accounted for in the completed operation and
+cleanup table in `macos/Sources/HolyGhostty/Remote/HostLink/POLICY.md`. The whole
+production-source gate permits SSH construction only in the Host Link owner and
+retained pane transport. Local execution remains local. P5 owns pane pooling;
+P6 owns deletion of unused legacy mechanisms and local regression completion.
+No silent fallback, new generic shell RPC, live user session action, install,
+MacBook rebuild, push, sshd/Tailscale change or app launch occurred.
+
+### Final executed/compiled evidence
+
+Receipts: `.dev/host-link-p4/verification.json` and the files below.
+
+| Receipt | Result |
+|---|---|
+| `swift-acceptance.log` | 54 Swift test functions, 77 parameterized invocations; all pass. Production Swift core, durable recovery, real isolated SSH and owned tmux fixtures. |
+| `python-acceptance-39.log` | 76 tests on Apple Python 3.9.6; all pass. |
+| `python-acceptance-315.log` | 76 tests on Homebrew Python 3.15.2; all pass. |
+| `build-acceptance.log` | arm64 ReleaseLocal application build passes; bundled helper/create/attach/config bytes match source. |
+| `codesign-acceptance.log` | Deep strict signature verification passes. |
+| `build-tests-acceptance.log` | Debug app test bundle compiles with 14 relevant suites selected. Zero app-hosted tests executed. |
+| `lint-final.log` | Strict lint of changed core/adapters and tests passes. |
+| `lint-existing-final.log` | Two pre-existing warnings retained: supervisor large tuple and session nine-argument helper. |
+| `build-contract.log` | Canonical `scripts/test-holy-ghostty-build-contract.sh` passes. |
+
+Commands are recorded in build logs and verification JSON. The Python commands
+are `<runtime> -B -m unittest discover -s macos/Tests/HostLink -p 'test_*.py' -v`;
+Swift is `swift test --package-path macos --scratch-path .dev/host-link-swift`.
+App compilation uses `build` and `build-for-testing`, never `test`.
+
+Earlier failing logs remain available. The final increment caught a real stale
+UNIX-socket creation blocker, preserved the existing managed-server config,
+fixed test assumptions about SSH scope establishment and result comparison, and
+corrected one old lint warning in an edited test. No failed receipt is presented
+as a passing run. Existing Python shutdown/SQLite contention fixtures pass with
+zero aborts, and owned process/descriptor accounting passes.
+
+Phase completion does not claim installed or full-scale certification. The
+parent stays open; P5/P6 may proceed after Manna accepts this phase's committed
+completion evidence. P7 and field checks `mn-b6f422` / `mn-ffc2a4` remain pending.
+The independent false-empty item `mn-92f3fc` remains outside this phase. Exact
+viewer detach requires tmux 3.8; older servers fail visibly without broad detach.
+The historical P2 synthetic journal row was not deleted or changed.
+
+**TL;DR (12th grade):** P4 is built and verified. Remote work now uses the shared
+connection, and creating a session is separate from opening its terminal view.
+Retries recover the original result instead of starting it again. Nothing was
+installed; pane pooling, cleanup and installed fleet certification remain.

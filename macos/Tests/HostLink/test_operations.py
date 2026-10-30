@@ -49,6 +49,37 @@ def operation_result(helper, number, op, args, budget=5000, operation_id=None, o
 
 
 class OperationTests(unittest.TestCase):
+    def test_zero_exit_without_mutation_receipt_stays_unknown_and_reconciles(self):
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix="holy-p4-missing-receipt-") as folder:
+            env = dict(os.environ, HOME=folder, HOLY_HOST_STATE_DATABASE=str(Path(folder) / "journal.sqlite"))
+            source = helper_source().replace(b'return result.decode("utf-8", "strict")',
+                                            b'return "" if mutation else result.decode("utf-8", "strict")')
+            helper = AgentProcess(environment=env, source=source)
+            try:
+                frames = helper.inventory([fixture.name])
+                row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+                args = {"socket": fixture.name, "server_epoch": row["server_epoch"], "session_id": row["session_id"],
+                        "created": row["session_created"], "uid": str(os.getuid()),
+                        "title": base64.b64encode(b"committed without receipt").decode(), "title_stamp": "100"}
+                with self.assertRaises(agent.LinkError) as unknown:
+                    operation_result(helper, 2, "metadata.compareAndSet", args, operation_id=str(uuid.uuid4()), order=1)
+                self.assertEqual((unknown.exception.code, unknown.exception.stage), ("outcome_unknown", "operation"))
+                self.assertEqual(fixture.run("show-option", "-qv", "-t", "$0", "@holy_title").strip(), b"committed without receipt")
+                helper.close(); helper = AgentProcess(environment=env)
+                result = operation_result(helper, 1, "mutation.reconcile", dict(args, original_op="metadata.compareAndSet"))
+                self.assertEqual(result["status"], "applied")
+                for marker in ("HOLY_APPLIED", "HOLY_DETACHED", "HOLY_KILLED"):
+                    agent.Operation.require_receipt(marker, marker)
+                    with self.assertRaises(agent.LinkError) as missing:
+                        agent.Operation.require_receipt("", marker)
+                    self.assertEqual(missing.exception.code, "outcome_unknown")
+                    with self.assertRaises(agent.LinkError) as conflict:
+                        agent.Operation.require_receipt("HOLY_CONFLICT", marker)
+                    self.assertEqual(conflict.exception.stage, "precondition")
+            finally:
+                helper.close(); fixture.close()
+
     def test_lost_reply_reconciles_after_helper_restart_and_reused_server_is_rejected(self):
         fixture = TmuxFixture()
         with tempfile.TemporaryDirectory(prefix="holy-p4-lost-reply-") as folder:
@@ -150,15 +181,19 @@ class OperationTests(unittest.TestCase):
                 with self.assertRaises(agent.LinkError) as old:
                     operation_result(helpers[0], 6, "metadata.compareAndSet", first, operation_id=identity, order=1)
                 self.assertEqual(old.exception.code, "outcome_unknown")
+                superseded = operation_result(helpers[0], 7, "mutation.reconcile", dict(first, original_op="metadata.compareAndSet"))
+                self.assertEqual(superseded["status"], "superseded")
+                equal_conflict = operation_result(helpers[0], 8, "mutation.reconcile", dict(first, title_stamp="300", original_op="metadata.compareAndSet"))
+                self.assertEqual(equal_conflict["status"], "unknown")
                 seen = dict(target, seen="v1|seen|500|600", journal_timeout_ms="5000")
-                operation_result(helpers[0], 7, "metadata.compareAndSet", seen, operation_id=str(uuid.uuid4()), order=3)
+                operation_result(helpers[0], 9, "metadata.compareAndSet", seen, operation_id=str(uuid.uuid4()), order=3)
                 import sqlite3
                 with sqlite3.connect(database) as connection:
                     self.assertEqual(connection.execute("SELECT wire_value FROM host_indicator_state WHERE option_name='@holy_seen_v1'").fetchone()[0], seen["seen"])
                 # Equal-stamp unread beats seen, including with two viewers.
                 operation_result(helpers[1], 3, "metadata.compareAndSet", dict(seen, seen="v1|unread||600"), operation_id=str(uuid.uuid4()), order=3)
                 with self.assertRaises(agent.LinkError):
-                    operation_result(helpers[0], 8, "metadata.compareAndSet", seen, operation_id=str(uuid.uuid4()), order=4)
+                    operation_result(helpers[0], 10, "metadata.compareAndSet", seen, operation_id=str(uuid.uuid4()), order=4)
                 self.assertFalse((Path(folder) / "forbidden").exists())
             finally:
                 for helper in helpers:

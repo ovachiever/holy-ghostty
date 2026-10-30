@@ -47,6 +47,45 @@ final class IntentFixture: @unchecked Sendable {
 }
 
 struct HolyHostLinkMutationTests {
+    @Test func completedCreationCannotBecomeAnotherCreateWhenItsPayloadChanges() async throws {
+        let fixture = try IntentFixture()
+        let original = HolyHostLinkMutationIntent(id: UUID(), order: 42, route: "fixture", kind: .sessionCreate,
+            arguments: ["name": "original"], state: .completed, result: ["status": "applied", "session_id": "$7"], body: Data("original".utf8))
+        try fixture.save("intent", original)
+        let recovery = fixture.recovery()
+        let operation = HolyHostLinkOperation(kind: .sessionCreate, arguments: original.arguments,
+                                             budgetMilliseconds: 1000, body: original.body)
+        let result = try await recovery.perform(key: "intent", route: "fixture", operation: operation,
+            dispatch: { intent, _ in try fixture.dispatch(intent) }, reconcile: { _, _ in nil })
+        #expect(result.values["session_id"] == "$7")
+        var changed = operation
+        changed.body = Data("changed launch".utf8)
+        await #expect(throws: HolyHostLinkFailure.self) {
+            try await recovery.perform(key: "intent", route: "fixture", operation: changed,
+                dispatch: { intent, _ in try fixture.dispatch(intent) }, reconcile: { _, _ in nil })
+        }
+        #expect(fixture.count == 0)
+        #expect(try fixture.load("intent") == original)
+    }
+
+    @Test func provablySupersededMetadataAllowsANewIntentWithoutReplayingTheOldOne() async throws {
+        let fixture = try IntentFixture()
+        let original = HolyHostLinkMutationIntent(id: UUID(), order: 42, route: "fixture", kind: .metadata,
+            arguments: ["title_stamp": "100"], state: .unknown)
+        try fixture.save("intent", original)
+        let result = try await fixture.recovery().perform(key: "intent", route: "fixture",
+            operation: .init(kind: .metadata, arguments: ["title_stamp": "300"], budgetMilliseconds: 1000),
+            dispatch: { intent, _ in
+                #expect(intent.id != original.id && intent.arguments["title_stamp"] == "300")
+                return .init(values: ["status": "applied"])
+            }, reconcile: { intent, _ in
+                #expect(intent.id == original.id && intent.arguments["title_stamp"] == "100")
+                return .init(values: ["status": "superseded"])
+            })
+        #expect(result.values["status"] == "applied")
+        #expect(try fixture.load("intent")?.arguments["title_stamp"] == "300")
+    }
+
     @Test func interruptedIntentSurvivesRestartAndCannotReplayUntilReconciled() async throws {
         let fixture = try IntentFixture()
         let operation = HolyHostLinkOperation(kind: .metadata, arguments: ["note": "original", "claimant_token": "fixture-private-token"], budgetMilliseconds: 1000)

@@ -3,11 +3,9 @@
 Remote Hosts and remote register monitoring share one owned foreground SSH
 process per route and application instance. The helper executes verified bundled
 source in memory, under the authenticated SSH user, with Python 3.9+ and the
-existing tmux installation. No install or shell RPC is required. Local monitor
-execution, Sync, rich metadata, user-issued metadata/seen writes, and interactive
-panes retain their existing paths until their assigned phases. P2 changes the
-incoming attention observations and journal synchronization, not the user action
-or attention presentation rules.
+existing tmux installation. No install or shell RPC is required. P0-P4 now cover remote inventory, monitoring, journal, Sync and the typed
+operations listed below. Local execution stays local. Interactive panes retain
+the existing transport until P5, with P4 making their command attach-only.
 
 ## Policies and reasons
 
@@ -355,3 +353,80 @@ Fixtures cover two helpers, external replacement/move, exact client preservation
 kill reply loss, helper restart, dead/new server refusal, last-session positive
 receipt, and real SSH inspection/kill on one control channel. No live user session
 is part of these tests.
+
+
+## P4 detached creation and attach-only terminals
+
+`session.createContext` returns the authenticated UID and boot identity.
+`session.create` accepts a typed launch payload, stable Holy record/creation IDs,
+and the durable operation UUID. The workspace first commits its pending creation
+in the existing launch-spec JSON. The adapter verifies that exact active row from
+the database, then persists the original request body in existing `app_state`
+before dispatch. A save failure prevents the remote side effect. No SQL migration.
+
+The helper locks both the creation ID and operation ID across helpers, checks any
+existing creation marker, then uses `new-session -d` without `-A`. Environment
+markers belong to that atomic new session, not a later best-effort write. A fixed
+in-pane bootstrap establishes ownership/metadata, restores the producer journal,
+delivers initial input once, and starts the requested hosted program. Literal
+initial input uses `send-keys -l`, not shell evaluation. A journal error is a
+visible receipt and cannot stop the hosted program. The managed config is the
+same bundled resource for local and remote creation; it is applied on the actual
+remote host only when a new managed server starts.
+
+A reply includes exact socket/server/session coordinates after the ready marker.
+The workspace persists that binding before asking for a fresh shared observation
+and creating an attachment. Restored pending rows reconcile the original operation;
+they cannot bind a same-named stranger. A completed operation cannot become a
+second create when its launch payload changes. Missing or ambiguous recovery
+markers remain unknown. First creation can start a server when its UNIX socket
+is absent or refuses connection, including tmux's stale socket after clean exit;
+that permission never applies to reconciliation of an uncertain creation.
+
+The foreground terminal runs only the bundled identity-check/attach shim. It
+checks UID, boot/socket incarnation and session creation coordinates, then uses
+an atomic tmux queue guard before `attach-session`. It cannot create, stamp,
+restore, send initial input or execute the original hosted program. Reconnect and
+startup recovery clear prior initial input. Explicit remote archive Relaunch
+creates a fresh named execution; Hosts/Sync performs exact re-adoption of a still
+running archived session. Remote templates clear old identity and authorize a
+new creation. Local creation and crash restore keep their existing path.
+
+| Additional policy | Reason and behavior |
+|---|---|
+| Create context/create: 30 s | Existing Hosts/control request budget. Includes body upload, lock and readiness; deadline after dispatch means unknown, never a second create. |
+| Attach identity probes: 5 s each | Existing SSH connect/probe budget. Read-only probes never start a server; foreground attach lifetime is unlimited. |
+| Creation lock/readiness wait: 20 ms | Reuses the private operation-lock cancellation polling quantum. This is not a provider startup or fleet deadline; ready is stamped before the hosted command runs. |
+| Payload depth 3, no independent total body cap | Existing strict JSON decoder, exact flat creation schema plus environment dictionary; duplicates, nested/unexpected values and malformed Unicode fail before dispatch. Allocation/argv failures retain explicit failure and original intent. |
+| Unresolved cleanup marker, one per host boot | A failed owned-worker cleanup blocks mutations and journal restore across helper replacement. Private mode-0600 marker records boot and PID only. Reads keep working. No automatic deletion or signaling of that historical PID; ownership needs explicit resolution, or a new boot proves the old workers cannot remain. |
+
+Metadata reconciliation may report `superseded` only when every requested field
+matches or has a provably later producer revision (seen ties follow its canonical
+merge rule). This does not claim the old write executed. It permits a new explicit
+intent without replaying the old one. Equal-stamp conflicting values remain
+unknown. Bridge reconciliation can roll back files, so it also honors the cleanup
+block; purely observational reconciliation can continue.
+
+## P4 complete operation inventory and cleanup proof
+
+The section 16.1 inventory's 16 control call sites are migrated. The one pane SSH
+site remains the P5 owner. A whole-source gate rejects new SSH construction
+outside the Host Link owner, retained pane manager/builder and destination-only
+URL validator. Unused legacy transport machinery remains P6 deletion work.
+
+| Consumer / adapter | Authority and cancellation/cleanup receipt |
+|---|---|
+| Hosts rich discovery, monitor, Sync, supervisor | Shared complete evidence and immutable identity; read-only local CLI groups, no server start. P1-P3 and `test_session_operations.py`. |
+| Metadata/title/note/pin/seen and model label | Existing merge policy, tmux synchronous conditional writes, original durable intent; cleanup only the transient tmux CLI. `test_operations.py`, Swift durable-intent and real SSH tests. |
+| Detached create/restore | Persisted explicit intent; atomic markers; detached server/pane is outside the transient CLI cleanup group, proved with a freshly started UUID server. `test_creation.py`, real SSH create/reconcile test. |
+| Verified probe/kill and exact viewer detach | Existing user confirmations; exact incarnation/client guard inside tmux. Cleanup only the CLI; hosted action may already have executed, so lost replies reconcile. `test_session_operations.py`, real SSH lifecycle test. |
+| Git snapshot, repository origin, worker preflight | Fixed read vocabulary, host paths; owned transient read workers. `test_operations.py`, real SSH coalescing/concurrent census. |
+| Board state/estate/approved actions | Canonical CLI, pinned root descriptor, isolated child credentials. CLI has no long-lived hosted worker; ambiguous actions reconcile canonical state or stay unknown. `test_board_archive.py`. |
+| Read-only Archive | Existing schema/page/readonly/query_only and 16 MiB contract; owned read process and request spool. `test_board_archive.py`, real SSH multi-frame test. |
+| Bridge probe/approved install/remove | Fixed transaction program, private child-held lock, durable before/after proof and guarded rollback. Owned worker can stop only with unresolved state preserved. `test_bridge.py`, production manifest over real SSH. |
+| Foreground pane attachment | Exact read/attach only, fresh viewer UUID; no create, bootstrap or metadata. Real PTY plus external replacement between preflight and attach in `test_creation.py`. Transport pooling/launch-status certification remain P5/P7. |
+| Local consumers and producer hooks | Retained local semantics and the shared classifier/journal/Archive/bridge programs where applicable. Existing app tests compile; local tmux, journal, canonical Board and database fixtures execute in the standalone suite. P6 owns removal/local regression completion. |
+
+Focused T7-T11/T16 cases execute through production primitives on owned fixtures.
+Application test compilation is not app-hosted execution. Installed two-host,
+1,000-pane and sustained certification remain P7; P4 does not claim them.

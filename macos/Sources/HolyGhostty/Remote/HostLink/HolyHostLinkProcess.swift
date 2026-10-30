@@ -49,11 +49,14 @@ struct HolyHostLinkLaunch: Sendable {
               let agent = bundle.url(forResource: "holy_host_agent", withExtension: "py") else {
             throw HolyHostLinkFailure(code: "bundled_helper_missing", stage: "bootstrap", blocked: true)
         }
-        var programs = try journalSource() + "\n"
-        for (name, ext, symbol) in [("holy_host_archive", "py", "ARCHIVE_PROGRAM"), ("holy_host_bridge", "py", "BRIDGE_PROGRAM"), ("holy_host_inspect", "zsh", "INSPECT_PROGRAM")] {
+        var programs = try journalSource() + "\nJOURNAL_PROGRAM = __import__('base64').b64decode('"
+            + Data(journalSource().utf8).base64EncodedString() + "').decode('utf-8')\n"
+        for (name, ext, symbol) in [("holy_host_archive", "py", "ARCHIVE_PROGRAM"), ("holy_host_bridge", "py", "BRIDGE_PROGRAM"), ("holy_host_inspect", "zsh", "INSPECT_PROGRAM"),
+                                    ("holy_managed_tmux", "conf", "CREATE_MANAGED_CONFIG")] {
             programs += symbol + " = __import__('base64').b64decode('"
                 + (try Data(bundledProgram(name, extension: ext).utf8)).base64EncodedString() + "').decode('utf-8')\n"
         }
+        programs += try bundledProgram("holy_host_create") + "\n"
         return (try String(contentsOf: loader, encoding: .utf8), try Data(programs.utf8) + Data(contentsOf: agent))
     }
 

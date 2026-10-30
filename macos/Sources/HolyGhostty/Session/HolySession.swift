@@ -219,9 +219,11 @@ final class HolySession: ObservableObject, Identifiable {
     ) {
         self.id = record.id
         self.record = record
-        self.awaitsRemoteObservation = deferRemoteAttachment
-        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: deferRemoteAttachment ? nil : HolyTmuxCommandBuilder.surfaceConfiguration(for: record.launchSpec, viewerID: viewerID),
-            uuid: record.id, startImmediately: !deferRemoteAttachment)
+        let shouldDefer = deferRemoteAttachment || (record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
+            && (record.launchSpec.tmux?.pendingCreateID != nil || record.launchSpec.tmux?.observedIdentity == nil))
+        self.awaitsRemoteObservation = shouldDefer
+        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: shouldDefer ? nil : HolyTmuxCommandBuilder.surfaceConfiguration(for: record.launchSpec, viewerID: viewerID),
+            uuid: record.id, startImmediately: !shouldDefer)
         self.activityAt = record.updatedAt
         surfaceView.setFrameSize(Self.detachedSurfaceFallbackSize)
         surfaceView.sizeDidChange(Self.detachedSurfaceFallbackSize)
@@ -628,13 +630,27 @@ final class HolySession: ObservableObject, Identifiable {
         requestTmuxSessionMetadataSync(includeTodayPin: true)
     }
 
-    /// Repairs incomplete legacy tmux identity only from a session that was
-    /// actually observed on a live server. Existing non-empty identity fields
-    /// are immutable here; a contradictory discovery must be resolved by the
-    /// caller instead of silently retargeting the record.
+    /// Bind the exact result of this persisted creation intent before attachment.
+    @discardableResult
+    func completeRemoteCreation(_ identity: HolyHostLinkSessionIdentity, name: String, pendingID: UUID) -> Bool {
+        guard record.launchSpec.transport.isRemote, var tmux = record.launchSpec.tmux,
+              tmux.pendingCreateID == pendingID, identity.socket == (tmux.socketName ?? "default") else { return false }
+        tmux.pendingCreateID = nil
+        tmux.observedIdentity = identity
+        tmux.sessionName = name
+        tmux.createIfMissing = false
+        record.launchSpec.tmux = tmux
+        record.launchSpec.initialInput = nil // Delivered once by the hosted bootstrap.
+        markUpdated()
+        objectWillChange.send()
+        return true
+    }
+
+    /// Repairs legacy identity from positive observation without retargeting an
+    /// existing binding or adopting an unresolved creation by its name.
     @discardableResult
     func applyDiscoveredTmuxIdentity(_ discoveredSession: HolyDiscoveredTmuxSession) -> Bool {
-        guard var tmux = record.launchSpec.tmux?.normalized else { return false }
+        guard var tmux = record.launchSpec.tmux?.normalized, tmux.pendingCreateID == nil else { return false }
 
         if record.launchSpec.transport.isRemote, let expected = tmux.observedIdentity {
             guard discoveredSession.liveIdentity == expected else { return false }

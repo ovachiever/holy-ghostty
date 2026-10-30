@@ -84,13 +84,13 @@ struct HolyTmuxCommandBuilderTests {
     }
 
     @MainActor
-    @Test(arguments: [(true, false), (false, false), (true, true), (false, true)])
-    func everyEmittedSessionTargetIsExact(createIfMissing: Bool, ssh: Bool) throws {
-        let spec = Self.spec(createIfMissing: createIfMissing, ssh: ssh)
+    @Test(arguments: [true, false])
+    func everyLocalEmittedSessionTargetIsExact(createIfMissing: Bool) throws {
+        let spec = Self.spec(createIfMissing: createIfMissing, ssh: false)
         let script = try #require(HolyTmuxCommandBuilder.command(for: spec))
         let commands = Self.allCommands(in: script)
         let targets = Self.targets(in: commands)
-        let context = "createIfMissing=\(createIfMissing) ssh=\(ssh)"
+        let context = "createIfMissing=\(createIfMissing) local"
 
         #expect(!targets.isEmpty, "\(context): no tmux target was found; the walk proves nothing")
         #expect(!targets.contains { $0.target == Self.sessionName },
@@ -116,6 +116,24 @@ struct HolyTmuxCommandBuilderTests {
         let mirrors = Self.mirrorTargets(in: commands)
         #expect(mirrors.contains(Self.paneTarget), "\(context): mirror targets \(mirrors)")
         #expect(!mirrors.contains(Self.sessionName), "\(context): mirror targets \(mirrors)")
+    }
+
+    @MainActor
+    @Test func remoteLaunchRefusesCreationAndOnlyAttachesAfterIdentityIsBound() throws {
+        var spec = Self.spec(createIfMissing: true, ssh: true)
+        let pending = try #require(HolyTmuxCommandBuilder.command(for: spec))
+        #expect(pending.contains("identity must be prepared"))
+        #expect(!pending.contains("new-session"))
+        spec.tmux?.createIfMissing = false
+        spec.tmux?.observedIdentity = .init(socket: "mn-8905ec", serverEpoch: String(repeating: "a", count: 64),
+                                          sessionID: "$42", created: "10")
+        let attached = try #require(HolyTmuxCommandBuilder.command(for: spec))
+        #expect(attached.contains("HOLY_ATTACH_REFUSED"))
+        #expect(!attached.contains("new-session"))
+        #expect(!attached.contains("@holy_agent_state_owner_v1"))
+        #expect(!attached.contains("journal_main()"))
+        spec.tmux?.pendingCreateID = UUID()
+        #expect(try #require(HolyTmuxCommandBuilder.command(for: spec)).contains("identity must be prepared"))
     }
 
     @Test func detachedCreateEmitsOnlyExactTargets() throws {
@@ -204,7 +222,8 @@ struct HolyTmuxCommandBuilderTests {
             }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            let output = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+            guard let decoded = String(data: data, encoding: .utf8) else { return (-1, "Invalid fixture UTF-8") }
+            let output = decoded.trimmingCharacters(in: .newlines)
             return (process.terminationStatus, output)
         }
         func quoted(_ words: [String]) -> String {

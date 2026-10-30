@@ -91,6 +91,11 @@ actor HolyHostLinkMutationRecovery {
             // durably saved. Do not turn a caller retry into another mutation.
             return .init(values: result)
         }
+        if let prior = intent, prior.kind == .sessionCreate, prior.state == .completed {
+            // A changed launch payload is not a second create authorization.
+            // The original receipt remains available for exact reconciliation.
+            throw HolyHostLinkFailure(code: "creation_intent_changed", stage: "precondition", evidence: prior.id.uuidString)
+        }
         if let prior = intent, prior.state == .prepared,
            prior.route != route || prior.kind != operation.kind || prior.arguments != arguments || prior.body != operation.body {
             throw HolyHostLinkFailure(code: "conflicting_pending_intent", stage: "admission")

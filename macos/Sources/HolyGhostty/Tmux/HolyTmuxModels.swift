@@ -66,6 +66,9 @@ struct HolySessionTmuxSpec: Codable, Equatable {
     /// Optional, backward-compatible launch-spec JSON. Legacy records bind
     /// only from positive evidence; names alone never authorize absence.
     var observedIdentity: HolyHostLinkSessionIdentity?
+    /// Explicit user create intent, absent on legacy records and attachments.
+    /// Stored in the existing launch-spec JSON, never inferred from a name.
+    var pendingCreateID: UUID?
 
     static let holyManagedDefault = Self(
         socketName: Self.defaultSocketName,
@@ -78,7 +81,8 @@ struct HolySessionTmuxSpec: Codable, Equatable {
             socketName: socketName?.holyTrimmed.nilIfEmpty,
             sessionName: sessionName?.holyTrimmed.nilIfEmpty,
             createIfMissing: createIfMissing,
-            observedIdentity: observedIdentity
+            observedIdentity: observedIdentity,
+            pendingCreateID: pendingCreateID
         )
     }
 
