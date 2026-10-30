@@ -569,7 +569,7 @@ class MutationHistory:
 
     def admit(self, request):
         order = int(request["operation_order"])
-        digest = hashlib.sha256(encode([request["op"], request["args"]])).hexdigest()
+        digest = hashlib.sha256(encode([request["op"], request["args"], request.get("body_sha256")])).hexdigest()
         with self.lock:
             if request["operation_id"] == self.identity:
                 if digest != self.digest or order != self.order:
@@ -588,8 +588,8 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query"}
-    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe"}
+    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove"}
     TARGET_KEYS = {"socket", "server_epoch", "session_id", "created", "uid"}
 
     @staticmethod
@@ -607,6 +607,27 @@ class Operation:
             except (KeyError, ValueError, TypeError, AttributeError):
                 raise LinkError("invalid_operation_identity", "admission")
         original = args.get("original_op") if request["op"] == "mutation.reconcile" else request["op"]
+        if original == "bridge.home":
+            if args or has_body:
+                raise LinkError("invalid_bridge_request", "admission")
+            return
+        if original in ("bridge.probe", "bridge.install", "bridge.remove"):
+            allowed = {"expected_home", "uid", "host_boot_id"}
+            if original != "bridge.probe":
+                allowed.add("action_id")
+            if request["op"] == "mutation.reconcile":
+                allowed |= {"original_op", "original_operation_id"}
+            if set(args) != allowed or not has_body or not os.path.isabs(args["expected_home"]) or args["uid"] != str(os.getuid()):
+                raise LinkError("invalid_bridge_request", "admission")
+            try:
+                uuid.UUID(args["host_boot_id"])
+                if "action_id" in args:
+                    uuid.UUID(args["action_id"])
+                if "original_operation_id" in args:
+                    uuid.UUID(args["original_operation_id"])
+            except (TypeError, ValueError, AttributeError):
+                raise LinkError("invalid_bridge_identity", "admission")
+            return
         if original in ("metadata.compareAndSet", "modelLabel.update"):
             Operation.validate_target(args)
             return
@@ -778,6 +799,33 @@ class Operation:
             return result
         finally:
             os.close(descriptor)
+
+    def bridge(self, reconcile=False):
+        args = self.request["args"]
+        op = args.get("original_op") if reconcile else self.request["op"]
+        home = os.path.realpath(os.path.expanduser("~"))
+        if args["expected_home"] != home or args["uid"] != str(os.getuid()) or args["host_boot_id"] != self.collector.boot:
+            raise LinkError("bridge_identity_changed", "precondition")
+        raw = self.body.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise LinkError("bridge_request_too_large", "admission")
+        request = json.loads(raw)
+        action = {"bridge.probe": "inspect", "bridge.install": "install", "bridge.remove": "remove"}[op]
+        if request.get("action") != action or request.get("expectedHome") != home:
+            raise LinkError("invalid_bridge_request", "admission")
+        request.update(operationID=args.get("original_operation_id") if reconcile else self.request.get("operation_id", str(uuid.uuid4())),
+                       payloadDigest=self.request["body_sha256"], reconcile=reconcile,
+                       budgetMs=max(1, int((self.deadline - time.monotonic()) * 1000)))
+        result = self.bounded_process([sys.executable, "-c", BRIDGE_PROGRAM], 65536,
+                                     input_data=encode(request), mutation=op != "bridge.probe" and not reconcile)
+        if result["exit_code"] != "0":
+            raise LinkError("bridge_worker_failed", "operation")
+        response = json.loads(result["stdout"])
+        status = response.get("outcome", "applied" if response.get("ok") else "unknown")
+        if status == "unknown" and (op != "bridge.probe" or reconcile):
+            raise LinkError("outcome_unknown", "operation")
+        result["status"] = status
+        return result
 
     @staticmethod
     def executable(name):
@@ -991,6 +1039,10 @@ class Operation:
             if isinstance(self.cached, Exception):
                 raise self.cached
             return self.cached
+        if op == "bridge.home":
+            return {"home": os.path.realpath(os.path.expanduser("~")), "uid": str(os.getuid()), "host_boot_id": self.collector.boot}
+        if op in ("bridge.probe", "bridge.install", "bridge.remove") or args.get("original_op") in ("bridge.install", "bridge.remove"):
+            return self.bridge(reconcile=op == "mutation.reconcile")
         if op in self.WRITES or op == "mutation.reconcile":
             with self.target_lock():
                 if op == "board.action" or args.get("original_op") == "board.action":
@@ -1059,8 +1111,11 @@ class OperationUpload:
         if not isinstance(length, str) or not re.fullmatch(r"[0-9]{1,19}", length) \
                 or int(length) > (1 << 63) - 1 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise LinkError("invalid_body", "admission")
-        if request["op"] != "archive.query":
+        bridge = request["op"].startswith("bridge.") or request["args"].get("original_op", "").startswith("bridge.")
+        if request["op"] != "archive.query" and not bridge:
             raise LinkError("unsupported_body", "admission")
+        if bridge and int(length) > 1024 * 1024:
+            raise LinkError("bridge_request_too_large", "admission")
         self.length, self.digest = int(length), digest
         self.count, self.parts, self.hash = 0, 0, hashlib.sha256()
         self.deadline = time.monotonic() + request["budget_ms"] / 1000

@@ -12,11 +12,13 @@ import time
 from test_agent import AgentProcess, TmuxFixture, agent, helper_source
 
 
-def operation_result(helper, number, op, args, budget=5000, operation_id=None, order=None):
+def operation_start(helper, number, op, args, budget=5000, operation_id=None, order=None, body=None):
     identity = {} if operation_id is None else {"operation_id": operation_id, "operation_order": str(order)}
-    if op == "archive.query":
-        body = base64.b64decode(args["request"], validate=True)
-        helper.send("request_start", request_id=str(number), op=op, args={}, budget_ms=budget,
+    if op == "archive.query" or body is not None:
+        if body is None:
+            body = base64.b64decode(args["request"], validate=True)
+            args = {}
+        helper.send("request_start", request_id=str(number), op=op, args=args, budget_ms=budget,
                     body_bytes=str(len(body)), body_sha256=hashlib.sha256(body).hexdigest(), **identity)
         parts = 0
         for offset in range(0, len(body), 32768):
@@ -25,6 +27,10 @@ def operation_result(helper, number, op, args, budget=5000, operation_id=None, o
         helper.send("request_commit", request_id=str(number), parts=str(parts))
     else:
         helper.send("request", request_id=str(number), op=op, args=args, budget_ms=budget, **identity)
+
+
+def operation_result(helper, number, op, args, budget=5000, operation_id=None, order=None, body=None):
+    operation_start(helper, number, op, args, budget, operation_id, order, body)
     raw, parts = bytearray(), 0
     while True:
         frame, _ = helper.frame()

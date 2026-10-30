@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:9f09f1a6104555f9d45f8f2b1c9772d8af2551b21384913aba751652d9d10100
+binding: sha256:ab65362544b069a5be09b4932fe4ca8ff8fe86b08073001acb683aab55de69b4
 ---
 
 # Handoff: [HOST LINK][PHASE 4] Migrate typed operations and split create from terminal attach
@@ -155,3 +155,20 @@ exits, and wrong-root/changed-payload actions fail before another CLI dispatch.
 No app-hosted tests, installs, live session changes or pushes. Bridge transactions,
 rich discovery, verified lifecycle, exact viewer detach and create/attach separation
 remain. This is not P4 completion.
+
+## P4 continuation, 2026-10-30: bridge transaction increment
+
+P4 remains **in progress**. Bridge operations use typed requests and the fixed
+bundled transaction program. Original body persistence and private durable
+before/after recovery protect interrupted installs/removals across helper restart.
+Foreign edits block rollback rather than being overwritten. Successful recovery
+retires backup contents. No SQL schema or live configuration changes.
+
+Evidence under `.dev/host-link-p4/`: `python-bridge-all.log` has 59 passing Apple
+Python tests; `python-bridge-315.log` has five passing Python 3.15 bridge tests;
+`swift-bridge-all.log` has 50 passing Swift functions (73 parameter invocations),
+including the real production bridge manifest over isolated SSH; strict lint is
+in `lint-bridge.log`; final ReleaseLocal build in `build-bridge-final.log`.
+Earlier failed Swift fixture compilation is retained in `swift-bridge-1.log`.
+No app-hosted tests, installs, live session interruption or pushes. Rich discovery,
+verified lifecycle, exact viewer detach and detached-create/exact-attach remain.

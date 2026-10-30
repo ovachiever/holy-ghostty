@@ -49,9 +49,12 @@ struct HolyHostLinkLaunch: Sendable {
               let agent = bundle.url(forResource: "holy_host_agent", withExtension: "py") else {
             throw HolyHostLinkFailure(code: "bundled_helper_missing", stage: "bootstrap", blocked: true)
         }
-        return (try String(contentsOf: loader, encoding: .utf8),
-                try Data((journalSource() + "\nARCHIVE_PROGRAM = __import__('base64').b64decode('"
-                    + Data(bundledProgram("holy_host_archive").utf8).base64EncodedString() + "').decode('utf-8')\n").utf8) + Data(contentsOf: agent))
+        var programs = try journalSource() + "\n"
+        for (name, symbol) in [("holy_host_archive", "ARCHIVE_PROGRAM"), ("holy_host_bridge", "BRIDGE_PROGRAM")] {
+            programs += symbol + " = __import__('base64').b64decode('"
+                + (try Data(bundledProgram(name).utf8)).base64EncodedString() + "').decode('utf-8')\n"
+        }
+        return (try String(contentsOf: loader, encoding: .utf8), try Data(programs.utf8) + Data(contentsOf: agent))
     }
 
     static func journalSource() throws -> String { try bundledProgram("holy_host_journal") }
@@ -161,6 +164,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
         var index = 0
     }
     private var uploads: [String: Upload] = [:]
+    private var lastUploadID: String?
     private var requestToken: UUID?
     private var requestedScopes = Set<String>()
     private var authenticatedUID: String?
@@ -404,7 +408,10 @@ final class HolyHostLinkProcess: @unchecked Sendable {
     }
 
     private func sendNextBodyPart() throws {
-        guard let id = uploads.keys.sorted().first, var upload = uploads[id] else { return }
+        let ids = uploads.keys.sorted()
+        guard let id = ids.first(where: { $0 > (lastUploadID ?? "") }) ?? ids.first,
+              var upload = uploads[id] else { return }
+        lastUploadID = id
         if upload.offset == upload.data.count {
             uploads.removeValue(forKey: id)
             try send("request_commit", ["request_id": id, "parts": String(upload.index)])

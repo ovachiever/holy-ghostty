@@ -40,6 +40,51 @@ extension HolyHostLinkProcessTests {
         try await fixture.close()
     }
 
+    @Test func actualBridgeManifestInstallsAndRemovesOverRealSSHWithoutTouchingTheHostedSession() async throws {
+        let fixture = try MonitoringSSHFixture()
+        let launch = try fixture.launch()
+        let registry = HolyHostLinkRegistry(launch: { _ in launch })
+        let settings = fixture.folder.appendingPathComponent(".claude/settings.json")
+        try FileManager.default.createDirectory(at: settings.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{\"keep\":\"private fixture setting\"}".utf8).write(to: settings)
+        do {
+            _ = try await fixture.read(registry, owner: "bridge-test", journal: false)
+            let home = try await registry.perform(route: fixture.route,
+                operation: .init(kind: .bridgeHome, arguments: [:], budgetMilliseconds: 10_000))
+            let path = try home.require("home")
+            let helper = URL(fileURLWithPath: path).appendingPathComponent(".local/share/holy-ghostty/agent-state-hook.sh")
+            let manifest = try JSONSerialization.jsonObject(with: HolyAgentStateBridge.remoteInstallationManifest(helperURL: helper))
+            let args = ["expected_home": path, "uid": try home.require("uid"),
+                        "host_boot_id": try home.require("host_boot_id"), "action_id": UUID().uuidString]
+            func body(_ action: String) throws -> Data {
+                try JSONSerialization.data(withJSONObject: ["action": action, "expectedHome": path, "manifest": manifest], options: [.sortedKeys])
+            }
+            let install = try await registry.perform(route: fixture.route, operation: .init(kind: .bridgeInstall,
+                arguments: args, budgetMilliseconds: 20_000, operationID: UUID(), operationOrder: 1, body: body("install")))
+            let installedText = try install.require("stdout")
+            let installed = try #require(JSONSerialization.jsonObject(with: Data(installedText.utf8)) as? [String: Any])
+            #expect(installed["state"] as? String == "installed")
+            #expect(installed["manualTrust"] as? [String] == ["codex"])
+            #expect(!installedText.contains("private fixture setting"))
+            #expect(FileManager.default.isExecutableFile(atPath: helper.path))
+            let removed = try await registry.perform(route: fixture.route, operation: .init(kind: .bridgeRemove,
+                arguments: args, budgetMilliseconds: 20_000, operationID: UUID(), operationOrder: 2, body: body("remove")))
+            #expect(try removed.require("status") == "applied")
+            #expect(!FileManager.default.fileExists(atPath: helper.path))
+            let remaining = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? [String: String])
+            #expect(remaining == ["keep": "private fixture setting"])
+            #expect(try fixture.sshSessionCount() == 1)
+            let ended = try #require(await registry.remove(route: fixture.route))
+            #expect(ended.started == ended.reaped && ended.openDescriptors == 0)
+            #expect(try fixture.tmux(["display-message", "-p", "-t", "preserved", "#{session_id}"]) == "$0")
+        } catch {
+            await registry.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        try await fixture.close()
+    }
+
     @Test func archiveBodiesAndRepliesCrossFramesOnTheRealSharedSSHLink() async throws {
         let fixture = try MonitoringSSHFixture()
         try fixture.prepareArchive()

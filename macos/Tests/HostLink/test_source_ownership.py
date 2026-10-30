@@ -11,6 +11,7 @@ class SourceOwnershipTests(unittest.TestCase):
         sources = ROOT / "macos/Sources/HolyGhostty"
         for name in ("Board/HolyMannaBoardClient.swift", "Board/HolyMannaBoardWorker.swift",
                      "Archive/HolyArchiveRemoteQuery.swift", "Tmux/HolyTmuxSessionMetadata.swift",
+                     "Remote/HolyRemoteAgentStateBridgeService.swift",
                      "Git/HolyGitClient.swift", "Inbox/HolyGitHubInboxSource.swift"):
             path = sources / name
             text = path.read_text()

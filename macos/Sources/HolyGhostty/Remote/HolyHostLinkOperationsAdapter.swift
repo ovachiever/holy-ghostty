@@ -17,9 +17,10 @@ enum HolyHostLinkOperationsAdapter {
         } reconcile: { intent, budget in
             var arguments = intent.arguments
             arguments["original_op"] = intent.kind.rawValue
+            if intent.body != nil { arguments["original_operation_id"] = intent.id.uuidString }
             let result = try await HolyHostLinkHostsAdapter.routes.perform(route: intent.route, operation: .init(
-                kind: .reconcile, arguments: arguments, budgetMilliseconds: budget))
-            return ["applied", "preserved_provider_label"].contains(result.values["status"] ?? "") ? result : nil
+                kind: .reconcile, arguments: arguments, budgetMilliseconds: budget, body: intent.body))
+            return ["applied", "preserved_provider_label", "not_applied"].contains(result.values["status"] ?? "") ? result : nil
         }
     }
 

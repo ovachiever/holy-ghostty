@@ -12,6 +12,7 @@ struct HolyHostLinkMutationIntent: Codable, Sendable, Equatable {
     var state: State
     var result: [String: String]?
     var failure: String?
+    var body: Data?
 }
 
 /// Persistence is injected so the same recovery path runs against isolated
@@ -77,28 +78,28 @@ actor HolyHostLinkMutationRecovery {
             guard let result = try await reconcile(prior, remainingBudget()) else {
                 throw HolyHostLinkFailure(code: "outcome_unknown", stage: "reconciliation", evidence: prior.id.uuidString)
             }
-            prior.state = .completed
+            prior.state = result.values["status"] == "not_applied" ? .rejected : .completed
             prior.result = result.values
             prior.failure = nil
             try save(key, prior)
             intent = prior
         }
         let arguments = operation.arguments.filter { $0.key != "claimant_token" }
-        if let prior = intent, prior.route == route, prior.kind == operation.kind, prior.arguments == arguments,
+        if let prior = intent, prior.route == route, prior.kind == operation.kind, prior.arguments == arguments, prior.body == operation.body,
            prior.state == .completed, let result = prior.result {
             // Reconciliation just proved this intent, or its prior reply was
             // durably saved. Do not turn a caller retry into another mutation.
             return .init(values: result)
         }
         if let prior = intent, prior.state == .prepared,
-           prior.route != route || prior.kind != operation.kind || prior.arguments != arguments {
+           prior.route != route || prior.kind != operation.kind || prior.arguments != arguments || prior.body != operation.body {
             throw HolyHostLinkFailure(code: "conflicting_pending_intent", stage: "admission")
         }
         if intent?.state != .prepared {
             let now = UInt64(Date().timeIntervalSince1970 * 1_000_000)
             lastOrder = max(lastOrder, max(intent?.order ?? 0, now)) + 1
             intent = .init(id: UUID(), order: lastOrder, route: route, kind: operation.kind,
-                           arguments: arguments, state: .prepared)
+                           arguments: arguments, state: .prepared, body: operation.body)
             try save(key, intent!)
         }
         var dispatched = intent!

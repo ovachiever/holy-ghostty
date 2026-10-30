@@ -300,3 +300,26 @@ restart reconciliation, directory replacement and no token in returned data.
 SQLite fixtures check immutable database hashes, literal query values, paging,
 schema/refusal and oversized-page recovery. Real isolated SSH transfers both a
 multi-frame query and reply concurrently with census on one server session.
+
+## P4 bridge transaction increment
+
+Bridge home/probe/install/remove now use the shared typed link. The existing
+1 MiB manifest, 4 MiB config, 1 MiB owned-file and 16-target-per-kind bounds
+remain. The fixed bundled program preserves ownership detection, modes, guarded
+Codex config merge and manual trust. No caller-supplied program is executed.
+Original request bodies are persisted in existing app_state before dispatch.
+
+The actual transaction child holds a private account lock, so a retiring helper
+cannot release ownership while a child is still writing. A mode-0600 atomic
+recovery record stores exact before/after bytes before the first file change.
+A matching explicit reconciliation either proves completion or restores only
+unchanged transaction-owned values. A later foreign edit blocks recovery and
+preserves both that edit and the backups. Completed/rolled-back receipts discard
+backup contents. No SQLite schema is added. Recovery record size derives from
+existing manifest/file bounds and base64 expansion, not fleet size.
+
+Owned-child death tests cover partial writes, all writes before receipt, fresh
+helper recovery, foreign edits, cancellation waiting for the account lock and
+same-ID changed-payload rejection. A real isolated SSH test uses the production
+manifest and preserves its hosted tmux session. Uploads rotate between admitted
+lanes; control frames keep priority over body parts.

@@ -75,6 +75,32 @@ struct HolyHostLinkMutationTests {
         #expect(try fixture.load("intent")?.state == .completed)
     }
 
+    @Test func originalMutationBodySurvivesRestartAndAReconciledRollbackAllowsTheNewIntent() async throws {
+        let fixture = try IntentFixture()
+        let firstBody = Data("original bridge manifest".utf8)
+        let newBody = Data("new bridge manifest".utf8)
+        let first = HolyHostLinkOperation(kind: .bridgeInstall, arguments: ["action_id": "first"],
+            budgetMilliseconds: 1000, body: firstBody)
+        await #expect(throws: HolyHostLinkFailure.self) {
+            try await fixture.recovery().perform(key: "intent", route: "fixture", operation: first,
+                dispatch: { intent, _ in try fixture.dispatch(intent) }, reconcile: { _, _ in nil })
+        }
+        let next = HolyHostLinkOperation(kind: .bridgeInstall, arguments: ["action_id": "second"],
+            budgetMilliseconds: 1000, body: newBody)
+        let recovered = try await fixture.recovery().perform(key: "intent", route: "fixture", operation: next,
+            dispatch: { intent, _ in
+                #expect(intent.body == newBody && intent.arguments == next.arguments)
+                let saved = try fixture.load("intent")
+                #expect(saved?.state == .dispatched)
+                return .init(values: ["status": "applied"])
+            }, reconcile: { original, _ in
+                #expect(original.body == firstBody && original.arguments == first.arguments)
+                return .init(values: ["status": "not_applied"])
+            })
+        #expect(recovered.values["status"] == "applied")
+        #expect(try fixture.load("intent")?.body == newBody)
+    }
+
     @Test func failedDurableIntentWriteBlocksDispatch() async throws {
         let fixture = try IntentFixture()
         fixture.rejectWrites = true

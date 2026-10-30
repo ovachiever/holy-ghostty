@@ -3,7 +3,7 @@ import Testing
 @testable import Ghostty
 
 struct HolyRemoteAgentStateBridgeServiceTests {
-    @Test func remoteOwnedHookRecognizerCarriesTheExactSessionIDCaptureArgument() {
+    @Test func remoteOwnedHookRecognizerCarriesTheExactSessionIDCaptureArgument() throws {
         // The remote Python strips the lifecycle session-capture suffix
         // byte-exactly before field-splitting ownership checks. Any drift
         // from the Swift constant would make remote upgrades stack a second
@@ -12,38 +12,19 @@ struct HolyRemoteAgentStateBridgeServiceTests {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         #expect(
-            HolyRemoteAgentStateBridgeService.transactionProgramForTesting
+            try HolyRemoteAgentStateBridgeService.transactionProgramForTesting
                 .contains("capture = \" \(escaped)\"")
         )
     }
 
-    @Test func commandPlanKeepsDestinationOutOfRemoteProgramAndUsesManagedRail() throws {
+    @Test func typedBridgeKeepsDestinationOutOfTheFixedProgram() throws {
         let destination = "builder@[2001:db8::1]"
-        let plan = try HolyRemoteAgentStateBridgeService.commandPlanForTesting(
-            destination: destination
-        )
-        let wrapper = try #require(plan.arguments.last)
-        let destinationMarker = "'--' '\(destination)' "
-
-        #expect(plan.executablePath == "/bin/zsh")
-        #expect(wrapper.contains("'/usr/bin/ssh'"))
-        #expect(wrapper.contains("zsystem flock -e"))
-        #expect(wrapper.contains("holy_ssh_error_file="))
-        #expect(wrapper.components(separatedBy: "'ControlMaster=no'").count == 2)
-        #expect(wrapper.contains(destinationMarker))
-        #expect(!HolyRemoteAgentStateBridgeService.transactionProgramForTesting.contains(destination))
-        #expect(wrapper.contains("'BatchMode=yes'"))
-        #expect(wrapper.contains("'ConnectTimeout=5'"))
-
-        #expect(throws: HolyRemoteAgentStateBridgeServiceError.invalidDestination) {
-            _ = try HolyRemoteAgentStateBridgeService.commandPlanForTesting(
-                destination: "-oProxyCommand=touch-owned"
-            )
-        }
-        #expect(throws: HolyRemoteAgentStateBridgeServiceError.invalidDestination) {
-            _ = try HolyRemoteAgentStateBridgeService.commandPlanForTesting(
-                destination: "host\ncommand"
-            )
+        #expect(try HolyRemoteAgentStateBridgeService.validatedDestinationForTesting(destination) == destination)
+        #expect(!(try HolyRemoteAgentStateBridgeService.transactionProgramForTesting).contains(destination))
+        for invalid in ["-oProxyCommand=touch-owned", "builder; echo bad"] {
+            #expect(throws: HolyRemoteAgentStateBridgeServiceError.invalidDestination) {
+                _ = try HolyRemoteAgentStateBridgeService.validatedDestinationForTesting(invalid)
+            }
         }
     }
 

@@ -12,6 +12,10 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         case boardEstate = "board.estate"
         case boardAction = "board.action"
         case archiveQuery = "archive.query"
+        case bridgeHome = "bridge.home"
+        case bridgeProbe = "bridge.probe"
+        case bridgeInstall = "bridge.install"
+        case bridgeRemove = "bridge.remove"
         case reconcile = "mutation.reconcile"
     }
 
@@ -22,7 +26,7 @@ struct HolyHostLinkOperation: Sendable, Equatable {
     var operationOrder: UInt64?
     var body: Data?
 
-    var isMutation: Bool { [.metadata, .modelLabel, .boardAction].contains(kind) }
+    var isMutation: Bool { [.metadata, .modelLabel, .boardAction, .bridgeInstall, .bridgeRemove].contains(kind) }
 
     var maximumResultBytes: Int? {
         switch kind {
@@ -30,6 +34,8 @@ struct HolyHostLinkOperation: Sendable, Equatable {
             // Existing 16 MiB Archive page / two 8 MiB Board streams, at
             // worst six JSON bytes per input byte plus one envelope frame.
             6 * 16 * 1_024 * 1_024 + 65_536
+        case .bridgeHome, .bridgeProbe, .bridgeInstall, .bridgeRemove:
+            6 * 65_536 + 65_536
         default: nil
         }
     }
