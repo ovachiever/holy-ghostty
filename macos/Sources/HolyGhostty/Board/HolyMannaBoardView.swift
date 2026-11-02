@@ -184,7 +184,8 @@ struct HolyMannaBoardView: View {
             .frame(width: showsInspector ? inspectorWidth : nil, alignment: .trailing)
             .padding(.leading, showsInspector ? Metrics.s4 : 0)
         }
-        .frame(width: max(0, width - 2 * pagePadding(width)))
+        .frame(width: max(0, width - 2 * pagePadding(width)), alignment: .leading)
+        .clipped()
         .padding(.horizontal, pagePadding(width))
         .frame(height: Metrics.topbarHeight)
         .padding(.top, Metrics.titlebarInset)
@@ -195,26 +196,36 @@ struct HolyMannaBoardView: View {
     /// `terminal › estate › board`: the outermost crumb is the way out. The
     /// page has no such link because a browser tab is its own exit.
     /// Nothing on this line hides at any width; the grep field's width is
-    /// the compression valve (Erik, 2026-09-10).
+    /// the compression valve (Erik, 2026-09-10). The way out and `estate`
+    /// are fixed; the board name and host truncate in the middle before the
+    /// grep field reaches its floor. A fixed-size crumb in a bar that could
+    /// not hold it overflowed both ways and pushed "‹ terminal" off the left
+    /// edge (hosting-view probe at 1000 pt: x = −116; Erik, 2026-11-02).
     private var crumb: some View {
         HStack(spacing: 0) {
-            terminalCrumb
-            separator("›")
-            linkButton("estate") { store.showEstate() }
-            separator("›")
+            HStack(spacing: 0) {
+                terminalCrumb
+                separator("›")
+                linkButton("estate") { store.showEstate() }
+                separator("›")
+            }
+            .fixedSize()
+            .layoutPriority(2)
             Text(store.boardName)
                 .fontWeight(.semibold)
                 .foregroundStyle(Palette.text)
+                .truncationMode(.middle)
                 .help(store.context.boardRoot ?? "")
             if let host = store.context.remoteHost {
                 Text("via \(host)")
                     .foregroundStyle(Palette.blue)
+                    .truncationMode(.middle)
                     .padding(.leading, Metrics.s2)
             }
         }
         .foregroundStyle(Palette.muted)
         .lineLimit(1)
-        .fixedSize()
+        .layoutPriority(1)
     }
 
     private var terminalCrumb: some View {
@@ -577,6 +588,15 @@ struct HolyMannaBoardView: View {
     }
 
     /// One ledger line: stripe · id · digest · track · state · #.
+    ///
+    /// Every cell clips. A selectable `Text` is backed by an AppKit
+    /// `SelectionTextField` in a non-clipping overlay host, sized to the
+    /// truncated width but holding the whole string; once the pointer is
+    /// over the row it draws that string straight through the next column
+    /// (Erik, 2026-11-02: "words bleed column to column"). `.clipped()`
+    /// wraps the platform view in a clipping `_NSGraphicsView` (hosting-view
+    /// probe), and a ledger row is scanned and clicked, never selected, so
+    /// selection is off here and stays on in the inspector.
     private func itemRow(
         _ item: HolyMannaBoardItem,
         index: Int,
@@ -593,6 +613,7 @@ struct HolyMannaBoardView: View {
                 .foregroundStyle(Palette.muted)
                 .lineLimit(1)
                 .frame(width: columns.width("id"), alignment: .leading)
+                .clipped()
             VStack(alignment: .leading, spacing: Metrics.s1) {
                 Text(store.presentationDigest(for: item) ?? item.title)
                     .foregroundStyle(dimFallback && !store.hasPresentationDigest(for: item) ? Palette.muted : Palette.text)
@@ -608,12 +629,14 @@ struct HolyMannaBoardView: View {
                 }
             }
             .frame(width: columns.flexibleWidth, alignment: .leading)
+            .clipped()
             if showsTrack {
                 Text(Present.shortTrack(item.trackTitle))
                     .foregroundStyle(Palette.faint)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(width: columns.width("track"), alignment: .leading)
+                    .clipped()
                     .help(item.trackTitle ?? "")
             }
             Group {
@@ -629,12 +652,15 @@ struct HolyMannaBoardView: View {
                 }
             }
             .frame(width: columns.width("state"), alignment: .leading)
+            .clipped()
             .help(store.workerRefusal(for: item) ?? cell.plain)
             Text(showsAge ? Present.ago(item.updatedAt) : Present.priorityText(item))
                 .foregroundStyle(Palette.faint)
                 .lineLimit(1)
                 .frame(width: columns.width("#"), alignment: .trailing)
+                .clipped()
         }
+        .textSelection(.disabled)
         .frame(minHeight: Metrics.rowHeight)
         .background(rowBackground(selected: selected, hovered: hoveredRowID == item.id, even: index % 2 == 1))
         .overlay(alignment: .leading) {
@@ -695,6 +721,7 @@ struct HolyMannaBoardView: View {
                 .foregroundStyle(Palette.faint)
                 .lineLimit(1)
                 .frame(width: columns.kind, alignment: .leading)
+                .clipped()
             Text(row.text)
                 .foregroundStyle(Palette.text)
                 .lineSpacing(Metrics.bodySize * (Metrics.digestLineHeight - 1))
@@ -703,7 +730,9 @@ struct HolyMannaBoardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             verbCell(row)
                 .frame(width: columns.verb, alignment: .trailing)
+                .clipped()
         }
+        .textSelection(.disabled)
         .frame(minHeight: Metrics.rowHeight)
         .background(rowBackground(selected: false, hovered: hoveredRowID == row.id, even: index % 2 == 1))
         .contentShape(Rectangle())
@@ -854,6 +883,7 @@ struct HolyMannaBoardView: View {
                 .foregroundStyle(Palette.muted)
                 .lineLimit(1)
                 .frame(width: columns.session, alignment: .leading)
+                .clipped()
                 .help(peer.agentID)
             flowingText(
                 Present.peerFocusText(peer).map { Text($0).foregroundColor(Palette.text) }
@@ -868,13 +898,17 @@ struct HolyMannaBoardView: View {
             }
             .lineLimit(1)
             .frame(width: columns.holding, alignment: .leading)
+            .clipped()
             pill(Present.attention(peer.attention), color: Palette.wordColor(forClass: peer.attention))
                 .frame(width: columns.state, alignment: .leading)
+                .clipped()
             Text(peer.age ?? "")
                 .foregroundStyle(Palette.faint)
                 .lineLimit(1)
                 .frame(width: columns.age, alignment: .trailing)
+                .clipped()
         }
+        .textSelection(.disabled)
         .frame(minHeight: Metrics.rowHeight)
         .background(rowBackground(selected: selected, hovered: hoveredRowID == peer.agentID, even: index % 2 == 1))
         .overlay(alignment: .leading) {
@@ -897,14 +931,18 @@ struct HolyMannaBoardView: View {
                 .foregroundStyle(Palette.muted)
                 .lineLimit(1)
                 .frame(width: columns.owner, alignment: .leading)
+                .clipped()
                 .help(claim.owner)
             stateText(cell)
                 .frame(width: columns.state, alignment: .leading)
+                .clipped()
             Text(Present.ago(claim.updatedAt))
                 .foregroundStyle(Palette.faint)
                 .lineLimit(1)
                 .frame(width: columns.age, alignment: .trailing)
+                .clipped()
         }
+        .textSelection(.disabled)
         .frame(minHeight: Metrics.rowHeight)
         .background(rowBackground(selected: false, hovered: false, even: index % 2 == 1))
     }
@@ -916,12 +954,15 @@ struct HolyMannaBoardView: View {
                 .foregroundStyle(Palette.muted)
                 .lineLimit(1)
                 .frame(width: columns.from, alignment: .leading)
+                .clipped()
             flowingText(Text(drop.paths.joined(separator: ", ")).foregroundColor(Palette.text), sub: drop.note)
             Text(Present.ago(drop.createdAt))
                 .foregroundStyle(Palette.faint)
                 .lineLimit(1)
                 .frame(width: columns.age, alignment: .trailing)
+                .clipped()
         }
+        .textSelection(.disabled)
         .frame(minHeight: Metrics.rowHeight)
         .background(rowBackground(selected: false, hovered: false, even: index % 2 == 1))
     }
@@ -1706,6 +1747,7 @@ struct HolyMannaBoardView: View {
             .truncationMode(.tail)
             .padding(.horizontal, Metrics.s2)
             .frame(width: boardWidth, alignment: .leading)
+            .clipped()
             .help(board.root)
             estateCell(coord?.needsYou, cls: "needs-user", width: widths.needsYou)
             estateCell(coord?.working, cls: "working", width: widths.working)
@@ -1722,7 +1764,9 @@ struct HolyMannaBoardView: View {
                 .lineLimit(1)
                 .padding(.horizontal, Metrics.s2)
                 .frame(width: widths.updated, alignment: .leading)
+                .clipped()
         }
+        .textSelection(.disabled)
         .frame(minHeight: Metrics.rowHeight)
         .background(rowBackground(selected: false, hovered: hoveredRowID == board.root, even: index % 2 == 1))
         .contentShape(Rectangle())
@@ -1738,6 +1782,7 @@ struct HolyMannaBoardView: View {
             .lineLimit(1)
             .padding(.horizontal, Metrics.s2)
             .frame(width: width, alignment: .trailing)
+            .clipped()
     }
 
     // MARK: - Shared chrome
