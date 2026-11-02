@@ -216,6 +216,7 @@ final class HolyWorkspaceStore: ObservableObject {
     private var sessionObservationCancellables: Set<AnyCancellable> = []
     private var cancellables: Set<AnyCancellable> = []
     private var repairBackoff = HolyRepairBackoff()
+    private var repairTasks: [UUID: Task<Void, Never>] = [:]
     private var activeTmuxMetadataRefreshCancellable: AnyCancellable?
     private var localTmuxMetadataRefreshCancellable: AnyCancellable?
     private var attentionClockCancellable: AnyCancellable?
@@ -822,6 +823,14 @@ final class HolyWorkspaceStore: ObservableObject {
         let intendedSpec = session.record.launchSpec
         if !session.awaitsRemoteObservation, intendedSpec.transport.isRemote {
             do {
+                // A planned zombie repair can become unnecessary while Sync
+                // awaits another row. Recheck this viewer, not fleet metadata.
+                if remoteEvidence != nil, !session.surfaceView.processExited,
+                   let route = intendedSpec.transport.sshDestination,
+                   let identity = intendedSpec.tmux?.observedIdentity,
+                   try await HolyHostLinkHostsAdapter.routes.inspectViewer(route: route, identity: identity,
+                       viewer: session.viewerID)["status"] == "attached",
+                   sessions.contains(where: { $0 === session && $0.record.launchSpec == intendedSpec }) { return true }
                 let (route, target) = try await HolyHostLinkOperationsAdapter.target(intendedSpec)
                 var arguments = target
                 arguments["viewer_id"] = session.viewerID.uuidString
@@ -830,6 +839,9 @@ final class HolyWorkspaceStore: ObservableObject {
                     key: "host_link_viewer_" + session.viewerID.uuidString)
             } catch {
                 session.remoteAttachmentIssue = "Could not safely detach this terminal: \(error.localizedDescription)"
+                if HolyRepairBackoff.canRetry(error) {
+                    scheduleRepair(sessionID: sessionID)
+                }
                 return false
             }
         }
@@ -855,17 +867,15 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func scheduleRepair(sessionID: UUID) {
-        guard let delay = repairBackoff.nextDelay(for: sessionID) else { return }
+        guard repairTasks[sessionID] == nil, let delay = repairBackoff.nextDelay(for: sessionID) else { return }
 
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            await MainActor.run {
-                guard let self,
-                      let session = self.sessions.first(where: { $0.id == sessionID }),
-                      session.surfaceView.processExited,
-                      self.canReattachSession(session) else { return }
-                self.reattach(session)
-            }
+        repairTasks[sessionID] = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self else { return }
+            self.repairTasks[sessionID] = nil
+            guard let session = self.sessions.first(where: { $0.id == sessionID }),
+                  session.surfaceView.processExited, self.canReattachSession(session) else { return }
+            _ = await self.repairAttachment(sessionID: sessionID)
         }
     }
 
@@ -949,6 +959,7 @@ final class HolyWorkspaceStore: ObservableObject {
             var reachable: Set<String> = []
             var discoveredByMatchKey: [String: (session: HolyDiscoveredTmuxSession, host: HolyRemoteHostRecord?)] = [:]
             var successfulRemoteHostIDs: Set<UUID> = []
+            var completedRemoteScopes: [UUID: Set<String>] = [:]
             var completedLocalScopes: Set<String> = []
             var unreachableHosts: [String] = []
             var remoteFailures: [UUID: String] = [:]
@@ -1007,8 +1018,10 @@ final class HolyWorkspaceStore: ObservableObject {
                         continue
                     }
                     if let error { unreachableHosts.append("\(host?.displayTitle ?? "This Mac"): \(error)") }
-                    if let host, error == nil {
-                        successfulRemoteHostIDs.insert(host.id)
+                    if let host, let evidence {
+                        let completed = evidence.completeScopes.intersection(probedSockets.map { $0 ?? "default" })
+                        completedRemoteScopes[host.id] = completed
+                        if !completed.isEmpty { successfulRemoteHostIDs.insert(host.id) }
                     } else if host == nil {
                         completedLocalScopes.formUnion(probedSockets.map { $0 ?? "default" })
                     }
@@ -1183,11 +1196,10 @@ final class HolyWorkspaceStore: ObservableObject {
             )
 
             if let self {
-                successfulRemoteHostIDs.subtract(remoteFailures.keys)
                 for host in remoteSweep.values where successfulRemoteHostIDs.contains(host.id) {
                     let normalized = host.normalized()
                     let key = Self.convergeHostKey(destination: normalized.sshDestination, socketName: normalized.tmuxSocketName)
-                    let scopes = HolyRemoteTmuxDiscoveryService.shared.probedSocketNames(for: normalized).map { $0 ?? "default" }
+                    let scopes = Array(completedRemoteScopes[host.id] ?? [])
                     guard let evidence = remoteEvidence[key],
                           await HolyHostLinkHostsAdapter.routes.isCurrent(evidence, scopes: scopes) else {
                         successfulRemoteHostIDs.remove(host.id)
@@ -1198,7 +1210,8 @@ final class HolyWorkspaceStore: ObservableObject {
                 self.publishConvergeDiscoveries(
                     discoveredByMatchKey,
                     localDiscoverySucceeded: Set(HolyRemoteTmuxDiscoveryService.shared.localProbedSocketNames.map { $0 ?? "default" }).isSubset(of: completedLocalScopes),
-                    successfulRemoteHostIDs: successfulRemoteHostIDs
+                    successfulRemoteHostIDs: successfulRemoteHostIDs,
+                    completedRemoteScopes: completedRemoteScopes
                 )
                 for (hostID, failure) in remoteFailures {
                     self.remoteDiscoveryErrorsByHostID[hostID] = failure
@@ -1334,7 +1347,8 @@ final class HolyWorkspaceStore: ObservableObject {
                     archivedSession,
                     with: launchSpec,
                     in: currentSessionStoreState
-                ), result.state.sessions.first(where: { $0.id == result.sessionID })?.surfaceView.surface != nil {
+                ), let adopted = result.state.sessions.first(where: { $0.id == result.sessionID }),
+                   adopted.paneAttachmentQueued || adopted.surfaceView.surface != nil {
                     applySessionStoreState(result.state)
                     sessions.first(where: { $0.id == result.sessionID })?
                         .applyDiscoveredLaunchMetadata(
@@ -1364,7 +1378,8 @@ final class HolyWorkspaceStore: ObservableObject {
                 guard spec.tmux?.createIfMissing == false,
                       let result = sessionSupervisor.createSession(
                         with: spec, in: currentSessionStoreState, origin: .workspaceRestore
-                      ), result.state.sessions.first(where: { $0.id == result.sessionID })?.surfaceView.surface != nil else {
+                      ), let adopted = result.state.sessions.first(where: { $0.id == result.sessionID }),
+                      adopted.paneAttachmentQueued || adopted.surfaceView.surface != nil else {
                     report.entries[matchKey]?.outcome = .skipped("terminal surface unavailable")
                     break
                 }
@@ -1411,7 +1426,8 @@ final class HolyWorkspaceStore: ObservableObject {
     private func publishConvergeDiscoveries(
         _ discoveredByMatchKey: [String: (session: HolyDiscoveredTmuxSession, host: HolyRemoteHostRecord?)],
         localDiscoverySucceeded: Bool,
-        successfulRemoteHostIDs: Set<UUID>
+        successfulRemoteHostIDs: Set<UUID>,
+        completedRemoteScopes: [UUID: Set<String>]
     ) {
         let discoveries = Array(discoveredByMatchKey.values)
         // Once Hosts owns an inventory, only its complete discovery path may
@@ -1426,9 +1442,12 @@ final class HolyWorkspaceStore: ObservableObject {
         }
 
         for hostID in successfulRemoteHostIDs where remoteHostsDiscoveryProgress[hostID] == nil {
-            discoveredRemoteSessionsByHostID[hostID] = discoveries
+            let retained = (discoveredRemoteSessionsByHostID[hostID] ?? []).filter {
+                !(completedRemoteScopes[hostID] ?? []).contains($0.tmuxSocketName ?? "default")
+            }
+            discoveredRemoteSessionsByHostID[hostID] = (retained + discoveries
                 .filter { $0.host?.id == hostID }
-                .map(\.session)
+                .map(\.session))
                 .sorted { $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending }
             remoteDiscoveryErrorsByHostID.removeValue(forKey: hostID)
         }
@@ -2635,9 +2654,19 @@ final class HolyWorkspaceStore: ObservableObject {
                     self.discoveredRemoteSessionsByHostID[host.id] = sessions
                     self.remoteDiscoveryBusyHostIDs.remove(host.id)
                     self.remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
-                    // P1 completes core inventory. The legacy rich-metadata
-                    // completeness timestamp and active-session merge retain
-                    // their existing authority until their migration phases.
+                    // A completed rich pass stamps the scopes it could inspect.
+                    // Unavailable sibling scopes remain named in progress and
+                    // never gain absence authority from this presentation date.
+                    if let progress = self.remoteHostsDiscoveryProgress[host.id],
+                       !progress.coreInventoryOnly, !progress.isStale, progress.inspectedSocketCount > 0,
+                       let completedAt = progress.lastSuccessAt,
+                       let index = self.remoteHosts.firstIndex(where: {
+                           $0.id == host.id && $0.normalized().sshDestination == host.normalized().sshDestination
+                               && $0.normalized().tmuxSocketName == host.normalized().tmuxSocketName
+                       }) {
+                        self.remoteHosts[index].lastDiscoveredAt = completedAt
+                        self.persistRemoteHosts()
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -4332,14 +4361,9 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func migrateRemoteHostIfNeeded(_ host: HolyRemoteHostRecord) -> HolyRemoteHostRecord {
-        var normalizedHost = host.normalized()
-
-        if normalizedHost.tmuxSocketName?.trimmingCharacters(in: .whitespacesAndNewlines) == HolySessionTmuxSpec.defaultSocketName {
-            normalizedHost.tmuxSocketName = nil
-            normalizedHost.updatedAt = .now
-        }
-
-        return normalizedHost
+        // An explicit namespace is user configuration, not an old spelling of
+        // automatic discovery. In particular, holy does not imply default.
+        host.normalized()
     }
 
     private func reconcileRemoteHosts(_ hosts: [HolyRemoteHostRecord]) -> [HolyRemoteHostRecord] {

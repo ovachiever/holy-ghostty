@@ -27,8 +27,13 @@ actor HolyHostLinkMutationRecovery {
     private let save: Save
     private var active = Set<String>()
     private var lastOrder: UInt64 = 0
-    private var tails: [String: (UUID, Task<HolyHostLinkOperationResult, any Error>)] = [:]
-    private var queued: [String: Int] = [:]
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, any Error>
+        let expiry: Task<Void, Never>
+    }
+    private var busyRoutes = Set<String>()
+    private var waiting: [String: [Waiter]] = [:]
 
     init(load: @escaping Load, save: @escaping Save) {
         self.load = load
@@ -37,30 +42,55 @@ actor HolyHostLinkMutationRecovery {
 
     func perform(key: String, route: String, operation: HolyHostLinkOperation,
                  dispatch: @escaping Dispatch, reconcile: @escaping Reconcile) async throws -> HolyHostLinkOperationResult {
-        // Preserve the old control lane's eight outstanding operations while
-        // the helper's mutation lane serializes dispatch. This is admission,
-        // never a limit on retained sessions or a reason to drop a batch row.
-        guard queued[route, default: 0] < 8 else { throw HolyHostLinkFailure(code: "overloaded", stage: "admission") }
-        queued[route, default: 0] += 1
-        let previous = tails[route]?.1
-        let id = UUID()
         let deadline = ProcessInfo.processInfo.systemUptime + Double(operation.budgetMilliseconds) / 1000
-        let task = Task {
-            if let previous { _ = try? await previous.value }
-            try Task.checkCancellation()
-            let remaining = Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000)
-            guard remaining > 0 else { throw HolyHostLinkFailure(code: "deadline_before_start", stage: "admission") }
-            var bounded = operation
-            bounded.budgetMilliseconds = remaining
-            return try await self.performOwned(key: key, route: route, operation: bounded, dispatch: dispatch, reconcile: reconcile)
+        try await acquire(route: route, budgetMilliseconds: operation.budgetMilliseconds)
+        defer { release(route: route) }
+        try Task.checkCancellation()
+        let remaining = Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000)
+        guard remaining > 0 else { throw HolyHostLinkFailure(code: "deadline_before_start", stage: "admission") }
+        var bounded = operation
+        bounded.budgetMilliseconds = remaining
+        return try await performOwned(key: key, route: route, operation: bounded, dispatch: dispatch, reconcile: reconcile)
+    }
+
+    /// Retain FIFO caller work instead of rejecting the ninth row. Only one
+    /// mutation dispatches per route. Caller deadlines include queue wait;
+    /// canceled/expired waiters are removed promptly and can never dispatch.
+    private func acquire(route: String, budgetMilliseconds: Int) async throws {
+        try Task.checkCancellation()
+        guard budgetMilliseconds > 0 else { throw HolyHostLinkFailure(code: "deadline_before_start", stage: "admission") }
+        if busyRoutes.insert(route).inserted { return }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                let expiry = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(budgetMilliseconds)) } catch { return }
+                    await self?.removeWaiter(id, route: route,
+                        error: HolyHostLinkFailure(code: "deadline_before_start", stage: "admission"))
+                }
+                waiting[route, default: []].append(.init(id: id, continuation: continuation, expiry: expiry))
+            }
+        } onCancel: {
+            Task { await self.removeWaiter(id, route: route, error: CancellationError()) }
         }
-        tails[route] = (id, task)
-        defer {
-            queued[route, default: 1] -= 1
-            if queued[route] == 0 { queued[route] = nil }
-            if tails[route]?.0 == id { tails[route] = nil }
-        }
-        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    private func removeWaiter(_ id: UUID, route: String, error: any Error) {
+        guard let index = waiting[route]?.firstIndex(where: { $0.id == id }),
+              let waiter = waiting[route]?.remove(at: index) else { return }
+        if waiting[route]?.isEmpty == true { waiting[route] = nil }
+        waiter.expiry.cancel()
+        waiter.continuation.resume(throwing: error)
+    }
+
+    private func release(route: String) {
+        if var queue = waiting[route], !queue.isEmpty {
+            let next = queue.removeFirst()
+            waiting[route] = queue.isEmpty ? nil : queue
+            next.expiry.cancel()
+            next.continuation.resume()
+        } else { busyRoutes.remove(route) }
     }
 
     private func performOwned(key: String, route: String, operation: HolyHostLinkOperation,

@@ -37,7 +37,8 @@ final class HolySSHPanePool: @unchecked Sendable {
         let request: Pane
     }
 
-    let directory: URL
+    private var activeDirectory: URL
+    var directory: URL { lock.withLock { activeDirectory } }
     let launches = HolySSHPaneLaunchQueue()
     private let observe: Observe
     private let sshPath: String
@@ -47,19 +48,22 @@ final class HolySSHPanePool: @unchecked Sendable {
     private var process: Process?
     private var input: FileHandle?
     private var retired = false
+    private var generation = UUID()
+    private var drainingOwners: [UUID: Process] = [:]
+    private var preparations: [UUID: (generation: UUID, route: String, identity: HolyHostLinkSessionIdentity)] = [:]
 
     init(directory: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".holy/ssh/p" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()),
          sshPath: String = "/usr/bin/ssh", sshConfig: String? = nil, observe: @escaping Observe) {
-        self.directory = directory
+        self.activeDirectory = directory
         self.sshPath = sshPath
         self.sshConfig = sshConfig
         self.observe = observe
     }
 
     func command(route: String, identity: HolyHostLinkSessionIdentity, viewer: UUID, batch: Bool = false) throws -> String {
-        try start()
-        let payload = Launch(socket: directory.appendingPathComponent("pool.sock").path,
+        let owner = try start(viewer: viewer, route: route, identity: identity)
+        let payload = Launch(socket: owner.directory.appendingPathComponent("pool.sock").path,
             request: Pane(route: route, target: Target(identity), viewer: viewer, priority: batch ? "batch" : "user"))
         let json = try Self.json(payload)
         return ["/usr/bin/python3", "-u", "-c", try Self.program(), "pane", json].map(Self.quote).joined(separator: " ")
@@ -83,13 +87,19 @@ final class HolySSHPanePool: @unchecked Sendable {
         return process?.processIdentifier
     }
 
-    private func start() throws {
+    private func start(viewer: UUID, route: String, identity: HolyHostLinkSessionIdentity) throws -> (directory: URL, generation: UUID) {
         lock.lock()
         defer { lock.unlock() }
         guard !retired else { throw failure("pane_pool_draining") }
         if let process {
-            guard process.isRunning else { throw failure("pane_pool_owner_exited") }
-            return
+            guard process.isRunning else { throw failure("pane_pool_owner_recovering") }
+            preparations[viewer] = (generation, route, identity)
+            return (activeDirectory, generation)
+        }
+        let directory = activeDirectory, ownerGeneration = generation
+        var created = false, started = false
+        defer {
+            if created && !started { advanceGeneration() }
         }
         // New unpredictable generation, never reuse or unlink an old socket.
         let path = directory.path
@@ -106,6 +116,7 @@ final class HolySSHPanePool: @unchecked Sendable {
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
+        created = true
         var configuration = ["folder": path, "ssh": sshPath]
         configuration["config"] = sshConfig
         let launch = Process()
@@ -120,12 +131,15 @@ final class HolySSHPanePool: @unchecked Sendable {
         FileManager.default.createFile(atPath: errorURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
         let errors = try FileHandle(forWritingTo: errorURL)
         launch.standardError = errors
+        launch.terminationHandler = { [weak self] _ in self?.ownerExited(ownerGeneration) }
         try launch.run()
         try requests.fileHandleForWriting.close()
         try responses.fileHandleForReading.close()
         try errors.close()
         process = launch
         input = responses.fileHandleForWriting
+        preparations[viewer] = (ownerGeneration, route, identity)
+        started = true
         let handle = requests.fileHandleForReading
         DispatchQueue(label: "holy.pane-pool.requests").async { [weak self] in
             var buffer = Data()
@@ -143,25 +157,76 @@ final class HolySSHPanePool: @unchecked Sendable {
                     while let newline = buffer.firstIndex(of: 10) {
                         let line = Data(buffer[..<newline])
                         buffer.removeSubrange(...newline)
-                        guard line.count <= 65_536 else { self?.drain(); return }
-                        self?.receive(line)
+                        guard line.count <= 65_536 else { self?.ownerFailed(ownerGeneration); return }
+                        self?.receive(line, generation: ownerGeneration)
                     }
-                    guard buffer.count <= 65_536 else { self?.drain(); return }
+                    guard buffer.count <= 65_536 else { self?.ownerFailed(ownerGeneration); return }
                 }
             } catch {
-                self?.drain()
+                self?.ownerFailed(ownerGeneration)
             }
-            if let self { Task { await self.launches.stop("pane_pool_owner_exited") } }
+            self?.ownerFailed(ownerGeneration)
+        }
+        return (directory, ownerGeneration)
+    }
+
+    /// Retire only admission/IPC, never an existing master or passenger. A new
+    /// command gets a fresh private generation; the prior owner drains its own
+    /// leases. Lost opening feedback is settled by exact viewer proof or the
+    /// terminal's existing process-exit callback, not by an elapsed timer.
+    func ownerFailed(_ generationID: UUID? = nil) {
+        lock.lock()
+        let failed = generationID ?? generation
+        guard generation == failed, !retired else { lock.unlock(); return }
+        if let process, process.isRunning { drainingOwners[failed] = process }
+        let handle = input
+        input = nil
+        process = nil
+        let pending = preparations.filter { $0.value.generation == failed }
+        advanceGeneration()
+        lock.unlock()
+        replies.async { try? handle?.close() }
+        for (viewer, preparation) in pending {
+            Task { [weak self] in
+                guard let self else { return }
+                while await launches.isOpening(viewer), !lock.withLock({ retired }) {
+                    if let proof = try? await observe(preparation.route, preparation.identity, viewer), proof["status"] == "attached" {
+                        await launches.complete(viewer)
+                        break
+                    }
+                    do { try await Task.sleep(for: .seconds(HolyHostLinkRegistry.observationReuseInterval)) } catch { break }
+                }
+                _ = lock.withLock { preparations.removeValue(forKey: viewer) }
+            }
         }
     }
 
-    private func receive(_ line: Data) {
+    /// Called only while holding the state lock. Old private directories are
+    /// retained as ownership evidence and are never reused or unlinked.
+    private func advanceGeneration() {
+        generation = UUID()
+        // Preserve the configured component's length so a valid short socket
+        // root remains valid after recovery. The private parent and exclusive
+        // directory creation remain the ownership/security boundary.
+        let length = max(1, activeDirectory.lastPathComponent.utf8.count - 1)
+        activeDirectory = activeDirectory.deletingLastPathComponent()
+            .appendingPathComponent("p" + generation.uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(length))
+    }
+
+    private func ownerExited(_ exited: UUID) {
+        ownerFailed(exited)
+        _ = lock.withLock { drainingOwners.removeValue(forKey: exited) }
+    }
+
+    private func receive(_ line: Data, generation ownerGeneration: UUID) {
         if let event = try? JSONDecoder().decode([String: String].self, from: line) {
             if let finished = event["finished"], let id = UUID(uuidString: finished) {
+                _ = lock.withLock { preparations.removeValue(forKey: id) }
                 Task { await launches.complete(id) }
                 return
             }
-            if let route = event["blocked_route"], let reason = event["reason"] {
+            if event["owner_failed"] != nil { ownerFailed(ownerGeneration); return }
+            if let route = event["blocked_route"], let reason = event["reason"], lock.withLock({ generation == ownerGeneration }) {
                 Task { await launches.rejectQueued(route: route, reason: reason) }
                 return
             }
@@ -177,16 +242,16 @@ final class HolySSHPanePool: @unchecked Sendable {
             }
             guard var data = try? JSONSerialization.data(withJSONObject: response), data.count < 65_536 else { return }
             data.append(10)
-            write(data)
+            write(data, generation: ownerGeneration)
         }
     }
 
-    private func write(_ data: Data) {
+    private func write(_ data: Data, generation ownerGeneration: UUID) {
         replies.async { [self] in
             lock.lock()
-            let handle = input
+            let handle = generation == ownerGeneration ? input : nil
             lock.unlock()
-            try? handle?.write(contentsOf: data)
+            do { try handle?.write(contentsOf: data) } catch { ownerFailed(ownerGeneration) }
         }
     }
 

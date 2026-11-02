@@ -53,7 +53,8 @@ struct HolySSHPanePoolTests {
         #expect(await queue.counts.opening == 4) // Never terminates established work.
     }
 
-    @Test func realSwiftOwnerUsesSharedControlEvidenceAndNativePTY() async throws {
+    @Test(arguments: [false, true])
+    func realSwiftOwnerUsesSharedControlEvidenceAndNativePTY(recoverOwner: Bool) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let fixture = Process(), input = Pipe(), output = Pipe()
         fixture.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -85,20 +86,7 @@ struct HolySSHPanePoolTests {
         }
         let viewer = UUID()
         let command = try pool.command(route: "holy-p1-lab", identity: identity, viewer: viewer)
-        var terminalFD: Int32 = -1, childFD: Int32 = -1
-        #expect(openpty(&terminalFD, &childFD, nil, nil, nil) == 0)
-        let terminal = Process()
-        terminal.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        terminal.arguments = ["-c", "exec " + command]
-        terminal.environment = ProcessInfo.processInfo.environment.merging(["TERM": "xterm-256color"]) { _, new in new }
-        let tty = FileHandle(fileDescriptor: childFD, closeOnDealloc: false)
-        terminal.standardInput = tty; terminal.standardOutput = tty; terminal.standardError = tty
-        let readHandle = FileHandle(fileDescriptor: dup(terminalFD), closeOnDealloc: true)
-        DispatchQueue(label: "p5.test.terminal").async {
-            while let data = try? readHandle.read(upToCount: 4096), !data.isEmpty {}
-        }
-        try terminal.run()
-        Darwin.close(childFD)
+        let (terminal, terminalFD) = try startPaneTerminal(command)
         defer { Darwin.close(terminalFD); pool.drain() }
         do {
             try await eventually(timeout: 15) {
@@ -110,6 +98,35 @@ struct HolySSHPanePoolTests {
             let attached = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: viewer)
             #expect(attached["status"] == "attached")
             #expect(attached["client_pid"] != nil)
+            if recoverOwner {
+                // Actual app-owner IPC retirement. No test kills a master or
+                // terminal; the old owner must drain while a new one serves.
+                let oldOwner = try #require(pool.ownerPID)
+                pool.ownerFailed()
+                let replacementDirectory = pool.directory
+                #expect(replacementDirectory != directory)
+                let replacementViewer = UUID()
+                let replacementCommand = try pool.command(route: "holy-p1-lab", identity: identity, viewer: replacementViewer)
+                #expect(pool.ownerPID != oldOwner)
+                let (replacement, replacementFD) = try startPaneTerminal(replacementCommand)
+                defer {
+                    if replacement.isRunning { replacement.terminate() }
+                    Darwin.close(replacementFD)
+                }
+                try await eventually(timeout: 15) { poolCounts(replacementDirectory)?["attached"] == 1 }
+                let stillAttached = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: viewer)
+                #expect(stillAttached["status"] == "attached")
+                #expect(stillAttached["client_pid"] == attached["client_pid"])
+                #expect(terminal.isRunning)
+                #expect(poolCounts(directory)?["reaped"] == 0)
+                _ = Data([2, 100]).withUnsafeBytes { Darwin.write(replacementFD, $0.baseAddress, $0.count) }
+                try await eventually { !replacement.isRunning }
+                #expect(replacement.terminationStatus == 0)
+                try await eventually {
+                    let counts = poolCounts(replacementDirectory)
+                    return counts?["released"] == 1 && counts?["masters_reaped"] == 1
+                }
+            }
             _ = Data([2, 100]).withUnsafeBytes { Darwin.write(terminalFD, $0.baseAddress, $0.count) }
             try await eventually { !terminal.isRunning }
             #expect(terminal.terminationStatus == 0)
@@ -121,10 +138,10 @@ struct HolySSHPanePoolTests {
             }
             let after = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: viewer)
             #expect(after["status"] == "prepared")
-            // Exactly one control session and one pane session. Repeated
-            // preparation/attachment checks must not open fresh SSH sessions.
+            // One control session plus one session per terminal, including
+            // recovery. Evidence checks must not open fresh SSH sessions.
             let sessions = try String(contentsOfFile: log, encoding: .utf8).components(separatedBy: "Starting session:").count - 1
-            #expect(sessions == 2)
+            #expect(sessions == (recoverOwner ? 3 : 2))
         } catch {
             if terminal.isRunning { terminal.terminate() }
             throw error
@@ -135,6 +152,30 @@ struct HolySSHPanePoolTests {
         try input.fileHandleForWriting.close()
         fixture.waitUntilExit()
     }
+}
+
+private func poolCounts(_ directory: URL) -> [String: Int]? {
+    guard let data = try? Data(contentsOf: directory.appendingPathComponent("status.json")),
+          let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    return status["counts"] as? [String: Int]
+}
+
+private func startPaneTerminal(_ command: String) throws -> (Process, Int32) {
+    var terminalFD: Int32 = -1, childFD: Int32 = -1
+    #expect(openpty(&terminalFD, &childFD, nil, nil, nil) == 0)
+    let terminal = Process()
+    terminal.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    terminal.arguments = ["-c", "exec " + command]
+    terminal.environment = ProcessInfo.processInfo.environment.merging(["TERM": "xterm-256color"]) { _, new in new }
+    let tty = FileHandle(fileDescriptor: childFD, closeOnDealloc: false)
+    terminal.standardInput = tty; terminal.standardOutput = tty; terminal.standardError = tty
+    let readHandle = FileHandle(fileDescriptor: dup(terminalFD), closeOnDealloc: true)
+    DispatchQueue(label: "p5.test.terminal").async {
+        while let data = try? readHandle.read(upToCount: 4096), !data.isEmpty {}
+    }
+    do { try terminal.run() } catch { Darwin.close(terminalFD); Darwin.close(childFD); throw error }
+    Darwin.close(childFD)
+    return (terminal, terminalFD)
 }
 
 private func eventually(timeout: TimeInterval = 5, _ condition: () async -> Bool) async throws {

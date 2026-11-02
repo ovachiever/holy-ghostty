@@ -34,37 +34,28 @@ actor HolyRemoteTmuxDiscoveryService {
         let normalizedHost = host.normalized()
         guard !normalizedHost.sshDestination.isEmpty else { return [] }
 
-        let before = try await HolyHostLinkHostsAdapter.shared.evidence(host: normalizedHost, timeout: timeout ?? 30)
-        let scopes = probedSocketNames(for: normalizedHost).map { $0 ?? "default" }
-        guard scopes.allSatisfy(before.completeScopes.contains) else {
-            throw HolyTmuxDiscoveryExecutionError.incomplete("Remote inventory is incomplete.")
-        }
-        var details: [HolyDiscoveredTmuxSession] = []
-        // Each inspection has its own budget. The fleet has no total deadline
-        // and every request uses the same owned link. Core census stays live.
-        for expected in HolyHostLinkHostsAdapter.sessions(before.completePanes, host: normalizedHost) {
-            try Task.checkCancellation()
-            guard let identity = expected.liveIdentity,
-                  let pane = before.panes.first(where: { $0.identity == identity }) else {
-                throw HolyTmuxDiscoveryExecutionError.incomplete("Session identity is missing.")
-            }
-            let result = try await HolyHostLinkHostsAdapter.routes.perform(route: normalizedHost.sshDestination,
-                operation: .init(kind: .sessionInspect,
-                    arguments: ["socket": identity.socket, "server_epoch": identity.serverEpoch,
-                                "session_id": identity.sessionID, "created": identity.created, "uid": pane["socket_owner"]],
-                    budgetMilliseconds: Int((timeout ?? 30) * 1000)))
-            let rows = try parseHostsSessions(output: result.require("stdout"), host: normalizedHost, socketName: expected.tmuxSocketName)
-            guard rows.count == 1, var detail = rows.first, detail.sessionName == expected.sessionName else {
+        let result = try await HolyHostLinkHostsAdapter.shared.discover(
+            host: normalizedHost, timeout: timeout ?? 30, onProgress: { _, _ in })
+        return try inspectedSessions(result, host: normalizedHost, includeHiddenSessions: includeHiddenSessions)
+    }
+
+    private func inspectedSessions(_ result: HolyHostLinkHostsAdapter.Discovery, host: HolyRemoteHostRecord,
+                                   includeHiddenSessions: Bool) throws -> [HolyDiscoveredTmuxSession] {
+        // Unknown scopes retain presentation rows, but those rows never become
+        // complete metadata or absence authority.
+        var sessions = HolyHostLinkHostsAdapter.sessions(result.inventory.panes.filter {
+            !result.completedScopes.contains($0.identity.socket)
+        }, host: host)
+        for inspection in result.inspections {
+            let socket = inspection.identity.socket == "default" && host.tmuxSocketName == nil ? nil : inspection.identity.socket
+            let rows = try parseHostsSessions(output: inspection.output, host: host, socketName: socket)
+            guard rows.count == 1, var detail = rows.first, detail.sessionName == inspection.name else {
                 throw HolyTmuxDiscoveryExecutionError.incomplete("Session changed during inspection.")
             }
-            detail.liveIdentity = identity
-            if includeHiddenSessions || !detail.shouldHideFromDiscovery { details.append(detail) }
+            detail.liveIdentity = inspection.identity
+            sessions.append(detail)
         }
-        let after = try await HolyHostLinkHostsAdapter.shared.evidence(host: normalizedHost, timeout: timeout ?? 30)
-        guard scopes.allSatisfy({ before.agrees(with: after, scope: $0) }) else {
-            throw HolyTmuxDiscoveryExecutionError.incomplete("Remote identity changed during metadata inspection.")
-        }
-        return sortedSessions(details)
+        return sortedSessions(sessions.filter { includeHiddenSessions || !$0.shouldHideFromDiscovery })
     }
 
     /// Census once per socket, then inspect one session per bounded process.
@@ -189,10 +180,11 @@ actor HolyRemoteTmuxDiscoveryService {
     ) async throws -> [HolyDiscoveredTmuxSession] {
         let host = host.normalized()
         if usesSSH {
-            _ = try await HolyHostLinkHostsAdapter.shared.refresh(host: host, timeout: timeout, onProgress: onProgress)
-            let details = try await discoverSessionsThrowing(for: host, timeout: timeout, includeHiddenSessions: true)
-            var progress = HolyHostsDiscoveryProgress(socketCount: probeTargets(for: host).count)
-            progress.inspectedSocketCount = progress.socketCount
+            let result = try await HolyHostLinkHostsAdapter.shared.discover(host: host, timeout: timeout, onProgress: onProgress)
+            let details = try inspectedSessions(result, host: host, includeHiddenSessions: true)
+            var progress = HolyHostsDiscoveryProgress(socketCount: result.inventory.scopes.count)
+            progress.inspectedSocketCount = result.completedScopes.count
+            progress.scopeIssues = result.issues
             progress.lastSuccessAt = .now
             await onProgress(details, progress)
             return details
@@ -284,11 +276,11 @@ actor HolyRemoteTmuxDiscoveryService {
 
         let evidence = try await HolyHostLinkHostsAdapter.shared.evidence(host: normalizedHost, timeout: timeout)
         let scopes = probedSocketNames(for: normalizedHost).map { $0 ?? "default" }
-        guard scopes.allSatisfy(evidence.completeScopes.contains) else {
+        guard !evidence.completeScopes.isDisjoint(with: scopes) else {
             throw HolyTmuxDiscoveryExecutionError.incomplete("Remote identity inventory is incomplete.")
         }
         return sortedSessions(HolyHostLinkHostsAdapter.sessions(evidence.completePanes, host: normalizedHost)
-            .filter { includeHiddenSessions || !$0.shouldHideFromDiscovery })
+            .filter { scopes.contains($0.tmuxSocketName ?? "default") && (includeHiddenSessions || !$0.shouldHideFromDiscovery) })
     }
 
     func discoverLocalIdentitySessionsThrowing(

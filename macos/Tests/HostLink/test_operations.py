@@ -49,6 +49,67 @@ def operation_result(helper, number, op, args, budget=5000, operation_id=None, o
 
 
 class OperationTests(unittest.TestCase):
+    def test_unapplied_seen_reconciliation_uses_canonical_tie_order(self):
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix="holy-repair-seen-") as folder:
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder,
+                HOLY_HOST_STATE_DATABASE=str(Path(folder) / "journal.sqlite")))
+            try:
+                frames = helper.inventory([fixture.name])
+                row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+                args = dict(socket=fixture.name, server_epoch=row["server_epoch"], session_id=row["session_id"],
+                    created=row["session_created"], uid=str(os.getuid()), seen="v1|unread||600",
+                    journal_timeout_ms="5000", original_op="metadata.compareAndSet")
+                self.assertEqual(operation_result(helper, 2, "mutation.reconcile", args)["status"], "not_applied")
+                # Unread wins an equal timestamp, so seen at that timestamp is
+                # still older in the canonical register's total order.
+                fixture.run("set-option", "-t", "=test:", "@holy_seen_v1", "v1|seen|500|600")
+                self.assertEqual(operation_result(helper, 3, "mutation.reconcile", args)["status"], "not_applied")
+                fixture.run("set-option", "-t", "=test:", "@holy_seen_v1", "v1|unread||600")
+                self.assertEqual(operation_result(helper, 4, "mutation.reconcile", args)["status"], "applied")
+                self.assertEqual(operation_result(helper, 5, "mutation.reconcile",
+                    dict(args, seen="v1|seen|500|600"))["status"], "superseded")
+            finally:
+                helper.close(); fixture.close()
+
+    def test_metadata_reconciliation_distinguishes_unapplied_from_conflicts_and_partial_state(self):
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix="holy-repair-metadata-") as folder:
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder))
+            try:
+                frames = helper.inventory([fixture.name])
+                row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+                target = dict(socket=fixture.name, server_epoch=row["server_epoch"], session_id=row["session_id"],
+                              created=row["session_created"], uid=str(os.getuid()))
+                value = base64.b64encode(b"requested").decode()
+                args = dict(target, title=value, title_stamp="200", note=value, note_stamp="200")
+                number = 1
+                def reconcile():
+                    nonlocal number
+                    number += 1
+                    return operation_result(helper, number, "mutation.reconcile", dict(args, original_op="metadata.compareAndSet"))["status"]
+                self.assertEqual(reconcile(), "not_applied")
+                for field in ("title", "note"):
+                    fixture.run("set-option", "-t", "=test:", "@holy_" + field + "_v1", value)
+                    fixture.run("set-option", "-t", "=test:", "@holy_" + field + "_updated_at_v1", "100")
+                self.assertEqual(reconcile(), "not_applied")
+                fixture.run("set-option", "-t", "=test:", "@holy_title_updated_at_v1", "200")
+                self.assertEqual(reconcile(), "unknown")  # mixed fields
+                fixture.run("set-option", "-t", "=test:", "@holy_note_updated_at_v1", "200")
+                self.assertEqual(reconcile(), "applied")
+                fixture.run("set-option", "-t", "=test:", "@holy_note_v1", base64.b64encode(b"conflicting").decode())
+                self.assertEqual(reconcile(), "unknown")  # equal stamp, different value
+                for field in ("title", "note"):
+                    fixture.run("set-option", "-t", "=test:", "@holy_" + field + "_updated_at_v1", "300")
+                self.assertEqual(reconcile(), "superseded")
+                # A delayed older intent cannot roll back the newer state.
+                number += 1
+                with self.assertRaises(agent.LinkError) as conflict:
+                    operation_result(helper, number, "metadata.compareAndSet", args, operation_id=str(uuid.uuid4()), order=1)
+                self.assertEqual(conflict.exception.stage, "precondition")
+            finally:
+                helper.close(); fixture.close()
+
     def test_zero_exit_without_mutation_receipt_stays_unknown_and_reconciles(self):
         fixture = TmuxFixture()
         with tempfile.TemporaryDirectory(prefix="holy-p4-missing-receipt-") as folder:

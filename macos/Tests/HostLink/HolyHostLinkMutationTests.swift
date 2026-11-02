@@ -47,6 +47,63 @@ final class IntentFixture: @unchecked Sendable {
 }
 
 struct HolyHostLinkMutationTests {
+    @Test func moreThanEightMutationsAreRetainedAndSerialized() async throws {
+        let fixture = try IntentFixture()
+        let recovery = fixture.recovery()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for index in 0..<16 {
+                group.addTask {
+                    let result = try await recovery.perform(key: "row-\(index)", route: "fixture",
+                        operation: .init(kind: .metadata, arguments: ["note": "\(index)"], budgetMilliseconds: 5000),
+                        dispatch: { _, _ in
+                            try await Task.sleep(for: .milliseconds(10))
+                            return .init(values: ["status": "applied"])
+                        }, reconcile: { _, _ in nil })
+                    #expect(result.values["status"] == "applied")
+                }
+            }
+            try await group.waitForAll()
+        }
+        for index in 0..<16 { #expect(try fixture.load("row-\(index)")?.state == .completed) }
+    }
+
+    @Test func queuedCancellationAndDeadlineReturnBeforeTheActiveMutationFinishes() async throws {
+        let fixture = try IntentFixture(), gate = MutationAdmissionGate()
+        let recovery = fixture.recovery()
+        let head = Task {
+            try await recovery.perform(key: "head", route: "fixture",
+                operation: .init(kind: .metadata, arguments: [:], budgetMilliseconds: 5000),
+                dispatch: { _, _ in
+                    await gate.hold()
+                    return .init(values: ["status": "applied"])
+                }, reconcile: { _, _ in nil })
+        }
+        while !(await gate.entered) { await Task.yield() }
+        do {
+            do {
+                _ = try await recovery.perform(key: "expired", route: "fixture",
+                    operation: .init(kind: .metadata, arguments: [:], budgetMilliseconds: 20),
+                    dispatch: { _, _ in Issue.record("Expired mutation dispatched"); return .init(values: [:]) },
+                    reconcile: { _, _ in nil })
+                Issue.record("Expected admission deadline")
+            } catch let error as HolyHostLinkFailure { #expect(error.code == "deadline_before_start") }
+            let canceled = Task {
+                try await recovery.perform(key: "canceled", route: "fixture",
+                    operation: .init(kind: .metadata, arguments: [:], budgetMilliseconds: 5000),
+                    dispatch: { _, _ in Issue.record("Canceled mutation dispatched"); return .init(values: [:]) },
+                    reconcile: { _, _ in nil })
+            }
+            canceled.cancel()
+            do { _ = try await canceled.value; Issue.record("Expected cancellation") } catch is CancellationError {}
+            #expect(try fixture.load("expired") == nil && fixture.load("canceled") == nil)
+        } catch {
+            await gate.release()
+            _ = try? await head.value
+            throw error
+        }
+        await gate.release()
+        _ = try await head.value
+    }
     @Test func completedCreationCannotBecomeAnotherCreateWhenItsPayloadChanges() async throws {
         let fixture = try IntentFixture()
         let original = HolyHostLinkMutationIntent(id: UUID(), order: 42, route: "fixture", kind: .sessionCreate,
@@ -173,4 +230,14 @@ struct HolyHostLinkMutationTests {
             }, reconcile: { _, _ in nil })
         #expect(result.values["status"] == "applied")
     }
+}
+
+private actor MutationAdmissionGate {
+    var entered = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    func hold() async {
+        entered = true
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func release() { continuation?.resume(); continuation = nil }
 }

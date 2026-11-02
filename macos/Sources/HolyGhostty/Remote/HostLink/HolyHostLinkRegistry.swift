@@ -132,6 +132,10 @@ actor HolyHostLinkRegistry {
         }
     }
 
+    func stopObserving(owner: String) {
+        for route in entries.keys { entries[route]?.demand[owner]?.observer = nil }
+    }
+
     /// Coalesce identical enrichment and serialize different reads. Inventory
     /// uses its reserved path while enrichment waits or a tool is stalled.
     func perform(route: String, operation: HolyHostLinkOperation) async throws -> HolyHostLinkOperationResult {
@@ -229,6 +233,11 @@ actor HolyHostLinkRegistry {
 
     func isCurrent(_ evidence: HolyHostLinkEvidence, scopes: [String]) async -> Bool {
         guard let entry = entries[evidence.route] else { return false }
+        // A poll already in flight is not a lost connection. Let its atomic
+        // snapshot settle before deciding whether this sweep still agrees.
+        if let flight = entry.flight {
+            do { _ = try await flight.task.value } catch { return false }
+        }
         let observation = await entry.link.observation()
         guard entries[evidence.route]?.token == entry.token, observation.state == .ready else { return false }
         for scope in scopes {

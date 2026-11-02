@@ -88,8 +88,8 @@ struct HolyHostLinkEvidence: Sendable {
     }
 
     /// New complete polls may supersede this snapshot without invalidating a
-    /// stable decision. Loss/reconnect, epoch, rename, membership or attachment
-    /// changes invalidate it. No stale cache or cross-generation reply can win.
+    /// stable identity decision. Loss/reconnect, epoch, rename and membership
+    /// changes invalidate it. Presentation and client activity do not.
     func remainsCurrent(in observation: HolyHostLinkObservation, scope: String) -> Bool {
         guard observation.state == .ready else { return false }
         if let revision, revision == observation.revision, observation.snapshot?.identity == snapshot.identity {
@@ -106,9 +106,7 @@ struct HolyHostLinkEvidence: Sendable {
         func membership(_ rows: [HolyHostLinkPane]) -> [HolyHostLinkSessionIdentity: Set<[String]>] {
             Dictionary(grouping: rows.filter { $0.identity.socket == scope }, by: \.identity).mapValues {
                 Set($0.map { pane in
-                    ["session_name", "pane_id", "session_attached", "@holy_title", "@holy_runtime",
-                     "@holy_objective", "@holy_working_directory", "pane_current_path", "@holy_command",
-                     "@holy_task_title", "@holy_task_source"].map { pane[$0] }
+                    ["session_name", "window_id", "pane_id"].map { pane[$0] }
                 })
             }
         }

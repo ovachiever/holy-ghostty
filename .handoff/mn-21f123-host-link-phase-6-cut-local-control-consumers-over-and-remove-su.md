@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 6] Remove superseded paths and verify local contracts'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:bad4b19cde62e8e3760141bad30f445d7cf496f5fbba69cad2cefaabab3e8a01
+binding: sha256:64ee2437acf746225b55f200fbe50c26493126f223a04ea51524f70cd23e8c32
 ---
 
 # Handoff: [HOST LINK][PHASE 6] Remove superseded paths and verify local contracts
@@ -32,13 +32,13 @@ agent-do manna claim mn-21f123
 
 ### Authority
 
-Erik explicitly authorized these build-order updates and implementation on 2026-10-19; see spec section 18.2. Historical-leak investigation and another approval/review cycle are not prerequisites. Respect the item dependencies and claim ownership before coding. Isolated implementation tests are authorized; live app-hosted tests, installs, route changes and large-surface runs retain the coordinated-window requirements. No live SSH/tmux session interruption, push or sshd/Tailscale change.
+Erik authorized implementation on 2026-10-19 and added an explicit gate on 2026-11-02: focused repair first, cleanup only after re-auditing that repair. P6 must not start until repair `mn-8136c6` and independent re-audit `mn-1e3562` are complete and the review is accepted. Historical-leak investigation remains excluded. Respect the item dependencies and claim ownership before coding. Isolated implementation tests are authorized; live app-hosted tests, installs, route changes and large-surface runs retain the coordinated-window requirements. No live SSH/tmux session interruption, push or sshd/Tailscale change.
 
 ### Inputs and dependencies
 
 Canonical R3 spec: `.handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md`, normative sections 9-18, committed at `7039113e1ffc8449a1fad392be0b6756c8869e5f`. Specification SHA-256: `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Parent: `mn-c9746b`. Review history and current authorization: sections 18.1/18.2.
 
-Prerequisites: `mn-4cc6d8`. Verify canonical state and do not steal a claim.
+Prerequisites: completed P4 `mn-4cc6d8`, plus accepted repair re-audit `mn-1e3562` (which depends on `mn-8136c6`). Verify canonical state and do not steal a claim.
 
 ### Deliverables
 
@@ -54,7 +54,7 @@ Prerequisites: `mn-4cc6d8`. Verify canonical state and do not steal a claim.
 
 2. Every removed path has no remaining production caller and its responsibilities have tested owners. No independent host journal writer or pane transport is accidentally removed.
 
-3. Ownership scan and source checks pass; P6 remains independent of P5 after P4. Preserve existing confirmation, identity and recovery semantics.
+3. Ownership scan and source checks pass. The original P4 branch dependency remains, but the 2026-11-02 repair re-audit gate now applies before any cleanup. Preserve existing confirmation, identity and recovery semantics.
 
 ### Verification and return
 
@@ -70,3 +70,7 @@ Applicable scenarios: T16. Run focused safety cases for the capability being int
 ## R3 authority and propagation
 
 Pinned to `7039113e1ffc8449a1fad392be0b6756c8869e5f`, sha256 `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Erik authorized implementation and excluded historical-leak investigation. Dependencies are preserved; P1/P2 share the first useful milestone. Supersedes the R2 work-order wording, without claiming independent signature or installed acceptance.
+
+## Current gate, 2026-11-02
+
+The user's later instruction, "cleanup will only occur after we reaudit the repair work," supersedes the earlier no-further-review language for P6. This handoff update records the gate only. P6 is unclaimed and no legacy cleanup has begun.

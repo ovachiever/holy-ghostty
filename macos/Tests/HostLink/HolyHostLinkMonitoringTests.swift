@@ -424,7 +424,7 @@ extension HolyHostLinkProcessTests {
     }
 }
 
-private final class MonitoringSSHFixture: @unchecked Sendable {
+final class MonitoringSSHFixture: @unchecked Sendable {
     let route = "holy-p1-lab"
     let process: Process
     let input: Pipe

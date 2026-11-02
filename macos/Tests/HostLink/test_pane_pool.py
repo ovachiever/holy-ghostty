@@ -105,6 +105,7 @@ class Lab:
         return terminal
 
     async def close(self):
+        self.owner.accepting = False
         for terminal in self.terminals: await terminal.close()
         await asyncio.sleep(.1)
         self.helper.close()
@@ -121,6 +122,51 @@ class Lab:
 
 
 class PanePoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_diagnostic_write_failure_does_not_stop_admission(self):
+        folder = ROOT / '.dev' / ('p5-' + uuid.uuid4().hex[:10])
+        folder.mkdir(mode=0o700)
+        async def unused(_):
+            raise AssertionError('scheduler-only fixture must not open SSH')
+        owner = pool.Pool(folder, unused)
+        (folder / 'status.new').mkdir()
+        scheduler = asyncio.create_task(owner.schedule())
+        owner.supervise(scheduler, 'scheduler')
+        try:
+            for route in ('first', 'second'):
+                await asyncio.wait_for(owner.permit(dict(route=route, viewer=route, priority='user')), 2)
+            self.assertFalse(scheduler.done())
+            self.assertEqual(owner.status_error, 'IsADirectoryError')
+            self.assertEqual(owner.opening, 2)
+            (folder / 'status.new').rename(folder / 'diagnostic-fault-directory')
+            owner.record('diagnostics_recovered')
+            self.assertIsNone(owner.status_error)
+            self.assertTrue((folder / 'status.json').is_file())
+            for route in ('first', 'second'): owner.release_permit(route)
+        finally:
+            owner.accepting = False
+            scheduler.cancel()
+            await asyncio.gather(scheduler, return_exceptions=True)
+
+    async def test_background_task_failure_rejects_waiters_with_a_named_error(self):
+        folder = ROOT / '.dev' / ('p5-' + uuid.uuid4().hex[:10])
+        folder.mkdir(mode=0o700)
+        events = []
+        async def unused(_): return {}
+        owner = pool.Pool(folder, unused, notify=events.append)
+        scheduler = asyncio.create_task(owner.schedule())
+        owner.supervise(scheduler, 'scheduler')
+        await owner.permit(dict(route='same', viewer='first', priority='user'))
+        waiting = asyncio.create_task(owner.permit(dict(route='same', viewer='second', priority='user')))
+        await asyncio.sleep(0)
+        scheduler.cancel()
+        with self.assertRaisesRegex(pool.PoolError, 'scheduler_stopped'):
+            await asyncio.wait_for(waiting, 2)
+        self.assertFalse(owner.accepting)
+        self.assertIn({'owner_failed': 'scheduler_stopped'}, events)
+        self.assertEqual(owner.queue, [])
+        owner.release_permit('same')
+        await asyncio.gather(scheduler, return_exceptions=True)
+
     async def test_real_limits_one_and_ten_allocate_release_and_preserve_io(self):
         receipts = []
         for cap, count in ((1, 3), (10, 12)):

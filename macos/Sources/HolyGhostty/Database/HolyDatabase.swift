@@ -186,8 +186,10 @@ final class HolyDatabase {
         subsystem: Bundle.main.bundleIdentifier ?? "com.mitchellh.ghostty",
         category: "HolyDatabase"
     )
+    #if !SWIFT_PACKAGE
     private static let bootstrapLock = NSLock()
     private static var hasBootstrapped = false
+    #endif
 
     let url: URL
     private let handle: OpaquePointer
@@ -243,6 +245,9 @@ final class HolyDatabase {
         return database
     }
 
+    // Standalone adapter tests must provide an explicit isolated URL. App
+    // bootstrap and implicit installed-database access are unavailable there.
+    #if !SWIFT_PACKAGE
     static func bootstrapIfNeeded() {
         bootstrapLock.lock()
         defer { bootstrapLock.unlock() }
@@ -266,6 +271,7 @@ final class HolyDatabase {
 
         return try open(at: url, readOnly: readOnly)
     }
+    #endif
 
     static func open(at url: URL, readOnly: Bool = false) throws -> HolyDatabase {
 

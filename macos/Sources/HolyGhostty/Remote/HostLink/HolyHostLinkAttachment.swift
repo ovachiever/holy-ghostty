@@ -14,11 +14,14 @@ enum HolyHostLinkAttachment {
 }
 
 extension HolyHostLinkRegistry {
+    /// Existing remote-monitor cadence; reuse only a completed observation
+    /// younger than this interval. Target operations still validate on-host.
+    static let observationReuseInterval: TimeInterval = 0.75
     /// A route-lifetime pane owner shares the existing control connection.
     /// Releasing demand after each probe would recreate per-question SSH churn.
     func inspectViewer(route: String, identity: HolyHostLinkSessionIdentity, viewer: UUID) async throws -> [String: String] {
         let observation = try await read(route: route, owner: "pane-pool:" + route, scopes: [identity.socket],
-            budgetMilliseconds: 5_000, minimumInterval: 0.75)
+            budgetMilliseconds: 5_000, minimumInterval: Self.observationReuseInterval)
         let evidence = try HolyHostLinkEvidence(route: route, observation: observation)
         guard let pane = evidence.completePanes.first(where: { $0.identity == identity }) else {
             throw HolyHostLinkFailure(code: "attachment_identity_missing", stage: "attachment_preparation")

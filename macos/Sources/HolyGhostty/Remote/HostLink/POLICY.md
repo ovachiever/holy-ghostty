@@ -146,10 +146,13 @@ observation; it is never taken from the wire. Identity lookup is indexed, and
 the registry retains at most one comparison per demanded socket, keyed by the
 old/current publication UUIDs. Changed state or publication invalidates that
 comparison. Sync checks the current generation, socket membership and
-relevant identity metadata again before applying a decision and after awaited
+session names again before applying a decision and after awaited
 work. Conflicting names/identities fail validation. Proven absence requires a
 complete census of the previously bound incarnation. Healthy sockets continue
 independently while unavailable scopes retain their rows and named error.
+Attachment counts, titles, working directories and other activity fields do not
+revoke membership evidence. Actions that depend on a viewer recheck its exact
+identity instead of using whole-fleet activity as a precondition.
 
 Saved remote rows start without terminal I/O, implicit creation or metadata writes.
 They remain visible while shared evidence resolves them. Manual reconnect of a
@@ -166,7 +169,13 @@ other registry consumers retain their ownership.
 Core inventory does not stamp `remote_hosts.last_discovered_at` or become rich
 metadata completion. The remaining rich reader fences its details with complete
 shared observations before and after collection, attaching exact identities only
-when those observations agree. Local execution stays local; its existing
+when those observations agree. Enrichment succeeds per complete scope; unavailable
+siblings remain named and retain their cached presentation rows. A completed rich
+refresh stamps its successful inspection time, never absence authority for an
+unavailable sibling. Explicit socket configuration is preserved on load. A Hosts
+observer ends after its census and demand ends after enrichment, so future monitor
+polls cannot replace rich rows or keep updating a closed Hosts view.
+Local execution stays local; its existing
 census/detail results are accounted per socket in Sync. Legacy census scripts
 preserve nonzero tmux failures instead of converting them into successful empty
 results. The wider lifecycle predicate repair remains `mn-92f3fc`.
@@ -233,9 +242,11 @@ against the exact remote target; they never get a new identity and blind replay.
 A completed receipt describes that operation, not the present state of a target
 which an external writer may have changed later.
 
-One mutation worker per helper and the existing eight-operation control admission
-budget bound concurrent work, not session count. The app serializes route order;
-queue/connection/reconciliation time consumes the caller's existing budget. The
+One mutation worker per helper bounds concurrent work. The app retains callers
+in route FIFO order rather than rejecting the ninth request. Cancellation or
+expiry removes a waiting caller before it can dispatch; queue/connection/reconciliation
+time consumes the caller's existing budget. Retryable attachment failures re-arm
+the existing bounded repair backoff, without replaying an unresolved write. The
 helper keeps one receipt plus a high-water mark; an evicted old operation cannot
 execute again. A new helper requires app-side reconciliation.
 
@@ -405,7 +416,10 @@ Metadata reconciliation may report `superseded` only when every requested field
 matches or has a provably later producer revision (seen ties follow its canonical
 merge rule). This does not claim the old write executed. It permits a new explicit
 intent without replaying the old one. Equal-stamp conflicting values remain
-unknown. Bridge reconciliation can roll back files, so it also honors the cleanup
+unknown. Wholly absent or strictly older requested registers prove `not_applied`;
+seen uses its canonical total order, including equal-timestamp unread preference.
+Mixed fields remain unknown. A delayed old write still faces the atomic CAS guard.
+Bridge reconciliation can roll back files, so it also honors the cleanup
 block; purely observational reconciliation can continue.
 
 ## P4 complete operation inventory and cleanup proof
@@ -470,6 +484,14 @@ rebalanced, detached or killed. Missing feedback retains an uncertain lease and
 fences new allocation. Time never releases it. App EOF stops admission but leaves
 active/uncertain ownership alive, with `status.json` evidence. A new generation
 does not adopt, unlink or signal an earlier generation's masters.
+An owner IPC/process failure retires that admission generation and allows a fresh
+private owner. The old owner drains its own leases. Exact viewer proof or native
+passenger exit can settle lost opening feedback; elapsed time cannot release a
+lease. Scheduler/janitor termination rejects waiters with a named failure and
+notifies the app. A diagnostic-file write failure cannot terminate scheduling.
+Queue wait has no connect deadline: applying one there drops a sufficiently large
+healthy batch. Connect/proof deadlines apply after admission, and task supervision
+handles a failed scheduler rather than leaving its waiters asleep forever.
 
 Retirement requires no pending, active or uncertain lease, no session channel,
 only the diagnostic's own mux control channel, and the retained process plus

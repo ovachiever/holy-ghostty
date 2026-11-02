@@ -162,6 +162,8 @@ class Pool:
         self.server = None
         self.scheduler = None
         self.janitor = None
+        self.status_error = None
+        self.failure = None
 
     def record(self, event, **values):
         self.events.append(dict(event=event, uptime=time.monotonic(), **values))
@@ -175,13 +177,41 @@ class Pool:
                 observe_seconds=OBSERVE_SECONDS, diagnostic_seconds=DIAGNOSTIC_SECONDS,
                 alive_interval=ALIVE_INTERVAL, alive_count=ALIVE_COUNT, frame_bytes=FRAME_BYTES,
                 poll_seconds=POLL_SECONDS, history=HISTORY),
+            status_error=self.status_error, failure=self.failure,
             circuits=self.circuits, events=list(self.events), masters=[dict(pid=m.process.pid, path=m.path,
                 route=m.route, state=m.state, successful_opens=m.successes, rejections=m.rejections,
                 evidence=m.evidence, observed_channels=m.observed_channels, unaccounted_channels=m.unaccounted_channels, leases=m.leases) for m in self.masters])
         temporary = self.folder / "status.new"
-        temporary.write_text(json.dumps(status, ensure_ascii=True, indent=2) + "\n")
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, self.folder / "status.json")
+        try:
+            temporary.write_text(json.dumps(status, ensure_ascii=True, indent=2) + "\n")
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, self.folder / "status.json")
+            self.status_error = None
+        except OSError as error:
+            # Diagnostics are not the lease ledger. Keep in-memory accounting
+            # and scheduling alive; the next event retries the diagnostic file.
+            self.status_error = type(error).__name__
+
+    def supervise(self, task, name):
+        def finished(completed):
+            error = None if completed.cancelled() else completed.exception()
+            if not self.accepting:
+                return
+            self.fail(name + "_stopped" + (":" + type(error).__name__ if error else ""))
+        task.add_done_callback(finished)
+
+    def fail(self, reason):
+        if self.failure:
+            return
+        self.failure = reason
+        self.accepting = False
+        for _, future in self.queue:
+            if not future.done():
+                future.set_exception(PoolError(reason))
+        self.queue.clear()
+        self.changed.set()
+        self.notify({"owner_failed": reason})
+        self.record("owner_failed", reason=reason)
 
     def options(self, path):
         args = ["-F", self.config] if self.config else []
@@ -293,18 +323,30 @@ class Pool:
         os.chmod(self.folder / "pool.sock", 0o600)
         self.scheduler = asyncio.create_task(self.schedule())
         self.janitor = asyncio.create_task(self.maintain())
+        self.supervise(self.scheduler, "scheduler")
+        self.supervise(self.janitor, "janitor")
         self.record("owner_ready", version=(out + err).decode().strip())
 
     async def permit(self, request):
         if not self.accepting:
-            raise PoolError("pool_draining")
+            raise PoolError(self.failure or "pool_draining")
         blocked = self.circuits.get(request["route"])
         if blocked and time.monotonic() < blocked["retry_after"]:
             raise PoolError(blocked["reason"])
         future = asyncio.get_running_loop().create_future()
         self.queue.append((request, future))
         self.changed.set()
-        return await future
+        try:
+            # Queue wait is not a fleet-size deadline. Supervised scheduler
+            # failure rejects waiters; cancellation removes only this request.
+            return await future
+        except BaseException:
+            if future.done() and not future.cancelled() and future.exception() is None:
+                self.release_permit(request["route"])
+            raise
+        finally:
+            self.queue = [(r, f) for r, f in self.queue if f is not future]
+            self.changed.set()
 
     async def schedule(self):
         while True:
@@ -516,6 +558,10 @@ class Pool:
                 future.set_exception(PoolError("pool_draining"))
         self.changed.set()
         self.record("owner_draining")
+        # A failed janitor cannot strand otherwise reclaimable masters. New
+        # admission is already closed; this replacement only drains ownership.
+        if self.janitor is None or self.janitor.done():
+            self.janitor = asyncio.create_task(self.maintain())
         # Existing passengers and unknown leases keep their owner. No timer
         # or parent EOF is permission to close their master.
         while self.masters or self.opening or self.queue:

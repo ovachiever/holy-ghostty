@@ -71,12 +71,14 @@ struct HolyHostsDiscoveryProgress: Equatable {
     var linkStatus: String?
     var failure: String?
     var journalIssue: String?
+    var scopeIssues: [String: String] = [:]
 
     var inventoryComplete: Bool { inspectedSocketCount == socketCount }
 
     func summary(sessionCount: Int, isBusy: Bool, error: String?) -> String {
         inventorySummary(sessionCount: sessionCount, isBusy: isBusy, error: error)
             + (journalIssue.map { " " + $0 } ?? "")
+            + (scopeIssues.isEmpty ? "" : " Unavailable tmux servers: " + HolyHostLinkHostsAdapter.describe(scopeIssues) + ".")
     }
 
     private func inventorySummary(sessionCount: Int, isBusy: Bool, error: String?) -> String {

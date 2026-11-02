@@ -73,6 +73,17 @@ struct HolyHostLinkEvidenceTests {
         #expect(!first.agrees(with: other, scope: "holy"))
     }
 
+    @Test(arguments: ["session_attached", "pane_current_path", "@holy_title", "@holy_runtime", "@holy_objective"])
+    func activityDoesNotRevokeMembershipEvidence(field: String) throws {
+        let before = try evidence(observation([row()]))
+        var fields = try #require(JSONSerialization.jsonObject(with: row()) as? [String: String])
+        fields[field] = field == "session_attached" ? "1" : "changed"
+        let after = try observation([JSONSerialization.data(withJSONObject: fields)])
+        #expect(before.remainsCurrent(in: after, scope: "holy"))
+        fields["pane_id"] = "%7"
+        #expect(!before.remainsCurrent(in: try observation([JSONSerialization.data(withJSONObject: fields)]), scope: "holy"))
+    }
+
     @Test func legacyMissingSocketNeedsAllCandidateScopesBeforeBinding() throws {
         let legacy = HolySessionTmuxSpec(socketName: nil, sessionName: "same", createIfMissing: false)
         let partial = try evidence(observation([row()]))

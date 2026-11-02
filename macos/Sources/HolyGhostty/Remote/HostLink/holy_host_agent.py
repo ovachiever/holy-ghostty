@@ -1133,6 +1133,7 @@ class Operation:
         commands = []
         expected = {}
         current_or_newer = []
+        strictly_older = []
         allowed = set(self.TARGET_KEYS) | {"original_op"}
         target = row["session_id"]
         if op == "metadata.compareAndSet":
@@ -1165,6 +1166,7 @@ class Operation:
                 absent = not previous_stamp and (not previous or previous == value)
                 newer = previous_stamp.isdecimal() and int(previous_stamp) < int(stamp)
                 current_or_newer.append(same or (previous_stamp.isdecimal() and int(previous_stamp) > int(stamp)))
+                strictly_older.append(absent or newer)
                 if not reconcile and not (same or absent or newer):
                     raise LinkError("conflict", "precondition")
                 # Base64/digits are safe format operands; values are quoted for
@@ -1191,6 +1193,8 @@ class Operation:
                 expected["@holy_seen_v1"] = value
                 current_or_newer.append(previous == value or (bool(previous) and
                     (journal_stamp(previous), journal_canonical(previous)) > (journal_stamp(value), journal_canonical(value))))
+                strictly_older.append(not previous or
+                    (journal_stamp(previous), journal_canonical(previous)) < (journal_stamp(value), journal_canonical(value)))
                 conditions.append("#{==:#{@holy_seen_v1}," + previous + "}")
                 commands.append("set-option -t " + target + " @holy_seen_v1 " + journal_quote(value))
         elif op == "modelLabel.update":
@@ -1227,10 +1231,15 @@ class Operation:
         if reconcile:
             matches = all(row[key] == value for key, value in expected.items())
             superseded = op == "metadata.compareAndSet" and bool(current_or_newer) and all(current_or_newer) and not matches
+            # Called under the exact target lock. Only wholly older/absent
+            # versioned registers prove the requested state is not applied.
+            # Mixed/equal-conflicting states and unversioned labels remain
+            # unknown. Any later older write still faces the atomic CAS guard.
+            not_applied = op == "metadata.compareAndSet" and bool(strictly_older) and all(strictly_older) and not matches
             if (matches or superseded) and "seen" in args:
                 journal_sync([row], self.collector.tmux, int(args["journal_timeout_ms"]) / 1000,
                              restore=False, canceled=self.cancel.is_set)
-            return {"status": "applied" if matches else ("superseded" if superseded else "unknown")}
+            return {"status": "applied" if matches else ("superseded" if superseded else ("not_applied" if not_applied else "unknown"))}
         command = "; ".join(commands + ["display-message -p HOLY_APPLIED"])
         output = self.command([self.collector.tmux, "-N", "-L", args["socket"], "if-shell", "-F", "-t", row["pane_id"],
             self.conjunction(conditions), command, "display-message -p HOLY_CONFLICT"], mutation=True)

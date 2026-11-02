@@ -52,8 +52,8 @@ class SourceOwnershipTests(unittest.TestCase):
     def test_remote_hosts_uses_one_owned_adapter_without_legacy_fallback(self):
         source = (REMOTE / "HolyRemoteTmuxDiscoveryService.swift").read_text()
         entry = source.split("    func discoverHostsSessions(", 1)[1].split("    private func discoverHostsInventory(", 1)[0]
-        self.assertEqual(entry.count("HolyHostLinkHostsAdapter.shared.refresh("), 1)
-        self.assertIn("discoverSessionsThrowing(for: host, timeout: timeout", entry)
+        self.assertEqual(entry.count("HolyHostLinkHostsAdapter.shared.discover("), 1)
+        self.assertIn("inspectedSessions(result, host: host", entry)
         self.assertIn("await onProgress(details, progress)", entry)
         for legacy in ("acquireControl", "runSSH", "runRemote", "controlCommand", "catch"):
             self.assertNotIn(legacy, entry)

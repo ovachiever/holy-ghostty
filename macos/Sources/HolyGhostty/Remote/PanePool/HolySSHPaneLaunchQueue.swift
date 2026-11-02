@@ -47,6 +47,8 @@ actor HolySSHPaneLaunchQueue {
 
     var counts: (waiting: Int, opening: Int) { (waiting.count, active.count) }
 
+    func isOpening(_ id: UUID) -> Bool { active[id] != nil }
+
     private func pump() {
         while active.count < Self.width {
             let routes = Set(active.values.map(\.route))
