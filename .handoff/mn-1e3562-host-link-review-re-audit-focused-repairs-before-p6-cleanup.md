@@ -7,7 +7,7 @@ base_commit: 10bad91267eb0a3c6d8e124b523825c4f87e74db
 scope: '[HOST LINK][REVIEW] Re-audit focused repairs before P6 cleanup'
 inputs:
 - 'Erik 2026-11-02: cleanup will only occur after we reaudit repair work'
-binding: sha256:15a5df5cc9cbdf95bda4bc3193ef86d77b9b0bb646014e4d8253a620425a91f3
+binding: sha256:c97a2e1ce3f73eee452f034371a4ea2e5ec03b894135c6737c6a65978e8a9d68
 ---
 
 # Handoff: [HOST LINK][REVIEW] Re-audit focused repairs before P6 cleanup
@@ -41,4 +41,4 @@ Re-audit the focused Host Link repair at its final commit and executed receipts.
 
 ## Review inputs from the implementer
 
-Read [HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md](HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md), the `Manna: mn-8136c6` implementation commit and `.dev/host-link-repair/verification.json`. The return maps findings to changes and executed evidence and lists app-only integration that was compiled but not executed. The input packet is not a review decision. Review ownership and acceptance remain separate from implementation.
+Read [HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md](HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md), implementation commit `8cd8d6dc4cf95754d530eed54d4f74018e816745` and `.dev/host-link-repair/verification.json`. The return maps findings to changes and executed evidence and lists app-only integration that was compiled but not executed. The input packet is not a review decision. Review ownership and acceptance remain separate from implementation.

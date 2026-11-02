@@ -4,7 +4,7 @@ Implementation item: `mn-8136c6`. Review gate: `mn-1e3562`. Cleanup: `mn-21f123`
 
 Erik's instruction is the scope boundary: "continue wiht focused repair, cleanup will only occur after we reaudit the repair work." This return describes the repairs and their validation. It does not accept the repair on the reviewer's behalf, start P6, or certify the installed application.
 
-The initial source was `10bad91267eb0a3c6d8e124b523825c4f87e74db`, following P5 baseline `bad9e75cee7d6515bc52f9fbee770762e597069e`. The isolated build checkout also incorporates the later unrelated usage commits through `42354c896437c6f1e802448f664191a17a1541f2`. The final implementation commit carries `Manna: mn-8136c6`; `.dev/host-link-repair/verification.json` records that commit and exact source hashes. Foreign uncommitted Claude usage changes are excluded from the validation checkout and this repair commit.
+The initial source was `10bad91267eb0a3c6d8e124b523825c4f87e74db`, following P5 baseline `bad9e75cee7d6515bc52f9fbee770762e597069e`. The isolated build checkout also incorporates the later unrelated usage commits through `42354c896437c6f1e802448f664191a17a1541f2`. Implementation commit **`8cd8d6dc4cf95754d530eed54d4f74018e816745`** carries `Manna: mn-8136c6`; `.dev/host-link-repair/verification.json` records exact source hashes. Foreign uncommitted Claude usage changes are excluded from the validation checkout and this repair commit.
 
 ## What changed and what proves it
 
@@ -35,7 +35,7 @@ The isolated validation checkout is `.dev/hlr`; it uses private loopback sshd fi
 - Python 3.9.6: **91 tests**, all pass.
 - Python 3.15.2: **91 tests**, all pass.
 - Strict SwiftLint on all **20 changed Swift source/test files** passes.
-- Build-contract script passes. ReleaseLocal arm64 build and strict signature verification are recorded in `verification.json`.
+- Build-contract script, ReleaseLocal arm64 build and strict signature verification pass. Exact receipts are recorded in `verification.json`.
 - Debug build-for-testing compiles the application and test bundle. Twenty relevant suites are selected for the later coordinated run. **Zero app-hosted tests executed.** Compiler/linker warnings in existing unrelated tests and framework objects remain in the build log.
 - No install, installed app launch, MacBook rebuild, production SSH/Tailscale change, user-session interruption, push or PR was performed by this repair.
 

@@ -7,7 +7,7 @@ base_commit: 10bad91267eb0a3c6d8e124b523825c4f87e74db
 scope: '[HOST LINK] Focused P1-P5 integration and recovery repairs'
 inputs:
 - 'Erik 2026-11-02: focused repair; cleanup only after repair re-audit'
-binding: sha256:52847605cfc5d2e206ab94171028774db118fd4870a322e241822f257a845d5a
+binding: sha256:2574006f5ac311da3b4b64df900b8b151d26c6b199522f03c6da8530488ae460
 ---
 
 # Handoff: [HOST LINK] Focused P1-P5 integration and recovery repairs
@@ -41,7 +41,7 @@ Erik authorized the focused repair on 2026-11-02 after independent audit of Fabl
 
 ## Implementation return, 2026-11-02
 
-Detailed return and re-audit inputs: [HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md](HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md). Machine-readable receipts and exact source hashes: `.dev/host-link-repair/verification.json`.
+Implementation commit: `8cd8d6dc4cf95754d530eed54d4f74018e816745`. Detailed return and re-audit inputs: [HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md](HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md). Machine-readable receipts and exact source hashes: `.dev/host-link-repair/verification.json`.
 
 Focused implementation covers evidence membership, independently healthy scopes, finite refresh observation, real adapter persistence/dispatch, retained and cancelable mutation admission, unapplied metadata reconciliation, recoverable pane-owner generations, supervised scheduling, and the queued-adoption/retry/timestamp app call sites. No legacy cleanup or architecture expansion is included.
 
