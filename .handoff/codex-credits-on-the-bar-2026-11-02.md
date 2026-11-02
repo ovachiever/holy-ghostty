@@ -24,3 +24,7 @@ The green bar is the tmux status segment `@holy_usage_v1` that the usage probe (
 - `.dev/codex-credits/debug-tests.log`, `debug-tests.xcresult`; `lint.log` clean.
 - `HolyClaudeUsageBridge.swift` and `HolyClaudeUsageGuardTests.swift` carry another agent's uncommitted hunks (the guard-hook Swift at lines 1280–1460); only my eight probe hunks were staged (`bridge-mine.patch`, `git apply --cached`), the guard test file was not touched.
 - After install: `latest.json` carries `codex.credits`, and `tmux -L holy show-options -gv @holy_usage_v1` shows the chip (recorded below once the first probe lands).
+
+## Live after install (14:51)
+
+Install exit 0, relaunched by path. First probe at 14:51:37: `codex.credits = {balance: 56072.14, has: true, unlimited: false, on_credits: true}`, `ordinary_usage_allowed: false`, `limit_reached: rate_limit_reached`, `reset_credits: 3`. Segment: `⌁ codex #[fg=white,bg=red,bold] wk 100%% #[default] #[fg=black,bg=yellow,bold] on credits 56,072 #[default] #[dim]↻3#[nodim]`. Balance 58,242 at 14:16 → 56,072 at 14:51.
