@@ -93,8 +93,7 @@ def creation_observation(operation, operation_id, digest):
     info = os.stat(row["socket_path"])
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or row["uid"] != args["uid"]:
         raise LinkError("identity_changed", "precondition")
-    epoch = hashlib.sha256(encode([operation.collector.boot, row["pid"], row["start_time"], row["socket_path"],
-        str(info.st_dev), str(info.st_ino), str(info.st_ctime_ns), row["uid"]])).hexdigest()
+    epoch = host_server_epoch(operation.collector.boot, row["pid"], row["start_time"], row["socket_path"], row["uid"], info)
     if row["@holy_create_ready"] != operation_id:
         return None
     return {"status": "applied", "socket": args["socket"], "server_epoch": epoch, "session_id": row["session_id"],

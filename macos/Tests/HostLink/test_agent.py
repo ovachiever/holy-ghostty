@@ -22,7 +22,7 @@ def helper_source():
     source += b"JOURNAL_PROGRAM = " + repr(AGENT.with_name("holy_host_journal.py").read_text()).encode() + b"\n"
     for name, symbol in (("holy_host_archive.py", "ARCHIVE_PROGRAM"), ("holy_host_bridge.py", "BRIDGE_PROGRAM"), ("holy_host_inspect.zsh", "INSPECT_PROGRAM"), ("holy_managed_tmux.conf", "CREATE_MANAGED_CONFIG")):
         source += symbol.encode() + b" = " + repr(AGENT.with_name(name).read_text()).encode() + b"\n"
-    return source + AGENT.with_name("holy_host_create.py").read_bytes() + b"\n" + AGENT.read_bytes()
+    return source + AGENT.with_name("holy_host_identity.py").read_bytes() + b"\n" + AGENT.with_name("holy_host_create.py").read_bytes() + b"\n" + AGENT.read_bytes()
 
 
 agent = types.ModuleType("holy_host_agent")

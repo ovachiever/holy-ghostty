@@ -56,21 +56,6 @@ struct HolyTmuxCommandFlagTests {
         #expect(script.contains("exec ${SHELL:-/bin/zsh} -l"))
     }
 
-    // The long-lived attach ssh needs keepalives so post-sleep zombie panes
-    // are detected in ~60s instead of never, and a bounded connect timeout
-    // so reattach attempts fail fast instead of hanging on kernel TCP.
-    @Test func remoteAttachWrapperCarriesKeepaliveFlags() throws {
-        let wrapper = try HolyTmuxCommandBuilder.remoteLaunchWrapperForTesting(
-            destination: "erik@example-host",
-            localScript: "exec tmux attach -t demo"
-        )
-        #expect(wrapper.contains("ServerAliveInterval=15"))
-        #expect(wrapper.contains("ServerAliveCountMax=4"))
-        #expect(wrapper.contains("TCPKeepAlive=no"))
-        #expect(wrapper.contains("ConnectTimeout=8"))
-        #expect(!wrapper.contains("BatchMode"))
-    }
-
     // A Dock/Finder launch does not inherit Homebrew's bin directory. Local
     // termination must resolve tmux through the same login shell used by local
     // session launch instead of relying on the GUI process PATH.

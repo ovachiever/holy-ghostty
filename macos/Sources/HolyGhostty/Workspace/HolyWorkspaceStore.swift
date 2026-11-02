@@ -780,7 +780,7 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     func canReattachSession(_ session: HolySession) -> Bool {
-        Self.canReattachLaunchSpec(session.record.launchSpec)
+        !session.paneAttachmentQueued && Self.canReattachLaunchSpec(session.record.launchSpec)
     }
 
     nonisolated private static func canReattachLaunchSpec(_ launchSpec: HolySessionLaunchSpec) -> Bool {
@@ -797,11 +797,11 @@ final class HolyWorkspaceStore: ObservableObject {
 
     func reattach(_ session: HolySession) {
         Task {
-            _ = await repairAttachment(sessionID: session.id)
+            _ = await repairAttachment(sessionID: session.id, userAction: true)
         }
     }
 
-    private func repairAttachment(sessionID: UUID, remoteEvidence: HolyHostLinkEvidence? = nil) async -> Bool {
+    private func repairAttachment(sessionID: UUID, remoteEvidence: HolyHostLinkEvidence? = nil, userAction: Bool = false) async -> Bool {
         guard let session = sessions.first(where: { $0.id == sessionID }),
               canReattachSession(session) else { return false }
         if session.record.launchSpec.tmux?.pendingCreateID != nil {
@@ -839,8 +839,9 @@ final class HolyWorkspaceStore: ObservableObject {
         guard let currentSession = sessions.first(where: { $0.id == sessionID }),
               currentSession.record.launchSpec.transport == intendedSpec.transport,
               currentSession.record.launchSpec.tmux == intendedSpec.tmux,
-              let result = sessionSupervisor.reattach(currentSession, in: currentSessionStoreState),
-              result.state.sessions.first(where: { $0.id == sessionID })?.surfaceView.surface != nil else {
+              let result = sessionSupervisor.reattach(currentSession, in: currentSessionStoreState, userAction: userAction),
+              let replacement = result.state.sessions.first(where: { $0.id == sessionID }),
+              replacement.paneAttachmentQueued || replacement.surfaceView.surface != nil else {
             return false
         }
         applySessionStoreState(result.state)
@@ -907,7 +908,8 @@ final class HolyWorkspaceStore: ObservableObject {
                 sessionID: session.id,
                 launchSpec: session.record.launchSpec,
                 title: session.title,
-                localProcessExited: session.awaitsRemoteObservation || session.surfaceView.processExited
+                localProcessExited: session.awaitsRemoteObservation || (!session.paneAttachmentQueued
+                    && session.remoteAttachmentIssue == nil && session.surfaceView.processExited)
             )
         }
         let archivedSnapshots = archivedSessions

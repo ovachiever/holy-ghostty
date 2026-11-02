@@ -12,6 +12,7 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         case sessionProbe = "session.probe"
         case sessionKill = "session.killVerified"
         case viewerDetach = "viewer.detach"
+        case viewerInspect = "viewer.inspect"
         case metadata = "metadata.compareAndSet"
         case modelLabel = "modelLabel.update"
         case boardState = "board.state"

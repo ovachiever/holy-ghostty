@@ -78,14 +78,16 @@ enum HolyTmuxCommandBuilder {
             guard !tmux.createIfMissing, tmux.pendingCreateID == nil,
                   let identity = tmux.observedIdentity,
                   identity.socket == (tmux.socketName ?? "default"),
-                  let destination = launchSpec.transport.sshDestination?.holyTrimmed.nilIfEmpty,
-                  let attach = try? HolyHostLinkAttachment.command(identity: identity, viewerID: viewerID ?? UUID()),
-                  let wrapper = try? remoteLaunchWrapper(destination: destination,
-                    sessionKey: [identity.socket, identity.serverEpoch, identity.sessionID, identity.created].joined(separator: ":"),
-                    localScript: "exec " + attach) else {
+                  let destination = launchSpec.transport.sshDestination?.holyTrimmed.nilIfEmpty else {
                 return "printf '%s\\n' 'Remote session identity must be prepared before attachment' >&2; exit 1"
             }
-            return shellCommand(["zsh", "-lc", wrapper])
+            do {
+                let wrapper = try HolySSHPanePool.shared.command(route: destination,
+                    identity: identity, viewer: viewerID ?? UUID())
+                return shellCommand(["zsh", "-lc", "exec " + wrapper])
+            } catch {
+                return "printf '%s\\n' \(posixQuote("Remote pane could not start: \(error)")) >&2; exit 1"
+            }
         }
         guard let localScript = localLaunchScript(for: launchSpec, attach: true) else {
             return launchSpec.command?.holyTrimmed.nilIfEmpty
@@ -243,48 +245,6 @@ enum HolyTmuxCommandBuilder {
     private static let clearClaudeOwnedModelLabelCommand = """
     if [ -n "${TMUX_PANE:-}" ] && command -v tmux >/dev/null 2>&1; then tmux if-shell -F -t "$TMUX_PANE" '#{==:#{@holy_model_source},claude}' "set-option -pu -t '$TMUX_PANE' @holy_model_label ; set-option -pu -t '$TMUX_PANE' @holy_model_source" 2>/dev/null || true; fi
     """
-
-    private static func remoteLaunchWrapper(
-        destination: String,
-        sessionKey: String,
-        localScript: String
-    ) throws -> String {
-        let sshCommand = try HolySSHTransportManager.shared.command(
-            destination: destination,
-            purpose: .interactive(sessionKey: sessionKey),
-            options: [
-                "-tt",
-                "-o", "ServerAliveInterval=\(HolySSHTransportManager.serverAliveIntervalSeconds)",
-                "-o", "ServerAliveCountMax=\(HolySSHTransportManager.serverAliveCountMax)",
-                "-o", "TCPKeepAlive=no",
-                "-o", "ConnectTimeout=\(HolySSHTransportManager.interactiveLaneConnectTimeoutSeconds)",
-            ],
-            remoteCommand: [shellCommand(["zsh", "-lc", localScript])]
-        ).shellInvocation
-        let failureMessage = "The SSH session to \(destination) ended. The classified failure is printed above; reattach after correcting that specific cause."
-
-        return [
-            terminalInputFlushCommand,
-            sshCommand,
-            "holy_status=$?",
-            "if [ \"$holy_status\" -ne 0 ]; then",
-            "  \(terminalModeResetCommand)",
-            "  printf '\n%s\n' \(posixQuote(failureMessage))",
-            "  printf 'SSH exited with status %s.\n' \"$holy_status\"",
-            "  sleep 2",
-            "  exit \"$holy_status\"",
-            "fi",
-            "exit 0",
-        ].joined(separator: "; ")
-    }
-
-    private static let terminalInputFlushCommand = "python3 -c 'import sys, termios; termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)' 2>/dev/null || true"
-
-    private static let terminalModeResetCommand = [
-        "printf '\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1015l\\033[?2004l\\033[?25h'",
-        "stty sane 2>/dev/null || true",
-        terminalInputFlushCommand,
-    ].joined(separator: "; ")
 
     private static func sanitizedEnvironment(_ environment: [String: String]) -> [String: String] {
         var sanitized = environment
@@ -664,18 +624,6 @@ private extension String {
 
 #if DEBUG
 extension HolyTmuxCommandBuilder {
-    static func remoteLaunchWrapperForTesting(
-        destination: String,
-        sessionKey: String = "test-session",
-        localScript: String
-    ) throws -> String {
-        try remoteLaunchWrapper(
-            destination: destination,
-            sessionKey: sessionKey,
-            localScript: localScript
-        )
-    }
-
     static var managedTmuxStatusRightForTesting: String {
         managedTmuxStatusRight
     }

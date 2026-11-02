@@ -1,11 +1,12 @@
-# Host Link policies and wire contract (P1/P2)
+# Host Link policies and wire contract (P0-P5)
 
 Remote Hosts and remote register monitoring share one owned foreground SSH
 process per route and application instance. The helper executes verified bundled
 source in memory, under the authenticated SSH user, with Python 3.9+ and the
-existing tmux installation. No install or shell RPC is required. P0-P4 now cover remote inventory, monitoring, journal, Sync and the typed
-operations listed below. Local execution stays local. Interactive panes retain
-the existing transport until P5, with P4 making their command attach-only.
+existing tmux installation. No install or shell RPC is required. P0-P5 cover
+remote inventory, monitoring, journal, Sync, typed operations and separately
+owned pane masters. Local execution stays local. P4 made the foreground command
+attach-only; P5 replaces its fixed-lane transport with the accounted pool below.
 
 ## Policies and reasons
 
@@ -21,7 +22,7 @@ policies are named constants in `holy_host_agent.py` and negotiated in hello.
 | Bootstrap source length equals bundled bytes | App already knows the exact source size and digest; no speculative source-size constant | Loader checks length before allocation and SHA-256 before execution. Header bound derives from its grammar: `HL1 `, 20 digits, space, 64 hex characters, LF. |
 | 16,384-byte I/O quantum; 4,096-byte diagnostic prefix | Keep per-turn copying and diagnostic retention independent of fleet size and noisy stderr | Both child pipes continue draining after diagnostic retention fills. Saturated output does not block input/cancellation. Diagnostics never include request bodies. |
 | One active inventory, no waiting RPC queue; one producer per requested socket | Hosts and monitoring coalesce route demand; a consumer joining an in-flight read waits and adds missing scope/journal capability on the same connection. Socket isolation prevents a hung namespace from hiding a healthy one | Busy RPC gets `overloaded`. Existing automatic scope is default plus holy; explicit configuration selects one socket. The shared registry unions current consumers' explicit scopes. Worker count follows those configured sockets, not session count; scope arguments remain frame-bounded. |
-| One queued part per socket, at most half a frame of raw row bytes per part | Bounds queued output; retains at most one currently encoded row per producer | Slow-reader, overload and cancellation test runs the production scheduler. Eight control-frame slots cover welcome, three accepted requests, snapshot begin, terminal cancellation, cancellation acknowledgement and heartbeat; overflow retires the link. |
+| One queued part per socket, at most half a frame of raw row bytes per part | Bounds queued output; retains at most one currently encoded row per producer | Slow-reader, overload and cancellation test runs the production scheduler. Nine control-frame slots cover welcome, four accepted requests (including P5 viewer proof), snapshot begin, terminal cancellation, cancellation acknowledgement and heartbeat; overflow retires the link. |
 | App output bound: source bytes plus four frames | Source must precede hello; thereafter control work is small and bounded | Send rejects overflow. The helper reads at most one frame per loop; bootstrap-buffered bytes stay on the same nonblocking stream. No daemon reader survives shutdown. |
 | 5 s SSH connect; 30 s default collection idle budget | Retain the existing control connect and Hosts per-read budget. Neither is a whole-fleet completion deadline | Output progress resets the local read budget; queue backpressure does not consume it. Cancellation and the connection lease still apply. |
 | 1 s heartbeat, 10 s peer/output silence | Detect a dead owner independently of any slow RPC while tolerating multiple delayed heartbeat turns | Live fixtures complete ordinary reads well below one heartbeat. Slow-reader cancellation, client death and fresh-generation recovery execute. These are adjustable liveness policies, not claims of measured production latency. |
@@ -49,7 +50,7 @@ Each socket collection makes three fixed `tmux -N -L <scope> list-panes` calls:
 identity census, core rows, identity census. `-N` prohibits starting a server.
 The helper decodes tmux's `q:` bytes without a shell. A session identity includes
 socket, server epoch, tmux session ID and creation time. The epoch includes boot
-UUID, server PID/start time and socket inode/device/ctime/owner. Socket ownership
+UUID, server PID/start time and socket inode/device/birth time/owner. Socket ownership
 must match the SSH user. Renames or membership/epoch changes during observation
 make coverage partial. Runtime hints do not manufacture Holy provenance.
 
@@ -411,7 +412,7 @@ block; purely observational reconciliation can continue.
 
 The section 16.1 inventory's 16 control call sites are migrated. The one pane SSH
 site remains the P5 owner. A whole-source gate rejects new SSH construction
-outside the Host Link owner, retained pane manager/builder and destination-only
+outside the Host Link owner, P5 pool, unused legacy pane manager and destination-only
 URL validator. Unused legacy transport machinery remains P6 deletion work.
 
 | Consumer / adapter | Authority and cancellation/cleanup receipt |
@@ -430,3 +431,85 @@ URL validator. Unused legacy transport machinery remains P6 deletion work.
 Focused T7-T11/T16 cases execute through production primitives on owned fixtures.
 Application test compilation is not app-hosted execution. Installed two-host,
 1,000-pane and sustained certification remain P7; P4 does not claim them.
+
+## P5 owned pane pool and launch proof
+
+`HolySSHPaneLaunchQueue` retains pending roster rows before the renderer creates
+a terminal process or PTY. Manual reattach has user priority; startup/Sync is
+batch work. Both classes remain FIFO and alternate when eligible. A completed
+opening permit is separate from an established terminal's lifetime. A failed
+queued row stays visible with its reason and requires explicit reattach.
+
+`HolySSHPanePool` starts one local Python owner per app generation in an
+unpredictable private directory. It owns foreground OpenSSH masters and typed
+leases, never the remote tmux server. The renderer's terminal driver inherits its
+PTY directly into OpenSSH; terminal bytes do not pass through the pool protocol.
+Resize and signals reach that exact passenger; its exit status is preserved.
+The foreground remote command remains the P4 exact-identity attach shim.
+
+The version/locale adapter is pinned to **OpenSSH_10.3p1, LC_ALL=C** and requires
+tmux **3.8+** for each client's `I/e:HOLY_VIEWER_ID` proof. Other SSH versions
+fail with `ssh_feedback_version_unsupported`; older tmux fails with
+`viewer_identity_unsupported`. There is no silent legacy path. The Studio's
+installed CLI was tested against isolated servers. No MacBook client/runtime or
+installed application acceptance is claimed. Additional client versions need a
+seam receipt before the supported set expands.
+
+The owner distinguishes reservation, spawned passenger PID, accepted channel ID,
+prepared exact target, attached client (UUID/name/PID/creation time), passenger
+reap and channel closure. `viewer.inspect` is read-only and uses a reserved
+control-link worker independent of enrichment, inventory and mutation. A stalled
+Archive/Board read cannot consume that worker. Pane demand retains the same
+route owner between checks; repeated checks do not open new control SSH sessions.
+
+An explicit pre-execution refusal fences the old master. After that passenger
+is reaped, only its attach-only command may try one fresh master. A fresh refusal
+or failed prerequisite blocks the route's queued wave. Refusal is never called
+measured capacity. Existing clients keep their original masters and are not
+rebalanced, detached or killed. Missing feedback retains an uncertain lease and
+fences new allocation. Time never releases it. App EOF stops admission but leaves
+active/uncertain ownership alive, with `status.json` evidence. A new generation
+does not adopt, unlink or signal an earlier generation's masters.
+
+Retirement requires no pending, active or uncertain lease, no session channel,
+only the diagnostic's own mux control channel, and the retained process plus
+private socket device/inode/UID. The owner then terminates and reaps that idle
+child only. An unaccounted channel fences the master and blocks route expansion.
+It cannot be dismissed merely because the visible terminal process exited.
+
+| P5 bound or contract | Reason and evidence |
+|---|---|
+| Four unresolved opens globally; one per route | Conservative process-start policy bounds authentication, PTY allocation and proof work before a large batch creates processes. The one-per-route window avoids competing unknown-capacity probes. Five-route real SSH fixture reaches four; 1,001 queued rows retain order. No lifetime pane, fleet or master-count cap. A larger window needs measurements, not a guessed remote limit. |
+| One fresh-master retry | Only unambiguous pre-execution rejection authorizes retry; a second rejection demonstrates that expansion is not a remedy. Real MaxSessions 0 on an isolated listener stops six queued requests after one new master, preserving the prior attached pane. |
+| 8 s connect, one connection attempt | Existing pane connect policy; owner reports an explicit connect failure. Key authentication and configured host-key verification are preserved, with no interactive credential prompt in the owner. |
+| 15 s keepalive interval, four missed replies, TCPKeepAlive=no | Existing pane transport tolerance, separate from faster control freshness. Tested directly against the production command builder. No tmux lifetime deadline. |
+| 5 s local mux diagnostic and typed viewer request budgets; 8 s observation | Viewer request reuses the attach probe budget. Observation adds three seconds for IPC/worker scheduling. These bound unresolved proof work, not session lifetime. Expiry retains uncertainty and never kills a live pane/master. |
+| Circuit cooldown 8-16 s | One connect budget with 1-2x jitter avoids synchronized retries. A later explicit request may probe after it; queued work already failed and no background expansion loop starts. Elapsed cooldown does not clear leases. |
+| 100 ms local startup/retirement polling | At most ten local readiness/idle checks per second. Busy masters are skipped; no remote session is opened by a mux diagnostic. Latency/CPU tradeoff is adjustable and is not a fleet deadline. |
+| 65,536-byte local control frames; 4,096-byte pipe reads | Reuse the Host Link framing/I/O allocation contract. Frames contain identity, command and proof, never terminal output or a fleet snapshot. Oversized/unrecognized evidence fails closed; no truncation can authorize attachment. |
+| Eight stderr lines of 2,048 characters; 4,096-byte master error tail; 128 event history | Bound retained diagnostics independently of terminal output and fleet lifetime. Pipes keep draining. These are diagnostic retention choices, never limits on leases or sessions. Current lease/counter state is retained separately. |
+| 86-byte control path; generation directory 0700, socket 0600 | OpenSSH control sockets must fit the platform UNIX-domain path including temporary suffix. New UUID generation and socket names prevent adoption; ownership and symlink checks reject unsafe parent paths. |
+| Route 512 bytes, socket label 255 bytes, numeric identity 20 digits, UUID and 64-hex epoch | Existing route contract, filesystem component limit and unsigned-64 identity domain. Typed arguments reject option/shell injection. No session name is executed. |
+
+The pool's terminal driver adds a Python process per live pane. The P5 baseline
+measures this cost explicitly; the app-start queue prevents a thousand waiting
+Python wrappers. Full renderer/OS resource certification belongs to P7. Any
+allocation failure must retain its concrete error and failed row, not become a
+successful partial fleet.
+
+### Stable server identity correction
+
+P5's real attach test exposed that tmux changes socket execute permission when
+clients attach/detach, changing ctime during the same server lifetime. The shared
+`holy_host_identity.py` therefore hashes boot/PID/start/path/device/inode/birth
+time/owner; birth time is zero where the OS does not expose it. Census, creation,
+operation guards and attach all use this one calculation. Creation/replacement
+and attach/detach regression tests pass together. Existing saved old-epoch rows
+remain unverified; they are never silently rebound by name. P7 must exercise
+upgrade/re-observation against the exact installed source version.
+
+Primary contracts: [OpenSSH 10.3p1 mux lifecycle](https://raw.githubusercontent.com/openssh/openssh-portable/V_10_3_P1/mux.c),
+[OpenSSH diagnostic interface](https://raw.githubusercontent.com/openssh/openssh-portable/V_10_3_P1/ssh.1),
+and [tmux 3.8 socket permission updates](https://raw.githubusercontent.com/tmux/tmux/3.8/server.c).
+Executed receipts and the certification target card are in
+`.dev/host-link-p5/`; the canonical return is the `mn-f2e102` handoff.

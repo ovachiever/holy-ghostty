@@ -128,7 +128,7 @@ struct HolyTmuxCommandBuilderTests {
         spec.tmux?.observedIdentity = .init(socket: "mn-8905ec", serverEpoch: String(repeating: "a", count: 64),
                                           sessionID: "$42", created: "10")
         let attached = try #require(HolyTmuxCommandBuilder.command(for: spec))
-        #expect(attached.contains("HOLY_ATTACH_REFUSED"))
+        #expect(attached.contains("Pane-only OpenSSH owner"))
         #expect(!attached.contains("new-session"))
         #expect(!attached.contains("@holy_agent_state_owner_v1"))
         #expect(!attached.contains("journal_main()"))

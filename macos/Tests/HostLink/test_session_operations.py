@@ -48,6 +48,26 @@ class Viewer:
 
 
 class SessionOperationTests(unittest.TestCase):
+    def test_viewer_proof_has_reserved_service_while_enrichment_is_busy(self):
+        fixture = TmuxFixture()
+        # A deterministic two-second enrichment stall, with the real request
+        # scheduler, target validation and tmux client inspection unchanged.
+        source = helper_source().replace(b'        if op == "worker.preflight":',
+            b'        if op == "worker.preflight":\n            self.cancel.wait(2)')
+        helper = AgentProcess(source=source)
+        try:
+            args = dict(target(helper, fixture), viewer_id=str(uuid.uuid4()))
+            operation_start(helper, 2, "worker.preflight", {"directory": "/"})
+            self.assertEqual(helper.until("accepted")["request_id"], "2")
+            started = time.monotonic()
+            result = operation_result(helper, 3, "viewer.inspect", args)
+            self.assertEqual(result, {"status": "prepared"})
+            self.assertLess(time.monotonic() - started, 1)
+            helper.send("cancel", request_id="2")
+            self.assertTrue(helper.until("cancel_result")["canceled"])
+        finally:
+            helper.close(); fixture.close()
+
     def test_detach_owns_only_one_viewer_and_reconciles_without_touching_other_clients(self):
         fixture = TmuxFixture()
         with tempfile.TemporaryDirectory(prefix="holy-p4-detach-") as folder:

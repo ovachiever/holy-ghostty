@@ -459,6 +459,13 @@ extension Ghostty {
             // A saved remote row can exist while its session identity is
             // unverified. Its owner replaces this view after confirmation.
             guard startImmediately else { return }
+            startTerminalIO(app, baseConfig: baseConfig)
+        }
+
+        /// Holy paces remote process creation without replacing this view or
+        /// changing the renderer/PTY implementation. Local startup is unchanged.
+        func startTerminalIO(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil) {
+            guard surface == nil, error == nil else { return }
             let surface_cfg = baseConfig ?? SurfaceConfiguration()
             let surface = surface_cfg.withCValue(view: self) { surface_cfg_c in
                 ghostty_surface_new(app, &surface_cfg_c)

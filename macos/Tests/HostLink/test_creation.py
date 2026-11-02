@@ -237,7 +237,7 @@ class CreationTests(unittest.TestCase):
                 process.terminate(); process.wait(timeout=5); os.close(master); master = None
                 # External replacement after preflight, before tmux's actual
                 # attach queue runs. The synchronous identity guard must fail.
-                source = AGENT.with_name("holy_host_attach.py").read_text().replace('    os.execv(binary, prefix', '''    subprocess.check_call([binary, "-L", target["socket"], "kill-server"])
+                source = AGENT.with_name("holy_host_identity.py").read_text() + "\n" + AGENT.with_name("holy_host_attach.py").read_text().replace('    os.execv(binary, prefix', '''    subprocess.check_call([binary, "-L", target["socket"], "kill-server"])
     subprocess.check_call([binary, "-L", target["socket"], "-f", "/dev/null", "new-session", "-d", "-s", "created", "sleep 600"])
     os.execv(binary, prefix''')
                 raced = subprocess.run([sys.executable, "-c", source, json.dumps(attach_args)],

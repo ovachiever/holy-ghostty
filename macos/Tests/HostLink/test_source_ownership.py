@@ -10,12 +10,21 @@ class SourceOwnershipTests(unittest.TestCase):
     def test_only_the_control_owner_and_pane_transport_can_construct_ssh(self):
         sources = ROOT / "macos/Sources/HolyGhostty"
         permitted = {"Remote/HostLink/HolyHostLinkProcess.swift", "Remote/HolySSHTransportManager.swift",
-                     "Tmux/HolyTmuxCommandBuilder.swift", "Automation/HolyAutomationURLGate.swift"}
+                     "Remote/PanePool/HolySSHPanePool.swift", "Automation/HolyAutomationURLGate.swift"}
         for path in sources.rglob("*.swift"):
             if str(path.relative_to(sources)) not in permitted:
                 text = path.read_text()
                 self.assertNotIn('"/usr/bin/ssh"', text, str(path))
                 self.assertNotIn("HolySSHTransportManager", text, str(path))
+
+    def test_pane_start_is_paced_before_pty_creation_and_has_no_fixed_lane_fallback(self):
+        session = (ROOT / "macos/Sources/HolyGhostty/Session/HolySession.swift").read_text()
+        self.assertIn("startImmediately: !shouldDefer && !queuePane", session)
+        self.assertIn("launches.enqueue(", session)
+        builder = (ROOT / "macos/Sources/HolyGhostty/Tmux/HolyTmuxCommandBuilder.swift").read_text()
+        self.assertIn("HolySSHPanePool.shared.command(", builder)
+        for legacy in ("remoteLaunchWrapper", "HolySSHTransportManager", "surfaceChannelsPerHost"):
+            self.assertNotIn(legacy, builder)
 
     def test_remote_create_is_durable_and_foreground_retry_has_no_bootstrap(self):
         adapter = (REMOTE / "HolyHostLinkOperationsAdapter.swift").read_text()
@@ -87,7 +96,7 @@ class SourceOwnershipTests(unittest.TestCase):
 
     def test_remote_restore_waits_before_starting_io_or_writing_metadata(self):
         session = (ROOT / "macos/Sources/HolyGhostty/Session/HolySession.swift").read_text()
-        self.assertIn("shouldDefer ? nil : HolyTmuxCommandBuilder.surfaceConfiguration", session)
+        self.assertIn("shouldDefer || queuePane ? nil : HolyTmuxCommandBuilder.surfaceConfiguration", session)
         for function in ("requestTmuxModelLabel(", "requestTmuxSessionMetadataSync("):
             body = session.split("    private func " + function, 1)[1]
             self.assertIn("guard !awaitsRemoteObservation else { return }", body.split("\n    }", 1)[0])

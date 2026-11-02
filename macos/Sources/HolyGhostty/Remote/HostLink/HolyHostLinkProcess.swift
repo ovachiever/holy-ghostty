@@ -56,8 +56,12 @@ struct HolyHostLinkLaunch: Sendable {
             programs += symbol + " = __import__('base64').b64decode('"
                 + (try Data(bundledProgram(name, extension: ext).utf8)).base64EncodedString() + "').decode('utf-8')\n"
         }
-        programs += try bundledProgram("holy_host_create") + "\n"
+        programs += try bundledProgram("holy_host_identity") + "\n" + bundledProgram("holy_host_create") + "\n"
         return (try String(contentsOf: loader, encoding: .utf8), try Data(programs.utf8) + Data(contentsOf: agent))
+    }
+
+    static func attachmentSource() throws -> String {
+        try bundledProgram("holy_host_identity") + "\n" + bundledProgram("holy_host_attach")
     }
 
     static func journalSource() throws -> String { try bundledProgram("holy_host_journal") }

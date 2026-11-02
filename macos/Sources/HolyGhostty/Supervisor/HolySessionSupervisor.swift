@@ -858,7 +858,7 @@ final class HolySessionSupervisor {
         sessions = records.compactMap { byID[$0.id] }
     }
 
-    func reattach(_ session: HolySession, in state: HolySessionStoreState) -> HolySessionStoreMutationResult? {
+    func reattach(_ session: HolySession, in state: HolySessionStoreState, userAction: Bool = false) -> HolySessionStoreMutationResult? {
         guard let app = ghostty.app,
               let index = state.sessions.firstIndex(where: { $0.id == session.id }) else {
             return nil
@@ -869,7 +869,7 @@ final class HolySessionSupervisor {
         if record.launchSpec.transport.isRemote { record.launchSpec.initialInput = nil }
 
         var nextState = state
-        nextState.sessions[index] = HolySession(record: record, app: app)
+        nextState.sessions[index] = HolySession(record: record, app: app, paneLaunchIsUserAction: userAction)
 
         return .init(state: nextState, pendingEvents: [])
     }

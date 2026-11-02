@@ -155,6 +155,8 @@ final class HolySession: ObservableObject, Identifiable {
     let surfaceView: Ghostty.SurfaceView
     let awaitsRemoteObservation: Bool
     let viewerID = UUID()
+    @Published private(set) var paneAttachmentQueued = false
+    private var reportsPaneLaunchExit = false
 
     @Published private(set) var record: HolySessionRecord
     @Published private(set) var phase: HolySessionPhase = .active
@@ -215,21 +217,62 @@ final class HolySession: ObservableObject, Identifiable {
     init(
         record: HolySessionRecord,
         app: ghostty_app_t,
-        deferRemoteAttachment: Bool = false
+        deferRemoteAttachment: Bool = false,
+        paneLaunchIsUserAction: Bool = false
     ) {
         self.id = record.id
         self.record = record
         let shouldDefer = deferRemoteAttachment || (record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
             && (record.launchSpec.tmux?.pendingCreateID != nil || record.launchSpec.tmux?.observedIdentity == nil))
         self.awaitsRemoteObservation = shouldDefer
-        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: shouldDefer ? nil : HolyTmuxCommandBuilder.surfaceConfiguration(for: record.launchSpec, viewerID: viewerID),
-            uuid: record.id, startImmediately: !shouldDefer)
+        let queuePane = !shouldDefer && record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
+        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: shouldDefer || queuePane ? nil : HolyTmuxCommandBuilder.surfaceConfiguration(for: record.launchSpec, viewerID: viewerID),
+            uuid: record.id, startImmediately: !shouldDefer && !queuePane)
         self.activityAt = record.updatedAt
         surfaceView.setFrameSize(Self.detachedSurfaceFallbackSize)
         surfaceView.sizeDidChange(Self.detachedSurfaceFallbackSize)
         setSurfaceOcclusionVisible(false)
         bind()
+        if queuePane { enqueuePaneAttachment(app: app, userAction: paneLaunchIsUserAction) }
         refreshDerivedState(forceGitRefresh: true)
+    }
+
+    private func enqueuePaneAttachment(app: ghostty_app_t, userAction: Bool) {
+        guard let route = record.launchSpec.transport.sshDestination else { return }
+        paneAttachmentQueued = true
+        let viewer = viewerID
+        // The pointer is used only by this main-actor closure. Queued rows have
+        // no renderer process/PTY until their opening permit is granted.
+        let start: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self else {
+                Task { await HolySSHPanePool.shared.launches.complete(viewer) }
+                return
+            }
+            self.paneAttachmentQueued = false
+            self.reportsPaneLaunchExit = true
+            self.surfaceView.startTerminalIO(app,
+                baseConfig: HolyTmuxCommandBuilder.surfaceConfiguration(for: self.record.launchSpec, viewerID: viewer))
+            self.surfaceView.sizeDidChange(self.surfaceView.bounds.size)
+            self.setSurfaceOcclusionVisible(self.isPresentedInWorkspace)
+            if self.surfaceView.surface == nil {
+                Task { await HolySSHPanePool.shared.launches.complete(viewer) }
+                self.remoteAttachmentIssue = "The terminal could not start."
+            }
+        }
+        Task {
+            await HolySSHPanePool.shared.launches.enqueue(.init(id: viewer, route: route, userAction: userAction,
+                start: { await start() }, fail: { [weak self] reason in
+                    await MainActor.run {
+                        self?.paneAttachmentQueued = false
+                        self?.remoteAttachmentIssue = reason
+                    }
+                }))
+        }
+    }
+
+    deinit {
+        let viewer = viewerID
+        Task { await HolySSHPanePool.shared.launches.complete(viewer) }
     }
 
     private static let detachedSurfaceFallbackSize = CGSize(width: 1_240, height: 820)
@@ -935,6 +978,15 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     func refreshDerivedState(forceGitRefresh: Bool = false) {
+        if paneAttachmentQueued {
+            preview = "Waiting for a remote terminal connection."
+            return
+        }
+        if reportsPaneLaunchExit, surfaceView.processProvablyExited {
+            reportsPaneLaunchExit = false
+            let viewer = viewerID
+            Task { await HolySSHPanePool.shared.launches.complete(viewer) }
+        }
         guard !awaitsRemoteObservation else {
             preview = "Waiting to verify the remote session. Run Sync to check again."
             return

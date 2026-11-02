@@ -1,5 +1,4 @@
 """Foreground pane attachment only. No create, bootstrap, metadata or journal writes."""
-import hashlib
 import json
 import os
 import re
@@ -7,6 +6,11 @@ import shutil
 import stat
 import subprocess
 import sys
+
+# Bundled -c launches prepend this function. Direct development/test execution
+# imports the same sibling module; no host installation or fallback transport.
+if "host_server_epoch" not in globals():
+    from holy_host_identity import host_server_epoch
 
 
 def attach():
@@ -39,8 +43,7 @@ def attach():
     else:
         with open("/proc/sys/kernel/random/boot_id") as stream:
             boot = stream.read().strip()
-    coordinates = [boot, values[0], values[1], path, str(info.st_dev), str(info.st_ino), str(info.st_ctime_ns), values[2]]
-    epoch = hashlib.sha256(json.dumps(coordinates, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    epoch = host_server_epoch(boot, values[0], values[1], path, values[2], info)
     if epoch != target["server_epoch"]:
         raise ValueError("server identity changed")
     condition = "1"

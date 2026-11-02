@@ -42,7 +42,7 @@ def main():
         "PidFile " + str(folder / "sshd.pid"), "AuthorizedKeysFile " + str(folder / "authorized_keys"),
         "StrictModes yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "UsePAM no",
         "AuthenticationMethods publickey", "PermitRootLogin no", "AllowUsers " + getpass.getuser(),
-        "AllowTcpForwarding no", "AllowAgentForwarding no", "X11Forwarding no", "MaxSessions 1",
+        "AllowTcpForwarding no", "AllowAgentForwarding no", "X11Forwarding no", "MaxSessions " + str(int(os.environ.get("HOLY_TEST_SSH_MAX_SESSIONS", "1"))),
         "LogLevel VERBOSE", "SetEnv HOME=" + str(folder) + " HOLY_HOST_STATE_DATABASE=" + str(folder / "host.sqlite3"),
         "UseDNS no", "PrintMotd no", "PrintLastLog no", "",
     ]))

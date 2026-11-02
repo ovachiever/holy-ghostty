@@ -1,0 +1,147 @@
+import Darwin
+import Foundation
+import Testing
+#if SWIFT_PACKAGE
+@testable import HolyHostLinkCore
+#else
+@testable import Ghostty
+#endif
+
+private actor PaneStarts {
+    var ids: [UUID] = []
+    var failures: [UUID] = []
+    func started(_ id: UUID) { ids.append(id) }
+    func failed(_ id: UUID) { failures.append(id) }
+}
+
+struct HolySSHPanePoolTests {
+    @Test func queuedRowsDoNotStartProcessesUntilPriorOpenFinishes() async throws {
+        let queue = HolySSHPaneLaunchQueue(), starts = PaneStarts()
+        let ids = (0..<1001).map { _ in UUID() }
+        for id in ids {
+            await queue.enqueue(.init(id: id, route: "one", userAction: false,
+                start: { await starts.started(id) }, fail: { _ in await starts.failed(id) }))
+        }
+        for index in ids.indices {
+            try await eventually { await starts.ids.count == index + 1 }
+            #expect(await starts.ids == Array(ids.prefix(index + 1)))
+            #expect(await queue.counts.opening == 1)
+            await queue.complete(ids[index])
+        }
+        #expect(await queue.counts == (0, 0))
+        #expect(await starts.failures.isEmpty)
+    }
+
+    @Test func openingBudgetFairnessCancellationAndRouteFailureAreIndependent() async throws {
+        let queue = HolySSHPaneLaunchQueue(), starts = PaneStarts()
+        let ids = (0..<9).map { _ in UUID() }
+        for index in ids.indices {
+            await queue.enqueue(.init(id: ids[index], route: "route-\(index % 5)", userAction: index % 2 == 0,
+                start: { await starts.started(ids[index]) }, fail: { _ in await starts.failed(ids[index]) }))
+        }
+        try await eventually { await starts.ids.count == 4 }
+        #expect(await queue.counts.opening == 4)
+        await queue.complete(ids[5]) // Cancel a retained row before any process.
+        #expect(!(await starts.ids).contains(ids[5]))
+        await queue.rejectQueued(route: "route-1", reason: "fresh_rejected")
+        #expect(await starts.failures == [ids[6]])
+        await queue.complete(ids[0])
+        try await eventually { await starts.ids.count == 5 }
+        #expect(await queue.counts.opening == 4)
+        await queue.stop("owner_lost")
+        #expect(await queue.counts.waiting == 0)
+        #expect(await queue.counts.opening == 4) // Never terminates established work.
+    }
+
+    @Test func realSwiftOwnerUsesSharedControlEvidenceAndNativePTY() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let fixture = Process(), input = Pipe(), output = Pipe()
+        fixture.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        fixture.arguments = ["-B", root.appendingPathComponent("ssh_fixture.py").path]
+        fixture.standardInput = input; fixture.standardOutput = output
+        try fixture.run()
+        try input.fileHandleForReading.close(); try output.fileHandleForWriting.close()
+        defer { try? input.fileHandleForWriting.close() }
+        var line = Data()
+        while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty {
+            if byte == Data([10]) { break }
+            line.append(byte)
+        }
+        let manifest = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        let config = try #require(manifest["config"] as? String)
+        let scope = try #require(manifest["socket"] as? String)
+        let log = try #require(manifest["log"] as? String)
+        let base = try HolyHostLinkLaunch.ssh(destination: "holy-p1-lab")
+        let registry = HolyHostLinkRegistry(launch: { _ in
+            .init(executable: base.executable, arguments: ["-F", config] + base.arguments, source: base.source, digest: base.digest)
+        })
+        let observation = try await registry.read(route: "holy-p1-lab", owner: "test", scopes: [scope], budgetMilliseconds: 10_000)
+        let evidence = try HolyHostLinkEvidence(route: "holy-p1-lab", observation: observation)
+        let identity = try #require(evidence.completePanes.first?.identity)
+        let directory = root.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".dev/p5-" + UUID().uuidString.prefix(10).lowercased())
+        let pool = HolySSHPanePool(directory: directory, sshConfig: config) { route, identity, viewer in
+            try await registry.inspectViewer(route: route, identity: identity, viewer: viewer)
+        }
+        let viewer = UUID()
+        let command = try pool.command(route: "holy-p1-lab", identity: identity, viewer: viewer)
+        var terminalFD: Int32 = -1, childFD: Int32 = -1
+        #expect(openpty(&terminalFD, &childFD, nil, nil, nil) == 0)
+        let terminal = Process()
+        terminal.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        terminal.arguments = ["-c", "exec " + command]
+        terminal.environment = ProcessInfo.processInfo.environment.merging(["TERM": "xterm-256color"]) { _, new in new }
+        let tty = FileHandle(fileDescriptor: childFD, closeOnDealloc: false)
+        terminal.standardInput = tty; terminal.standardOutput = tty; terminal.standardError = tty
+        let readHandle = FileHandle(fileDescriptor: dup(terminalFD), closeOnDealloc: true)
+        DispatchQueue(label: "p5.test.terminal").async {
+            while let data = try? readHandle.read(upToCount: 4096), !data.isEmpty {}
+        }
+        try terminal.run()
+        Darwin.close(childFD)
+        defer { Darwin.close(terminalFD); pool.drain() }
+        do {
+            try await eventually(timeout: 15) {
+                guard let data = try? Data(contentsOf: directory.appendingPathComponent("status.json")),
+                      let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let counts = status["counts"] as? [String: Int] else { return false }
+                return counts["attached"] == 1
+            }
+            let attached = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: viewer)
+            #expect(attached["status"] == "attached")
+            #expect(attached["client_pid"] != nil)
+            _ = Data([2, 100]).withUnsafeBytes { Darwin.write(terminalFD, $0.baseAddress, $0.count) }
+            try await eventually { !terminal.isRunning }
+            #expect(terminal.terminationStatus == 0)
+            try await eventually {
+                guard let data = try? Data(contentsOf: directory.appendingPathComponent("status.json")),
+                      let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let counts = status["counts"] as? [String: Int] else { return false }
+                return counts["released"] == 1 && counts["masters_reaped"] == 1
+            }
+            let after = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: viewer)
+            #expect(after["status"] == "prepared")
+            // Exactly one control session and one pane session. Repeated
+            // preparation/attachment checks must not open fresh SSH sessions.
+            let sessions = try String(contentsOfFile: log, encoding: .utf8).components(separatedBy: "Starting session:").count - 1
+            #expect(sessions == 2)
+        } catch {
+            if terminal.isRunning { terminal.terminate() }
+            throw error
+        }
+        await registry.release(owner: "test")
+        await registry.release(owner: "pane-pool:holy-p1-lab")
+        pool.drain()
+        try input.fileHandleForWriting.close()
+        fixture.waitUntilExit()
+    }
+}
+
+private func eventually(timeout: TimeInterval = 5, _ condition: () async -> Bool) async throws {
+    let end = ProcessInfo.processInfo.systemUptime + timeout
+    while ProcessInfo.processInfo.systemUptime < end {
+        if await condition() { return }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    throw HolyHostLinkFailure(code: "pane_test_deadline", stage: "test")
+}

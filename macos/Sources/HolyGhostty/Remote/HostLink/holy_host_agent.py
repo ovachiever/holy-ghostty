@@ -34,7 +34,7 @@ HEARTBEAT_SECONDS = 1.0
 SILENCE_SECONDS = 10.0
 TERM_SECONDS = 0.25
 REAP_SECONDS = 1.0
-CONTROL_FRAMES = 8  # hello, 3 accepted jobs, snapshot begin, terminal cancel, cancel ack, heartbeat
+CONTROL_FRAMES = 9  # hello, 4 accepted jobs, snapshot begin, terminal cancel, cancel ack, heartbeat
 FIELDS = (
     "session_id", "session_created", "session_name", "session_attached", "session_windows",
     "window_id", "window_active", "pane_id", "pane_active", "pane_current_path",
@@ -357,8 +357,7 @@ class Collector:
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() \
                 or uid != str(os.getuid()) or not pid.isdecimal() or not started.isdecimal():
             raise LinkError("invalid_server_identity")
-        epoch = hashlib.sha256(encode([self.boot, pid, started, path, str(info.st_dev),
-                                       str(info.st_ino), str(info.st_ctime_ns), uid])).hexdigest()
+        epoch = host_server_epoch(self.boot, pid, started, path, uid, info)
         return epoch, members, path
 
     def collect(self, scope, cancel, budget, consume):
@@ -634,7 +633,7 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect"}
     WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach", "session.create"}
     TARGET_KEYS = {"socket", "server_epoch", "session_id", "created", "uid"}
 
@@ -689,7 +688,7 @@ class Operation:
             except (TypeError, ValueError, AttributeError):
                 raise LinkError("invalid_creation_identity", "admission")
             return
-        if original == "viewer.detach":
+        if original in ("viewer.detach", "viewer.inspect"):
             Operation.validate_target(args)
             allowed = Operation.TARGET_KEYS | {"viewer_id"} | ({"original_op"} if request["op"] == "mutation.reconcile" else set())
             if set(args) != allowed or has_body:
@@ -991,8 +990,7 @@ class Operation:
             raise LinkError("identity_changed", "precondition")
         row = dict(zip(fields, rows[0]))
         info = os.stat(row["socket_path"])
-        epoch = hashlib.sha256(encode([self.collector.boot, row["pid"], row["start_time"], row["socket_path"],
-            str(info.st_dev), str(info.st_ino), str(info.st_ctime_ns), row["uid"]])).hexdigest()
+        epoch = host_server_epoch(self.collector.boot, row["pid"], row["start_time"], row["socket_path"], row["uid"], info)
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or row["uid"] != args["uid"] \
                 or epoch != args["server_epoch"] or row["session_id"] != args["session_id"] \
                 or row["session_created"] != args["created"]:
@@ -1014,6 +1012,34 @@ class Operation:
                 raise LinkError("invalid_target", "precondition")
             conditions.append("#{==:#{" + key + "}," + row[key] + "}")
         return conditions
+
+    def viewer_inspect(self):
+        """Read-only preparation/attachment proof for the pane pool."""
+        args = self.request["args"]
+        row = self.target_row()
+        version = re.match(r"([0-9]+)\.([0-9]+)", row["version"])
+        if not version or tuple(map(int, version.groups())) < (3, 8):
+            raise LinkError("viewer_identity_unsupported", "precondition")
+        prefix = [self.collector.tmux, "-N", "-L", args["socket"]]
+        fields = ("client_name", "client_pid", "client_created", "session_id")
+        fmt = "\t".join("#{q:" + key + "}" for key in fields) + "\t#{q:#{I/e:HOLY_VIEWER_ID}}"
+        decoder = TmuxDecoder()
+        clients = list(decoder.feed(self.command(prefix + ["list-clients", "-F", fmt]).encode("utf-8")))
+        decoder.finish()
+        if any(len(client) != 5 for client in clients):
+            raise LinkError("invalid_viewer_identity", "precondition")
+        matching = [client for client in clients if client[4] == args["viewer_id"]]
+        if len(matching) > 1:
+            raise LinkError("ambiguous_viewer", "precondition")
+        self.target_row()  # Reject server/session replacement during inspection.
+        if not matching:
+            return {"status": "prepared"}
+        name, pid, created, session_id, _ = matching[0]
+        if session_id != args["session_id"]:
+            raise LinkError("viewer_moved", "precondition")
+        if not re.fullmatch(r"/dev/[A-Za-z0-9/_-]+", name) or not pid.isdecimal() or not created.isdecimal():
+            raise LinkError("invalid_viewer_identity", "precondition")
+        return {"status": "attached", "client_name": name, "client_pid": pid, "client_created": created}
 
     def viewer_detach(self, reconcile=False):
         args = self.request["args"]
@@ -1231,6 +1257,8 @@ class Operation:
             return self.bridge(reconcile=op == "mutation.reconcile")
         if op in ("session.inspect", "session.probe"):
             return self.session()
+        if op == "viewer.inspect":
+            return self.viewer_inspect()
         if op in self.WRITES or op == "mutation.reconcile":
             with self.target_lock():
                 if op == "session.create" or args.get("original_op") == "session.create":
@@ -1348,6 +1376,7 @@ class Agent:
         self.inventory = None
         self.operation = None
         self.mutation = None
+        self.viewer = None
         self.mutations = MutationHistory()
         self.uploads = {}
         self.next_output_lane = 0
@@ -1459,6 +1488,9 @@ class Agent:
             if self.mutation and value.get("request_id") == self.mutation.request_id:
                 self.mutation.cancel.set()
                 matched = True
+            if self.viewer and value.get("request_id") == self.viewer.request_id:
+                self.viewer.cancel.set()
+                matched = True
             upload = self.uploads.pop(value.get("request_id"), None)
             if upload:
                 upload.file.close()
@@ -1544,12 +1576,15 @@ class Agent:
         try:
             Operation.validate(value, has_body=body is not None)
             mutation = value["op"] in Operation.WRITES
-            if (self.mutation if mutation else self.operation) or any((item.request["op"] in Operation.WRITES) == mutation for item in self.uploads.values()):
+            viewer = value["op"] == "viewer.inspect"
+            if (self.viewer if viewer else (self.mutation if mutation else self.operation)) or (not viewer and any((item.request["op"] in Operation.WRITES) == mutation for item in self.uploads.values())):
                 raise LinkError("overloaded", "admission")
             history = self.mutations if mutation else None
             cached = history.admit(value) if history else None
             operation = Operation(value, self.collector, self.wake, self.frame_bytes, history, cached, body)
-            if mutation:
+            if viewer:
+                self.viewer = operation
+            elif mutation:
                 self.mutation = operation
             else:
                 self.operation = operation
@@ -1559,8 +1594,8 @@ class Agent:
                 body.close()
             self.enqueue("error", request_id=request_id, code=error.code, stage=error.stage, retry="none")
 
-    def operation_frame(self, mutation=False):
-        operation = self.mutation if mutation else self.operation
+    def operation_frame(self, mutation=False, viewer=False):
+        operation = self.viewer if viewer else (self.mutation if mutation else self.operation)
         if not operation:
             return b""
         try:
@@ -1570,7 +1605,9 @@ class Agent:
         result = self.frame(kind, request_id=operation.request_id, **values)
         if kind in ("result_end", "error"):
             operation.close()
-            if mutation:
+            if viewer:
+                self.viewer = None
+            elif mutation:
                 self.mutation = None
             else:
                 self.operation = None
@@ -1642,7 +1679,7 @@ class Agent:
                         # One frame per class per turn. A large Board/Archive
                         # result cannot monopolize the inventory or journal link.
                         lanes = (self.inventory_frame, self.operation_frame,
-                                 lambda: self.operation_frame(mutation=True))
+                                 lambda: self.operation_frame(mutation=True), lambda: self.operation_frame(viewer=True))
                         for advance in range(len(lanes)):
                             lane = (self.next_output_lane + advance) % len(lanes)
                             self.pending = lanes[lane]()
@@ -1678,6 +1715,8 @@ class Agent:
                 self.operation.close()
             if self.mutation:
                 self.mutation.close()
+            if self.viewer:
+                self.viewer.close()
             for upload in self.uploads.values():
                 upload.file.close()
             self.uploads.clear()
