@@ -78,7 +78,12 @@ extension HolyWorkspaceStore {
         let buckets = report.snapshot?.buckets ?? []
         let assessment = HolyClaudeUsageEvaluator.assess(buckets: buckets, policy: claudeUsagePolicy, now: now)
         claudeUsageAssessment = assessment
-        notifyClaudeUsageTransitions(buckets: buckets, account: report.snapshot?.account, now: now)
+        notifyClaudeUsageTransitions(
+            buckets: buckets,
+            account: report.snapshot?.account,
+            codex: report.snapshot?.codex,
+            now: now
+        )
     }
 
     /// One notification per bucket per upward level crossing; a downward
@@ -88,6 +93,7 @@ extension HolyWorkspaceStore {
     private func notifyClaudeUsageTransitions(
         buckets: [HolyClaudeUsageBucket],
         account: HolyClaudeUsageAccount?,
+        codex: HolyClaudeUsageCodexStatus?,
         now: Date
     ) {
         var announced = claudeUsageAnnouncedLevelByBucket
@@ -103,6 +109,7 @@ extension HolyWorkspaceStore {
                     reason: verdict.reason,
                     bucket: bucket,
                     account: account,
+                    codex: codex,
                     now: now
                 )
             } else if verdict.level < previous {
@@ -120,6 +127,7 @@ extension HolyWorkspaceStore {
         reason: String,
         bucket: HolyClaudeUsageBucket,
         account: HolyClaudeUsageAccount?,
+        codex: HolyClaudeUsageCodexStatus?,
         now: Date
     ) {
         let isCodex = bucket.key.hasPrefix("codex:")
@@ -149,9 +157,15 @@ extension HolyWorkspaceStore {
             bodyParts.append("account \(email)")
         }
         // The guard hook speaks only to Claude sessions; codex lanes get the
-        // human, not an injected instruction.
+        // human, not an injected instruction. With a funded balance the wall
+        // is the plan's, not the lanes': they keep running on credits.
+        if isCodex, let codex, !codex.summaryText.isEmpty {
+            bodyParts.append(codex.summaryText)
+        }
         bodyParts.append(isCodex
-            ? "Codex lanes will hit this wall on their own; wind them down or spend a reset credit."
+            ? (codex?.credits?.hasCredits == true
+                ? "Codex lanes keep running on credits; spend a banked reset to stop the draw."
+                : "Codex lanes will hit this wall on their own; wind them down or spend a reset credit.")
             : (level >= .critical
                 ? "Sessions are being told to pause with a note. Run /login on an account with headroom."
                 : "Sessions are being told to checkpoint. Consider switching accounts before the cap."))

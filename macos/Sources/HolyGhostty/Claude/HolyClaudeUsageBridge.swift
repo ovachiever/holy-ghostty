@@ -495,6 +495,51 @@ enum HolyClaudeUsageBridge {
         return None
 
 
+    def _decimal(value):
+        """A number the app server may send as a decimal string
+        ("58467.7903000000" for the credit balance)."""
+        number = _number(value)
+        if number is not None:
+            return number
+        if isinstance(value, str):
+            try:
+                return float(value.strip())
+            except ValueError:
+                return None
+        return None
+
+
+    def codex_credits_meta(credits, ordinary_usage_allowed, buckets):
+        """The credit balance beside the plan windows, and whether Codex is
+        drawing on it right now. The app server says so outright
+        (ordinaryUsageAllowed false once the plan window is spent, credits
+        then pay for every turn: 2026-11-02, the balance began falling in the
+        same minute the weekly window hit 100). A rollout snapshot carries the
+        balance but no such flag, so there "on credits" is the balance plus a
+        spent primary window."""
+        if not isinstance(credits, dict):
+            return None
+        balance = _decimal(credits.get("balance"))
+        has = bool(credits.get("hasCredits", credits.get("has_credits")))
+        unlimited = bool(credits.get("unlimited"))
+        funded = has and (unlimited or (balance or 0) > 0)
+        if isinstance(ordinary_usage_allowed, bool):
+            on_credits = funded and not ordinary_usage_allowed
+        else:
+            spent = any(
+                (b.get("key") or "").endswith(":primary") and isinstance(b.get("percent"), (int, float))
+                and b["percent"] >= 100
+                for b in buckets
+            )
+            on_credits = funded and spent
+        return {
+            "balance": balance,
+            "has": has,
+            "unlimited": unlimited,
+            "on_credits": on_credits,
+        }
+
+
     def sanitize_plain(text):
         """Text bound for the tmux #{E:...} sink: plain alphabet only."""
         return re.sub(r"[^A-Za-z0-9 ._+-]", "", str(text or ""))[:48]
@@ -651,9 +696,9 @@ enum HolyClaudeUsageBridge {
         return buckets
 
 
-    def codex_fallback_buckets(now):
-        """Last-known snapshot from the newest session rollout file: codex
-        writes rate_limits (snake_case) on every token_count event."""
+    def codex_fallback_snapshot(now):
+        """Last-known rate_limits snapshot from the newest session rollout
+        file: codex writes it (snake_case) on every token_count event."""
         home = os.path.expanduser(os.environ.get("HOLY_CODEX_HOME", "~/.codex"))
         pattern = os.path.join(home, "sessions", "*", "*", "*", "rollout-*.jsonl")
         newest, newest_mtime = None, 0
@@ -665,14 +710,14 @@ enum HolyClaudeUsageBridge {
             if mtime > newest_mtime:
                 newest, newest_mtime = path, mtime
         if newest is None or now - newest_mtime > WEEKLY_WINDOW_SECONDS:
-            return []
+            return None
         try:
             with open(newest, "rb") as handle:
                 handle.seek(0, os.SEEK_END)
                 handle.seek(max(0, handle.tell() - 262144))
                 tail = handle.read().decode("utf-8", "replace")
         except OSError:
-            return []
+            return None
         snapshot = None
         for line in tail.split("\n"):
             if '"rate_limits"' not in line:
@@ -683,6 +728,11 @@ enum HolyClaudeUsageBridge {
                 continue
             if isinstance(payload.get("rate_limits"), dict):
                 snapshot = payload["rate_limits"]
+        return snapshot
+
+
+    def codex_fallback_buckets(now, snapshot=None):
+        snapshot = snapshot if snapshot is not None else codex_fallback_snapshot(now)
         if snapshot is None:
             return []
         buckets = []
@@ -707,23 +757,34 @@ enum HolyClaudeUsageBridge {
         an honest ([], None) when there is no codex on this machine at all."""
         raw, usage = codex_rpc(deadline_seconds)
         if raw is None:
-            buckets = codex_fallback_buckets(now)
+            snapshot = codex_fallback_snapshot(now)
+            buckets = codex_fallback_buckets(now, snapshot)
             if not buckets:
                 return [], None
-            return buckets, {"source": "rollout", "stale_since": now}
+            return buckets, {
+                "source": "rollout",
+                "stale_since": now,
+                "plan": sanitize_plain((snapshot or {}).get("plan_type") or "") or None,
+                "credits": codex_credits_meta((snapshot or {}).get("credits"), None, buckets),
+            }
         limits = raw.get("rateLimits") or {}
         summary = (usage or {}).get("summary") if isinstance(usage, dict) else None
+        buckets = normalize_codex(raw)
+        ordinary = raw.get("ordinaryUsageAllowed")
         meta = {
             "source": "rpc",
             "plan": sanitize_plain(limits.get("planType") or "") or None,
             "spend_control_reached": bool(limits.get("spendControlReached")),
             "reset_credits": ((raw.get("rateLimitResetCredits") or {}).get("availableCount")),
+            "ordinary_usage_allowed": ordinary if isinstance(ordinary, bool) else None,
+            "limit_reached": sanitize_plain(limits.get("rateLimitReachedType") or "") or None,
+            "credits": codex_credits_meta(limits.get("credits"), ordinary, buckets),
             "summary": {
                 key: summary.get(key)
                 for key in ("lifetimeTokens", "peakDailyTokens", "currentStreakDays")
             } if isinstance(summary, dict) else None,
         }
-        return normalize_codex(raw), meta
+        return buckets, meta
 
 
     def bucket_level(bucket, policy, now):
@@ -764,7 +825,26 @@ enum HolyClaudeUsageBridge {
         return label or "?"
 
 
-    def compose_segment(buckets, policy, now, stale_seconds=None, wrap_up=False, codex_resets=None):
+    def credits_chip(credits):
+        """`credits 58,242` dim while the plan pays; a yellow
+        `on credits 58,242` chip once it does not (Erik, 2026-11-02: "add
+        credit balance too so we know when that occurs")."""
+        if not isinstance(credits, dict) or not credits.get("has"):
+            return None
+        if credits.get("unlimited"):
+            amount = "unlimited"
+        else:
+            balance = credits.get("balance")
+            if not isinstance(balance, (int, float)):
+                return None
+            amount = "{:,}".format(int(balance))
+        if credits.get("on_credits"):
+            return "#[fg=black,bg=yellow,bold] on credits %s #[default]" % amount
+        return "#[dim]credits %s#[nodim]" % amount
+
+
+    def compose_segment(buckets, policy, now, stale_seconds=None, wrap_up=False, codex_resets=None,
+                        codex_credits=None):
         """The green-bar segment, one ⌁-prefixed group per vendor. Styled for
         tmux's stock black-on-green bar: calm windows stay plain, a warn
         window becomes a yellow chip, critical/capped a red one. The identical
@@ -796,6 +876,9 @@ enum HolyClaudeUsageBridge {
         codex_chips = chips_for([b for b in buckets if is_codex(b) and b.get("bar", True)])
         if codex_chips:
             group = "#[dim]⌁ codex#[nodim] " + " · ".join(codex_chips)
+            chip = credits_chip(codex_credits)
+            if chip:
+                group += " " + chip
             # The reset-credit counter: how many free window refills are
             # banked. Rendered whenever the RPC reports a number, so a spent
             # last credit shows ↻0 rather than silently vanishing.
@@ -834,6 +917,7 @@ enum HolyClaudeUsageBridge {
             snapshot.get("buckets") or [], policy, now,
             stale_seconds=stale_seconds, wrap_up=wrap,
             codex_resets=(snapshot.get("codex") or {}).get("reset_credits"),
+            codex_credits=(snapshot.get("codex") or {}).get("credits"),
         )
         socket = os.environ.get("HOLY_TMUX_SOCKET", "holy")
         try:

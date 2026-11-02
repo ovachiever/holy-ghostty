@@ -65,6 +65,44 @@ struct HolyClaudeUsageAccount: Equatable, Sendable {
     }
 }
 
+/// Codex's credit balance beside its plan windows, as the probe reads it
+/// from the app server (or, as a fallback, the newest rollout). `onCredits`
+/// is the moment that matters: the plan window is spent and every turn is
+/// drawing on the balance.
+struct HolyClaudeUsageCodexCredits: Equatable, Sendable {
+    let balance: Double?
+    let hasCredits: Bool
+    let unlimited: Bool
+    let onCredits: Bool
+
+    var amountText: String {
+        if unlimited { return "unlimited" }
+        guard let balance else { return "—" }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.maximumFractionDigits = 0
+        return formatter.string(from: NSNumber(value: balance.rounded(.down))) ?? String(Int(balance))
+    }
+}
+
+struct HolyClaudeUsageCodexStatus: Equatable, Sendable {
+    let plan: String?
+    let resetCredits: Int?
+    let credits: HolyClaudeUsageCodexCredits?
+
+    /// One line for the detail sheet and the capped alert.
+    var summaryText: String {
+        var parts: [String] = []
+        if let credits, credits.hasCredits {
+            parts.append(credits.onCredits ? "on credits · \(credits.amountText) left" : "credits \(credits.amountText)")
+        }
+        if let resetCredits {
+            parts.append("\(resetCredits) reset\(resetCredits == 1 ? "" : "s") banked")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// The probe's normalized `latest.json`.
 struct HolyClaudeUsageSnapshot: Equatable, Sendable {
     let fetchedAt: Date
@@ -75,6 +113,7 @@ struct HolyClaudeUsageSnapshot: Equatable, Sendable {
     /// Set when `buckets` were carried forward from an earlier successful
     /// probe because the latest one failed.
     let staleSince: Date?
+    var codex: HolyClaudeUsageCodexStatus?
 
     var isStale: Bool { staleSince != nil }
 
@@ -284,7 +323,26 @@ enum HolyClaudeUsageSnapshotParser {
             buckets: buckets,
             extraUsageEnabled: (extra?["enabled"] as? Bool) ?? false,
             error: object["error"] as? String,
-            staleSince: date(from: object["stale_since"])
+            staleSince: date(from: object["stale_since"]),
+            codex: codexStatus(from: object["codex"] as? [String: Any])
+        )
+    }
+
+    static func codexStatus(from object: [String: Any]?) -> HolyClaudeUsageCodexStatus? {
+        guard let object else { return nil }
+        var credits: HolyClaudeUsageCodexCredits?
+        if let raw = object["credits"] as? [String: Any] {
+            credits = HolyClaudeUsageCodexCredits(
+                balance: number(raw["balance"]),
+                hasCredits: (raw["has"] as? Bool) ?? false,
+                unlimited: (raw["unlimited"] as? Bool) ?? false,
+                onCredits: (raw["on_credits"] as? Bool) ?? false
+            )
+        }
+        return HolyClaudeUsageCodexStatus(
+            plan: object["plan"] as? String,
+            resetCredits: number(object["reset_credits"]).map { Int($0) },
+            credits: credits
         )
     }
 
@@ -329,11 +387,14 @@ enum HolyClaudeUsageSnapshotParser {
         )
     }
 
+    /// JSON `0` and `1` arrive as NSNumbers that also bridge to Bool, so a
+    /// plain `is Bool` test threw away one banked reset and a 1% window;
+    /// the Core Foundation type id tells a real boolean apart.
     private static func number(_ value: Any?) -> Double? {
-        if let number = value as? NSNumber, !(value is Bool) {
-            return number.doubleValue
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            return nil
         }
-        return nil
+        return number.doubleValue
     }
 
     private static func date(from value: Any?) -> Date? {

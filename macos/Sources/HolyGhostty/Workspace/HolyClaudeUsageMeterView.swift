@@ -83,6 +83,24 @@ struct HolyClaudeUsageDetailView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(HolyGhosttyTheme.textTertiary)
             }
+            if let codex = report.snapshot?.codex, !codex.summaryText.isEmpty {
+                codexCreditsRow(codex)
+            }
+        }
+    }
+
+    /// The balance Codex draws on once its plan window is spent, and the
+    /// banked resets; amber while it is drawing.
+    private func codexCreditsRow(_ codex: HolyClaudeUsageCodexStatus) -> some View {
+        let drawing = codex.credits?.onCredits == true
+        return HStack {
+            Text("Codex credits")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(HolyGhosttyTheme.textPrimary)
+            Spacer()
+            Text(codex.summaryText)
+                .font(.system(size: 11, weight: drawing ? .semibold : .regular, design: .monospaced))
+                .foregroundStyle(drawing ? HolyClaudeUsagePalette.color(for: .warn) : HolyGhosttyTheme.textSecondary)
         }
     }
 
