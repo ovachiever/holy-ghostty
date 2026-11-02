@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 5] Implement safe pane pooling and attachment accounting'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:633de89d75416fe5881131b962cc6d385cf75a366e9e4680f5701389bf5dc9d7
+binding: sha256:a5b199934bfdb7ffb80625801dec8b3e3b6665966b8eee80a471758d3ca906d5
 ---
 
 # Handoff: [HOST LINK][PHASE 5] Implement safe pane pooling and attachment accounting
@@ -78,6 +78,9 @@ Pinned to `7039113e1ffc8449a1fad392be0b6756c8869e5f`, sha256 `a3b36401669e331c31
 ## P5 implementation return, 2026-11-02
 
 Implementation base: `8d505f5ee3d1e00a8af67f03f5020ad94722890b`.
+Implementation commit: `704454589f3d972b8983042716257856c294c60b`.
+Canonical board state: **done**, closed by the claimant after the successful
+Manna closure assessment on 2026-11-02. P5's blocker was removed from P7.
 Erik requested P5 through completion. This return covers source, isolated execution
 and local builds. Installed two-machine and full-fleet acceptance remain P7.
 The obsolete P0 reference in deliverable 2 is corrected to this phase's entry

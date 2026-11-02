@@ -34,7 +34,7 @@ P4 proceeds consumer by consumer. Pane launch-status feasibility belongs to P5. 
 6. Record exact source/runtime, commands and actual executed counts. Keep compilation, isolated execution and installed acceptance distinct. Do not close phases or the parent with required tests missing.
 7. Standalone false-empty repair `mn-92f3fc` remains open outside this chain with no blockers. It is not implemented merely by changing these orders.
 
-## Build progress, 2026-10-30
+## Build progress, 2026-11-02
 
 G0, P0 and P1 are done. P0's boundary increment is `d6afbd369`. P1 is committed as `c2366ecfe`: owned foreground SSH, verified read-only helper, exact inventory identity, partial/stale presentation and remote Hosts cutover. Its canonical `mn-26dc3e` handoff records 31 passing Swift test functions (54 parameterized invocations), 31 passing Python tests on each of 3.9.6 and 3.15.0, real isolated SSH recovery, a 1,000-session/4,000-pane synthetic inventory over 64 MiB, and the resolved Python shutdown crash.
 
@@ -50,7 +50,11 @@ P4 `mn-4cc6d8` is **done** on the canonical board (2026-10-30). Six local implem
 
 P4 evidence: 54 standalone Swift test functions / 77 invocations; 76 Python tests on each of 3.9.6 and 3.15.2; real isolated SSH and PTY fixtures; two-helper/external-writer races; stable intent recovery, lost replies, journal failure, exact target rejection, claimant-token isolation and balanced owned process/descriptor accounting. ReleaseLocal build, strict signature check, Debug app-test compilation, strict lint of new boundaries and build-contract tests pass. Two existing style warnings are retained. Zero app-hosted tests executed, installs, app launches, MacBook rebuilds or live user session changes. Receipts: `.dev/host-link-p4/verification.json` and the `mn-4cc6d8` handoff; operation/cleanup inventory: `Remote/HostLink/POLICY.md`.
 
-P0 through P4 are delivered source phases. **Needed next for the full rework:** P5 `mn-f2e102` pane pooling and P6 `mn-21f123` unused-path cleanup/local regression verification are now unblocked and may run independently; P7 `mn-5eb745` retains installed two-host/fleet/soak certification and both field checks. Parent `mn-c9746b` stays open. The separate false-empty lifecycle repair `mn-92f3fc` also remains open. This turn stops at the requested P4 boundary.
+P5 `mn-f2e102` is **done** on the canonical board (2026-11-02), with implementation commit `704454589f3d972b8983042716257856c294c60b`. Queued remote rows wait before renderer process/PTY creation. Owned pane masters expand after proven pre-execution refusal, preserve existing and uncertain attachments, and retire only after lease/channel accounting proves them idle. The fixed total-pane gate has no production caller. Repeated exact viewer checks share the control link and cannot be blocked by enrichment. The stable server-epoch calculation is now shared across census, creation, operations and attachment.
+
+P5 evidence: 57 standalone Swift functions / 80 invocations; 87 Python tests on each of 3.9.6 and 3.15.2; nine focused pool tests per runtime after measurement refinement; real MaxSessions 1/10 allocation, refusal, retry, circuit, input/resize/signals/exit and balanced drain; five-route pacing; 1,001 synthetic queued rows, explicitly not 1,001 attachments. ReleaseLocal build/signature, Debug app-test compilation, strict boundary lint and the build contract pass. Receipt: `.dev/host-link-p5/verification.json`; target card: `.dev/host-link-p5/CERTIFICATION-TARGET.md`; canonical return: the `mn-f2e102` handoff. Unsupported OpenSSH feedback versions fail closed; the tested client is 10.3p1 and exact viewer identity requires tmux 3.8+. Neither machine's installed app changed, and no user SSH/tmux session was touched.
+
+P0 through P5 are delivered source phases. **Needed next for the full rework:** P6 `mn-21f123` unused-path cleanup/local regression verification remains open and unblocked. P7 `mn-5eb745` waits on P6 and both field checks, and retains installed two-host, actual 1,000-surface, renderer-resource and sustained recovery certification. Parent `mn-c9746b` stays open. The separate false-empty lifecycle repair `mn-92f3fc` also remains open. This turn stops at the requested P5 boundary.
 
 ## Propagation receipt
 
@@ -58,4 +62,4 @@ All ten implementation records point to R3 `7039113e1ffc8449a1fad392be0b6756c886
 
 The prior R2 review and document history remain in git and spec section 18.1. R3 does not claim an independent reviewer signed the new bytes; it records the supplied reviews and Erik's explicit instruction to update the orders and begin. Canonical handoff paths may change under board presentation sync, so use IDs to retrieve them.
 
-**TL;DR (12th grade):** P4 is complete. Remote operations use the shared connection, and opening a terminal cannot repeat session creation. The source, isolated tests and application builds pass. Nothing was installed on either Mac. Pane pooling, cleanup and installed fleet certification remain.
+**TL;DR (12th grade):** P5 is complete. Terminal connections now grow through an owned pool that preserves existing panes and stops safely on uncertain failures. The isolated tests and local builds pass. Nothing was installed on either Mac. Cleanup and the installed 1,000-terminal certification remain.
