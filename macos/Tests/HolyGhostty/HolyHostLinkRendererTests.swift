@@ -75,7 +75,9 @@ struct HolyHostLinkRendererTests {
         let observation = try await registry.read(route: "holy-p1-lab", owner: "renderer-test", scopes: [scope], budgetMilliseconds: 10_000)
         let evidence = try HolyHostLinkEvidence(route: "holy-p1-lab", observation: observation)
         let identity = try #require(evidence.completePanes.first?.identity)
-        let directory = root.appendingPathComponent(".dev/render-" + UUID().uuidString.prefix(10).lowercased())
+        // Keep the owned Unix socket within sockaddr_un's path budget even
+        // when this suite is compiled from an isolated validation worktree.
+        let directory = root.appendingPathComponent(".dev/r-" + UUID().uuidString.prefix(10).lowercased())
         let pool = HolySSHPanePool(directory: directory, sshConfig: config) { route, identity, viewer in
             try await registry.inspectViewer(route: route, identity: identity, viewer: viewer)
         }
