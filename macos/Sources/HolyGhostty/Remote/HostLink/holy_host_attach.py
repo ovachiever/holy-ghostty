@@ -59,4 +59,8 @@ try:
     attach()
 except Exception as error:
     print("HOLY_ATTACH_REFUSED: " + str(error), file=sys.stderr)
+    if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+        # Same retained diagnostic budget as the control link. These identity
+        # probes carry no register values or command/transcript bodies.
+        print(error.stderr[:4096].decode("utf-8", errors="replace").strip(), file=sys.stderr)
     raise SystemExit(1)

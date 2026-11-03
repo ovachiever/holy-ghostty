@@ -20,7 +20,7 @@ private actor HostsDiscoveryInspections {
 }
 
 struct HolyHostsDiscoveryTests {
-    private typealias Reply = HolyRemoteTmuxDiscoveryService.HostsTestReply
+    typealias Reply = HolyRemoteTmuxDiscoveryService.HostsTestReply
 
     private func row(_ name: String, runtime: String = "", cwd: String = "/Users/erik/Custom-Coding") -> String {
         [name, "0", "1", "", runtime, "", cwd, "", "", ""].joined(separator: "\u{1F}")
@@ -37,6 +37,24 @@ struct HolyHostsDiscoveryTests {
             return row("holy-worker-agent-\(index)", runtime: runtime)
         }
         return (workers + placeholders + adopted + agents).joined(separator: "\n")
+    }
+
+    @MainActor @Test func workspaceRefreshPublishesHealthyScopesAndRetainsUnavailableRowsAcrossRefreshes() async throws {
+        let configuration = try TemporaryConfig("shell-integration = none\nwindow-vsync = false\n")
+        let ghostty = Ghostty.App(configPath: configuration.temporaryFile.path)
+        let supervisor = HolySessionSupervisor(ghostty: ghostty, seedDefaultSession: false, saveWorkspace: { _, _, _, _ in })
+        let replies = LocalRefreshReplies()
+        let store = HolyWorkspaceStore(sessionSupervisor: supervisor, localDiscovery: { host, progress in
+            try await replies.discover(host: host, progress: progress)
+        })
+        for expected in [["old-default", "old-holy"], ["new-holy", "old-default"], ["new-holy", "old-default"]] {
+            store.refreshLocalTmuxSessions()
+            for _ in 0..<500 where store.localTmuxDiscoveryBusy { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(!store.localTmuxDiscoveryBusy)
+            #expect(Set(store.discoveredLocalTmuxSessions.map(\.sessionName)) == Set(expected))
+        }
+        #expect(store.localTmuxDiscoveryError != nil)
+        #expect(store.localHostsDiscoveryProgress?.observedSocketNames.isEmpty == true)
     }
 
     @Test func onlySessionNamingOrRawHolyOptionsProvesAutomaticAdoptionEligibility() async throws {
@@ -132,23 +150,65 @@ struct HolyHostsDiscoveryTests {
 
     @Test func secondSocketFailureRetainsPartialInventoryAndTypedDiagnosis() async throws {
         let snapshots = HostsDiscoverySnapshots()
-        var failure: String?
-        do {
-            _ = try await HolyRemoteTmuxDiscoveryService.hostsDiscoveryForTesting(
-                host: .init(sshDestination: "studio"),
-                inventory: [
-                    "default": .output(row("adopted")),
-                    "holy": .failure(255, "kex_exchange_identification: read: Connection reset by peer"),
-                ],
-                details: [:],
-                onProgress: { await snapshots.append($0, $1) }
-            )
-            Issue.record("A partial inventory must not succeed")
-        } catch { failure = error.localizedDescription }
+        let sessions = try await HolyRemoteTmuxDiscoveryService.hostsDiscoveryForTesting(
+            host: .init(sshDestination: "studio"),
+            inventory: [
+                "default": .output(row("adopted")),
+                "holy": .failure(255, "kex_exchange_identification: read: Connection reset by peer"),
+            ],
+            details: ["default": .output(row("adopted", runtime: "codex"))],
+            onProgress: { await snapshots.append($0, $1) }
+        )
         let latest = try #require(await snapshots.entries.last)
+        #expect(sessions.count == 1)
         #expect(latest.sessions.map(\.sessionName) == ["adopted"])
         #expect(!latest.progress.inventoryComplete)
-        #expect(failure?.contains("server instance limit is saturated") == true)
+        #expect(latest.progress.scopeIssues["holy"]?.contains("server instance limit is saturated") == true)
+        #expect(latest.progress.observedSocketNames == ["default"])
+    }
+
+    @Test(arguments: [Reply.failure(1, "no server running on /private/tmp/tmux-501/default"), .timeout, .output("malformed")])
+    func unavailableFirstSocketCannotHideTheHealthyFleet(failure: Reply) async throws {
+        let snapshots = HostsDiscoverySnapshots()
+        let sessions = try await HolyRemoteTmuxDiscoveryService.hostsDiscoveryForTesting(
+            host: .init(sshDestination: "localhost"),
+            inventory: ["default": failure, "holy": .output(studioInventory)],
+            details: ["holy": .output(studioInventory)],
+            onProgress: { await snapshots.append($0, $1) }
+        )
+        let latest = try #require(await snapshots.entries.last)
+        #expect(sessions.count == 43)
+        #expect(latest.progress.observedSocketNames == ["holy"])
+        #expect(latest.progress.scopeIssues["default"] != nil)
+        #expect(!latest.progress.inventoryComplete)
+    }
+
+    @Test func unavailableScopesRetainTheirRowsAndCannotBecomeAuthoritativeEmpty() async throws {
+        let snapshots = HostsDiscoverySnapshots()
+        let host = HolyRemoteHostRecord(sshDestination: "localhost")
+        let prior = try await HolyRemoteTmuxDiscoveryService.hostsDiscoveryForTesting(
+            host: host, inventory: ["default": .output(row("retained")), "holy": .output(row("removed"))],
+            details: ["default": .output(row("retained")), "holy": .output(row("removed"))], onProgress: { _, _ in }
+        )
+        #expect(HolyHostsDiscoveryProgress(socketCount: 2).merging([], retaining: prior).count == 2)
+        let fresh = try await HolyRemoteTmuxDiscoveryService.hostsDiscoveryForTesting(
+            host: host, inventory: ["default": .failure(1, "unavailable"), "holy": .output("")],
+            details: [:], onProgress: { await snapshots.append($0, $1) }
+        )
+        let partial = try #require(await snapshots.entries.last)
+        #expect(fresh.isEmpty)
+        #expect(partial.progress.merging(fresh, retaining: prior).map(\.sessionName) == ["retained"])
+        do {
+            _ = try await HolyRemoteTmuxDiscoveryService.hostsDiscoveryForTesting(
+                host: host, inventory: ["default": .failure(1, "unavailable"), "holy": .timeout],
+                details: [:], onProgress: { await snapshots.append($0, $1) }
+            )
+            Issue.record("An all-failed observation cannot return an empty success")
+        } catch {
+            let failed = try #require(await snapshots.entries.last)
+            #expect(failed.progress.observedSocketNames.isEmpty)
+            #expect(failed.progress.merging(failed.sessions, retaining: prior).count == 2)
+        }
     }
 
     @Test(arguments: ["malformed row", ""])
@@ -225,5 +285,25 @@ struct HolyHostsDiscoveryTests {
         #expect(failure?.contains("invalid_destination") == true)
         #expect(snapshot.queuedControlOperations == 0)
         #expect(snapshot.activeDiscoveryOperations == 1)
+    }
+}
+
+private actor LocalRefreshReplies {
+    private var refresh = 0
+
+    func discover(host: HolyRemoteHostRecord, progress: @escaping HolyRemoteTmuxDiscoveryService.HostsProgress) async throws -> [HolyDiscoveredTmuxSession] {
+        refresh += 1
+        func row(_ name: String) -> HolyRemoteTmuxDiscoveryService.HostsTestReply {
+            .output([name, "0", "1", "", "shell", "", "/fixture", "", "", ""].joined(separator: "\u{1F}"))
+        }
+        let inventory: [String: HolyRemoteTmuxDiscoveryService.HostsTestReply]
+        switch refresh {
+        case 1: inventory = ["default": row("old-default"), "holy": row("old-holy")]
+        case 2: inventory = ["default": .failure(1, "unavailable default"), "holy": row("new-holy")]
+        default: inventory = ["default": .failure(1, "unavailable default"), "holy": .failure(1, "unavailable holy")]
+        }
+        return try await HolyRemoteTmuxDiscoveryService.hostsDiscoveryForTesting(
+            host: host, inventory: inventory, details: inventory, onProgress: progress
+        )
     }
 }

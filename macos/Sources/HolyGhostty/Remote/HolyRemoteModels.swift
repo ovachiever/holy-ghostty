@@ -72,6 +72,19 @@ struct HolyHostsDiscoveryProgress: Equatable {
     var failure: String?
     var journalIssue: String?
     var scopeIssues: [String: String] = [:]
+    var observedSocketNames: Set<String> = []
+
+    /// Only a successful census may replace rows for its own namespace.
+    /// Refresh start, a failed sibling, and an all-failed refresh retain rows.
+    func merging(_ observed: [HolyDiscoveredTmuxSession], retaining previous: [HolyDiscoveredTmuxSession]) -> [HolyDiscoveredTmuxSession] {
+        let observedIDs = Set(observed.map(\.id))
+        let retained = previous.filter {
+            !observedSocketNames.contains($0.tmuxSocketName ?? "default") && !observedIDs.contains($0.id)
+        }
+        return (retained + observed).sorted {
+            $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending
+        }
+    }
 
     var inventoryComplete: Bool { inspectedSocketCount == socketCount }
 

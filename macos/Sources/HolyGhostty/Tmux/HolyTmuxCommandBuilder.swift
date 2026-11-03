@@ -18,9 +18,10 @@ enum HolyTmuxCommandBuilder {
         return copy
     }
 
-    static func surfaceConfiguration(for launchSpec: HolySessionLaunchSpec, viewerID: UUID? = nil) -> Ghostty.SurfaceConfiguration {
+    static func surfaceConfiguration(for launchSpec: HolySessionLaunchSpec, viewerID: UUID? = nil,
+                                     panePool: HolySSHPanePool = .shared) -> Ghostty.SurfaceConfiguration {
         let realizedLaunchSpec = realizedLaunchSpec(launchSpec)
-        let launchCommand = command(for: realizedLaunchSpec, viewerID: viewerID)
+        let launchCommand = command(for: realizedLaunchSpec, viewerID: viewerID, panePool: panePool)
 
         var config = Ghostty.SurfaceConfiguration()
         config.workingDirectory = realizedLaunchSpec.transport.isRemote ? nil : realizedLaunchSpec.workingDirectory
@@ -49,8 +50,9 @@ enum HolyTmuxCommandBuilder {
         return "holy-\(stem)-\(suffix)"
     }
 
-    static func command(for launchSpec: HolySessionLaunchSpec, viewerID: UUID? = nil) -> String? {
-        launchScript(for: launchSpec, viewerID: viewerID)
+    static func command(for launchSpec: HolySessionLaunchSpec, viewerID: UUID? = nil,
+                        panePool: HolySSHPanePool = .shared) -> String? {
+        launchScript(for: launchSpec, viewerID: viewerID, panePool: panePool)
     }
 
     /// Create-only variant for the crash-restore engine: identical tmux
@@ -73,7 +75,7 @@ enum HolyTmuxCommandBuilder {
         )
     }
 
-    private static func launchScript(for launchSpec: HolySessionLaunchSpec, viewerID: UUID?) -> String? {
+    private static func launchScript(for launchSpec: HolySessionLaunchSpec, viewerID: UUID?, panePool: HolySSHPanePool) -> String? {
         if launchSpec.transport.isRemote, let tmux = launchSpec.tmux {
             guard !tmux.createIfMissing, tmux.pendingCreateID == nil,
                   let identity = tmux.observedIdentity,
@@ -82,7 +84,7 @@ enum HolyTmuxCommandBuilder {
                 return "printf '%s\\n' 'Remote session identity must be prepared before attachment' >&2; exit 1"
             }
             do {
-                let wrapper = try HolySSHPanePool.shared.command(route: destination,
+                let wrapper = try panePool.command(route: destination,
                     identity: identity, viewer: viewerID ?? UUID())
                 return shellCommand(["zsh", "-lc", "exec " + wrapper])
             } catch {

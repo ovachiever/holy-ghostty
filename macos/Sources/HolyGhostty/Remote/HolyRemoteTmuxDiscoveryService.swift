@@ -209,34 +209,55 @@ actor HolyRemoteTmuxDiscoveryService {
         let targets = probeTargets(for: host)
         var progress = HolyHostsDiscoveryProgress(socketCount: targets.count)
         var inventory: [String: HolyDiscoveredTmuxSession] = [:]
+        var firstFailure: Error?
+        var completedScopes = Set<String>()
         await onProgress([], progress)
 
         // Membership comes from the cheap census, never from the classifier.
         for target in targets {
             try Task.checkCancellation()
-            let result = try commandResult(from: await runDiscovery(target.socketName, nil))
-            try Task.checkCancellation()
-            guard result.exitCode == 0 else {
-                throw friendlyDiscoveryError(for: host, result: result, usesSSH: usesSSH)
+            let scope = target.socketName ?? "default"
+            do {
+                let result = try commandResult(from: await runDiscovery(target.socketName, nil))
+                try Task.checkCancellation()
+                guard result.exitCode == 0 else {
+                    throw friendlyDiscoveryError(for: host, result: result, usesSSH: usesSSH)
+                }
+                let sessions = try parseHostsSessions(output: result.stdout, host: host, socketName: target.socketName)
+                for session in sessions { inventory[session.id] = session }
+                progress.inspectedSocketCount += 1
+                progress.observedSocketNames.insert(scope)
+            } catch {
+                try Task.checkCancellation()
+                firstFailure = firstFailure ?? error
+                progress.scopeIssues[scope] = error.localizedDescription
             }
-            let sessions = try parseHostsSessions(output: result.stdout, host: host, socketName: target.socketName)
-            for session in sessions { inventory[session.id] = session }
-            progress.inspectedSocketCount += 1
             await onProgress(sortedSessions(Array(inventory.values)), progress)
         }
 
         // Details: one bounded process per inventoried session, published as
         // each lands, so the fleet never has to fit inside one deadline.
         for target in targets {
+            let scope = target.socketName ?? "default"
+            guard progress.observedSocketNames.contains(scope) else { continue }
             let expected = sortedSessions(inventory.values.filter { $0.tmuxSocketName == target.socketName })
-            if expected.isEmpty { continue }
-            try await inspectInventory(
-                expected, host: host, usesSSH: usesSSH, socketName: target.socketName, using: runDiscovery
-            ) { session in
-                inventory[session.id] = session
-                await onProgress(self.sortedSessions(Array(inventory.values)), progress)
+            do {
+                try await inspectInventory(
+                    expected, host: host, usesSSH: usesSSH, socketName: target.socketName, using: runDiscovery
+                ) { session in
+                    inventory[session.id] = session
+                    await onProgress(self.sortedSessions(Array(inventory.values)), progress)
+                }
+                completedScopes.insert(scope)
+            } catch {
+                try Task.checkCancellation()
+                firstFailure = firstFailure ?? error
+                progress.scopeIssues[scope] = error.localizedDescription
+                await onProgress(sortedSessions(Array(inventory.values)), progress)
             }
         }
+        if completedScopes.isEmpty, let firstFailure { throw firstFailure }
+        try Task.checkCancellation()
         return sortedSessions(Array(inventory.values))
     }
 

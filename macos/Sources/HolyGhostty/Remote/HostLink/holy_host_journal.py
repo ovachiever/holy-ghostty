@@ -175,7 +175,16 @@ def journal_main():
             for row in rows:
                 print("\x1f".join(row[field] for field in fields))
     except subprocess.CalledProcessError as error:
-        print("Holy host state mirror failed: tmux command exited " + str(error.returncode), file=sys.stderr)
+        # Identify the failed executable, verb and target without logging
+        # register values or the format/if-shell body. Match the link's 4 KiB
+        # diagnostic budget and escape control bytes in names.
+        arguments = error.cmd[len(prefix):]
+        identity = prefix + arguments[:1]
+        if "-t" in arguments:
+            index = arguments.index("-t")
+            identity += arguments[index:index + 2]
+        command = json.dumps(identity, ensure_ascii=True)[:4096]
+        print("Holy host state mirror failed: tmux command " + command + " exited " + str(error.returncode), file=sys.stderr)
         raise SystemExit(1)
     except Exception as error:
         print("Holy host state mirror failed: " + type(error).__name__ + ": " + str(error), file=sys.stderr)

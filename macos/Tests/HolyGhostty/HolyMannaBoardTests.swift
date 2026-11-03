@@ -763,7 +763,7 @@ struct HolyMannaBoardTests {
             if invocation.displayCommand.contains("estate") {
                 return .init(stdout: HolyMannaBoardFixtures.estate, stderr: "", exitCode: 0)
             }
-            let rooted = invocation.arguments.joined(separator: " ").contains("/srv/holy-ghostty")
+            let rooted = invocation.remoteOperation?.arguments["directory"] == "/srv/holy-ghostty"
             return .init(
                 stdout: rooted ? HolyMannaBoardFixtures.state : HolyMannaBoardFixtures.storageNotInitialized,
                 stderr: "",

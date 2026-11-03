@@ -222,6 +222,12 @@ class AppDelegate: NSObject,
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // App-hosted unit tests construct their own stores and terminal
+        // fixtures. They must not restore a user's roster, capture login-shell
+        // credentials, or refresh the installed background helpers on launch.
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        #endif
         if Self.isHolyGhosttyBundle {
             Self.purgeStaleDeliveredNotifications()
         }
@@ -507,6 +513,9 @@ class AppDelegate: NSObject,
 
     @MainActor
     func applicationDidBecomeActive(_ notification: Notification) {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        #endif
         // If we're back manually then clear the hidden state because macOS handles it.
         self.hiddenState = nil
 

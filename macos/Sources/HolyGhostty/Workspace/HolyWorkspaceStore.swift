@@ -251,6 +251,8 @@ final class HolyWorkspaceStore: ObservableObject {
     let agentNotificationLedger: HolyAgentNotificationLedger
     private var suppressAutomaticSelectionPersistence = false
     private static let keepAwakeDefaultsKey = "HolyKeepAwakeWhileRemoteAttached"
+    typealias LocalDiscovery = @Sendable (HolyRemoteHostRecord, @escaping HolyRemoteTmuxDiscoveryService.HostsProgress) async throws -> [HolyDiscoveredTmuxSession]
+    private let localDiscovery: LocalDiscovery
 
     /// An explicitly supplied supervisor allows isolated lifecycle tests to
     /// exercise real roster mutations without restoring or polling live hosts.
@@ -260,12 +262,18 @@ final class HolyWorkspaceStore: ObservableObject {
             await HolyTmuxLifecycleService.killVerified($0)
         },
         restoreStateDirectory: URL = HolyDatabasePaths.containerDirectory,
-        agentNotificationLedger: HolyAgentNotificationLedger? = nil
+        agentNotificationLedger: HolyAgentNotificationLedger? = nil,
+        localDiscovery: @escaping LocalDiscovery = { host, progress in
+            try await HolyRemoteTmuxDiscoveryService.shared.discoverHostsSessions(
+                for: host, usesSSH: false, onProgress: progress
+            )
+        }
     ) {
         self.sessionSupervisor = sessionSupervisor
         self.tmuxSessionKiller = tmuxSessionKiller
         self.restoreStateDirectory = restoreStateDirectory
         self.agentNotificationLedger = agentNotificationLedger ?? HolyAgentNotificationLedger()
+        self.localDiscovery = localDiscovery
         for notification in [
             NSApplication.didResignActiveNotification,
             NSWindow.didResignKeyNotification,
@@ -1213,7 +1221,7 @@ final class HolyWorkspaceStore: ObservableObject {
                 }
                 self.publishConvergeDiscoveries(
                     discoveredByMatchKey,
-                    localDiscoverySucceeded: Set(HolyRemoteTmuxDiscoveryService.shared.localProbedSocketNames.map { $0 ?? "default" }).isSubset(of: completedLocalScopes),
+                    completedLocalScopes: completedLocalScopes,
                     successfulRemoteHostIDs: successfulRemoteHostIDs,
                     completedRemoteScopes: completedRemoteScopes
                 )
@@ -1429,7 +1437,7 @@ final class HolyWorkspaceStore: ObservableObject {
 
     private func publishConvergeDiscoveries(
         _ discoveredByMatchKey: [String: (session: HolyDiscoveredTmuxSession, host: HolyRemoteHostRecord?)],
-        localDiscoverySucceeded: Bool,
+        completedLocalScopes: Set<String>,
         successfulRemoteHostIDs: Set<UUID>,
         completedRemoteScopes: [UUID: Set<String>]
     ) {
@@ -1437,10 +1445,13 @@ final class HolyWorkspaceStore: ObservableObject {
         // Once Hosts owns an inventory, only its complete discovery path may
         // replace it. A concurrent converge result cannot erase partial/error
         // state or reintroduce classification-based omissions.
-        if localDiscoverySucceeded && localHostsDiscoveryProgress == nil {
-            discoveredLocalTmuxSessions = discoveries
+        if !completedLocalScopes.isEmpty && localHostsDiscoveryProgress == nil {
+            let retained = discoveredLocalTmuxSessions.filter {
+                !completedLocalScopes.contains($0.tmuxSocketName ?? "default")
+            }
+            discoveredLocalTmuxSessions = (retained + discoveries
                 .filter { $0.host == nil }
-                .map(\.session)
+                .map(\.session))
                 .sorted { $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending }
             localTmuxDiscoveryError = nil
         }
@@ -2587,10 +2598,10 @@ final class HolyWorkspaceStore: ObservableObject {
 
         localTmuxDiscoveryBusy = true
         localTmuxDiscoveryError = nil
-        discoveredLocalTmuxSessions = []
         localHostsDiscoveryProgress = .init(
             socketCount: HolyRemoteTmuxDiscoveryService.shared.localProbedSocketNames.count
         )
+        let discover = localDiscovery
 
         Task { [weak self] in
             do {
@@ -2599,18 +2610,17 @@ final class HolyWorkspaceStore: ObservableObject {
                     label: HolyLocalMachineIdentity.current.displayName,
                     sshDestination: "localhost"
                 )
-                let sessions = try await HolyRemoteTmuxDiscoveryService.shared.discoverHostsSessions(
-                    for: host,
-                    usesSSH: false
-                ) { [weak self] sessions, progress in
-                    self?.discoveredLocalTmuxSessions = sessions
-                    self?.localHostsDiscoveryProgress = progress
+                let sessions = try await discover(host) { [weak self] sessions, progress in
+                    guard let self else { return }
+                    self.discoveredLocalTmuxSessions = progress.merging(sessions, retaining: self.discoveredLocalTmuxSessions)
+                    self.localHostsDiscoveryProgress = progress
                 }
                 await MainActor.run {
                     guard let self else { return }
                     // Runs every 15s now — skip the publish when nothing moved.
-                    if self.discoveredLocalTmuxSessions != sessions {
-                        self.discoveredLocalTmuxSessions = sessions
+                    let visible = self.localHostsDiscoveryProgress?.merging(sessions, retaining: self.discoveredLocalTmuxSessions) ?? sessions
+                    if self.discoveredLocalTmuxSessions != visible {
+                        self.discoveredLocalTmuxSessions = visible
                     }
                     if self.applyDiscoveredLocalSessionMetadata(sessions) {
                         self.persist()

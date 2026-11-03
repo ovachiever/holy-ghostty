@@ -22,7 +22,16 @@ def main():
     base = ROOT / ".dev/host-link-p1"
     base.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="ssh-lab-", dir=base))
-    tmux = shutil.which("tmux")
+    # A real Ghostty terminal needs its installed terminfo entry on the host.
+    # Renderer tests supply the exact app bundle's database, copied into this
+    # lab's private HOME. Native PTY tests use the system xterm-256color entry.
+    if len(sys.argv) == 3 and sys.argv[1] == "--terminfo":
+        shutil.copytree(sys.argv[2], folder / ".terminfo")
+    elif len(sys.argv) != 1:
+        raise ValueError("usage: ssh_fixture.py [--terminfo directory]")
+    # App-hosted tests inherit launchd's PATH. Resolve the lab dependency
+    # independently of a developer's interactive-shell PATH.
+    tmux = shutil.which("tmux", path=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin")
     if not tmux:
         raise RuntimeError("tmux is required")
     namespace = "holy-p1-ssh-" + uuid.uuid4().hex[:12]

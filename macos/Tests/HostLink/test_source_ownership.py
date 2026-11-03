@@ -22,7 +22,8 @@ class SourceOwnershipTests(unittest.TestCase):
         self.assertIn("startImmediately: !shouldDefer && !queuePane", session)
         self.assertIn("launches.enqueue(", session)
         builder = (ROOT / "macos/Sources/HolyGhostty/Tmux/HolyTmuxCommandBuilder.swift").read_text()
-        self.assertIn("HolySSHPanePool.shared.command(", builder)
+        self.assertIn("panePool: HolySSHPanePool = .shared", builder)
+        self.assertIn("panePool.command(", builder)
         for legacy in ("remoteLaunchWrapper", "HolySSHTransportManager", "surfaceChannelsPerHost"):
             self.assertNotIn(legacy, builder)
 
