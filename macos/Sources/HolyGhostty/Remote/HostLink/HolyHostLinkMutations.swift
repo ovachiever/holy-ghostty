@@ -50,6 +50,17 @@ final class HolyHostLinkOperationsAdapter: Sendable {
                 "session_id": identity.sessionID, "created": identity.created, "uid": pane["socket_owner"]]
     }
 
+    /// Read the durable target first. Reconnecting an unchanged row must not
+    /// rewrite every session and decode every saved git snapshot in the fleet.
+    /// A save is still required for a missing/changed intent, and verified after.
+    func ensurePersisted(sessionID: UUID, matches: (Data) throws -> Bool, persist: () throws -> Void) throws {
+        if let data = try persistedLaunchSpec(sessionID: sessionID), try matches(data) { return }
+        try persist()
+        guard let data = try persistedLaunchSpec(sessionID: sessionID), try matches(data) else {
+            throw HolyHostLinkFailure(code: "session_intent_not_persisted", stage: "admission")
+        }
+    }
+
     func persistedLaunchSpec(sessionID: UUID) throws -> Data? {
         let database = try HolyDatabase.open(at: databaseURL, readOnly: true)
         defer { database.close() }

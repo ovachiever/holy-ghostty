@@ -214,6 +214,9 @@ final class HolyWorkspaceStore: ObservableObject {
     private var refreshCoordinator: HolySessionRefreshCoordinator?
     private var paneLayoutMemo: (key: PaneLayoutMemoKey, layout: HolyPaneLayout, labels: [UUID: String])?
     private var sessionObservationCancellables: Set<AnyCancellable> = []
+    private lazy var sessionMutationBatch = HolySessionMutationBatch { [weak self] ids in
+        self?.handleSessionMutations(for: ids)
+    }
     private var cancellables: Set<AnyCancellable> = []
     private var repairBackoff = HolyRepairBackoff()
     private var repairTasks: [UUID: Task<Void, Never>] = [:]
@@ -814,8 +817,9 @@ final class HolyWorkspaceStore: ObservableObject {
             return false
         }
         if session.record.launchSpec.transport.isRemote {
-            persist()
-            do { try HolyHostLinkOperationsAdapter.requirePersisted(session.record) } catch {
+            do {
+                try HolyHostLinkOperationsAdapter.ensurePersisted(session.record) { persist() }
+            } catch {
                 session.remoteAttachmentIssue = error.localizedDescription
                 return false
             }
@@ -4705,13 +4709,14 @@ final class HolyWorkspaceStore: ObservableObject {
 
     private func bindSessions(migratePersistedAttention: Bool = false) {
         sessionObservationCancellables.removeAll()
+        sessionMutationBatch.reset()
 
         for session in sessions {
             session.objectWillChange
                 .sink { [weak self, weak session] _ in
-                    Task { @MainActor [weak self] in
+                    MainActor.assumeIsolated {
                         guard let self, let session else { return }
-                        self.handleSessionMutation(for: session)
+                        self.sessionMutationBatch.enqueue(session.id)
                     }
                 }
                 .store(in: &sessionObservationCancellables)
@@ -4726,18 +4731,23 @@ final class HolyWorkspaceStore: ObservableObject {
         sessionSupervisor.sessionBindingsDidChange(for: currentSessionStoreState)
     }
 
-    private func handleSessionMutation(for session: HolySession) {
+    private func handleSessionMutations(for ids: [UUID]) {
+        let changedIDs = Set(ids)
+        let changedSessions = sessions.filter { changedIDs.contains($0.id) }
+        guard !changedSessions.isEmpty else { return }
         reconcileAttentionMetadata(markSelectedSeen: false)
-        scheduleAuthoritativeAgentNotificationIfNeeded(for: session)
+        for session in changedSessions {
+            scheduleAuthoritativeAgentNotificationIfNeeded(for: session)
+        }
         recomputeCoordination()
-        if session.id == selectedSessionID {
+        if let selectedSessionID, changedIDs.contains(selectedSessionID) {
             scheduleSelectedSessionSeenMark()
         }
-        sessionSupervisor.sessionDidMutate(
-            session,
-            in: currentSessionStoreState,
-            attentionBySessionID: coordinationBySessionID.mapValues(\.attention)
-        )
+        let state = currentSessionStoreState
+        let attention = coordinationBySessionID.mapValues(\.attention)
+        for session in changedSessions {
+            sessionSupervisor.sessionDidMutate(session, in: state, attentionBySessionID: attention)
+        }
     }
 
     private func scheduleAuthoritativeAgentNotificationIfNeeded(
@@ -5032,22 +5042,26 @@ final class HolyWorkspaceStore: ObservableObject {
     /// output (scrolling, redraws) churns `HolySession` constantly but never
     /// touches these fields, so when the fingerprint is unchanged we skip the
     /// O(N^2) coordination recompute entirely.
-    private var lastCoordinationInputSignature: [String]?
+    private var lastCoordinationInputSignature: [HolyCoordinationInput]?
 
-    private func coordinationInputSignature(for session: HolySession) -> String {
+    private func coordinationInputSignature(for session: HolySession) -> HolyCoordinationInput {
         let ownership = session.ownership
         let snapshot = session.gitSnapshot
-        return [
-            session.id.uuidString,
-            String(describing: session.displayRuntime),
-            String(describing: ownership.repositoryRoot),
-            String(describing: ownership.worktreePath),
-            String(describing: ownership.branchName),
-            String(describing: snapshot?.repositoryRoot),
-            String(describing: snapshot?.changedFiles.map(\.path)),
-            String(describing: session.phase),
-            title(forSessionID: session.id),
-        ].joined(separator: "\u{1E}")
+        return .init(
+            id: session.id,
+            runtime: session.displayRuntime.rawValue,
+            namespace: filesystemNamespaceKey(for: session),
+            repositoryRoot: ownership.repositoryRoot,
+            worktreePath: ownership.worktreePath,
+            branchName: ownership.branchName,
+            snapshotRepositoryRoot: snapshot?.repositoryRoot,
+            changedFiles: snapshot?.changedFiles,
+            phase: session.phase.rawValue,
+            title: title(forSessionID: session.id),
+            hasOwnershipDrift: session.hasBranchOwnershipDrift,
+            ownershipStatusText: session.ownershipStatusText,
+            runtimeActivityKind: session.runtimeTelemetry.activityKind.rawValue
+        )
     }
 
     private func recomputeCoordination() {

@@ -42,6 +42,13 @@ extension HolyHostLinkOperationsAdapter {
             body: JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])), key: "host_link_create_" + pendingID.uuidString)
     }
 
+    static func ensurePersisted(_ record: HolySessionRecord, persist: () throws -> Void) throws {
+        try shared.ensurePersisted(sessionID: record.id, matches: { data in
+            guard let json = String(data: data, encoding: .utf8) else { return false }
+            return try HolyPersistenceCoders.decodeJSON(HolySessionLaunchSpec.self, from: json) == record.launchSpec
+        }, persist: persist)
+    }
+
     static func requirePersisted(_ record: HolySessionRecord) throws {
         guard let data = try shared.persistedLaunchSpec(sessionID: record.id),
               let json = String(data: data, encoding: .utf8),

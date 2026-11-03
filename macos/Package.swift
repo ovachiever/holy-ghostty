@@ -4,7 +4,7 @@ import Foundation
 
 // Compile the real register validators alongside the wire without app startup.
 let sourceRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Sources/HolyGhostty")
-let includedDirectories = ["Remote", "AgentState", "Database", "Workspace", "Tmux"]
+let includedDirectories = ["Remote", "AgentState", "Database", "Workspace", "Tmux", "Git"]
 let agentSources = ["HolyAgentStateEnvelope.swift", "HolyHostStateMirror.swift", "HolyAgentStateBridge.swift", "HolyCodexNotifyConfiguration.swift"]
 func excludedFiles(_ directory: String, keeping: [String]) throws -> [String] {
     try FileManager.default.contentsOfDirectory(atPath: sourceRoot.appendingPathComponent(directory).path)
@@ -14,8 +14,9 @@ let excluded = try excludedFiles("", keeping: includedDirectories)
     + excludedFiles("Remote", keeping: ["HostLink", "PanePool"])
     + excludedFiles("AgentState", keeping: agentSources)
     + excludedFiles("Database", keeping: ["HolyDatabaseModels.swift", "HolyDatabase.swift"])
-    + excludedFiles("Workspace", keeping: ["HolyConvergePlanner.swift", "HolyRepairBackoff.swift"])
+    + excludedFiles("Workspace", keeping: ["HolyConvergePlanner.swift", "HolyRepairBackoff.swift", "HolySessionMutationBatch.swift"])
     + excludedFiles("Tmux", keeping: ["HolyTmuxModels.swift"])
+    + excludedFiles("Git", keeping: ["HolyGitSnapshot.swift"])
 
 // Executes the production Host Link boundary code without launching the app.
 // The same Swift files are included by Xcode's Sources synchronized group.
@@ -31,7 +32,7 @@ let package = Package(
             sources: (try FileManager.default.contentsOfDirectory(atPath: sourceRoot.appendingPathComponent("Remote/HostLink").path))
                 .filter { $0.hasSuffix(".swift") }.map { "Remote/HostLink/" + $0 }
                 + ["Remote/PanePool/HolySSHPanePool.swift", "Remote/PanePool/HolySSHPaneLaunchQueue.swift"]
-                + agentSources.map { "AgentState/" + $0 } + ["Database/HolyDatabaseModels.swift", "Database/HolyDatabase.swift", "Workspace/HolyConvergePlanner.swift", "Workspace/HolyRepairBackoff.swift", "Tmux/HolyTmuxModels.swift"],
+                + agentSources.map { "AgentState/" + $0 } + ["Database/HolyDatabaseModels.swift", "Database/HolyDatabase.swift", "Workspace/HolyConvergePlanner.swift", "Workspace/HolyRepairBackoff.swift", "Workspace/HolySessionMutationBatch.swift", "Tmux/HolyTmuxModels.swift", "Git/HolyGitSnapshot.swift"],
             resources: [.copy("Remote/HostLink/holy_host_identity.py"), .copy("Remote/PanePool/holy_ssh_pool.py"), .copy("Remote/HostLink/holy_host_bootstrap.py"), .copy("Remote/HostLink/holy_host_agent.py"), .copy("Remote/HostLink/holy_host_journal.py"), .copy("Remote/HostLink/holy_host_archive.py"), .copy("Remote/HostLink/holy_host_bridge.py"), .copy("Remote/HostLink/holy_host_inspect.zsh"), .copy("Remote/HostLink/holy_host_create.py"), .copy("Remote/HostLink/holy_host_attach.py"), .copy("Remote/HostLink/holy_managed_tmux.conf")]
         ),
         .testTarget(
