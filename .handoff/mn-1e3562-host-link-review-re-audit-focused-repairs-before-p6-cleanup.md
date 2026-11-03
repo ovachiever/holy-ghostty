@@ -3,11 +3,11 @@ workflow: 2
 manna: mn-1e3562
 track: mn-c9746b
 source: 'Erik 2026-11-02: cleanup will only occur after we reaudit repair work'
-base_commit: 10bad91267eb0a3c6d8e124b523825c4f87e74db
+base_commit: 1c0251f4d30cbe6bdf38530a8826f469056c0eb2
 scope: '[HOST LINK][REVIEW] Re-audit focused repairs before P6 cleanup'
 inputs:
 - 'Erik 2026-11-02: cleanup will only occur after we reaudit repair work'
-binding: sha256:c97a2e1ce3f73eee452f034371a4ea2e5ec03b894135c6737c6a65978e8a9d68
+binding: sha256:69108ea984677fd6296bd2319dc42f0abd5f3aa1d1b5dd6c288957330f5d5c1f
 ---
 
 # Handoff: [HOST LINK][REVIEW] Re-audit focused repairs before P6 cleanup
@@ -41,4 +41,8 @@ Re-audit the focused Host Link repair at its final commit and executed receipts.
 
 ## Review inputs from the implementer
 
-Read [HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md](HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md), implementation commit `8cd8d6dc4cf95754d530eed54d4f74018e816745` and `.dev/host-link-repair/verification.json`. The return maps findings to changes and executed evidence and lists app-only integration that was compiled but not executed. The input packet is not a review decision. Review ownership and acceptance remain separate from implementation.
+Review source `1c0251f4d` on Studio main, starting with `HOLY-HOST-LINK-FORWARD-REPAIR-2026-11-03.md` and `.dev/host-link-forward/verification.json`. The November 3 forward authorization supersedes the earlier branch-only plan. The prior focused repair is still mapped in `HOLY-HOST-LINK-FOCUSED-REPAIR-2026-11-02.md`; its zero-app-hosted-test boundary is superseded by the new executed receipts.
+
+Include the measured launch saturation, independent local scope merge and failure retention, typed/batched coordination, persisted-intent shortcut, actual renderer and queued HolySession path, AppDelegate test-entry guard, and bounded failure diagnostics. The packet retains initial red runs and their fixes. Check the current source against both sets of repairs instead of reviewing only the newest diff.
+
+The original MacBook attachment exits remain historically unexplained because no remote stderr was retained. Current direct/queued renderer tests on both machines are positive current evidence, not a reconstruction of that incident. Normal installed startup, whole-Sync remote restore and full capacity/soak are not claimed. Decide explicitly whether the present implementation evidence is sufficient for P6 cleanup while retaining those P7 gates. This packet is not a review decision; the implementer must not self-close this item.
