@@ -40,7 +40,10 @@ private struct IsolatedTmuxServer {
     }
 
     func createSession(_ sessionName: String) -> Bool {
-        runLifecycleTestShell("tmux -L \(socketName) new-session -d -s \(sessionName)") == 0
+        // Personal destroy-unattached/exit-unattached settings otherwise
+        // erase the fixture before the lifecycle operation can inspect it.
+        runLifecycleTestShell("tmux -L \(socketName) -f /dev/null new-session -d -s \(sessionName) /bin/cat") == 0
+            && hasSession(sessionName)
     }
 
     // The exact target must be single-quoted: an unquoted leading `=` is
@@ -175,7 +178,7 @@ struct HolyTmuxLifecycleServiceTests {
         let server = IsolatedTmuxServer()
         defer { server.destroy() }
         let sessionName = "victim-\(UUID().uuidString.prefix(8).lowercased())"
-        #expect(server.createSession(sessionName))
+        try #require(server.createSession(sessionName))
 
         let result = await HolyTmuxLifecycleService.killVerified(
             try server.identity(for: sessionName)
@@ -190,7 +193,7 @@ struct HolyTmuxLifecycleServiceTests {
         let server = IsolatedTmuxServer()
         defer { server.destroy() }
         let bystander = "bystander-\(UUID().uuidString.prefix(8).lowercased())"
-        #expect(server.createSession(bystander))
+        try #require(server.createSession(bystander))
 
         let result = await HolyTmuxLifecycleService.killVerified(
             try server.identity(for: "never-created-session")
@@ -218,7 +221,7 @@ struct HolyTmuxLifecycleServiceTests {
         let server = IsolatedTmuxServer()
         defer { server.destroy() }
         let sessionName = "probe-\(UUID().uuidString.prefix(8).lowercased())"
-        #expect(server.createSession(sessionName))
+        try #require(server.createSession(sessionName))
         let identity = try server.identity(for: sessionName)
 
         let before = await HolyTmuxLifecycleService.verifyLiveIdentity(identity)
@@ -235,7 +238,7 @@ struct HolyTmuxLifecycleServiceTests {
         let server = IsolatedTmuxServer()
         defer { server.destroy() }
         let sessionName = "poll-\(UUID().uuidString.prefix(8).lowercased())"
-        #expect(server.createSession(sessionName))
+        try #require(server.createSession(sessionName))
         let identity = try server.identity(for: sessionName)
 
         server.killSessionOutOfBand(sessionName)

@@ -145,10 +145,11 @@ struct HolyTmuxCommandFlagTests {
         let socketName = "holy-lifecycle-\(suffix)"
         let sessionName = "verify-\(suffix)"
 
-        #expect(runLoginShell("tmux -L \(socketName) new-session -d -s \(sessionName)") == 0)
         defer {
             _ = runLoginShell("tmux -L \(socketName) kill-server >/dev/null 2>&1 || true")
         }
+        try #require(runLoginShell("tmux -L \(socketName) -f /dev/null new-session -d -s \(sessionName) /bin/cat") == 0)
+        try #require(runLoginShell("tmux -L \(socketName) has-session -t '=\(sessionName)'") == 0)
 
         let command = try #require(HolyWorkspaceStore.discoveredTerminationCommandForTesting(
             transport: .local,

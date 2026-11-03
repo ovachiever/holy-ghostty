@@ -179,7 +179,7 @@ struct HolyRemoteTmuxDiscoveryTimeoutTests {
         }
         try #require(runIdentityDiscoveryTestShell("""
         for index in {1..55}; do
-          tmux -L \(socket) new-session -d -s "fleet-$index" /bin/cat || exit $?
+          tmux -L \(socket) -f /dev/null new-session -d -s "fleet-$index" /bin/cat || exit $?
         done
         """) == 0)
         let sessions = try await HolyRemoteTmuxDiscoveryService.shared.discoverLocalSessionsThrowing(
@@ -264,8 +264,13 @@ struct HolyRemoteTmuxDiscoveryTimeoutTests {
         let sessionName = "verify-\(suffix)"
         let workingDirectory = "/tmp/holy-identity-\(suffix)"
 
-        #expect(runIdentityDiscoveryTestShell("""
-        tmux -L \(socketName) new-session -d -s \(sessionName) && \\
+        defer {
+            _ = runIdentityDiscoveryTestShell(
+                "tmux -L \(socketName) kill-server >/dev/null 2>&1 || true"
+            )
+        }
+        try #require(runIdentityDiscoveryTestShell("""
+        tmux -L \(socketName) -f /dev/null new-session -d -s \(sessionName) /bin/cat && \\
         tmux -L \(socketName) set-option -q -t \(sessionName) @holy_title $'identity-title\\nsecond\\x1fpart' && \\
         tmux -L \(socketName) set-option -q -t \(sessionName) @holy_runtime codex && \\
         tmux -L \(socketName) set-option -q -t \(sessionName) @holy_objective identity-objective && \\
@@ -274,12 +279,6 @@ struct HolyRemoteTmuxDiscoveryTimeoutTests {
         tmux -L \(socketName) set-option -q -t \(sessionName) @holy_task_title identity-task && \\
         tmux -L \(socketName) set-option -q -t \(sessionName) @holy_task_source identity-source
         """) == 0)
-        defer {
-            _ = runIdentityDiscoveryTestShell(
-                "tmux -L \(socketName) kill-server >/dev/null 2>&1 || true"
-            )
-        }
-
         let sessions = try await HolyRemoteTmuxDiscoveryService.shared
             .discoverLocalIdentitySessionsThrowing(
                 hostID: UUID(),

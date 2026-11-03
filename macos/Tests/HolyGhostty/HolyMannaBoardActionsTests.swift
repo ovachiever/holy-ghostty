@@ -318,6 +318,16 @@ struct HolyMannaBoardActionsTests {
             cleanup.standardError = FileHandle.nullDevice
             if (try? cleanup.run()) != nil { cleanup.waitUntilExit() }
         }
+        // This custom socket is a test-owned server, not Holy's managed
+        // socket. Start it independently of personal tmux settings, which
+        // may destroy every unattached session. The production create and
+        // metadata commands below still execute unchanged on that server.
+        let server = try await actionShell(
+            "unset TMUX TMUX_PANE TMUX_TMPDIR; tmux -L '\(socket)' -f /dev/null "
+                + "new-session -d -s fixture-keeper /bin/cat",
+            shell: "/bin/zsh", flags: ["-lc"]
+        )
+        try #require(server.exitCode == 0, Comment(rawValue: server.stderr))
         let created = try await HolyMannaProcessRunner.run(.init(
             executablePath: command.executablePath, arguments: command.arguments,
             currentDirectoryPath: nil, environment: environment, stdin: nil, displayCommand: "create isolated note test"
