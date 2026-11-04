@@ -141,20 +141,20 @@ struct HolyRosterInstantKillTests {
         #expect(fixture.store.archivedSessions.count == 1)
     }
 
-    @Test func remoteKillIdentityRetainsTransportAndExactTarget() throws {
+    @Test func remoteKillIdentityRetainsTransportAndCannotRenderLegacySSH() throws {
         var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Remote")
         spec.transport = .init(kind: .ssh, hostLabel: "Studio", sshDestination: "erik@example-host")
         spec.tmux = .init(socketName: "custom-socket", sessionName: "adopted-worker", createIfMissing: false)
+        #expect(HolyTmuxLiveIdentity(exactLaunchSpec: spec) == nil, "A remote name alone cannot authorize a kill")
+        spec.tmux?.observedIdentity = .init(socket: "custom-socket", serverEpoch: String(repeating: "a", count: 64),
+                                          sessionID: "$42", created: "10")
         let identity = try #require(HolyTmuxLiveIdentity(exactLaunchSpec: spec))
         let command = HolyTmuxLifecycleCommand.killCommand(for: identity)
-        #expect(command.isRemote)
-        #expect(command.executablePath == "/bin/zsh")
-        let script = command.arguments.last ?? ""
-        #expect(script.contains("'/usr/bin/ssh'"))
-        #expect(script.contains("'--' 'erik@example-host'"))
-        #expect(script.contains("zsystem flock -e -t 0"))
-        #expect(script.contains("=adopted-worker"))
-        #expect(script.contains("custom-socket"))
+        #expect(identity.transport.sshDestination == "erik@example-host")
+        #expect(identity.socketName == "custom-socket")
+        #expect(HolyTmuxLifecycleCommand.exactTarget(for: identity) == "=adopted-worker")
+        #expect(command.executablePath == "/usr/bin/false")
+        #expect(command.arguments.isEmpty)
     }
 
     @Test func remoteRowWithoutTmuxIdentityFailsInlineWithoutDetaching() throws {

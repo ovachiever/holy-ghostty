@@ -157,6 +157,30 @@ struct HolyHostLinkProcessTests {
         #expect(await child.metrics().openDescriptors == 0)
     }
 
+    @Test(arguments: [
+        "ssh: Could not resolve hostname fixture.invalid",
+        "ssh: connect to host fixture port 22: Connection refused",
+        "kex_exchange_identification: read: Connection reset by peer",
+    ])
+    func transientTransportFailureRetainsEvidenceWithoutInventingItsCause(message: String) async throws {
+        let bytes = try HolyHostLinkLaunch.resources().source
+        let launch = HolyHostLinkLaunch(executable: URL(fileURLWithPath: "/bin/sh"),
+                                        arguments: ["-c", "printf '%s\\n' \"$1\" >&2; exit 255", "fixture", message],
+                                        source: bytes, digest: HolyHostLinkLaunch.hash(bytes))
+        let child = try makeProcess(launch: launch)
+        do {
+            try await child.start(onLoss: { _ in })
+            Issue.record("Failed transport was accepted")
+        } catch {
+            let failure = try #require(error as? HolyHostLinkFailure)
+            #expect(failure.code == "transport_exited_255" && !failure.blocked)
+            #expect(failure.evidence.contains(message))
+        }
+        await child.stop()
+        let metrics = await child.metrics()
+        #expect(metrics.started == metrics.reaped && metrics.openDescriptors == 0)
+    }
+
     @Test func coalescedReadsAndWakeUseOneOwnerAndNewGeneration() async throws {
         let fixture = try HostLinkLab()
         defer { try? fixture.close() }

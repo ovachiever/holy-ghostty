@@ -9,13 +9,15 @@ REMOTE = ROOT / "macos/Sources/HolyGhostty/Remote"
 class SourceOwnershipTests(unittest.TestCase):
     def test_only_the_control_owner_and_pane_transport_can_construct_ssh(self):
         sources = ROOT / "macos/Sources/HolyGhostty"
-        permitted = {"Remote/HostLink/HolyHostLinkProcess.swift", "Remote/HolySSHTransportManager.swift",
-                     "Remote/PanePool/HolySSHPanePool.swift", "Automation/HolyAutomationURLGate.swift"}
+        permitted = {"Remote/HostLink/HolyHostLinkProcess.swift", "Remote/PanePool/HolySSHPanePool.swift"}
         for path in sources.rglob("*.swift"):
             if str(path.relative_to(sources)) not in permitted:
                 text = path.read_text()
                 self.assertNotIn('"/usr/bin/ssh"', text, str(path))
-                self.assertNotIn("HolySSHTransportManager", text, str(path))
+            text = path.read_text()
+            for obsolete in ("HolySSHTransportManager", "HolySSHAdmission", "HolySSHControlOperation",
+                             "HolySSHFailureDiagnosis", "remoteDiscoveryForTesting", "friendlySSHErrorForTesting"):
+                self.assertNotIn(obsolete, text, str(path))
 
     def test_pane_start_is_paced_before_pty_creation_and_has_no_fixed_lane_fallback(self):
         session = (ROOT / "macos/Sources/HolyGhostty/Session/HolySession.swift").read_text()

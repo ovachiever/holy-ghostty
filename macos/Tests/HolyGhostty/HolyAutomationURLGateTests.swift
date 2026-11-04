@@ -105,6 +105,32 @@ struct HolyAutomationURLGateTests {
         try #require(URL(string: text), "\(text) is not a URL")
     }
 
+    @Test(arguments: [
+        ("studio", true), ("erik@[::1]", true), ("studio%zone", true),
+        (String(repeating: "a", count: 512), true),
+        (String(repeating: "a", count: 513), false),
+        ("-oProxyCommand=anything", false), ("studio;id", false),
+        ("studio invalid", false), ("studió", false),
+    ])
+    func hostDestinationGrammarSurvivesTransportCleanup(host: String, admitted: Bool) throws {
+        var components = URLComponents()
+        components.scheme = "holy-ghostty"
+        components.host = "spawn"
+        components.queryItems = [.init(name: "transport", value: "ssh"), .init(name: "host", value: host)]
+        let decision = HolyAutomationURLGate.decide(try #require(components.url), policy: fullPolicy)
+        if admitted {
+            guard case .confirmSpawn = decision else {
+                Issue.record("Valid destination was refused: \(host)")
+                return
+            }
+        } else {
+            guard case .refused(.malformed) = decision else {
+                Issue.record("Invalid destination was admitted: \(host)")
+                return
+            }
+        }
+    }
+
     // MARK: - The shipped default
 
     @Test func shippedDefaultRefusesASpawnWithACommand() throws {
@@ -397,6 +423,17 @@ enum HolyAutomationNonCommandField: String, CaseIterable, Sendable, CustomTestSt
         self == .host ? [.ssh] : [.local, .ssh]
     }
 
+    func value(in spec: HolySessionLaunchSpec) -> String? {
+        switch self {
+        case .tmuxSession: spec.tmux?.sessionName
+        case .tmuxSocket: spec.tmux?.socketName
+        case .workingDirectory: spec.workingDirectory
+        case .title: spec.title
+        case .objective: spec.objective
+        case .host: spec.transport.sshDestination
+        }
+    }
+
     /// Stated independently of the gate's own code: what it must admit.
     func gateMustAdmit(_ value: String) -> Bool {
         func matches(_ pattern: String) -> Bool {
@@ -412,7 +449,7 @@ enum HolyAutomationNonCommandField: String, CaseIterable, Sendable, CustomTestSt
         case .title, .objective:
             return true
         case .host:
-            return HolySSHTransportManager.isValidDestination(value)
+            return matches("\\A[A-Za-z0-9][A-Za-z0-9%\\-.:@\\[\\]_]{0,511}\\z")
         }
     }
 }
@@ -660,7 +697,7 @@ struct HolyAutomationNonCommandFieldSinkTests {
 
     @Test(arguments: HolyAutomationNonCommandField.allCases, HolyAutomationMetacharacterClass.all)
     @MainActor
-    func metacharacterInANonCommandFieldIsRefusedOrOnlyQuoted(
+    func metacharacterInANonCommandFieldIsRefusedOrRetainedAsData(
         field: HolyAutomationNonCommandField,
         metacharacter: HolyAutomationMetacharacterClass
     ) throws {
@@ -672,7 +709,7 @@ struct HolyAutomationNonCommandFieldSinkTests {
 
             guard let hostileSpec = admittedSpec(hostileURL) else {
                 #expect(!field.gateMustAdmit(value), "\(transport): the gate refused \(value), which it must admit")
-                guard case .refused(.malformed(_)) = HolyAutomationURLGate.decide(hostileURL, policy: fullPolicy) else {
+                guard case .refused(.malformed) = HolyAutomationURLGate.decide(hostileURL, policy: fullPolicy) else {
                     Issue.record("\(transport): a refusal of \(value) must be a malformed refusal")
                     continue
                 }
@@ -685,6 +722,20 @@ struct HolyAutomationNonCommandFieldSinkTests {
             let hostileCommand = try #require(hostileConfig.command, "\(transport): no command was built")
             let benignCommand = try #require(benignConfig.command)
             #expect(hostileConfig.initialInput == nil)
+
+            if transport == .ssh {
+                // Remote creation is a durable typed operation, not a shell
+                // script embedded in the terminal command. The URL may retain
+                // data, but cannot start a pane before identity preparation.
+                #expect(hostileCommand == benignCommand)
+                #expect(hostileCommand.contains("identity must be prepared before attachment"))
+                #expect(hostileConfig.workingDirectory == nil)
+                let persisted = try HolyPersistenceCoders.encodeJSON(hostileSpec)
+                let restored = try HolyPersistenceCoders.decodeJSON(HolySessionLaunchSpec.self, from: persisted)
+                #expect(restored == hostileSpec)
+                #expect(field.value(in: restored) == value, "The pending remote intent must preserve the literal field")
+                continue
+            }
 
             var words: [String] = []
             let difference = Self.structuralDifference(

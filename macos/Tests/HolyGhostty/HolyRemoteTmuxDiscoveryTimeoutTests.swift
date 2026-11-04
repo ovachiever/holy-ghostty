@@ -75,37 +75,9 @@ struct HolyRemoteTmuxDiscoveryTimeoutTests {
         #expect(await probe.inspected.count == expected.count)
     }
 
-    /// The converge sweep over SSH follows the local contract exactly: one
-    /// census, then one bounded process per session. A whole-fleet process
-    /// ran 57 s for 93 Studio sessions (2026-10-13) and timed out at every cap.
-    @Test func remoteFleetInspectsEachOf55CensusedSessionsIndependently() async throws {
-        let probe = LocalFleetDiscoveryProbe()
-        let sessions = try await HolyRemoteTmuxDiscoveryService.remoteDiscoveryForTesting(
-            host: .init(label: "Studio", sshDestination: "studio", tmuxSocketName: "fixture")
-        ) { _, session in
-            await probe.reply(session: session)
-        }
-        let expected = probe.names
-        #expect(sessions.count == expected.count)
-        #expect(Set(sessions.map(\.sessionName)) == Set(expected))
-        #expect(await probe.censusCount == 1)
-        #expect(Set(await probe.inspected) == Set(expected))
-        #expect(await probe.inspected.count == expected.count)
-    }
-
-    @Test func remoteOneTimedOutInspectionFailsTheFleetClosed() async {
-        await #expect(throws: (any Error).self) {
-            _ = try await HolyRemoteTmuxDiscoveryService.remoteDiscoveryForTesting(
-                host: .init(sshDestination: "studio", tmuxSocketName: "fixture")
-            ) { _, session in
-                session == nil ? .output(localDiscoveryRow("expected")) : .timeout
-            }
-        }
-    }
-
-    /// Inspections overlap up to the admission width and never beyond it.
-    @Test func inspectionsRunConcurrentlyWithinTheAdmissionWidth() async throws {
-        let width = HolySSHAdmissionLimits.production.normalized.discoveryInspectionWidthPerHost
+    /// Local inspections retain their existing width independently of SSH.
+    @Test func inspectionsRunConcurrentlyWithinTheLocalWidth() async throws {
+        let width = HolyRemoteTmuxDiscoveryService.localInspectionWidth
         let gauge = InFlightGauge()
         let names = (1...(width * 4)).map { "fleet-\($0)" }
         let sessions = try await HolyRemoteTmuxDiscoveryService.localDiscoveryForTesting(
@@ -122,7 +94,7 @@ struct HolyRemoteTmuxDiscoveryTimeoutTests {
         #expect(sessions.count == names.count)
         let peak = await gauge.peak
         #expect(peak > 1, "inspections never overlapped")
-        #expect(peak <= width, "peak \(peak) exceeded the admission width \(width)")
+        #expect(peak <= width, "peak \(peak) exceeded the local inspection width \(width)")
     }
 
     @Test func localFleetKeepsSameNamedSessionsOnDistinctSockets() async throws {
@@ -191,17 +163,6 @@ struct HolyRemoteTmuxDiscoveryTimeoutTests {
         )
         #expect(sessions.count == 55)
         #expect(Set(sessions.map(\.sessionName)) == Set((1...55).map { "fleet-\($0)" }))
-    }
-
-    @Test func discoverySurfacesExplicitSSHInstanceSaturation() async {
-        let message = await HolyRemoteTmuxDiscoveryService.friendlySSHErrorForTesting(
-            destination: "studio",
-            exitCode: 255,
-            stderr: "kex_exchange_identification: read: Connection reset by peer"
-        )
-
-        #expect(message.contains("server instance limit is saturated"))
-        #expect(!message.contains("could not reach"))
     }
 
     @Test func slowProcessIsCappedAndReportedAsUsefulTimeout() async {

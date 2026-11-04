@@ -217,6 +217,9 @@ actor HolyRemoteAgentStateBridgeService {
             && bytes.count <= 2_048
     }
 
+    #if DEBUG
+    // The production remote transaction uses Host Link. This local process
+    // plan exists only for isolated helper transaction regression tests.
     struct CommandPlan: Equatable, Sendable {
         let executablePath: String
         let arguments: [String]
@@ -225,6 +228,7 @@ actor HolyRemoteAgentStateBridgeService {
     private static var transactionProgram: String {
         get throws { try HolyHostLinkLaunch.bundledProgram("holy_host_bridge") }
     }
+    #endif
 
 }
 
@@ -237,6 +241,7 @@ private extension HolyRemoteAgentStateBridgeService {
         case timedOut
     }
 
+    #if DEBUG
     static func run(
         plan: CommandPlan,
         stdin: Data?,
@@ -310,8 +315,10 @@ private extension HolyRemoteAgentStateBridgeService {
             }
         }
     }
+    #endif
 }
 
+#if DEBUG
 private final class HolyRemoteAgentStateBridgeOutputBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int
@@ -364,7 +371,6 @@ private final class HolyRemoteAgentStateBridgeResumeBox: @unchecked Sendable {
     }
 }
 
-#if DEBUG
 extension HolyRemoteAgentStateBridgeService {
     static var transactionProgramForTesting: String { get throws { try transactionProgram } }
 

@@ -190,7 +190,7 @@ enum HolyAutomationURLGate {
         }
 
         let host = value("host")
-        if let host, !HolySSHTransportManager.isValidDestination(host) {
+        if let host, !HolyHostLinkLaunch.isValidDestination(host) {
             return "host is not a valid SSH destination"
         }
 

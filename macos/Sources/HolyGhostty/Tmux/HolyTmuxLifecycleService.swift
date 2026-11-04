@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import OSLog
 
 /// The stage of a tmux lifecycle command that produced a failure. Reported to
 /// the user verbatim so a field failure names the layer that broke instead of
@@ -100,11 +99,6 @@ enum HolyTmuxLifecycleService {
     static let defaultKillTimeout: TimeInterval = 12
     static let defaultProbeTimeout: TimeInterval = 8
 
-    private static let logger = Logger(
-        subsystem: Bundle.main.bundleIdentifier ?? "org.holyghostty.app",
-        category: "HolyTmuxLifecycle"
-    )
-
     /// Kills the exact identity and returns only after a polled inventory
     /// proves the session absent (or reports the precise failure stage).
     /// A dead server or already-missing session counts as proven absence.
@@ -136,8 +130,7 @@ enum HolyTmuxLifecycleService {
                 return .failure(failure(
                     from: result,
                     fallbackStage: .kill,
-                    identity: identity,
-                    isRemote: command.isRemote
+                    identity: identity
                 ))
             }
             let absent = result.stdout.contains(HolyTmuxLifecycleCommand.absentMarker)
@@ -175,8 +168,7 @@ enum HolyTmuxLifecycleService {
                 return .undetermined(failure(
                     from: result,
                     fallbackStage: .probe,
-                    identity: identity,
-                    isRemote: command.isRemote
+                    identity: identity
                 ))
             }
             if result.stdout.contains(HolyTmuxLifecycleCommand.presentMarker) {
@@ -235,13 +227,6 @@ enum HolyTmuxLifecycleService {
     private static func run(
         command: HolyTmuxLifecycleCommand,
         identity: HolyTmuxLiveIdentity,
-        timeout: TimeInterval
-    ) async -> RunOutcome {
-        await runAdmitted(command: command, timeout: timeout)
-    }
-
-    private static func runAdmitted(
-        command: HolyTmuxLifecycleCommand,
         timeout: TimeInterval
     ) async -> RunOutcome {
         var attempt = 0
@@ -347,41 +332,10 @@ enum HolyTmuxLifecycleService {
     private static func failure(
         from result: CommandResult,
         fallbackStage: HolyTmuxLifecycleStage,
-        identity: HolyTmuxLiveIdentity,
-        isRemote: Bool
+        identity: HolyTmuxLiveIdentity
     ) -> HolyTmuxLifecycleFailure {
         let (markedStage, detail) = HolyTmuxLifecycleCommand.parseStage(fromStderr: result.stderr)
-        var stage = markedStage ?? fallbackStage
-        let diagnosis = isRemote
-            ? identity.transport.sshDestination.flatMap {
-                HolySSHFailureDiagnosis.diagnose(
-                    destination: $0,
-                    exitCode: result.exitCode,
-                    stderr: result.stderr,
-                    stdout: result.stdout,
-                    remoteCommandStarted: markedStage != nil
-                )
-            }
-            : nil
-        if let diagnosis {
-            logger.error("\(diagnosis.logMessage, privacy: .public)")
-        }
-        // ssh reserves exit 255 for its own failures; the script never ran,
-        // so a missing stage marker plus 255 on a remote transport means the
-        // connection itself broke.
-        if isRemote, markedStage == nil, result.exitCode == 255 {
-            stage = .connect
-        }
-
-        if stage == .connect, let diagnosis {
-            return .init(
-                stage: stage,
-                socketName: identity.socketName,
-                target: HolyTmuxLifecycleCommand.exactTarget(for: identity),
-                stderr: nil,
-                underlyingDescription: diagnosis.userMessage
-            )
-        }
+        let stage = markedStage ?? fallbackStage
 
         let stderrDetail = detail?.holyLifecycleServiceTrimmed.nilIfEmpty
             ?? result.stdout.holyLifecycleServiceTrimmed.nilIfEmpty
@@ -445,7 +399,6 @@ struct HolyTmuxLifecycleCommand: Sendable {
 
     let executablePath: String
     let arguments: [String]
-    let isRemote: Bool
 
     static func exactTarget(for identity: HolyTmuxLiveIdentity) -> String {
         "=\(identity.sessionName)"
@@ -490,13 +443,12 @@ struct HolyTmuxLifecycleCommand: Sendable {
         // Remote lifecycle is a typed operation. This local renderer must
         // never become an alternate SSH fallback or retarget by name.
         if identity.transport.isRemote {
-            return .init(executablePath: "/usr/bin/false", arguments: [], isRemote: true)
+            return .init(executablePath: "/usr/bin/false", arguments: [])
         }
 
         return .init(
             executablePath: "/bin/zsh",
-            arguments: ["-lc", script],
-            isRemote: false
+            arguments: ["-lc", script]
         )
     }
 
@@ -583,24 +535,6 @@ struct HolyTmuxLifecycleCommand: Sendable {
         return "'\(escaped)'"
     }
 }
-
-#if DEBUG
-extension HolyTmuxLifecycleService {
-    static func failureForTesting(
-        identity: HolyTmuxLiveIdentity,
-        exitCode: Int32,
-        stderr: String,
-        stdout: String = ""
-    ) -> HolyTmuxLifecycleFailure {
-        failure(
-            from: .init(stdout: stdout, stderr: stderr, exitCode: exitCode),
-            fallbackStage: .kill,
-            identity: identity,
-            isRemote: identity.transport.isRemote
-        )
-    }
-}
-#endif
 
 private enum HolyTmuxLifecycleServiceRunOutcome {
     case completed(stdout: String, stderr: String, exitCode: Int32)

@@ -111,8 +111,6 @@ actor HolyMannaWorkerExecutableResolver {
     static let shared = HolyMannaWorkerExecutableResolver()
     /// The bounded ceiling this lookup has always used for one host probe.
     static let probeTimeout: TimeInterval = 15
-    /// Non-interactive SSH with the lookup's existing connect ceiling.
-    static let sshProbeOptions = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 
     private struct Key: Hashable {
         let runtime: HolySessionRuntime
