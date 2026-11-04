@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "reviewer": "/root/repair_reaudit",
+  "recorded_at": "2026-11-04T02:57:50.223675+00:00",
+  "source_revision": "1c0251f4d30cbe6bdf38530a8826f469056c0eb2",
+  "decision": "ACCEPT_FOR_P6",
+  "executed": {
+    "swift_functions": 70,
+    "swift_invocations": 98,
+    "swift_suites": 7,
+    "python_tests": 91,
+    "app_launches": 0,
+    "macbook_commands": 0
+  },
+  "verified_existing": {
+    "receipt_hashes": 25,
+    "source_hashes": 22
+  },
+  "receipts": [
+    {
+      "path": ".dev/host-link-reaudit/swift.log",
+      "bytes": 21161,
+      "sha256": "eda8b5c228ea0a1c8c63da9b57d83726d58d454cd701164f502579499a35dfeb"
+    },
+    {
+      "path": ".dev/host-link-reaudit/python.log",
+      "bytes": 11055,
+      "sha256": "9224c3ab43ccedc2fc4bede1acdceecfd69964388f4cdcb5214d8ba6b8cb9d17"
+    },
+    {
+      "path": ".dev/host-link-reaudit/hash-verification.json",
+      "bytes": 3910,
+      "sha256": "049dd812c8ab4516f5268ebd79d145a63591ee3e0b0625d0e34f1b064d126ca4"
+    },
+    {
+      "path": ".handoff/HOLY-HOST-LINK-REPAIR-REAUDIT-2026-11-03.md",
+      "bytes": 12651,
+      "sha256": "7486b3a8eee05a6b4a25e81f5a7616b0e4a6188a90e008b11948241b62dea095"
+    }
+  ]
+}
