@@ -1,0 +1,298 @@
+{
+  "schema": "holy-host-link-verification-v1",
+  "date_local": "2026-11-03",
+  "source": "ebfbc55c122141da2d7180b5e1d015e2c3205f69",
+  "cleanup_commit": "ccb0e75fd13a0398fb83373eda92824dac5d06ef",
+  "repair_review_source": "1c0251f4d30cbe6bdf38530a8826f469056c0eb2",
+  "independent_review": ".handoff/HOLY-HOST-LINK-REPAIR-REAUDIT-2026-11-03.md",
+  "runtime": {
+    "macos": "ProductName:\t\tmacOS\nProductVersion:\t\t26.6.1\nBuildVersion:\t\t25G76",
+    "xcode": "Xcode 26.4.1\nBuild version 17E202",
+    "tmux": "tmux 3.8",
+    "ssh": "OpenSSH_10.3p1, LibreSSL 3.3.6",
+    "python": "Python 3.9.6",
+    "machine": "arm64"
+  },
+  "tests": {
+    "cleanup_swift": {
+      "functions": 71,
+      "invocations": 101,
+      "suites": 7,
+      "passed": true
+    },
+    "cleanup_python_source_ownership": {
+      "tests": 9,
+      "passed": true
+    },
+    "cleanup_app_hosted": {
+      "functions": 226,
+      "invocations": 575,
+      "suites": 16,
+      "failed": 0,
+      "skipped": 0
+    },
+    "local_absence_before_fix": {
+      "functions": 12,
+      "failed_functions": 2,
+      "issues": 7,
+      "skipped": 0
+    },
+    "local_absence_after_fix": {
+      "functions": 83,
+      "invocations": 96,
+      "suites": 7,
+      "failed": 0,
+      "skipped": 0
+    }
+  },
+  "checks": {
+    "changed_swift_strict_lint": "pass",
+    "build_contract": "pass",
+    "cleanup_release_arm64": "pass",
+    "final_release_arm64": "pass",
+    "strict_signature": "pass",
+    "linked_core_provenance": "pass",
+    "independent_followup_review": "no blocker"
+  },
+  "installed_acceptance": "pending P7 and both field checks",
+  "normal_installed_app_launches_in_this_continuation": 0,
+  "installs": 0,
+  "macbook_operations": 0,
+  "pushes": 0,
+  "current_source_files": [
+    {
+      "path": "macos/Sources/HolyGhostty/Remote/HolySSHTransportManager.swift",
+      "sha256": null
+    },
+    {
+      "path": "macos/Sources/HolyGhostty/Remote/HolySSHAdmissionController.swift",
+      "sha256": null
+    },
+    {
+      "path": "macos/Sources/HolyGhostty/Remote/HolySSHFailureDiagnosis.swift",
+      "sha256": null
+    },
+    {
+      "path": "macos/Tests/HolyGhostty/HolySSHTransportManagerTests.swift",
+      "sha256": null
+    },
+    {
+      "path": "macos/Tests/HolyGhostty/HolySSHAdmissionControllerTests.swift",
+      "sha256": null
+    },
+    {
+      "path": "macos/Tests/HolyGhostty/HolySSHFailureDiagnosisTests.swift",
+      "sha256": null
+    },
+    {
+      "path": "macos/Sources/HolyGhostty/Automation/HolyAutomationURLGate.swift",
+      "sha256": "613136a06b6d6db78fb8921704299eb4972c19f177e12a23ffc0246d9d9ba780"
+    },
+    {
+      "path": "macos/Sources/HolyGhostty/Board/HolyMannaBoardWorker.swift",
+      "sha256": "55dbe7db4e7f0fd20dc04013d7b1da326ee4d48aab6a0d389a5fbd5db0544857"
+    },
+    {
+      "path": "macos/Sources/HolyGhostty/Remote/HolyRemoteTmuxDiscoveryService.swift",
+      "sha256": "47caceaa7353337d261f5b87408211a5a691c715cccafce735e7552e4ce18322"
+    },
+    {
+      "path": "macos/Sources/HolyGhostty/Remote/HolyRemoteAgentStateBridgeService.swift",
+      "sha256": "e306b0bf1e71bb5bf15f5dae6efd2eb9a505d60aa71be98d756b47d160a60c6e"
+    },
+    {
+      "path": "macos/Tests/HolyGhostty/HolyAutomationURLGateTests.swift",
+      "sha256": "47284f0fb7d5337f91a9ad36ad4b1ea75b0c133bb332b722bde32b4e089c6d22"
+    },
+    {
+      "path": "macos/Tests/HolyGhostty/HolyRemoteTmuxDiscoveryTimeoutTests.swift",
+      "sha256": "0e10fbd372c6057b8b42087cfa4735e432661bbdc69d9a6112e6d504347aca24"
+    },
+    {
+      "path": "macos/Tests/HostLink/test_source_ownership.py",
+      "sha256": "eb8addcb13082770cff6acf69c187aab87a6579ddf0f44b00b501a7f1cb55396"
+    },
+    {
+      "path": "macos/Tests/HostLink/HolyHostLinkProcessTests.swift",
+      "sha256": "8522719e9035e459e8fb54b695820c72c9c74f07972a51b78326920ab4d020be"
+    },
+    {
+      "path": "macos/Tests/HolyGhostty/HolyRosterInstantKillTests.swift",
+      "sha256": "2159488397a8ac1e7059b2c88676d2b02f9e86f05f1e10c2a35b6b11316b7bba"
+    },
+    {
+      "path": "macos/Sources/HolyGhostty/Tmux/HolyTmuxLifecycleService.swift",
+      "sha256": "4b7d1e06723f909555daafdfbe138f4d4d00ed33ac1279835c67da73304cb9d7"
+    },
+    {
+      "path": "macos/Tests/HolyGhostty/HolyTmuxLifecycleServiceTests.swift",
+      "sha256": "8bec3083b63582eb2f325654a59914444dba69058117901a5aaea120985f52cc"
+    },
+    {
+      "path": "macos/Tests/HolyGhostty/HolyHostsDiscoveryTests.swift",
+      "sha256": "87246a5dfbcc6b13324e5bc52beb9eecfc3923bee88b9dd8ce9f1ff8b06d368a"
+    }
+  ],
+  "receipts": [
+    {
+      "path": ".dev/host-link-p6/source-hashes-final.json",
+      "bytes": 3373,
+      "sha256": "ade22993031deed1d23161ca7b03be9cafd2da35fa1a1796be68e920b424382d"
+    },
+    {
+      "path": ".dev/host-link-p6/candidate-final.patch",
+      "bytes": 133938,
+      "sha256": "f56f162af1520f04756fc4fc561ca642488d43f34f2bc36a122cf27b9f98aa6f"
+    },
+    {
+      "path": ".dev/host-link-p6/archive/manifest.json",
+      "bytes": 4219,
+      "sha256": "0b2ffdc839e2d5986018cfec802c2082cc35e2ef6d6f29c4108f40dae913d0cf"
+    },
+    {
+      "path": ".dev/host-link-p6/source-ownership.log",
+      "bytes": 1146,
+      "sha256": "40973dda5b03a63339aa8f791f7b1cfb65837ea2a44e0c90e7e88f57b45ce997"
+    },
+    {
+      "path": ".dev/host-link-p6/swift-r2.log",
+      "bytes": 18982,
+      "sha256": "dc8e0e46ae6577088f7ea8b785ed19412a7d873b3504931b12e0745b8e5cd6f4"
+    },
+    {
+      "path": ".dev/host-link-p6/app-r3.log",
+      "bytes": 202448,
+      "sha256": "94a7dfacfced1eda5ab1cebae27b690bfc6ca32b7fa61a82b00f76d4ab7dbd01"
+    },
+    {
+      "path": ".dev/host-link-p6/app-r3-summary.json",
+      "bytes": 1238,
+      "sha256": "63086e15fab32d1540ecc81b53cba86b6026e70dfd1ce187a4fdad2c2693c5ae"
+    },
+    {
+      "path": ".dev/host-link-p6/app-r3-tests.json",
+      "bytes": 260546,
+      "sha256": "8e989cf067570154d568399996f2deef7a512da4d377c0c882ee5efcce1f8393"
+    },
+    {
+      "path": ".dev/host-link-p6/validate-app-r3.sh",
+      "bytes": 1556,
+      "sha256": "bcef5b8f142abecca3109226abbc7a29530f835207c0534506eaa24e35634c69"
+    },
+    {
+      "path": ".dev/host-link-p6/swiftlint-final.log",
+      "bytes": 1328,
+      "sha256": "3d3bbe630374ed92343dbb775f0fa72dbde2644fdfe53a6917b98d3975be2d2c"
+    },
+    {
+      "path": ".dev/host-link-p6/swiftlint-r3.log",
+      "bytes": 398,
+      "sha256": "e4632856c288e3b396f17c32b8e97f433b285fa3efd5970a970e44a9af1baa20"
+    },
+    {
+      "path": ".dev/host-link-p6/build-contract.log",
+      "bytes": 34,
+      "sha256": "e560c0109d40d88a38af6b40a68344d7a025d45e1938917ca29dd70a481ebfbe"
+    },
+    {
+      "path": ".dev/host-link-p6/release.log",
+      "bytes": 291413,
+      "sha256": "375cd10de80fde081a35c741a602a0538610a6ca2313abe09ea37f1c27cf1daa"
+    },
+    {
+      "path": ".dev/host-link-p6/codesign.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": ".dev/host-link-p6/verify-app.log",
+      "bytes": 257,
+      "sha256": "f1bf8f3038fb12519e5c74956e7524875b59c88b972ba9dab1ce594da0f68edb"
+    },
+    {
+      "path": ".dev/host-link-false-empty/source-hashes.json",
+      "bytes": 675,
+      "sha256": "fa32d6f2763c2f9e20e3c14bd2895c863e9805ea8f2a1fb3f4cb9649d660f0e0"
+    },
+    {
+      "path": ".dev/host-link-false-empty/candidate.patch",
+      "bytes": 11675,
+      "sha256": "b26d82661420eb63787d53a10499d9d840676638946bd805d1a10662e5bf4008"
+    },
+    {
+      "path": ".dev/host-link-false-empty/archive/manifest.json",
+      "bytes": 591,
+      "sha256": "ac39f8c68fecc02062b08c64ccf86b3f2c5b8bfc0e0a87bdb3220f794f303c12"
+    },
+    {
+      "path": ".dev/host-link-false-empty/red.patch",
+      "bytes": 5536,
+      "sha256": "28c4d911156657f3ecbacbe85ff296a8a223d6f75eb542f664200271f1dbbbab"
+    },
+    {
+      "path": ".dev/host-link-false-empty/red.log",
+      "bytes": 1477749,
+      "sha256": "758a2445073a4d71508091160a0ca07f62920ddeb3d22240b2a44f2eb09bb736"
+    },
+    {
+      "path": ".dev/host-link-false-empty/red-summary.json",
+      "bytes": 2721,
+      "sha256": "236d8f759f20e25e6fb58d9b088cd2d983354c2a008dfd1902abd42aa580d84c"
+    },
+    {
+      "path": ".dev/host-link-false-empty/green.log",
+      "bytes": 149296,
+      "sha256": "f608b5b279607b101ea79bb112f5bc7b19d085ddbce1f9650616f9376920b826"
+    },
+    {
+      "path": ".dev/host-link-false-empty/green-summary.json",
+      "bytes": 1232,
+      "sha256": "d57a5a3138c3612adf3b6d1270a96ba0b548ad4fb946cc03bf729fdac6964c60"
+    },
+    {
+      "path": ".dev/host-link-false-empty/green-tests.json",
+      "bytes": 60193,
+      "sha256": "8e116cc026f83fcffc382d872af00b0be6191aa661863e9023f0a39056509078"
+    },
+    {
+      "path": ".dev/host-link-false-empty/validate-red.sh",
+      "bytes": 656,
+      "sha256": "5c3cab43b39bd467d3c79e70c9618d4e62ba26073334963c4eaf8f5a5789d47c"
+    },
+    {
+      "path": ".dev/host-link-false-empty/validate-green.sh",
+      "bytes": 1002,
+      "sha256": "91cfecb2fe62c0c857cba366ad1546d09f482a8bf207df9afd0a23a2228a87d2"
+    },
+    {
+      "path": ".dev/host-link-false-empty/validate-release.sh",
+      "bytes": 756,
+      "sha256": "06c4f9d8f99e930d37a7cb4f18b6c5014964e921c049b751bc84f860e119d459"
+    },
+    {
+      "path": ".dev/host-link-false-empty/swiftlint.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": ".dev/host-link-false-empty/release.log",
+      "bytes": 291411,
+      "sha256": "4e68494012a638215179561737dd87a701a1a7bbb8a9bea4cec1d33c33d9dd59"
+    },
+    {
+      "path": ".dev/host-link-false-empty/codesign.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": ".dev/host-link-false-empty/verify-app.log",
+      "bytes": 257,
+      "sha256": "f1bf8f3038fb12519e5c74956e7524875b59c88b972ba9dab1ce594da0f68edb"
+    },
+    {
+      "path": ".dev/host-link-false-empty/independent-review.md",
+      "bytes": 918,
+      "sha256": "6ecbef385f92c55b50ea1215a8361249098e94bfe4507e4904e0a736adcb8f3e"
+    }
+  ]
+}

@@ -7,7 +7,7 @@ base_commit: 52eabfde5a0644fd378234c3be2cfb9af123c81f
 scope: '[P0][SYNC] Failed tmux inspection must never prove absence or archive live rows'
 inputs:
 - User-supplied Host Link independent review and source audit, 2026-10-19; source 52eabfde5; filing only
-binding: sha256:8544b5f7e38f57b9639b21769e24c8f764493a69b610e18fb58ec66e01d3211b
+binding: sha256:6372bf235fb242db4cc6cb3691c36dc2e000bd4cd1acd03ac41d6098d61ba381
 ---
 
 # Handoff: [P0][SYNC] Failed tmux inspection must never prove absence or archive live rows
@@ -33,6 +33,8 @@ agent-do manna claim mn-92f3fc
 ### Authority and scope
 
 Standalone correction of the current observation/absence boundary, outside the Host Link implementation track. Filing records the defect; implementation has not started and needs a separate go. It does not wait for Host Link G0 or P0-P7. No app install, live session interruption, network/sshd change, or architecture rewrite is authorized by this filing.
+
+**2026-11-03 authority update:** Erik subsequently authorized focused repair and finishing the implementation forward, with installed/MacBook acceptance deferred. The filing-only restriction above describes the original October 19 work order. The final narrow repair and isolated tests below are within that later implementation authority; they authorize no install, user-session interruption or production network change.
 
 ### Source evidence
 
@@ -67,3 +69,17 @@ The implementation plan is mn-c9746b. Its P3 item mn-72ffc6 must preserve this i
 2. Update this handoff only when continuation context changed.
 3. Seal changes with `agent-do manna handoff seal mn-92f3fc`.
 4. Commit with `Manna: mn-92f3fc` and run `agent-do manna done mn-92f3fc` only after the work is verified.
+
+## Verified completion, 2026-11-03
+
+Source commit: `ebfbc55c122141da2d7180b5e1d015e2c3205f69`, over P6 cleanup `ccb0e75fd13a0398fb83373eda92824dac5d06ef`. The remaining defect was local lifecycle classification: missing/refused/inaccessible sockets were interpreted as absence. Only an anchored exact missing-session response now grants absence. Successful kill acknowledgements still confirm removal when the final session's exit stops its server; a later standalone lookup remains unknown.
+
+The earlier Host Link and November 3 local-discovery repairs already preserve per-socket coverage and cached rows. This item adds explicit connection-refused/no-server/permission/timeout/malformed-result cases through the retained local production parser/coverage/merge path into the convergence planner. With initially populated rows, only a genuinely complete empty sibling can authorize archive. All-failed coverage authorizes none. Existing remote evidence/adapter tests cover incomplete snapshots, name reuse, changed server identity and unavailable siblings; those paths were retained, not reimplemented.
+
+Reproduction used a live test-owned tmux session and UUID socket. Temporarily moving its socket (missing endpoint) or putting a non-listening file at the owned pathname (refused connection) left the session alive. Before repair, kill/probe/poll falsely reported success/absence: 12 functions executed, two failed with seven issues, zero skips. After repair, the session survives while failures remain unknown. Missing exact targets on a reachable server and successful last-session kills still pass.
+
+Executed after repair: **83 app-hosted functions / 96 invocations / 7 suites**, zero failures/skips, strict changed-file lint, arm64 ReleaseLocal build, strict signature and linked-core provenance. The suites cover lifecycle, identity, Hosts discovery, bounded discovery, convergence, roster kill handling and workspace clearing. The independent reviewer also inspected the three-file correction and found no blocker; that follow-up did not rerun tests.
+
+Receipts: `.dev/host-link-false-empty/`, including original files, red/green test logs and xcresult summaries, exact commands, candidate/source hashes and independent review. Consolidated report/manifest: `.handoff/HOLY-HOST-LINK-P6-COMPLETION-2026-11-03.md` and its `.verification.json`. Tests used isolated owned fixtures on the Studio. No installed app startup, install, MacBook operation, user-session interruption, push or production network change occurred.
+
+This source repair is complete. Normal installed full Sync/startup remains P7, not a claim made by these narrower tests. The original installed false-empty incident was not reproduced; the real isolated live-session classification failure was.

@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 7] Certify the installed two-host build, scale, recovery, and soak'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:c160bd053484f58be375378ed6f9dc14ff838e339fa2d73e3e105b109c1f799f
+binding: sha256:fd197672c87bff36766d3c8f4f8a3ba2b61aa468d1cbfea75e52433a16301be3
 ---
 
 # Handoff: [HOST LINK][PHASE 7] Certify the installed two-host build, scale, recovery, and soak
@@ -76,3 +76,20 @@ Applicable scenarios: T1, T2-S, T3-S, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13
 ## R3 authority and propagation
 
 Pinned to `7039113e1ffc8449a1fad392be0b6756c8869e5f`, sha256 `a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef`. Erik authorized implementation and excluded historical-leak investigation. Dependencies are preserved; P1/P2 share the first useful milestone. Supersedes the R2 work-order wording, without claiming independent signature or installed acceptance.
+
+## Entry state after cleanup, 2026-11-03
+
+P0-P6 source work is delivered. Independent repair re-audit `mn-1e3562` accepted the repaired implementation before P6. Cleanup is `ccb0e75fd13a0398fb83373eda92824dac5d06ef`; the separately reviewed local false-empty correction `mn-92f3fc` is `ebfbc55c122141da2d7180b5e1d015e2c3205f69`. Completion and hash manifest: `.handoff/HOLY-HOST-LINK-P6-COMPLETION-2026-11-03.md` and its `.verification.json`.
+
+Erik is away on the MacBook and deferred installed testing while asking to finish the source work. P7 remains pending, not waived or passed. Do not install, restart either installed app, alter a live route or begin the large-surface/two-host run from this handoff update alone. Existing field checks `mn-b6f422` and `mn-ffc2a4` stay open. This update does not add another design approval gate.
+
+The existing safety receipts now include independent standalone tests and executed app-hosted adapter/Store/local contracts. The DEBUG test host suppresses normal startup, so it does not accept normal installed startup or the full multirow Sync action loop. Use a fresh exact source/build pin when the installed window begins; the current source pin is a candidate, not a permanently frozen certification revision.
+
+Carry these specific measurements into the already-required certification:
+
+1. Normal startup with the actual saved remote roster, full one-sweep restoration, unavailable default plus healthy holy coverage, and the state-to-UI objective. Preserve row/identity and process/channel accounting throughout disconnect/recovery.
+2. Deterministic cancellation after a mutation waiter has registered and cancellation racing with admission. The independent reviewer identified this as a nonblocking precision gap in an early test; it belongs in the required cancellation run.
+3. Actual per-pane Python/SSH/renderer cost, the one-open-per-route policy, full-snapshot traffic, supported OpenSSH diagnostics, old owner generations/uncertain leases, and ProxyJump only if a certified route requires it. Use the P5 target card as measured baseline, not as a production-scale promise.
+4. Preserve the current workload denominators and seven-day duration above. Do not replace real terminal attachments with generated rows, count fixture startup as normal startup, or call a short test a soak. Specific failing measurements may require repairs before acceptance; no extra architecture round is assumed.
+
+No P7 tests or field checks are marked complete by this update. Parent `mn-c9746b` remains open.

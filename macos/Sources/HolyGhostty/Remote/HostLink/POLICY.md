@@ -1,4 +1,4 @@
-# Host Link policies and wire contract (P0-P5)
+# Host Link policies and wire contract (P0-P6)
 
 Remote Hosts and remote register monitoring share one owned foreground SSH
 process per route and application instance. The helper executes verified bundled
@@ -424,10 +424,11 @@ block; purely observational reconciliation can continue.
 
 ## P4 complete operation inventory and cleanup proof
 
-The section 16.1 inventory's 16 control call sites are migrated. The one pane SSH
-site remains the P5 owner. A whole-source gate rejects new SSH construction
-outside the Host Link owner, P5 pool, unused legacy pane manager and destination-only
-URL validator. Unused legacy transport machinery remains P6 deletion work.
+The section 16.1 inventory's 16 control call sites are migrated. The pane SSH
+site is the P5 owner. After P6, the whole-source gate permits SSH construction
+only in the Host Link process owner and the pane pool. The URL validator uses
+the shared destination grammar without owning a transport. Superseded transport,
+admission and error-classifier implementations are archived outside the active tree.
 
 | Consumer / adapter | Authority and cancellation/cleanup receipt |
 |---|---|
@@ -440,7 +441,7 @@ URL validator. Unused legacy transport machinery remains P6 deletion work.
 | Read-only Archive | Existing schema/page/readonly/query_only and 16 MiB contract; owned read process and request spool. `test_board_archive.py`, real SSH multi-frame test. |
 | Bridge probe/approved install/remove | Fixed transaction program, private child-held lock, durable before/after proof and guarded rollback. Owned worker can stop only with unresolved state preserved. `test_bridge.py`, production manifest over real SSH. |
 | Foreground pane attachment | Exact read/attach only, fresh viewer UUID; no create, bootstrap or metadata. Real PTY plus external replacement between preflight and attach in `test_creation.py`. Transport pooling/launch-status certification remain P5/P7. |
-| Local consumers and producer hooks | Retained local semantics and the shared classifier/journal/Archive/bridge programs where applicable. Existing app tests compile; local tmux, journal, canonical Board and database fixtures execute in the standalone suite. P6 owns removal/local regression completion. |
+| Local consumers and producer hooks | Retained local semantics and shared journal/Archive/bridge programs where applicable. P6 executes the relevant app-hosted suites as well as standalone contracts; see the completion receipt below. |
 
 Focused T7-T11/T16 cases execute through production primitives on owned fixtures.
 Application test compilation is not app-hosted execution. Installed two-host,
@@ -535,3 +536,24 @@ Primary contracts: [OpenSSH 10.3p1 mux lifecycle](https://raw.githubusercontent.
 and [tmux 3.8 socket permission updates](https://raw.githubusercontent.com/tmux/tmux/3.8/server.c).
 Executed receipts and the certification target card are in
 `.dev/host-link-p5/`; the canonical return is the `mn-f2e102` handoff.
+
+## P6 cleanup and local absence contract
+
+P6 removes the unused transport manager, admission controller and stderr
+classifier, their obsolete tests, and unreachable per-request SSH test branches.
+Local discovery keeps its existing width of six concurrent inspections. The
+independent host journal producers, local monitor/discovery/lifecycle, restore
+runner and current pane pool remain in place. Remote bridge process fixtures
+compile only under DEBUG; production uses the typed operation.
+
+Local lifecycle lookup failures now preserve uncertainty. A missing, refused or
+inaccessible socket cannot prove absence or a successful kill. Exact missing
+sessions reported by a reachable server still count as absent. A successful
+`kill-session` acknowledgement still confirms removal when killing the last
+session stops the server. A later independent probe of that stopped server is
+unknown, not another removal acknowledgement.
+
+Receipt: `.handoff/HOLY-HOST-LINK-P6-COMPLETION-2026-11-03.md`, with source pins,
+executed tests, archived originals and the separate `mn-92f3fc` lifecycle repair.
+P7 still owns installed startup, full restore, network recovery, real fleet scale
+and the sustained two-host soak. Passing isolated fixtures does not certify those.

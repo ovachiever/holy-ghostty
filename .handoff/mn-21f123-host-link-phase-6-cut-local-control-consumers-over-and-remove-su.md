@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 6] Remove superseded paths and verify local contracts'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:64ee2437acf746225b55f200fbe50c26493126f223a04ea51524f70cd23e8c32
+binding: sha256:3fca91735cbb8cbdbf1e941f7e8c19d1fbf48ad9929afc1a28e40703d08bafef
 ---
 
 # Handoff: [HOST LINK][PHASE 6] Remove superseded paths and verify local contracts
@@ -74,3 +74,22 @@ Pinned to `7039113e1ffc8449a1fad392be0b6756c8869e5f`, sha256 `a3b36401669e331c31
 ## Current gate, 2026-11-02
 
 The user's later instruction, "cleanup will only occur after we reaudit the repair work," supersedes the earlier no-further-review language for P6. This handoff update records the gate only. P6 is unclaimed and no legacy cleanup has begun.
+
+## Completion, 2026-11-03
+
+The gate above is now satisfied: independent re-audit `mn-1e3562` accepted source `1c0251f4d30cbe6bdf38530a8826f469056c0eb2` before cleanup began. Report: `.handoff/HOLY-HOST-LINK-REPAIR-REAUDIT-2026-11-03.md`. P6 source is committed on main as `ccb0e75fd13a0398fb83373eda92824dac5d06ef`.
+
+Archived and removed the unused SSH transport/admission/diagnosis implementations and obsolete tests; removed unreachable remote branches from local discovery and unused Board options; moved destination validation to the shared grammar; confined bridge subprocess fixtures to DEBUG. The ownership gate now allows only the Host Link process and pane pool to construct SSH. Local inspection width remains six. Journal producers, local execution, metadata and the restore runner remain intact.
+
+Executed cleanup checks: 71 standalone Swift functions / 101 invocations / 7 suites; 9 source-ownership Python tests; 226 app-hosted functions / 575 invocations / 16 suites with zero failures/skips; strict changed-file lint; canonical build contract; arm64 ReleaseLocal build, strict signature and core provenance. Test runs used owned fixtures in `.dev/h6`, with no installed app startup, install, MacBook operation or user-session interruption.
+
+Earlier attempts remain recorded: a new test's optional-chain compile error, then stale tests that expected the removed remote shell path or name-only remote identity. Those tests now exercise the typed/identity contracts rather than recreating the obsolete path. The final green run is `app-r3`, not an earlier failed run. No production fallback was introduced to satisfy a test.
+
+Retained local inspection also found the already-filed `mn-92f3fc` lifecycle gap. That separate repair is committed as `ebfbc55c122141da2d7180b5e1d015e2c3205f69`: unreachable sockets no longer count as absence. A red live-fixture test reproduced seven issues; 83 functions / 96 invocations / 7 app-hosted suites then passed, along with final ReleaseLocal/signature/core checks. Independent follow-up review found no blocker. This is an explicit safety correction, not a silent semantic change under cleanup.
+
+Detailed completion report and source/receipt hashes:
+- `.handoff/HOLY-HOST-LINK-P6-COMPLETION-2026-11-03.md`
+- `.handoff/HOLY-HOST-LINK-P6-COMPLETION-2026-11-03.verification.json`
+- `.dev/host-link-p6/` and `.dev/host-link-false-empty/`
+
+P6 is complete. P7 and parent `mn-c9746b` remain open for installed two-host, startup/restore, scale/recovery and soak acceptance. Erik deferred that installed window while away. No new design gate or optional cleanup blocks this phase's closure.
