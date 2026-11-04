@@ -704,6 +704,243 @@ struct HolyMannaBoardActionsTests {
         #expect(await calls.values.allSatisfy { !$0.contains("manna claim") })
         store.dismiss()
     }
+
+    // MARK: Tracks as whole-track assignments (agent-do mn-9b4359 · Holy mn-72a933)
+
+    /// agent-do 8e78689: a track carrying a sealed dispatch work order derives
+    /// `ready` and enters `next` while the board offers an item to claim. The
+    /// kind guard used to refuse it with "This item is not ready to claim (ready)".
+    @Test(arguments: [HolySessionRuntime.codex, .claude])
+    func readySealedTrackPassesTheGuardAndBriefsOneTrackWorker(runtime: HolySessionRuntime) throws {
+        let track = try track()
+        #expect(HolyMannaWorkerDispatch.refusal(for: track, context: context) == nil)
+        let request = HolyMannaWorkerDispatch(item: track, context: context, profile: .init(runtime: runtime))
+        let spec = try request.launchSpec(executablePath: "/synthetic/\(runtime.rawValue)")
+        #expect(spec.objective == "Claim and build mn-7a0000")
+        #expect(spec.note == "mn-7a0000")
+        #expect(spec.workingDirectory == context.boardRoot)
+        #expect(spec.runtime == runtime)
+        #expect(spec.initialInput == nil)
+        #expect(request.confirmation.contains("for track mn-7a0000?"))
+        #expect(request.confirmation.contains("claim the track first and read .handoff/track.md"))
+        #expect(request.confirmation.contains("no item workers are opened automatically"))
+        for clause in ["First run: agent-do manna claim mn-7a0000",
+                       "sealed handoff at .handoff/track.md (expected binding sha256:track)",
+                       "mn-7a0000 is a track", "agent-do manna show mn-7a0000 --json", "children.next",
+                       "one item at a time, in dependency order", "Never open other workers",
+                       "Manna: <item-id>", "Manna: mn-7a0000", "agent-do manna abandon mn-7a0000",
+                       "Never push", "never build-for-testing alone",
+                       "Lessons logged: N (new) | Decisions logged: N (new)"] {
+            #expect(request.brief.contains(clause), "\(clause)")
+        }
+        // The track's items are the worker's to claim from the live board; Holy names none of them.
+        for child in ["mn-7a0001", "mn-7a0002"] {
+            #expect(!request.brief.contains(child))
+            #expect(!request.confirmation.contains(child))
+        }
+        #expect(spec.command?.contains("First run: agent-do manna claim mn-7a0000") == true)
+    }
+
+    /// Every state the core derives for a track other than ready, unclaimed,
+    /// and paired stays refused, each with its own reason; so does a kind that
+    /// is neither item nor track, and so does a board without an absolute root.
+    @Test func tracksThatAreNotReadyAreRefusedWithTheirReason() throws {
+        let cases: [(String, [String: Any], String)] = [
+            ("unpaired container",
+             ["effective": "track", "prompt": NSNull(), "handoff_digest": NSNull(), "handoff_exists": NSNull()],
+             "This track has no dispatch work order. Attach one with agent-do manna handoff attach mn-7a0000 before building it."),
+            ("attached but unsealed", ["effective": "track", "handoff_digest": NSNull()],
+             "Seal the track's dispatch work order (agent-do manna handoff seal mn-7a0000) before starting a worker."),
+            ("waiting: nothing dispatchable", ["effective": "waiting"], "This track is not ready to claim (waiting)."),
+            ("blocked", ["status": "blocked", "effective": "waiting", "blocked_by": ["mn-7a0009"]],
+             "This track is not ready to claim (waiting)."),
+            ("decision", ["effective": "decision", "decision": true], "This track is not ready to claim (decision)."),
+            ("claimed", ["status": "in_progress", "effective": "active", "claimed_by": "codex-owner"], "Claimed by codex-owner."),
+            ("done", ["status": "done", "effective": "done"], "This track is not ready to claim (done)."),
+            ("document missing on disk", ["handoff_exists": false], "This track needs a handoff before a worker can start."),
+            ("digest missing on a ready row", ["handoff_digest": NSNull()], "Seal the handoff before starting a worker."),
+        ]
+        for (name, fields, expected) in cases {
+            let refused = try track(overriding: fields)
+            let reason = HolyMannaWorkerDispatch.refusal(for: refused, context: context)
+            #expect(reason == expected, "\(name): \(reason ?? "accepted")")
+            let request = HolyMannaWorkerDispatch(item: refused, context: context, profile: .init())
+            #expect(throws: (any Error).self, "\(name) launched") {
+                try request.launchSpec(executablePath: "/synthetic/codex")
+            }
+        }
+        for kind in ["", "epic", "Item", "TRACK"] {
+            let reason = HolyMannaWorkerDispatch.refusal(for: try track(overriding: ["kind": kind]), context: context)
+            #expect(reason?.hasPrefix("Only an item or a track can be claimed and built") == true,
+                    "kind \(kind): \(reason ?? "accepted")")
+        }
+        let dream = try track(overriding: ["kind": "dream", "effective": "dream"])
+        #expect(HolyMannaWorkerDispatch.refusal(for: dream, context: context)?.contains("Dreams") == true)
+        for root in [nil, "relative/board", "/board\u{0}"] as [String?] {
+            #expect(HolyMannaWorkerDispatch.refusal(for: try track(), context: .init(boardRoot: root, remoteHost: nil))
+                    == "The board needs an absolute repository path.")
+        }
+    }
+
+    /// A ready track is a `next` row like any ready item, so the ledger lists
+    /// it; Claim & build takes the same confirmation path and opens one worker
+    /// briefed with the track id and its work order. No child is launched or
+    /// claimed, and every child keeps its own door.
+    @Test @MainActor func trackDispatchConfirmsAndLaunchesOneTrackWorkerOnly() async throws {
+        let calls = ActionCalls()
+        var launched: [HolySessionLaunchSpec] = []
+        let sessionID = UUID()
+        let store = makeStore(calls: calls, client: fixtureClient(calls: calls) { _ in try trackStateJSON() },
+                              launcher: { launched.append($0); return sessionID })
+        store.workerRuntime = .claude
+        store.prepare(context: context)
+        try await requireBoardLoaded(store)
+        #expect(store.boardSections.first { $0.id == "next" }?.items.map(\.id) == ["mn-7a0000", "mn-7a0001"])
+        let track = try #require(store.state?.item(id: "mn-7a0000"))
+        #expect(track.kind == "track")
+        #expect(store.workerRefusal(for: track) == nil)
+        store.requestWorker(track)
+        let pending = try #require(store.pendingDispatch)
+        #expect(pending.item.id == "mn-7a0000")
+        #expect(pending.confirmation.contains("for track mn-7a0000?"))
+        #expect(launched.isEmpty)
+        store.confirmWorker()
+        try await eventually { !store.isDispatching }
+        #expect(launched.count == 1)
+        let spec = try #require(launched.first)
+        #expect(spec.objective == "Claim and build mn-7a0000")
+        #expect(spec.note == "mn-7a0000")
+        #expect(spec.runtime == .claude)
+        #expect(spec.workingDirectory == context.boardRoot)
+        #expect(spec.command?.contains("First run: agent-do manna claim mn-7a0000") == true)
+        #expect(spec.command?.contains("sealed handoff at .handoff/track.md") == true)
+        for child in ["mn-7a0001", "mn-7a0002"] {
+            #expect(spec.command?.contains(child) != true)
+            #expect(store.dispatchFeedback(for: child) == nil)
+            #expect(store.state?.item(id: child)?.claimedBy == nil)
+        }
+        #expect(store.dispatchFeedback(for: "mn-7a0000")?.sessionID == sessionID)
+        #expect(store.dispatchFeedback(for: "mn-7a0000")?.isWaiting == true)
+        #expect(await calls.values.allSatisfy { !$0.contains("manna claim") })
+        #expect(store.workerRefusal(for: try #require(store.state?.item(id: "mn-7a0001"))) == nil)
+        #expect(store.workerRefusal(for: try #require(store.state?.item(id: "mn-7a0002")))
+                == "This item is not ready to claim (waiting).")
+        store.dismiss()
+    }
+
+    /// Confirmation is permission for this exact track and work order. The
+    /// canonical re-read before launch still refuses a track claimed elsewhere
+    /// or resealed in the meantime.
+    @Test(arguments: [("claimed", "codex-owner"), ("resealed", "The handoff changed")]) @MainActor
+    func trackChangedDuringConfirmationPreventsSpawn(change: (String, String)) async throws {
+        let (scenario, notice) = change
+        let calls = ActionCalls()
+        var spawns = 0
+        let client = fixtureClient(calls: calls) { reads in
+            guard reads > 1 else { return try trackStateJSON() }
+            return try trackStateJSON(claimed: scenario == "claimed",
+                                      trackDigest: scenario == "resealed" ? "sha256:resealed" : "sha256:track")
+        }
+        let store = makeStore(calls: calls, client: client, launcher: { _ in spawns += 1; return UUID() })
+        store.prepare(context: context)
+        try await requireBoardLoaded(store)
+        store.requestWorker(try #require(store.state?.item(id: "mn-7a0000")))
+        store.confirmWorker()
+        try await eventually { store.dispatchNotice != nil }
+        #expect(spawns == 0)
+        #expect(store.dispatchNotice?.contains(notice) == true, "\(scenario): \(store.dispatchNotice ?? "")")
+        #expect(store.dispatchFeedback(for: "mn-7a0000") == nil)
+        #expect(await calls.values.allSatisfy { !$0.contains("manna claim") })
+        store.dismiss()
+    }
+
+    /// Command-click stays navigation: a track id from scrollback selects the
+    /// track row and nothing more. Dispatch still takes the button and the
+    /// confirmation.
+    @Test @MainActor func trackLinkSelectsWithoutDispatching() async throws {
+        let calls = ActionCalls()
+        var launches = 0
+        let store = makeStore(calls: calls, client: fixtureClient(calls: calls) { _ in try trackStateJSON() },
+                              launcher: { _ in launches += 1; return UUID() })
+        store.openItemLink("mn-7a0000", from: context)
+        try await eventually { store.selectedItem?.id == "mn-7a0000" }
+        #expect(store.selectedItem?.kind == "track")
+        #expect(store.pendingDispatch == nil && launches == 0)
+        store.confirmWorker()
+        #expect(launches == 0)
+        #expect(await calls.values.allSatisfy { !$0.contains("manna claim") })
+        store.requestWorker(try #require(store.selectedItem))
+        #expect(store.pendingDispatch?.item.id == "mn-7a0000" && launches == 0)
+        store.dismiss()
+    }
+
+    /// Individual item dispatch is byte-for-byte what it was before tracks
+    /// could pass: the same confirmation, the same brief, no track wording.
+    @Test func itemDispatchTextIsUnchangedByTrackSupport() throws {
+        let request = HolyMannaWorkerDispatch(item: try item(), context: context, profile: .init(runtime: .codex, level: .max))
+        #expect(request.confirmation == "Start a new codex worker (intelligence max, model gpt-6-astra) in /synthetic/board for mn-123456? "
+            + "The worker will claim first and read .handoff/work.md. No launches, installs, screenshots, or push.")
+        #expect(request.brief == """
+        Claim and build mn-123456 in /synthetic/board.
+
+        Worker profile: codex, intelligence level max, model gpt-6-astra.
+
+        First run: agent-do manna claim mn-123456
+        If the claim fails or another worker owns the item, stop and report the refusal. Never steal a claim.
+        Then read the sealed handoff at .handoff/work.md (expected binding sha256:synthetic).
+        Verify the handoff against canonical Manna state; if missing, changed, or unsealed, stop and report.
+        Read the nearest AGENTS.md and obey the repository's work order.
+        Establish agent-do coord focus and path claims before editing. Preserve other workers' changes.
+        Implement the handoff's acceptance requirements and keep the tree buildable.
+        Run focused test suites only, using the repository's canonical validation commands.
+        Execute them: the receipt is an executed run (xcodebuild test), never build-for-testing alone.
+        App-hosted test targets start their test host when executed; that is expected and is not an app launch.
+        No launches of the installed app, installs, screenshots, or live session spawning mid-lane.
+        Coordinate the live/visual acceptance pass at close.
+        Commit the verified change with a Conventional Commit and this exact trailer:
+        Manna: mn-123456
+        Never push or create a pull request.
+        Update and seal the handoff with verification receipts. Mark done only after required acceptance is verified.
+        Standard report: outcome; changes; focused test/build commands and actual results; commit;
+        remaining acceptance or blockers. Distinguish compiled tests from executed tests.
+        Include Lessons logged: N (new) | Decisions logged: N (new).
+        End the report with TL;DR (12th grade): a plain-language summary.
+        """)
+        for phrase in ["track", "children.next", "<item-id>"] {
+            #expect(!request.brief.contains(phrase), "\(phrase)")
+            #expect(!request.confirmation.contains(phrase), "\(phrase)")
+        }
+        #expect(HolyMannaWorkerDispatch.refusal(for: try item(status: "blocked"), context: context)
+                == "This item is not ready to claim (blocked).")
+        #expect(HolyMannaWorkerDispatch.refusal(for: try item(), context: .init(boardRoot: nil, remoteHost: nil))
+                == "The board needs an absolute repository path.")
+    }
+
+    /// Verbatim rows from `agent-do manna state --json` on a scratch board
+    /// (agent-do 8e78689, 2026-11-04), in the buckets that run produced: `next`
+    /// held the ready track and its eligible child, wave 1 the blocked child
+    /// and an item-less paired track. Holy decodes past `children` and `type`
+    /// and gates on the core's `effective`; it never derives its own.
+    @Test func realMannaCoreTrackRowsDecodeListAndGateAsTheCoreDerivesThem() throws {
+        let payload = try JSONDecoder().decode(HolyMannaStatePayload.self, from: Data(realTrackStateJSON().utf8))
+        #expect(payload.next.map(\.id) == ["mn-88a25d", "mn-9c53cb"])
+        let ready = try #require(payload.item(id: "mn-88a25d"))
+        #expect(ready.kind == "track" && ready.effective == "ready" && ready.handoffExists == true)
+        #expect(HolyMannaWorkerDispatch.refusal(for: ready, context: context) == nil)
+        let request = HolyMannaWorkerDispatch(item: ready, context: context, profile: .init())
+        #expect(try request.launchSpec(executablePath: "/synthetic/codex").objective == "Claim and build mn-88a25d")
+        #expect(request.brief.contains("sealed handoff at .handoff/mn-88a25d-alpha-program.md (expected binding "
+            + "sha256:417ff17d0985b9c6252d669c2ba0cd36cdd85e6731185b38f80f7d75af500ec1)"))
+        #expect(!request.brief.contains("mn-9c53cb") && !request.brief.contains("mn-769096"))
+        let waiting = try #require(payload.item(id: "mn-a745b6"))
+        #expect(HolyMannaWorkerDispatch.refusal(for: waiting, context: context) == "This track is not ready to claim (waiting).")
+        #expect(HolyMannaWorkerDispatch.refusal(for: try #require(payload.item(id: "mn-9c53cb")), context: context) == nil)
+        #expect(HolyMannaWorkerDispatch.refusal(for: try #require(payload.item(id: "mn-769096")), context: context)
+                == "This item is not ready to claim (waiting).")
+        let sections = HolyMannaBoardPresentation.sections(state: payload, filter: .live, track: nil, grep: "")
+        #expect(sections.first { $0.id == "next" }?.items.map(\.id) == ["mn-88a25d", "mn-9c53cb"])
+    }
+
 }
 
 private let context = HolyMannaBoardContext(boardRoot: "/synthetic/board", remoteHost: nil)
@@ -715,18 +952,84 @@ private func actionShell(_ script: String, shell: String = "/bin/sh", flags: [St
 }
 
 private func itemJSON(id: String = "mn-123456", title: String = "ready work", kind: String = "item",
-                      status: String = "open", claimant: String? = nil) -> [String: Any] {
+                      status: String = "open", claimant: String? = nil,
+                      track: String? = nil, trackTitle: String? = nil) -> [String: Any] {
     var value: [String: Any] = ["id": id, "title": title, "title_plain": title, "status": status,
         "effective": status == "open" ? "ready" : status, "kind": kind, "decision": false,
         "blocked_by": [], "blockers": [], "dependents": [], "commits": [],
         "prompt": ".handoff/work.md", "handoff_digest": "sha256:synthetic", "handoff_exists": true]
     value["claimed_by"] = claimant
+    value["track"] = track
+    value["track_title"] = trackTitle
     return value
 }
 
 private func item(kind: String = "item", status: String = "open", claimant: String? = nil) throws -> HolyMannaBoardItem {
     try JSONDecoder().decode(HolyMannaBoardItem.self, from: JSONSerialization.data(
         withJSONObject: itemJSON(kind: kind, status: status, claimant: claimant)))
+}
+
+/// A paired track row as `agent-do manna state --json` shapes it (agent-do
+/// 8e78689): kind and type both read "track", the derived `children` summary
+/// rides along, and Holy reads none of it.
+private func trackJSON(id: String = "mn-7a0000", title: String = "Alpha program", status: String = "open",
+                       claimant: String? = nil) -> [String: Any] {
+    var value: [String: Any] = ["id": id, "title": title, "title_plain": title, "status": status,
+        "effective": status == "open" ? "ready" : (status == "in_progress" ? "active" : status),
+        "kind": "track", "type": "track", "decision": false, "managed": NSNull(),
+        "blocked_by": [], "blockers": [], "dependents": [], "commits": [], "relations": [],
+        "prompt": ".handoff/track.md", "handoff_digest": "sha256:track", "handoff_exists": true,
+        "children": ["total": 2, "done": 0, "open": 2, "eligible": ["mn-7a0001"], "next": "mn-7a0001", "held": [],
+                     "waiting": [["id": "mn-7a0002", "blocked_by": ["mn-7a0001"], "missing": [], "cycle": false]],
+                     "decisions": [], "dreams": 0, "added_since_claim": [], "stall": NSNull()]]
+    value["claimed_by"] = claimant
+    return value
+}
+
+private func track(overriding fields: [String: Any] = [:]) throws -> HolyMannaBoardItem {
+    let row = trackJSON().merging(fields) { _, replacement in replacement }
+    return try JSONDecoder().decode(HolyMannaBoardItem.self, from: JSONSerialization.data(withJSONObject: row))
+}
+
+/// The board `agent-do manna state --json` produced for a paired track on
+/// 2026-11-04 (agent-do 8e78689), in synthetic ids: the ready track and its
+/// eligible child both sit in `next`, the blocked child waits in a wave, and
+/// the `tracks` bucket lists children only, never the track row itself.
+private func trackStateJSON(claimed: Bool = false, trackDigest: String = "sha256:track") throws -> String {
+    var track = trackJSON(status: claimed ? "in_progress" : "open", claimant: claimed ? "codex-owner" : nil)
+    track["handoff_digest"] = trackDigest
+    let first = itemJSON(id: "mn-7a0001", title: "first child", track: "mn-7a0000", trackTitle: "Alpha program")
+    var second = itemJSON(id: "mn-7a0002", title: "second child", status: "blocked", track: "mn-7a0000", trackTitle: "Alpha program")
+    second["effective"] = "waiting"
+    second["blocked_by"] = ["mn-7a0001"]
+    second["blockers"] = [["id": "mn-7a0001", "status": "open", "title": "first child"]]
+    let value: [String: Any] = ["success": true, "generated_at": "now", "name": "board", "root": context.boardRoot!,
+        "total": 3, "counts": [:], "status_counts": [:],
+        "now": claimed ? [track] : [], "next": claimed ? [first] : [track, first],
+        "waves": [["wave": 1, "items": [second]]], "dreams": [], "decisions": [], "peers": [], "attention": [:], "coord": [:],
+        "tracks": [["id": "mn-7a0000", "title": "Alpha program", "status": claimed ? "in_progress" : "open", "items": [first, second]]],
+        "drift": ["present": false, "count": 0, "kinds": [:], "findings": []],
+        "git": ["dirty_paths": 0, "is_repo": true], "board": [:], "all": [track, first, second]]
+    return String(bytes: try JSONSerialization.data(withJSONObject: value), encoding: .utf8)!
+}
+
+// Verbatim `all` rows from `agent-do manna state --json` on a scratch board, 2026-11-04 (agent-do 8e78689).
+private let realReadyTrackRow = #"{"blocked_by":[],"blockers":[],"children":{"added_since_claim":[],"decisions":[],"done":0,"dreams":0,"eligible":["mn-9c53cb"],"held":[],"next":"mn-9c53cb","open":2,"stall":null,"total":2,"waiting":[{"blocked_by":["mn-9c53cb"],"cycle":false,"id":"mn-769096","missing":[]}]},"claimant":null,"commits":[],"created_at":"2026-11-04T17:16:22.229979Z","decision":false,"dependents":[],"description":"Ship the alpha program end to end","effective":"ready","handoff_digest":"sha256:417ff17d0985b9c6252d669c2ba0cd36cdd85e6731185b38f80f7d75af500ec1","handoff_exists":true,"id":"mn-88a25d","kind":"track","managed":null,"order":null,"prompt":".handoff/mn-88a25d-alpha-program.md","relations":[],"source":"track dispatch fixture","status":"open","title":"Alpha program","title_plain":"Alpha program","track_title":null,"type":"track","updated_at":"2026-11-04T17:16:22.245802Z"}"#
+private let realEligibleChildRow = #"{"blocked_by":[],"blockers":[],"claimant":null,"commits":[],"created_at":"2026-11-04T17:16:22.651579Z","decision":false,"dependents":["mn-769096"],"description":"first child","effective":"ready","handoff_digest":"sha256:ab9e9efe86d7c51745aac989c6fb7720a074828f6dba61bd1f35e43ed5394b8f","handoff_exists":true,"id":"mn-9c53cb","kind":"item","managed":null,"order":null,"prompt":".handoff/mn-9c53cb-child-a.md","relations":[],"status":"open","title":"Child A","title_plain":"Child A","track":"mn-88a25d","track_title":"Alpha program","updated_at":"2026-11-04T17:16:22.666309Z"}"#
+private let realBlockedChildRow = #"{"blocked_by":["mn-9c53cb"],"blockers":[{"id":"mn-9c53cb","status":"open","title":"Child A"}],"claimant":null,"commits":[],"created_at":"2026-11-04T17:16:23.058610Z","decision":false,"dependents":[],"description":"second child","effective":"waiting","handoff_digest":"sha256:d2b5c8daa74984413b8972b3dc0dbc25526d0de7f1acfd6256b41b06b15e596b","handoff_exists":true,"id":"mn-769096","kind":"item","managed":null,"order":null,"prompt":".handoff/mn-769096-child-b.md","relations":[],"status":"blocked","title":"Child B","title_plain":"Child B","track":"mn-88a25d","track_title":"Alpha program","updated_at":"2026-11-04T17:16:23.461398Z"}"#
+private let realEmptyTrackRow = #"{"blocked_by":[],"blockers":[],"children":{"added_since_claim":[],"decisions":[],"done":0,"dreams":0,"eligible":[],"held":[],"next":null,"open":0,"stall":"no items in this track","total":0,"waiting":[]},"claimant":null,"commits":[],"created_at":"2026-11-04T17:16:23.798645Z","decision":false,"dependents":[],"description":"a track with no items","effective":"waiting","handoff_digest":"sha256:069e24f800c111568a18c2d370cd148b3f45f951017be6e009d96eae53054315","handoff_exists":true,"id":"mn-a745b6","kind":"track","managed":null,"order":null,"prompt":".handoff/mn-a745b6-empty-program.md","relations":[],"status":"open","title":"Empty program","title_plain":"Empty program","track_title":null,"type":"track","updated_at":"2026-11-04T17:16:23.812489Z"}"#
+
+private func realTrackStateJSON() -> String {
+    """
+    {"success":true,"generated_at":"2026-11-04T17:16:25Z","name":"track-fixture","root":"\(context.boardRoot!)","total":4,
+     "counts":{},"status_counts":{},"now":[],"next":[\(realReadyTrackRow),\(realEligibleChildRow)],
+     "waves":[{"wave":1,"items":[\(realBlockedChildRow),\(realEmptyTrackRow)]}],
+     "dreams":[],"decisions":[],"peers":[],"attention":{},"coord":{},
+     "tracks":[{"id":"mn-88a25d","title":"Alpha program","status":"open","items":[\(realEligibleChildRow),\(realBlockedChildRow)]},
+               {"id":"mn-a745b6","title":"Empty program","status":"open","items":[]}],
+     "drift":{"present":false,"count":0,"kinds":{},"findings":[]},"git":{"dirty_paths":0,"is_repo":true},"board":{},
+     "all":[\(realReadyTrackRow),\(realEligibleChildRow),\(realBlockedChildRow),\(realEmptyTrackRow)]}
+    """
 }
 
 /// The synthetic board root is not on disk; store fixtures that dispatch into

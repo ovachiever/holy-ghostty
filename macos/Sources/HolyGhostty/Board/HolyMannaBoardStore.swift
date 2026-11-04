@@ -570,7 +570,7 @@ final class HolyMannaBoardModeStore: ObservableObject {
                 guard self.context == request.context else { return }
                 guard fresh.root == request.context.boardRoot,
                       let item = fresh.item(id: request.item.id) else {
-                    throw HolyMannaAskError.unavailable("The item is no longer on this board.")
+                    throw HolyMannaAskError.unavailable("The \(request.item.kind) is no longer on this board.")
                 }
                 if let reason = HolyMannaWorkerDispatch.refusal(for: item, context: request.context) {
                     throw HolyMannaAskError.unavailable(reason)

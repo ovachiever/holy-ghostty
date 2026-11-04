@@ -214,57 +214,127 @@ struct HolyMannaWorkerDispatch: Equatable {
     let context: HolyMannaBoardContext
     let profile: HolyMannaWorkerProfile
 
+    /// The kinds this flow may claim and build, named rather than inferred.
+    /// Items always; tracks since agent-do mn-9b4359 (8e78689) made a track
+    /// carrying a sealed dispatch work order a claimable, launchable
+    /// whole-track assignment through the same board flow. Dreams are never
+    /// claimable, and a kind this list does not name is refused, never guessed.
+    static let dispatchableKinds: Set<String> = ["item", "track"]
+
+    static func isTrack(_ item: HolyMannaBoardItem) -> Bool { item.kind == "track" }
+
     static func refusal(for item: HolyMannaBoardItem, context: HolyMannaBoardContext) -> String? {
         if item.kind == "dream" { return "Dreams cannot be claimed. Promote this dream before building it." }
         if item.status == "in_progress" || item.claimedBy != nil {
             return "Claimed by \(item.claimant?.label ?? item.claimedBy ?? "another worker")."
         }
-        guard item.kind == "item", item.status == "open", item.effective == "ready" else {
-            return "This item is not ready to claim (\(item.effective))."
+        guard dispatchableKinds.contains(item.kind) else {
+            let kind = item.kind.isEmpty ? "missing" : "“\(item.kind)”"
+            return "Only an item or a track can be claimed and built; this row's kind is \(kind)."
+        }
+        // The core derives an unpaired track as `track`, never `ready`: it is
+        // an organizational container until it carries a sealed work order.
+        // Name the remedy, as `agent-do manna claim` does for the same track.
+        if isTrack(item), item.effective == "track" {
+            if item.prompt?.isEmpty != false {
+                return "This track has no dispatch work order. "
+                    + "Attach one with agent-do manna handoff attach \(item.id) before building it."
+            }
+            if item.handoffDigest?.isEmpty != false {
+                return "Seal the track's dispatch work order (agent-do manna handoff seal \(item.id)) before starting a worker."
+            }
+        }
+        guard item.status == "open", item.effective == "ready" else {
+            return "This \(item.kind) is not ready to claim (\(item.effective))."
         }
         guard let root = context.boardRoot, root.hasPrefix("/"), !root.contains("\u{0}") else {
             return "The board needs an absolute repository path."
         }
         guard let prompt = item.prompt, !prompt.isEmpty, item.handoffExists != false else {
-            return "This item needs a handoff before a worker can start."
+            return "This \(item.kind) needs a handoff before a worker can start."
         }
         guard item.handoffDigest?.isEmpty == false else { return "Seal the handoff before starting a worker." }
         return nil
     }
 
+    var isTrack: Bool { Self.isTrack(item) }
+
     var confirmation: String {
-        "Start a new \(profile.runtime.rawValue) worker (intelligence \(profile.level.rawValue), model \(profile.resolvedModel)) "
-            + "in \(context.remoteHost.map { "\($0):" } ?? "")\(context.boardRoot ?? "") for \(item.id)? "
+        let opening = "Start a new \(profile.runtime.rawValue) worker (intelligence \(profile.level.rawValue), model \(profile.resolvedModel)) "
+            + "in \(context.remoteHost.map { "\($0):" } ?? "")\(context.boardRoot ?? "")"
+        if isTrack {
+            return opening + " for track \(item.id)? "
+                + "The worker will claim the track first and read \(item.prompt ?? ""), then claim and build its items "
+                + "one at a time in dependency order; no item workers are opened automatically. "
+                + "No launches, installs, screenshots, or push."
+        }
+        return opening + " for \(item.id)? "
             + "The worker will claim first and read \(item.prompt ?? ""). No launches, installs, screenshots, or push."
     }
 
+    /// One startup argument. The item brief is unchanged by track support; a
+    /// track brief passes the track id and its sealed work order, which
+    /// governs how the worker claims the track's items one at a time (agent-do
+    /// mn-9b4359). Holy launches one worker and never a worker per child.
     var brief: String {
-        """
-        Claim and build \(item.id) in \(context.boardRoot ?? "").
-
-        Worker profile: \(profile.runtime.rawValue), intelligence level \(profile.level.rawValue), model \(profile.resolvedModel).
-
-        First run: agent-do manna claim \(item.id)
-        If the claim fails or another worker owns the item, stop and report the refusal. Never steal a claim.
-        Then read the sealed handoff at \(item.prompt ?? "") (expected binding \(item.handoffDigest ?? "")).
-        Verify the handoff against canonical Manna state; if missing, changed, or unsealed, stop and report.
-        Read the nearest AGENTS.md and obey the repository's work order.
-        Establish agent-do coord focus and path claims before editing. Preserve other workers' changes.
-        Implement the handoff's acceptance requirements and keep the tree buildable.
-        Run focused test suites only, using the repository's canonical validation commands.
-        Execute them: the receipt is an executed run (xcodebuild test), never build-for-testing alone.
-        App-hosted test targets start their test host when executed; that is expected and is not an app launch.
-        No launches of the installed app, installs, screenshots, or live session spawning mid-lane.
-        Coordinate the live/visual acceptance pass at close.
-        Commit the verified change with a Conventional Commit and this exact trailer:
-        Manna: \(item.id)
-        Never push or create a pull request.
-        Update and seal the handoff with verification receipts. Mark done only after required acceptance is verified.
-        Standard report: outcome; changes; focused test/build commands and actual results; commit;
-        remaining acceptance or blockers. Distinguish compiled tests from executed tests.
-        Include Lessons logged: N (new) | Decisions logged: N (new).
-        End the report with TL;DR (12th grade): a plain-language summary.
-        """
+        let noun = isTrack ? "track" : "item"
+        var lines = [
+            "Claim and build \(item.id) in \(context.boardRoot ?? "").",
+            "",
+            "Worker profile: \(profile.runtime.rawValue), intelligence level \(profile.level.rawValue), model \(profile.resolvedModel).",
+            "",
+            "First run: agent-do manna claim \(item.id)",
+            "If the claim fails or another worker owns the \(noun), stop and report the refusal. Never steal a claim.",
+            "Then read the sealed handoff at \(item.prompt ?? "") (expected binding \(item.handoffDigest ?? "")).",
+            "Verify the handoff against canonical Manna state; if missing, changed, or unsealed, stop and report.",
+        ]
+        if isTrack {
+            lines += [
+                "\(item.id) is a track: that handoff is the whole-track dispatch work order, and it governs this assignment.",
+                "Follow its protocol exactly. agent-do manna show \(item.id) --json names children.next, the one item to claim now.",
+                "Claim that item individually, build it under its own sealed handoff, commit it with its own trailer (Manna: <item-id>),",
+                "close it, re-read the board, and continue while children.next is non-null: one worker, one item at a time, in dependency order.",
+                "Never open other workers for the track's items, and never claim an item the board does not list as eligible.",
+            ]
+        }
+        lines += [
+            "Read the nearest AGENTS.md and obey the repository's work order.",
+            "Establish agent-do coord focus and path claims before editing. Preserve other workers' changes.",
+            isTrack ? "Implement each item's acceptance requirements and keep the tree buildable."
+                : "Implement the handoff's acceptance requirements and keep the tree buildable.",
+            "Run focused test suites only, using the repository's canonical validation commands.",
+            "Execute them: the receipt is an executed run (xcodebuild test), never build-for-testing alone.",
+            "App-hosted test targets start their test host when executed; that is expected and is not an app launch.",
+            "No launches of the installed app, installs, screenshots, or live session spawning mid-lane.",
+            "Coordinate the live/visual acceptance pass at close.",
+        ]
+        if isTrack {
+            lines += [
+                "Commit each item's verified change with a Conventional Commit and that item's own trailer (Manna: <item-id>).",
+                "Use this exact trailer only on a commit that advances the track itself:",
+                "Manna: \(item.id)",
+                "Never push or create a pull request.",
+                "Update and seal the track handoff only when continuation context changed. Run agent-do manna done \(item.id) "
+                    + "only when every item in the track is done; when children.next is null while items remain open, record the "
+                    + "blocker in the handoff, reseal, and release the track with agent-do manna abandon \(item.id).",
+                "Standard report: outcome; items claimed, built, and closed; focused test/build commands and actual results; commits;",
+                "remaining items, acceptance, or blockers. Distinguish compiled tests from executed tests.",
+            ]
+        } else {
+            lines += [
+                "Commit the verified change with a Conventional Commit and this exact trailer:",
+                "Manna: \(item.id)",
+                "Never push or create a pull request.",
+                "Update and seal the handoff with verification receipts. Mark done only after required acceptance is verified.",
+                "Standard report: outcome; changes; focused test/build commands and actual results; commit;",
+                "remaining acceptance or blockers. Distinguish compiled tests from executed tests.",
+            ]
+        }
+        lines += [
+            "Include Lessons logged: N (new) | Decisions logged: N (new).",
+            "End the report with TL;DR (12th grade): a plain-language summary.",
+        ]
+        return lines.joined(separator: "\n")
     }
 
     func launchSpec(executablePath: String) throws -> HolySessionLaunchSpec {
