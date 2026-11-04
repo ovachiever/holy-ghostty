@@ -480,15 +480,13 @@ struct HolyWorkspaceRootView: View {
     }
 
     /// The footer must survive any roster width down to `rosterMinWidth`:
-    /// an oversized SwiftUI child overflows its frame centred, clipping both
-    /// edges, so the row degrades explicitly instead — full row, then the
-    /// row without the phase text, then the same row made scrollable.
+    /// keep Panes leading and Sort trailing, with scrolling at narrow widths.
+    /// Selected-session status belongs in the rail beneath the terminal.
     private var leftRailViewControls: some View {
         ViewThatFits(in: .horizontal) {
-            railControlsRow(showsStatus: true)
-            railControlsRow(showsStatus: false)
+            railControlsRow
             ScrollView(.horizontal, showsIndicators: false) {
-                railControlsRow(showsStatus: false)
+                railControlsRow
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -502,19 +500,8 @@ struct HolyWorkspaceRootView: View {
         }
     }
 
-    private func railControlsRow(showsStatus: Bool) -> some View {
+    private var railControlsRow: some View {
         HStack(spacing: 0) {
-            if showsStatus, let selected = store.selectedSession {
-                Text(selected.compactStatusText)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(statusColor(for: selected.phase))
-                    .lineLimit(1)
-                    .fixedSize()
-                    .help(selected.activityHelpText)
-
-                Spacer(minLength: 12)
-            }
-
             Text("Panes:")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(HolyGhosttyTheme.textTertiary)
@@ -1223,23 +1210,6 @@ struct HolyWorkspaceRootView: View {
         #endif
 
         Ghostty.moveFocus(to: session.surfaceView)
-    }
-
-    private func statusColor(for phase: HolySessionPhase) -> Color {
-        guard let selected = store.selectedSession else { return HolyGhosttyTheme.textTertiary }
-
-        switch phase {
-        case .active:
-            return HolyGhosttyTheme.textTertiary
-        case .working:
-            return statusRailState(for: selected).kind.holyColor
-        case .waitingInput:
-            return statusRailState(for: selected).kind.holyColor
-        case .completed:
-            return HolyAgentPalette.done
-        case .failed:
-            return HolyGhosttyTheme.danger
-        }
     }
 
     private func statusRailState(for session: HolySession) -> HolySessionAttentionPresentation {
