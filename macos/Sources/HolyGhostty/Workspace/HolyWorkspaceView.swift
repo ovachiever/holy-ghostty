@@ -14,24 +14,6 @@ private enum HolyWorkspaceLayout {
     static let titlebarControlInset: CGFloat = 42
 }
 
-private struct HolyWorkspaceSplitHandle: View {
-    @State private var isHovering = false
-
-    var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(HolyGhosttyTheme.border.opacity(isHovering ? 0.9 : 0.65))
-
-            Capsule(style: .continuous)
-                .fill(HolyGhosttyTheme.textTertiary.opacity(isHovering ? 0.48 : 0.16))
-                .frame(width: 3, height: 40)
-        }
-        .contentShape(Rectangle())
-        .onHover { isHovering = $0 }
-        .help("Drag to resize session sidebar")
-    }
-}
-
 #if os(macOS)
 private struct HolyWindowDragRegion: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
@@ -281,43 +263,39 @@ struct HolyWorkspaceRootView: View {
                 .background(HolyGhosttyTheme.bgElevated)
 
                 if !rosterCollapsed {
-                    HolyWorkspaceSplitHandle()
-                        .frame(width: HolyWorkspaceLayout.splitHandleWidth)
-                        .gesture(
-                            DragGesture(minimumDistance: 1)
-                                .onChanged { value in
-                                    let startWidth = rosterDragStartWidth ?? expandedRosterWidth
-                                    rosterDragStartWidth = startWidth
-                                    setRosterWidth(startWidth + value.translation.width, availableWidth: geometry.size.width)
-                                }
-                                .onEnded { _ in
-                                    rosterDragStartWidth = nil
-                                }
-                        )
+                    HolyWorkspaceSplitHandle(
+                        help: "Drag to resize session sidebar",
+                        onDrag: { translation in
+                            let startWidth = rosterDragStartWidth ?? expandedRosterWidth
+                            rosterDragStartWidth = startWidth
+                            setRosterWidth(startWidth + translation, availableWidth: geometry.size.width)
+                        },
+                        onEnd: { rosterDragStartWidth = nil }
+                    )
+                    .frame(width: HolyWorkspaceLayout.splitHandleWidth)
+                    .frame(maxHeight: .infinity)
                 }
 
                 mainWorkspaceContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if store.rightPanelSelection != nil {
-                    HolyWorkspaceSplitHandle()
-                        .frame(width: HolyWorkspaceLayout.splitHandleWidth)
-                        .gesture(
-                            DragGesture(minimumDistance: 1)
-                                .onChanged { value in
-                                    let startWidth = inboxDragStartWidth
-                                        ?? clampedInboxWidth(for: geometry.size.width, rosterWidth: rosterWidth)
-                                    inboxDragStartWidth = startWidth
-                                    setInboxWidth(
-                                        startWidth - value.translation.width,
-                                        availableWidth: geometry.size.width,
-                                        rosterWidth: rosterWidth
-                                    )
-                                }
-                                .onEnded { _ in
-                                    inboxDragStartWidth = nil
-                                }
-                        )
+                    HolyWorkspaceSplitHandle(
+                        help: "Drag to resize the right panel",
+                        onDrag: { translation in
+                            let startWidth = inboxDragStartWidth
+                                ?? clampedInboxWidth(for: geometry.size.width, rosterWidth: rosterWidth)
+                            inboxDragStartWidth = startWidth
+                            setInboxWidth(
+                                startWidth - translation,
+                                availableWidth: geometry.size.width,
+                                rosterWidth: rosterWidth
+                            )
+                        },
+                        onEnd: { inboxDragStartWidth = nil }
+                    )
+                    .frame(width: HolyWorkspaceLayout.splitHandleWidth)
+                    .frame(maxHeight: .infinity)
 
                     HolyWorkspaceRightPanelHost(store: store)
                         .frame(width: clampedInboxWidth(for: geometry.size.width, rosterWidth: rosterWidth))
@@ -480,16 +458,19 @@ struct HolyWorkspaceRootView: View {
     }
 
     /// The footer must survive any roster width down to `rosterMinWidth`:
-    /// keep Panes leading and Sort trailing, with scrolling at narrow widths.
+    /// keep Panes and Sort together and centered, stacking at narrow widths.
     /// Selected-session status belongs in the rail beneath the terminal.
     private var leftRailViewControls: some View {
         ViewThatFits(in: .horizontal) {
             railControlsRow
-            ScrollView(.horizontal, showsIndicators: false) {
-                railControlsRow
+                .fixedSize(horizontal: true, vertical: false)
+            VStack(spacing: 4) {
+                paneLayoutControls
+                rosterSortControls
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .center)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(HolyGhosttyTheme.bgElevated)
@@ -501,6 +482,13 @@ struct HolyWorkspaceRootView: View {
     }
 
     private var railControlsRow: some View {
+        HStack(spacing: 32) {
+            paneLayoutControls
+            rosterSortControls
+        }
+    }
+
+    private var paneLayoutControls: some View {
         HStack(spacing: 0) {
             Text("Panes:")
                 .font(.system(size: 10, weight: .semibold))
@@ -561,20 +549,19 @@ struct HolyWorkspaceRootView: View {
                 }
             }
 
-            Spacer(minLength: 6)
+        }
+    }
 
-            // The roster filter and the session count, bottom right
-            // (Erik, 2026-09-02); the three faces moved up beside the actions.
-            HStack(spacing: 4) {
-                Text("Sort:")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                HolyRosterLayoutSwitcher()
-                Text("\(store.sessions.count)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                    .lineLimit(1)
-            }
+    private var rosterSortControls: some View {
+        HStack(spacing: 4) {
+            Text("Sort:")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(HolyGhosttyTheme.textTertiary)
+            HolyRosterLayoutSwitcher()
+            Text("\(store.sessions.count)")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                .lineLimit(1)
         }
     }
 
