@@ -7,7 +7,7 @@ base_commit: 003c39871e3dc7a70d48557aebd8ad4b191a38e1
 scope: 'Board: allow sealed ready tracks through existing Claim & build dispatch'
 inputs:
 - Counterpart to agent-do mn-9b4359; Erik optional track claim workflow
-binding: sha256:ee6bd8494edfa83ddf2581bc2f62f30075b8b137752712de7ba383d393d74e46
+binding: sha256:46180b45f092e42c949f861cd3dcd6a309c58be3b00ce29dcf7c0d6e8d808065
 ---
 
 # Handoff: Board: allow sealed ready tracks through existing Claim & build dispatch
@@ -82,5 +82,9 @@ Staged by exact path: the two sources, the test file, this handoff. Trailer `Man
 1. Independent review of this submission, and agent-do-side review (mn-9b4359) accepted before end-to-end completion is claimed.
 2. Installed/live acceptance: build and install Holy, open the Board on a board holding a paired ready track (after `agent-do manna handoff attach <track>` on a track with a claimable item), select the track row, Claim & build, confirm the dialog names the track, one worker opens whose first command is `agent-do manna claim <track>`, the track reads active while its items stay open until that worker claims them one at a time. No install, launch, screenshot, or live spawn was performed in this lane.
 3. mn-8993cd: the two pre-existing link-suite failures above.
+
+### Acceptance and close (2026-11-04 12:50 CST)
+
+Erik accepted the submission ("accepted, close"). The claim-holder closes the item with `agent-do manna done mn-72a933` directly after this seal, pinned to the `manna assess` digest taken at that moment, over the landed trailer commits 553e20f8c (source) and 12f579714 (receipts). The installed/live acceptance pass is its own item, mn-d8daed `field check: Claim & build on a ready sealed track in the installed Holy — one track worker opens, no child workers (mn-72a933 acceptance)`, on track mn-9a97cc, because this lane was barred from install, launch, screenshots, and live worker spawns. agent-do-side review of mn-9b4359 is tracked on the agent-do board, not here. `.manna/` paperwork stays uncommitted for the orchestrator's chore(manna) commit: the board files also carry another lane's rows.
 
 Lessons logged: 4 (new) | Decisions logged: 3 (new).
