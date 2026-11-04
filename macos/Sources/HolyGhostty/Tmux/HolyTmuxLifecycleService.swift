@@ -64,15 +64,14 @@ struct HolyTmuxLifecycleFailure: Error, Sendable, Equatable {
     }
 }
 
-/// How a verified kill concluded. Both cases are inventory-proven absence;
-/// they differ only in whether this call did the killing.
+/// How removal was confirmed: an acknowledged kill, or an exact-target
+/// absence response from a reachable server. Connection failures prove neither.
 enum HolyTmuxKillOutcome: Sendable, Equatable {
-    /// kill-session succeeded and a polled has-session inventory proved the
-    /// session gone.
+    /// kill-session acknowledged removal and verification did not find the
+    /// target still present. Killing the last session may stop the server.
     case killed
-    /// The server or session was already gone before the kill ran (dead
-    /// server, missing session). Absence is equally proven; the kill was a
-    /// no-op.
+    /// A reachable server reported the exact session missing before the kill
+    /// ran. An unreachable server is a failure, never this outcome.
     case alreadyAbsent
 }
 
@@ -99,9 +98,9 @@ enum HolyTmuxLifecycleService {
     static let defaultKillTimeout: TimeInterval = 12
     static let defaultProbeTimeout: TimeInterval = 8
 
-    /// Kills the exact identity and returns only after a polled inventory
-    /// proves the session absent (or reports the precise failure stage).
-    /// A dead server or already-missing session counts as proven absence.
+    /// Kills the exact identity and checks that it is no longer present.
+    /// A successful kill acknowledgement permits the last server session to
+    /// exit. A failed connection alone never authorizes a successful result.
     static func killVerified(
         _ identity: HolyTmuxLiveIdentity,
         timeout: TimeInterval = defaultKillTimeout
@@ -460,11 +459,11 @@ struct HolyTmuxLifecycleCommand: Sendable {
         return arguments
     }
 
-    /// tmux messages that positively prove the target cannot exist: the
-    /// server is not running, its socket is gone, or the exact session name
-    /// is unknown to a live server. Anything else stays a failure.
+    /// Only a live server's exact-target lookup failure proves absence.
+    /// A missing, refused or inaccessible socket leaves membership unknown.
+    /// Anchor the diagnostic so words in a socket path cannot grant authority.
     private static let absenceCasePatterns = """
-    *"no server running"*|*"error connecting to"*|*"failed to connect to server"*|*"can't find session"*|*"session not found"*
+    "can't find session:"*|"session not found:"*
     """
 
     private static func killScript(killCommand: String, probeCommand: String) -> String {

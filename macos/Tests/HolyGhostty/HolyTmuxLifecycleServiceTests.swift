@@ -67,6 +67,24 @@ private struct IsolatedTmuxServer {
             sessionName: sessionName
         ))
     }
+
+    func socketURL() throws -> URL {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-lc", "tmux -L \(socketName) display-message -p '#{socket_path}'"]
+        process.environment = HolyTmuxLifecycleService.scrubbedTmuxEnvironment(ProcessInfo.processInfo.environment)
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        try #require(process.terminationStatus == 0)
+        let path = try #require(String(data: data, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = URL(fileURLWithPath: path)
+        try #require(url.lastPathComponent == socketName)
+        return url
+    }
 }
 
 // The reusable verified-kill primitive. The roster kill flow, the Hosts
@@ -188,14 +206,66 @@ struct HolyTmuxLifecycleServiceTests {
     }
 
     @Test(.enabled(if: tmuxAvailableForLifecycleServiceTests))
-    func killVerifiedOnDeadServerSocketIsAlreadyAbsent() async throws {
+    func killVerifiedOnMissingServerSocketReportsFailure() async throws {
         let server = IsolatedTmuxServer()
 
         let result = await HolyTmuxLifecycleService.killVerified(
             try server.identity(for: "ghost-session")
         )
 
-        #expect(result == .success(.alreadyAbsent))
+        guard case let .failure(failure) = result else {
+            Issue.record("A missing socket cannot prove that the session is gone")
+            return
+        }
+        #expect(failure.stage == .kill)
+        #expect(failure.socketName == server.socketName)
+        #expect(failure.stderr?.isEmpty == false)
+    }
+
+    @Test(.enabled(if: tmuxAvailableForLifecycleServiceTests), arguments: [false, true])
+    func inaccessibleSocketNeverProvesAbsenceOrSuccessfulKill(refused: Bool) async throws {
+        let server = IsolatedTmuxServer()
+        defer { server.destroy() }
+        let name = "still-alive"
+        try #require(server.createSession(name))
+        let identity = try server.identity(for: name)
+        let socket = try server.socketURL()
+        let parkedSocket = socket.appendingPathExtension("parked")
+        try FileManager.default.moveItem(at: socket, to: parkedSocket)
+        do {
+            // Only this test's UUID socket is moved. The actual tmux server
+            // and its session stay alive throughout both failure fixtures.
+            var installedRefusal = false
+            defer {
+                if installedRefusal { try? FileManager.default.removeItem(at: socket) }
+                try? FileManager.default.moveItem(at: parkedSocket, to: socket)
+            }
+            if refused {
+                // A non-listening endpoint produces a real ECONNREFUSED.
+                try Data().write(to: socket, options: .withoutOverwriting)
+                installedRefusal = true
+            }
+            let kill = await HolyTmuxLifecycleService.killVerified(identity)
+            if case let .failure(failure) = kill {
+                #expect(failure.stage == .kill)
+                #expect(failure.socketName == server.socketName)
+                #expect(failure.stderr?.contains(server.socketName) == true)
+            } else {
+                Issue.record("An unreachable live server must not return a successful kill")
+            }
+            let probe = await HolyTmuxLifecycleService.verifyLiveIdentity(identity)
+            if case let .undetermined(failure) = probe {
+                #expect(failure.stage == .probe)
+                #expect(failure.socketName == server.socketName)
+            } else {
+                Issue.record("An unreachable live server must remain unknown")
+            }
+            let polled = await HolyTmuxLifecycleService.pollUntilAbsent(identity, timeout: 0.15, interval: 0.05)
+            if case .undetermined = polled {} else {
+                Issue.record("Repeated connection failures must not turn into absence")
+            }
+        }
+        #expect(server.hasSession(name))
     }
 
     @Test(.enabled(if: tmuxAvailableForLifecycleServiceTests))
@@ -204,6 +274,7 @@ struct HolyTmuxLifecycleServiceTests {
         defer { server.destroy() }
         let sessionName = "probe-\(UUID().uuidString.prefix(8).lowercased())"
         try #require(server.createSession(sessionName))
+        try #require(server.createSession("bystander"))
         let identity = try server.identity(for: sessionName)
 
         let before = await HolyTmuxLifecycleService.verifyLiveIdentity(identity)
@@ -221,6 +292,7 @@ struct HolyTmuxLifecycleServiceTests {
         defer { server.destroy() }
         let sessionName = "poll-\(UUID().uuidString.prefix(8).lowercased())"
         try #require(server.createSession(sessionName))
+        try #require(server.createSession("bystander"))
         let identity = try server.identity(for: sessionName)
 
         server.killSessionOutOfBand(sessionName)

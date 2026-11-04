@@ -183,7 +183,10 @@ struct HolyHostsDiscoveryTests {
         #expect(!latest.progress.inventoryComplete)
     }
 
-    @Test func unavailableScopesRetainTheirRowsAndCannotBecomeAuthoritativeEmpty() async throws {
+    @Test(arguments: [Reply.failure(1, "error connecting to fixture (Connection refused)"),
+                      .failure(1, "no server running on fixture"), .failure(1, "Permission denied"),
+                      .timeout, .output("malformed")])
+    func unavailableScopesRetainTheirRowsAndCannotBecomeAuthoritativeEmpty(failure: Reply) async throws {
         let snapshots = HostsDiscoverySnapshots()
         let host = HolyRemoteHostRecord(sshDestination: "localhost")
         let prior = try await HolyRemoteTmuxDiscoveryService.localHostsDiscoveryForTesting(
@@ -192,12 +195,22 @@ struct HolyHostsDiscoveryTests {
         )
         #expect(HolyHostsDiscoveryProgress(socketCount: 2).merging([], retaining: prior).count == 2)
         let fresh = try await HolyRemoteTmuxDiscoveryService.localHostsDiscoveryForTesting(
-            host: host, inventory: ["default": .failure(1, "unavailable"), "holy": .output("")],
+            host: host, inventory: ["default": failure, "holy": .output("")],
             details: [:], onProgress: { await snapshots.append($0, $1) }
         )
         let partial = try #require(await snapshots.entries.last)
         #expect(fresh.isEmpty)
         #expect(partial.progress.merging(fresh, retaining: prior).map(\.sessionName) == ["retained"])
+        let retainedID = UUID(), removedID = UUID()
+        let roster = [
+            HolyConvergeRosterEntry(sessionID: retainedID, matchKey: "local|default|retained",
+                                   hostKey: "local|default", localProcessExited: true),
+            HolyConvergeRosterEntry(sessionID: removedID, matchKey: "local|holy|removed",
+                                   hostKey: "local|holy", localProcessExited: true),
+        ]
+        #expect(HolyConvergePlanner.plan(roster: roster, discovered: [],
+            reachableHostKeys: Set(partial.progress.observedSocketNames.map { "local|\($0)" }))
+            == [.archive(sessionID: removedID)])
         do {
             _ = try await HolyRemoteTmuxDiscoveryService.localHostsDiscoveryForTesting(
                 host: host, inventory: ["default": .failure(1, "unavailable"), "holy": .timeout],
@@ -208,6 +221,8 @@ struct HolyHostsDiscoveryTests {
             let failed = try #require(await snapshots.entries.last)
             #expect(failed.progress.observedSocketNames.isEmpty)
             #expect(failed.progress.merging(failed.sessions, retaining: prior).count == 2)
+            #expect(HolyConvergePlanner.plan(roster: roster, discovered: [],
+                reachableHostKeys: Set(failed.progress.observedSocketNames.map { "local|\($0)" })).isEmpty)
         }
     }
 
