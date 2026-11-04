@@ -7,7 +7,7 @@ base_commit: 003c39871e3dc7a70d48557aebd8ad4b191a38e1
 scope: 'Board: allow sealed ready tracks through existing Claim & build dispatch'
 inputs:
 - Counterpart to agent-do mn-9b4359; Erik optional track claim workflow
-binding: sha256:f61f1152900edced52655eb70860496826580ce1bd4d4511993977788fea23bd
+binding: sha256:ee6bd8494edfa83ddf2581bc2f62f30075b8b137752712de7ba383d393d74e46
 ---
 
 # Handoff: Board: allow sealed ready tracks through existing Claim & build dispatch
@@ -75,7 +75,7 @@ All runs: `xcodebuild test -scheme Ghostty -destination 'platform=macOS' -parall
 
 ### Commit and closure
 
-Staged by exact path: the two sources, the test file, this handoff. Trailer `Manna: mn-72a933`; the commit is the one `git log --grep 'Manna: mn-72a933'` names. `.manna/` paperwork is left for the orchestrator's chore(manna) commit because the board files also carry another lane's uncommitted edits. Closure: `agent-do manna submit` for independent review; `done` deferred to acceptance as this work order requires.
+Staged by exact path: the two sources, the test file, this handoff. Trailer `Manna: mn-72a933`; the commit is the one `git log --grep 'Manna: mn-72a933'` names. `.manna/` paperwork is left for the orchestrator's chore(manna) commit because the board files also carry another lane's uncommitted edits. Code commit: 553e20f8c `fix(board): let a sealed ready track through Claim & build`. Closure: `agent-do manna submit --report … --revision 553e20f8c mn-72a933` was refused, `not a managed item (coordinator runs manna managed require mn-72a933 --check <name>)`, so the board cannot record SUBMITTED for this item as it stands. `done` was not run: this work order requires independent review and accepted agent-do-side review before completion is claimed. The item stays `in_progress` under claim `claude-971a7150aabc475f` with these receipts sealed; the reviewer closes it with `agent-do manna done mn-72a933` over the landed trailer commits, or a coordinator makes it managed and takes a submission.
 
 ### Remaining acceptance (not this lane's to claim)
 
@@ -83,4 +83,4 @@ Staged by exact path: the two sources, the test file, this handoff. Trailer `Man
 2. Installed/live acceptance: build and install Holy, open the Board on a board holding a paired ready track (after `agent-do manna handoff attach <track>` on a track with a claimable item), select the track row, Claim & build, confirm the dialog names the track, one worker opens whose first command is `agent-do manna claim <track>`, the track reads active while its items stay open until that worker claims them one at a time. No install, launch, screenshot, or live spawn was performed in this lane.
 3. mn-8993cd: the two pre-existing link-suite failures above.
 
-Lessons logged: 3 (new) | Decisions logged: 3 (new).
+Lessons logged: 4 (new) | Decisions logged: 3 (new).
