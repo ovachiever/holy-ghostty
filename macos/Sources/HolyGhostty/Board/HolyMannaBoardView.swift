@@ -349,7 +349,17 @@ struct HolyMannaBoardView: View {
             let sections = store.boardSections
             let showsAge = store.boardFilter == .recent
             let showsTrack = HolyLedgerResponsiveLayout.showsSecondaryColumn(windowWidth: windowWidth)
-            let fitted = Present.boardColumns(for: sections.flatMap(\.items), showsAge: showsAge)
+            // The sections are filtered by the search unless an answer is on
+            // screen (store.boardSections); the parent's label follows suit.
+            let trackContext = Present.trackContext(
+                state: state,
+                track: store.trackFilter,
+                grep: store.answer == nil ? store.grep : ""
+            )
+            let fitted = Present.boardColumns(
+                for: sections.flatMap(\.items) + (trackContext.map { [$0.track] } ?? []),
+                showsAge: showsAge
+            )
             let overrides = HolyLedgerColumnOverrides(json: columnOverridesJSON)
             let priorityLabel = showsAge ? "age" : "#"
             let fixedColumns = [
@@ -397,8 +407,23 @@ struct HolyMannaBoardView: View {
                     columnOverridesJSON = ""
                 }
             }
+            // The track the ledger is filtered to stays on screen as its own
+            // row: above the sections, outside their counts, selectable like
+            // any other row. The filter matches children, never the parent,
+            // so no section below can repeat it.
+            if let trackContext {
+                sheetHead("manna track", count: "", note: trackContext.note)
+                itemRow(
+                    trackContext.track,
+                    index: 0,
+                    columns: columns,
+                    showsTrack: showsTrack,
+                    showsAge: showsAge,
+                    dimFallback: dimFallback
+                )
+            }
             ForEach(sections) { section in
-                sheetHead(section.prompt, count: String(section.items.count))
+                sheetHead(section.prompt, count: String(section.items.count), note: section.note)
                 if section.items.isEmpty {
                     emptyLine(section.emptyText)
                 } else {
@@ -597,6 +622,14 @@ struct HolyMannaBoardView: View {
     /// wraps the platform view in a clipping `_NSGraphicsView` (hosting-view
     /// probe), and a ledger row is scanned and clicked, never selected, so
     /// selection is off here and stays on in the inspector.
+    ///
+    /// A track is recognizable at rest: a gold wash, a gold leading edge,
+    /// and the TRACK badge are on the row whether or not the pointer is.
+    /// Hover and selection only strengthen it. The treatment is flat fills
+    /// chosen by two booleans, with nothing animated and nothing measured
+    /// per row, so a ledger of tracks scrolls like a ledger of items. Gold
+    /// says kind and nothing else: the state stripe and the state word keep
+    /// their own colors and their own meaning beside it.
     private func itemRow(
         _ item: HolyMannaBoardItem,
         index: Int,
@@ -606,19 +639,28 @@ struct HolyMannaBoardView: View {
         dimFallback: Bool
     ) -> some View {
         let selected = store.selectedItemID == item.id && store.selectedPeerID == nil
+        let hovered = hoveredRowID == item.id
         let cell = Present.stateCell(for: item)
+        let isTrack = Present.isTrack(item)
+        // The faint gray falls under the contrast floor on the gold wash.
+        let quiet = isTrack ? Palette.muted : Palette.faint
         return HStack(alignment: .center, spacing: Metrics.columnGap) {
-            stripe(Present.stripeClass(for: item))
+            // A track's stripe steps aside for its gold edge and stays visible.
+            stripe(Present.stripeClass(for: item), alignment: isTrack ? .trailing : .leading)
             Text(item.id)
                 .foregroundStyle(Palette.muted)
                 .lineLimit(1)
                 .frame(width: columns.width("id"), alignment: .leading)
                 .clipped()
             VStack(alignment: .leading, spacing: Metrics.s1) {
-                Text(store.presentationDigest(for: item) ?? item.title)
-                    .foregroundStyle(dimFallback && !store.hasPresentationDigest(for: item) ? Palette.muted : Palette.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if isTrack {
+                    trackIdentity(item, cellWidth: columns.flexibleWidth)
+                } else {
+                    Text(store.presentationDigest(for: item) ?? item.title)
+                        .foregroundStyle(dimFallback && !store.hasPresentationDigest(for: item) ? Palette.muted : Palette.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
                 if let feedback = store.dispatchFeedback(for: item.id) {
                     Text(feedback.message)
                         .font(mono(10))
@@ -632,7 +674,7 @@ struct HolyMannaBoardView: View {
             .clipped()
             if showsTrack {
                 Text(Present.shortTrack(item.trackTitle))
-                    .foregroundStyle(Palette.faint)
+                    .foregroundStyle(quiet)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(width: columns.width("track"), alignment: .leading)
@@ -640,7 +682,7 @@ struct HolyMannaBoardView: View {
                     .help(item.trackTitle ?? "")
             }
             Group {
-                if selected || hoveredRowID == item.id {
+                if selected || hovered {
                     if item.status == "in_progress" {
                         Text(item.claimant?.label ?? item.claimedBy ?? "claimed")
                             .foregroundStyle(Palette.muted).lineLimit(1)
@@ -655,23 +697,94 @@ struct HolyMannaBoardView: View {
             .clipped()
             .help(store.workerRefusal(for: item) ?? cell.plain)
             Text(showsAge ? Present.ago(item.updatedAt) : Present.priorityText(item))
-                .foregroundStyle(Palette.faint)
+                .foregroundStyle(quiet)
                 .lineLimit(1)
                 .frame(width: columns.width("#"), alignment: .trailing)
                 .clipped()
         }
         .textSelection(.disabled)
         .frame(minHeight: Metrics.rowHeight)
-        .background(rowBackground(selected: selected, hovered: hoveredRowID == item.id, even: index % 2 == 1))
+        .background(
+            isTrack
+                ? trackWash(active: selected || hovered)
+                : rowBackground(selected: selected, hovered: hovered, even: index % 2 == 1)
+        )
+        .overlay {
+            if isTrack, selected || hovered {
+                Rectangle().strokeBorder(
+                    Palette.gold.opacity(selected ? 1 : Metrics.trackHoverBorderOpacity),
+                    lineWidth: 1
+                )
+            }
+        }
         .overlay(alignment: .leading) {
+            // Orange is selection on every row; a track at rest wears gold.
             if selected {
                 Rectangle().fill(Palette.select).frame(width: Metrics.selectionEdgeWidth)
+            } else if isTrack {
+                Rectangle().fill(Palette.gold).frame(width: Metrics.trackEdgeWidth)
             }
         }
         .contentShape(Rectangle())
         .onTapGesture { store.selectItem(item.id) }
         .onHover { hovering in setHover(item.id, hovering) }
         .help(item.title)
+    }
+
+    /// A track row's digest cell: the badge, the whole track's progress,
+    /// then the title. The badge and the progress hold their width and the
+    /// title truncates, so the row's kind and its count survive any width
+    /// its title does not; the cell clips whatever is left over.
+    private func trackIdentity(_ item: HolyMannaBoardItem, cellWidth: CGFloat) -> some View {
+        HStack(alignment: .center, spacing: Metrics.s2) {
+            trackBadge
+            trackProgressText(
+                item,
+                compact: Present.trackRowUsesCompactProgress(item, cellWidth: cellWidth)
+            )
+            // A track's title is its name, never a stand-in for a missing
+            // digest, so it is not dimmed the way an undigested item is.
+            Text(store.presentationDigest(for: item) ?? Present.trackTitle(item))
+                .foregroundStyle(Palette.text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    /// Kind, in a word. It is on every track row and in the inspector, at
+    /// rest and under the pointer, so the gold is never the only thing that
+    /// says a row is a track.
+    private var trackBadge: some View {
+        Text(Present.trackBadgeLabel)
+            .fontWeight(.bold)
+            .tracking(Metrics.pillTracking)
+            .foregroundStyle(Palette.bg)
+            .lineLimit(1)
+            .padding(.horizontal, Metrics.s1)
+            .background(
+                RoundedRectangle(cornerRadius: Metrics.trackBadgeRadius, style: .continuous)
+                    .fill(Palette.gold)
+            )
+            .fixedSize()
+            .accessibilityLabel("Track")
+    }
+
+    /// The whole track's progress beside the badge. Counts are gold; a track
+    /// with no items, or one whose counts the board did not send, says so in
+    /// gray and never shows a zero it was not given.
+    private func trackProgressText(_ item: HolyMannaBoardItem, compact: Bool) -> some View {
+        let counted = (Present.trackProgress(item)?.total ?? 0) > 0
+        let description = Present.trackProgressDescription(item)
+        return Text(Present.trackProgressText(item, compact: compact))
+            .foregroundStyle(counted ? Palette.gold : Palette.muted)
+            .lineLimit(1)
+            .fixedSize()
+            .help(description)
+            .accessibilityLabel(description)
+    }
+
+    private func trackWash(active: Bool) -> Color {
+        Palette.gold.opacity(active ? Metrics.trackWashActiveOpacity : Metrics.trackWashOpacity)
     }
 
     /// The state word in caps, tracked; blocker ids after " · " in their own case.
@@ -1142,13 +1255,20 @@ struct HolyMannaBoardView: View {
 
     @ViewBuilder
     private func itemInspector(_ item: HolyMannaBoardItem) -> some View {
+        // Kind and state stay two things here as in the ledger: the badge
+        // says track, the pill says where the track stands.
+        let isTrack = Present.isTrack(item)
+        let state = Present.workflowState(for: item)
         HStack(spacing: Metrics.s2) {
+            if isTrack {
+                trackBadge
+            }
             Text(item.id)
-            pill(Present.label(item.effective), color: Palette.wordColor(forClass: item.effective))
+            pill(Present.label(state), color: Palette.wordColor(forClass: state))
             if let order = item.order {
                 Text("#\(order + 1)")
             }
-            if item.kind != "item" {
+            if item.kind != "item", !isTrack {
                 Text(item.kind)
             }
         }
@@ -1281,6 +1401,12 @@ struct HolyMannaBoardView: View {
 
     private func itemMeta(_ item: HolyMannaBoardItem) -> some View {
         Grid(alignment: .topLeading, horizontalSpacing: Metrics.s2, verticalSpacing: Metrics.s1) {
+            if Present.isTrack(item) {
+                // The whole track, whatever the ledger is filtered to.
+                metaRow("progress") {
+                    metaValue(Present.trackProgressDescription(item))
+                }
+            }
             metaRow("track") {
                 metaValue(Present.shortTrack(item.trackTitle).isEmpty ? "—" : Present.shortTrack(item.trackTitle))
             }
@@ -1820,13 +1946,20 @@ struct HolyMannaBoardView: View {
         .buttonStyle(.plain)
     }
 
-    /// `$ manna now 1`: the prompt in bold with a green `$ ` as chrome, the count faint.
-    private func sheetHead(_ prompt: String, count: String) -> some View {
+    /// `$ manna now 1`: the prompt in bold with a green `$ ` as chrome, the
+    /// count faint, and a faint note after it where the count needs one.
+    private func sheetHead(_ prompt: String, count: String, note: String? = nil) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Metrics.s2) {
             (Text("$ ").foregroundColor(Palette.green)
                 + Text(prompt).fontWeight(.semibold).foregroundColor(Palette.text))
-            Text(count).foregroundStyle(Palette.faint)
+            if !count.isEmpty {
+                Text(count).foregroundStyle(Palette.faint)
+            }
+            if let note {
+                Text(count.isEmpty ? note : "· \(note)").foregroundStyle(Palette.faint)
+            }
         }
+        .lineLimit(1)
         .padding(.top, Metrics.s3)
         .padding(.bottom, Metrics.s1)
     }
@@ -1898,11 +2031,11 @@ struct HolyMannaBoardView: View {
             + Text(goal.map { "\n\($0)" } ?? "").foregroundColor(Palette.faint)
     }
 
-    private func stripe(_ cls: String) -> some View {
+    private func stripe(_ cls: String, alignment: Alignment = .leading) -> some View {
         Rectangle()
             .fill(Palette.stripeColor(forClass: cls))
             .frame(width: Metrics.stripeWidth, height: Metrics.stripeHeight)
-            .frame(width: Metrics.stripeColumnWidth, alignment: .leading)
+            .frame(width: Metrics.stripeColumnWidth, alignment: alignment)
     }
 
     private func rowBackground(selected: Bool, hovered: Bool, even: Bool) -> Color {

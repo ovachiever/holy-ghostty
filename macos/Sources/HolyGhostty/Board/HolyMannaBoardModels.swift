@@ -367,6 +367,10 @@ struct HolyMannaBoardItem: Decodable, Equatable, Identifiable, Sendable {
     /// Both remain optional because state derivation is attach-only.
     let digest: String?
     let summary: String?
+    /// The core's derived summary of a track's items (state.rs attaches it
+    /// to every `kind == "track"` row and to nothing else). Nil on an item,
+    /// a dream, and any row from a core that predates the summary.
+    let children: HolyMannaTrackChildren?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -395,6 +399,32 @@ struct HolyMannaBoardItem: Decodable, Equatable, Identifiable, Sendable {
         case source
         case digest
         case summary
+        case children
+    }
+}
+
+/// The two counts the Board prints from the core's `children` summary
+/// (agent-manna `TrackChildren`): `total` is the items, never dreams, whose
+/// track edge names the track, and `done` is how many of them are done. The
+/// summary's other fields (eligible, next, held, waiting, stall) steer a
+/// dispatched worker and are not read here.
+///
+/// Decoding never throws. The summary is presentation data riding a row the
+/// whole board depends on, so a count that is absent or is not a number
+/// reads as unknown, and the row and the board still decode.
+struct HolyMannaTrackChildren: Decodable, Equatable, Sendable {
+    let total: Int?
+    let done: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case total
+        case done
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        total = container.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .total) }
+        done = container.flatMap { try? $0.decodeIfPresent(Int.self, forKey: .done) }
     }
 }
 

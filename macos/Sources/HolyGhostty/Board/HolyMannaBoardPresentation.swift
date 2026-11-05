@@ -7,6 +7,11 @@ import SwiftUI
 // Every token and rendering rule in this file is transcribed from it so the
 // native face and the page stay one design. When the two disagree, the page
 // wins and this file changes.
+//
+// One exception, marked where it occurs: the track treatment (gold rows, the
+// TRACK badge, child progress, the tracks section, the parent kept above a
+// track-filtered ledger). Erik ordered it for Holy on 2026-11-05 and the
+// page has no counterpart yet.
 
 extension Color {
     init(holyHex hex: UInt32) {
@@ -39,6 +44,12 @@ enum HolyMannaBoardPalette {
     /// Selection only: orange never reads as a state (blue = in progress,
     /// amber = decision).
     static let select = Color(holyHex: 0xF0925A)
+    /// Tracks only. Gold is a kind and never a state: it marks the row that
+    /// is a program, whatever that program's state word says (Erik,
+    /// 2026-11-05). It is Holy's own halo, the brand gold, and the page has
+    /// no counterpart; a track row also carries the word TRACK, so the hue
+    /// is never the only cue.
+    static let gold = HolyGhosttyTheme.halo
 
     /// styles.css `.c-*`: the color a state word is set in.
     static func wordColor(forClass cls: String) -> Color {
@@ -48,7 +59,8 @@ enum HolyMannaBoardPalette {
         case "waiting", "failed": red
         case "decision", "needs-user": amber
         case "dream": violet
-        case "muted", "present", "idle": muted
+        // `open` is a track with no work order: unfinished, and nothing to claim.
+        case "muted", "present", "idle", "open": muted
         default: faint
         }
     }
@@ -124,6 +136,30 @@ enum HolyMannaBoardMetrics {
     /// private to the workspace view).
     static let titlebarInset: CGFloat = 42
 
+    // Track rows. Holy's own treatment (Erik, 2026-11-05); the page has none.
+    /// The gold wash under every track row, at rest. Contrast on the wash
+    /// over --bg is measured by HolyMannaBoardTrackPresentationTests: body
+    /// text and the muted gray clear the 4.5:1 floor, the faint gray does
+    /// not, so a track row sets its faint cells in muted.
+    static let trackWashOpacity: Double = 0.14
+    /// The wash under a hovered or selected track row. The same test holds
+    /// the muted gray above the floor here too.
+    static let trackWashActiveOpacity: Double = 0.18
+    /// The gold leading edge: the selection edge's width, so a selected
+    /// track trades gold for orange without the row shifting.
+    static let trackEdgeWidth: CGFloat = selectionEdgeWidth
+    /// The outline a hovered track gains; selection draws it at full gold.
+    static let trackHoverBorderOpacity: Double = 0.6
+    static let trackBadgeRadius: CGFloat = 3
+    /// Title characters a track row keeps beside its badge before the
+    /// progress text gives up its word and keeps its numbers.
+    static let trackTitleFloorCharacters = 12
+
+    /// The badge's width: its label tracked like a pill, plus s1 each side.
+    static let trackBadgeWidth: CGFloat = ceil(
+        CGFloat(HolyMannaBoardPresentation.trackBadgeLabel.count) * (charAdvance + pillTracking)
+    ) + 2 * s1
+
     /// One monospace character's advance at the body size, measured from the
     /// live font once. The page fits every fixed column to characters ×
     /// advance because the font is monospace, so the measure is exact.
@@ -156,6 +192,29 @@ struct HolyMannaBoardSectionModel: Identifiable, Equatable, Sendable {
     let items: [HolyMannaBoardItem]
     let emptyText: String
     let showsAge: Bool
+    /// Printed faint after the count when the count alone would mislead.
+    var note: String?
+}
+
+/// A track's item counts as the core derived them, for the whole track.
+struct HolyMannaTrackProgress: Equatable, Sendable {
+    let done: Int
+    let total: Int
+}
+
+/// The parent row a track-filtered ledger keeps above its children.
+struct HolyMannaTrackContext: Equatable, Sendable {
+    /// The track the ledger is filtered to: its own row, whole and selectable.
+    let track: HolyMannaBoardItem
+    /// False when a search is on and the track's own row does not match it.
+    /// The row stays as context for the rows below, and its label says so.
+    let matchesSearch: Bool
+
+    var note: String {
+        matchesSearch
+            ? "parent of the rows below"
+            : "parent of the rows below · kept for context, not a search match"
+    }
 }
 
 struct HolyMannaStateCell: Equatable, Sendable {
@@ -304,11 +363,12 @@ enum HolyMannaBoardPresentation {
     /// The claimant's pulse overrides the state word: an in-progress item
     /// whose agent is waiting on a person reads "needs you".
     static func needsYou(_ item: HolyMannaBoardItem) -> Bool {
-        item.effective == "active" && item.claimant?.attention == "needs-user"
+        workflowState(for: item) == "active" && item.claimant?.attention == "needs-user"
     }
 
     static func stateCell(for item: HolyMannaBoardItem) -> HolyMannaStateCell {
-        if item.effective == "waiting", !item.blockers.isEmpty {
+        let state = workflowState(for: item)
+        if state == "waiting", !item.blockers.isEmpty {
             return .init(
                 word: "blocked",
                 keepCase: item.blockers.map { shortID($0.id) }.joined(separator: ", "),
@@ -318,15 +378,113 @@ enum HolyMannaBoardPresentation {
         if needsYou(item) {
             return .init(word: "needs you", keepCase: nil, cls: "needs-user")
         }
-        return .init(word: label(item.effective), keepCase: nil, cls: item.effective)
+        return .init(word: label(state), keepCase: nil, cls: state)
     }
 
     static func stripeClass(for item: HolyMannaBoardItem) -> String {
-        needsYou(item) ? "needs-user" : item.effective
+        needsYou(item) ? "needs-user" : workflowState(for: item)
     }
 
     static func priorityText(_ item: HolyMannaBoardItem) -> String {
         item.order.map { "#\($0 + 1)" } ?? ""
+    }
+
+    // MARK: Tracks
+
+    /// The word on the badge every track row carries.
+    static let trackBadgeLabel = "TRACK"
+
+    /// A track is the core's `kind == "track"` and nothing else: never a
+    /// title prefix, never membership in a track. It is one law with the
+    /// dispatch flow, so the row painted gold is exactly the row Claim &
+    /// build treats as a track.
+    static func isTrack(_ item: HolyMannaBoardItem) -> Bool {
+        HolyMannaWorkerDispatch.isTrack(item)
+    }
+
+    /// The state a row's word and stripe are set in: the core's `effective`
+    /// for every row but one. A track with no dispatch work order derives
+    /// `track` whatever its status (state.rs), which is its kind standing in
+    /// the state column. The badge carries the kind, so that column reads
+    /// the row's canonical status instead, ranked as the core ranks an
+    /// item: done, then claimed, then blocked, then open. `open` is the
+    /// status and never `ready`, because nothing can claim such a row.
+    /// Dispatch does not read this; it gates on `effective` as before.
+    static func workflowState(for item: HolyMannaBoardItem) -> String {
+        guard isTrack(item), item.effective == "track" else { return item.effective }
+        if item.status == "done" { return "done" }
+        if item.status == "in_progress" { return "active" }
+        if !item.blockers.isEmpty { return "waiting" }
+        return "open"
+    }
+
+    /// Whole-track counts from the core's children summary, never from the
+    /// rows a filter left on screen. Nil when the row is not a track, when
+    /// the core sent no counts, or when the counts cannot be a census:
+    /// unknown stays unknown and is never printed as zero.
+    static func trackProgress(_ item: HolyMannaBoardItem) -> HolyMannaTrackProgress? {
+        guard isTrack(item),
+              let total = item.children?.total,
+              let done = item.children?.done,
+              done >= 0, done <= total else { return nil }
+        return .init(done: done, total: total)
+    }
+
+    /// "8/15 complete"; "no items" for a track that has none; "progress
+    /// unavailable" when the core sent no counts. `compact` gives up the
+    /// word and keeps the numbers, for a cell too narrow to hold them and
+    /// a title both.
+    static func trackProgressText(_ item: HolyMannaBoardItem, compact: Bool = false) -> String {
+        guard let progress = trackProgress(item) else {
+            return compact ? "no count" : "progress unavailable"
+        }
+        if progress.total == 0 { return "no items" }
+        let numbers = "\(progress.done)/\(progress.total)"
+        return compact ? numbers : "\(numbers) complete"
+    }
+
+    /// The same fact as a sentence: the tooltip, VoiceOver, the inspector.
+    static func trackProgressDescription(_ item: HolyMannaBoardItem) -> String {
+        guard let progress = trackProgress(item) else {
+            return "progress unavailable: the board sent no item counts for this track"
+        }
+        if progress.total == 0 { return "no items in this track" }
+        return "\(progress.done) of \(progress.total) \(progress.total == 1 ? "item" : "items") complete"
+    }
+
+    /// True when the digest cell cannot hold the badge, the full progress
+    /// text, and the title's floor. The font is monospace, so the width a
+    /// text needs is its character count times one advance.
+    static func trackRowUsesCompactProgress(_ item: HolyMannaBoardItem, cellWidth: CGFloat) -> Bool {
+        let characters = trackProgressText(item).count + HolyMannaBoardMetrics.trackTitleFloorCharacters
+        let needed = HolyMannaBoardMetrics.trackBadgeWidth
+            + 2 * HolyMannaBoardMetrics.s2
+            + CGFloat(characters) * HolyMannaBoardMetrics.charAdvance
+        return cellWidth < needed
+    }
+
+    /// A track row's title beside its badge. The badge already says TRACK,
+    /// so the title drops its tags and its "track:" prefix, as the track
+    /// column and the picker do. A title that is nothing but tags stays whole.
+    static func trackTitle(_ item: HolyMannaBoardItem) -> String {
+        let short = shortTrack(item.title)
+        return short.isEmpty ? item.title : short
+    }
+
+    /// The parent a track-filtered ledger keeps on screen. The track filter
+    /// matches a track's children, so the track's own row would leave the
+    /// ledger the moment it was chosen. It stays as one selectable row above
+    /// the sections and outside their counts. Search and the status chips
+    /// go on filtering the children; the parent's progress goes on
+    /// describing the whole track.
+    static func trackContext(
+        state: HolyMannaStatePayload,
+        track: String?,
+        grep: String
+    ) -> HolyMannaTrackContext? {
+        guard let track, !track.isEmpty, track != untrackedFilter,
+              let row = state.item(id: track), isTrack(row) else { return nil }
+        return .init(track: row, matchesSearch: matches(row, grep: grep))
     }
 
     // MARK: Filters
@@ -345,9 +503,12 @@ enum HolyMannaBoardPresentation {
     /// The track filter's untracked bucket.
     static let untrackedFilter = "(none)"
 
+    /// A track's children match its id. The untracked bucket is the core's
+    /// `(no track)`: rows with no track edge that are not themselves tracks
+    /// (state.rs builds its orphans the same way).
     static func trackMatches(_ item: HolyMannaBoardItem, track: String?) -> Bool {
         guard let track, !track.isEmpty else { return true }
-        if track == untrackedFilter { return item.track == nil }
+        if track == untrackedFilter { return item.track == nil && !isTrack(item) }
         return item.track == track
     }
 
@@ -373,14 +534,42 @@ enum HolyMannaBoardPresentation {
             section("waiting", waiting, "nothing is blocked"),
         ]
         let dreams = section("dreams", state.dreams, "no dreams parked")
-        let done = section(
-            "done",
-            state.all.filter { $0.effective == "done" }.sorted(by: byRecency),
-            "nothing done yet"
-        )
+        let doneRows = state.all.filter { $0.effective == "done" }.sorted(by: byRecency)
+        let done = section("done", doneRows, "nothing done yet")
+        // Every track renders once. The core queues a track only when it
+        // carries a dispatch work order (now, next, waiting, done); a
+        // container track is in `all` and in no queue, so until this section
+        // a board's container tracks never reached the ledger. It leads, in
+        // the core's own order, and holds only the tracks the sections
+        // beside it do not: nothing the core placed is moved or repeated.
+        func trackSection(
+            beside others: [HolyMannaBoardSectionModel],
+            listing listed: [HolyMannaBoardItem],
+            finished: Bool
+        ) -> [HolyMannaBoardSectionModel] {
+            let listedIDs = Set(listed.map(\.id))
+            var unlisted = section(
+                "tracks",
+                state.all.filter { isTrack($0) && !listedIDs.contains($0.id) && (finished || $0.status != "done") },
+                "no tracks here"
+            )
+            guard !unlisted.items.isEmpty else { return [] }
+            // The count is this section's rows, and a track the core queued
+            // is a row further down: say so, or the count reads as the total.
+            let elsewhere = others.flatMap(\.items).filter(isTrack).count
+            unlisted.note = elsewhere > 0 ? "\(elsewhere) more in the sections below" : nil
+            return [unlisted]
+        }
         switch filter {
-        case .live: return live
-        case .all: return live + [dreams, done]
+        case .live:
+            return trackSection(beside: live, listing: state.now + state.next + waiting, finished: false) + live
+        case .all:
+            let others = live + [dreams, done]
+            return trackSection(
+                beside: others,
+                listing: state.now + state.next + waiting + state.dreams + doneRows,
+                finished: true
+            ) + others
         case .dreams: return [dreams]
         case .done: return [done]
         case .recent:
