@@ -7,7 +7,7 @@ base_commit: 5da47b3b240be5ea246a693a5c793a54b98d1f9d
 scope: '[P1][BOARD] Make tracks unmistakable with gold rows, progress, and visible parent context'
 inputs:
 - 'Erik conversation 2026-11-05: gold track rows, permanent TRACK label, completion progress, visibility in unfiltered Board and parent context when filtering'
-binding: sha256:936df7dd4aa384f3e62c38dfb0552bdfd8f675e98d398a16a6de1f8d4c149209
+binding: sha256:0beec3c957e59436ecb7dc856af4acaeac67c700b4d97b7453d7461d7cd244a4
 ---
 
 # Handoff: unmistakable tracks in Holy Board
@@ -57,3 +57,65 @@ Erik wants a track to stand out immediately among ordinary tickets, especially w
 No live tmux server or session changes, restore experiments, database edits, worker launches, installs, pushes, or PRs are authorized by this work order. Any installed visual window follows explicit session authorization. Do not change Manna lifecycle state, track membership, dependencies, or completion to make a view look correct. No new dashboard, mandatory grouping mode, backend state machine, or global board cleanup.
 
 Commit only owned code/test changes with `Manna: mn-e158c8`. Update this handoff with exact receipts when needed and reseal using `agent-do manna handoff seal mn-e158c8`. Return SUBMITTED for independent review; do not self-close. This is one presentation lane and introduces no new release prerequisite.
+
+## Report (2026-11-05, claude-dc81fa18986d4ffa, Claude Fable 5.1 at max)
+
+Outcome: SUBMITTED for independent review. Implementation and executed tests are complete; the installed visual pass is pending and was not this lane's to run. Code commit: 1e7008ae7 `feat(board): make tracks unmistakable with gold rows, progress, and a kept parent`.
+
+### The defect behind the request
+
+The core derives `effective: track` for any track with no dispatch work order, whatever its status (agent-manna `state.rs`), and lists such a row in `all` and in no queue. The Board renders the queues. On this board at 8f0849bab that left six of seven tracks out of the live and All views; only Holy 1.0 (mn-5db142, paired, `ready`) was listed, as the last of 58 `next` rows. The same rule put `track` in the state column and listed five tracks under the "no track" filter on the scratch board.
+
+### Changes
+
+- `macos/Sources/HolyGhostty/Board/HolyMannaBoardModels.swift`: `HolyMannaBoardItem.children`, the core's optional summary, as `HolyMannaTrackChildren` (`total`, `done`). Its decode never throws: a count that is absent or is not a number is unknown, and the row and the board still decode.
+- `macos/Sources/HolyGhostty/Board/HolyMannaBoardPresentation.swift`: `isTrack` (the dispatch flow's own `kind == "track"`), `workflowState`, `trackProgress` and its texts, `trackRowUsesCompactProgress`, `trackTitle`, `trackContext`, the `tracks` section inside `sections`, the untracked bucket, the gold token and the track metrics.
+- `macos/Sources/HolyGhostty/Board/HolyMannaBoardView.swift`: `itemRow` (wash, edge, outline), `trackIdentity`, `trackBadge`, the parent row above a track-filtered ledger, the inspector header and its progress line, `sheetHead` notes.
+- `macos/Tests/HolyGhostty/HolyMannaBoardTrackPresentationTests.swift`: new suite, 21 tests.
+- No diff in `HolyMannaBoardWorker.swift` or `HolyMannaBoardStore.swift`. No new polling, model call, or per-row request: the summary rides the state read the Board already makes.
+
+### Work order, step by step
+
+1. Gold identity. Wash (halo gold at 0.14, 0.18 under hover or selection), a 3 pt gold leading edge, and a solid gold TRACK badge, all at rest. Kind is `kind == "track"`; a ticket titled "TRACK: ..." and a ticket inside a track stay ordinary (tested). Contrast on the wash is measured in a test against the board's 4.5:1 floor: title, muted gray, gold progress, and every state color pass; faint gray does not, so a track row sets those cells in muted.
+2. Progress. "8/15 complete" form from `children.done`/`children.total`. Empty track: "no items". Missing or malformed summary: "progress unavailable", never zero. A changed count is a changed row, so the ledger redraws on the next read.
+3. Status apart from kind. State words and stripe keep their colors on a gold row. A container track's state column reads its canonical status ranked as the core ranks an item (done, in progress, blocked with ids, open) and never the word "track". The badge and an accessibility label carry the kind in words.
+4. Every track once. Tracks the core queued stay where its order put them. Tracks no section lists get one leading `tracks` section: unfinished ones on the live board, all of them in the All view. Its head says how many more tracks sit in the sections below. done, dreams, and recent are unchanged. The existing refusal reasons are the disabled action's explanation (tested for unpaired, blocked, empty, and claimed tracks).
+5. Parent context. A track filter keeps that track's row above the sections, outside their counts, selectable. Sections list children only. Under a search the parent does not match, the head reads "parent of the rows below · kept for context, not a search match". Parent progress is the whole track in every filtered view (tested across five views).
+6. Interaction. Selecting navigates; an unclaimable track opens nothing; a ready track stops at the existing confirmation. `HolyMannaBoardActionsTests` is unchanged and passes 39/39.
+
+### Decisions the reviewer should see
+
+- Placement (dec-520423). Queued tracks are not gathered to the top: the work order says preserve existing priority ordering and forbids a mandatory grouping mode, and the reviewed mn-72a933 tests pin a ready track in `next`. Consequence on this board: Holy 1.0 stays the last `next` row because it has no handoff priority. `agent-do manna order mn-5db142 <n>` moves it; that is a board change and not this lane's to make.
+- Container state word (dec-d66ebb). Display only. Dispatch still gates on `effective`.
+- Untracked bucket (dec-da20ca). One behavior change outside the six steps: the "no track" filter no longer lists track rows, matching the core's `(no track)` bucket. Revert is one line in `trackMatches` if unwanted.
+- Gold (dec-1fefee). `HolyGhosttyTheme.halo`, so amber stays the color of a decision.
+- Left alone: a closed container track that kept its claimant is refused with "Claimed by ...", as every closed row is. True, and the dispatch law was not this lane's to reword.
+
+### Verification (executed runs; counts from `xcrun xcresulttool get test-results`)
+
+All runs, from `macos/`: `xcodebuild test -scheme Ghostty -destination 'platform=macOS' -parallel-testing-enabled NO -skip-testing:GhosttyUITests <-only-testing:GhosttyTests/<Suite> as a zsh array> -derivedDataPath ../.dev/DerivedData-mn-e158c8 -resultBundlePath ../.dev/verification/mn-e158c8/<run>.xcresult`.
+
+- `baseline-head` (8f0849bab, Board sources and tests untouched): 104 executed, 102 passed, 2 failed. Both in `HolyMannaBoardLinkTests`: `missingFocusedBoardStillSearchesTheEstate(host:)` and `uniqueCrossBoardMatchStaysOnTheOriginatingHost(host:)`, the remote-host cases recorded under mn-72a933 and owned by mn-8993cd.
+- `red-probe-head` (a temporary probe using only HEAD's API, HEAD's Board sources, the scratch state JSON): 4 executed, 0 passed, 4 failed. Container tracks listed 0 times on the live board and in the All view; a container's state word was "track"; the untracked bucket listed five tracks. The probe was deleted and is not in the commit.
+- `green-probe-and-suite` (changed sources): 25 executed, 25 passed. The same probe 4/4, the new suite 21/21.
+- `green-final` (changed sources, nine suites): 126 executed, 124 passed, 2 failed, the same two link cases with the same messages as the baseline. Per suite: TrackPresentation 21/21, Presentation 14/14, Board 24/24, TrackDecodeRegression 1/1, Actions 39/39, Context 6/6, Link 17/19, RenderSmoke 1/1, BleedRender 1/1.
+- SwiftLint 0.65.1 `--strict`: no findings on the four files. No compiler warnings in them.
+- Compiled only, not claimed as executed: nothing.
+
+Fixtures: 21 rows of `agent-do manna state --json` from a scratch board under an isolated `AGENT_DO_HOME` (agent-do dcbb6cf, manna-core 0.1.0), embedded verbatim. Paired tracks came from `create --type track`. The four container tracks were appended to the scratch ledger in the stored shape a core older than 8e78689 wrote, because no current CLI path creates one; the core then refused to claim one with its container message (exit 2). Every derived field is the core's.
+
+### Offscreen drawing, not installed acceptance
+
+The suite draws `HolyMannaBoardView` in a window that is never ordered on screen, nothing selected, nothing hovered, at 900 and 1728 pt. It asserts that all seven unfinished tracks show the gold edge and the gold wash at rest and that the same board without its tracks shows neither. PNGs: `.dev/verification/mn-e158c8/render/` (live narrow and wide, All at 1280, track-filtered at 1280 and 900, a selected track). They show the view's drawing from a test host. They are not the installed app, and they prove nothing about dispatch.
+
+### Remaining acceptance (not this lane's to claim)
+
+1. Independent review of this submission.
+2. Installed visual pass, in a window Erik authorizes: a mixed unfiltered board and a track-filtered board at narrow and wide widths; track identity obvious before hover; progress and state readable; no bleed across ledger columns; hover and selection; scrolling unchanged on a long ledger. No worker launch is needed.
+3. mn-8993cd: the two pre-existing link-suite failures.
+
+### Closure
+
+The item is unmanaged (`manna assess`: `managed: false`), so SUBMITTED is recorded here and in the trailer commits, and no board verb was run. It stays `in_progress` under claim `claude-dc81fa18986d4ffa`: this work order says do not self-close. The reviewer closes it with `agent-do manna done mn-e158c8` over the trailer commits, or files the installed pass as its own field-check item. `.manna/` paperwork stays uncommitted for the orchestrator's chore(manna) commit, because the board files carry other lanes' rows. No install, launch, screenshot, live session, push, or PR.
+
+Lessons logged: 5 (new) | Decisions logged: 5 (new).
