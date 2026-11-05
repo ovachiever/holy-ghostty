@@ -1,0 +1,131 @@
+{
+  "scope": "Seven release work orders, P7 integration, two parent descriptions; planning only",
+  "source_base": "f28d0bbefb8ca501efeb404e811e9f6f2fa252e4",
+  "updated_rows": [
+    "mn-285186",
+    "mn-3bb820",
+    "mn-5db142",
+    "mn-5eb745",
+    "mn-78b91f",
+    "mn-ac80c9",
+    "mn-b6f422",
+    "mn-bad108",
+    "mn-c9746b",
+    "mn-ffc2a4"
+  ],
+  "foreign_rows_preserved": 215,
+  "paired_handoffs_checked": 8,
+  "bindings": {
+    "mn-285186": {
+      "path": ".handoff/mn-285186-field-check-db-session-events-stays-bounded-on-the-installed-dat.md",
+      "binding": "sha256:848d39458c523e4218bfa5f5b876c1f7688e8270b30c2e553c756b18087da9e8",
+      "file_sha256": "953a637088affabc4d30fdb38988985dbee9567275885ecc77e9a0672e9ddd04"
+    },
+    "mn-3bb820": {
+      "path": ".handoff/mn-3bb820-p0-release-1-0-ceremony-gate-certified-serial-green-run-on-the-r.md",
+      "binding": "sha256:9ff50d9a39aa9716e372fe72c8edf655aef60fa6416eed3bcf88964a2616df0f",
+      "file_sha256": "0ebb13bedcfd3a0b476e02cf0ec16c734e39d2c3c17f6a11ff8162cd34b24174"
+    },
+    "mn-5eb745": {
+      "path": ".handoff/mn-5eb745-host-link-phase-7-certify-the-installed-two-host-build-scale-rec.md",
+      "binding": "sha256:36b1b63c0599fc3e5cb40ff71b9e6d48b7320d848e26a20bc36eeefb7b21b4ab",
+      "file_sha256": "d19fc2ba91bb11e9ec522c0773940bf5ef50541182b4113ef8fddcbfa319f081"
+    },
+    "mn-78b91f": {
+      "path": ".handoff/mn-78b91f-p1-connections-discover-available-tmux-sources-and-show-clear-se.md",
+      "binding": "sha256:2b941a5990d40ec823b45926f6b9c079e7f830c4f05aeeff9da1fa3ff10f28c3",
+      "file_sha256": "574dfc1073a41b223bdbfef062c7fb04e81564a09fd383fe5b7956504fc2fc76"
+    },
+    "mn-ac80c9": {
+      "path": ".handoff/71-mn-ac80c9-board-hygiene-reconcile-the-46-drift-findings-and-retire-superse.md",
+      "binding": "sha256:52d8732c24b1b7e9ff8d97793620ec80cf5a12b074ae0fb9d223041e907abb3c",
+      "file_sha256": "38843d45b2a869cf509726c4ddb62304934afbc5871a6b3cac1f99ac9473128b"
+    },
+    "mn-b6f422": {
+      "path": ".handoff/mn-b6f422-field-check-macbook-s-remote-inventory-of-the-studio-completes-a.md",
+      "binding": "sha256:2790960301889d67af053fef891ef68dc44be7dea78124d4393411904736a446",
+      "file_sha256": "09c9e4af12c8c5ab7996907b2d1779089e036e2cf51ecda038a6c41e40c8754c"
+    },
+    "mn-bad108": {
+      "path": ".handoff/mn-bad108-p1-hosts-fix-slow-scrolling-and-excessive-refresh-work-in-connec.md",
+      "binding": "sha256:8c0df3262e7f8baeb04b278444a48523359e1a845a6d4f97730ddf9fd4c00010",
+      "file_sha256": "00bac43e1f8c59ac10ddb4744bcc0e29484732172476910501ef4119ab44fe05"
+    },
+    "mn-ffc2a4": {
+      "path": ".handoff/mn-ffc2a4-field-check-cold-boot-restore-all-of-the-full-studio-fleet-repor.md",
+      "binding": "sha256:04d9aeaf66fc2ed4983ad8262c1d76b81bc0717fc77f06155578f9e760ae980f",
+      "file_sha256": "aa663076b9efba5db1aa332066903edbda66130c1d8ddd92488b3a7a07fa5f29"
+    }
+  },
+  "dependency_edges_added": [
+    {
+      "item": "mn-b6f422",
+      "prerequisite": "mn-78b91f"
+    },
+    {
+      "item": "mn-b6f422",
+      "prerequisite": "mn-bad108"
+    },
+    {
+      "item": "mn-3bb820",
+      "prerequisite": "mn-ac80c9"
+    },
+    {
+      "item": "mn-3bb820",
+      "prerequisite": "mn-285186"
+    },
+    {
+      "item": "mn-3bb820",
+      "prerequisite": "mn-5eb745"
+    }
+  ],
+  "dependencies": {
+    "mn-78b91f": [],
+    "mn-bad108": [],
+    "mn-ac80c9": [],
+    "mn-285186": [],
+    "mn-ffc2a4": [],
+    "mn-b6f422": [
+      "mn-78b91f",
+      "mn-bad108"
+    ],
+    "mn-5eb745": [
+      "mn-b6f422",
+      "mn-ffc2a4"
+    ],
+    "mn-3bb820": [
+      "mn-ac80c9",
+      "mn-285186",
+      "mn-5eb745"
+    ]
+  },
+  "checks": {
+    "canonical_metadata_commands_succeeded": true,
+    "all_eight_content_bindings_match_board_and_file": true,
+    "only_ten_owned_rows_changed_no_rows_added_or_removed": true,
+    "no_claim_or_completion_manufactured": true,
+    "dependency_graph_acyclic_no_missing_ids": true,
+    "manna_state_matches_expected_dependencies": true,
+    "eight_p7_workload_and_acceptance_clauses_unchanged": true,
+    "documented_ui_test_exclusion_unchanged": true,
+    "report_links_resolve": true,
+    "scoped_git_diff_check": true
+  },
+  "global_lint": {
+    "exit_code_before": 1,
+    "exit_code_after": 1,
+    "findings_before": 106,
+    "findings_after": 106,
+    "categories": {
+      "untracked_item": 5,
+      "handoff_order": 1,
+      "handoff_filename": 99,
+      "handoff_index": 1
+    },
+    "issue_rule_pairs_unchanged": true,
+    "limitation": "Existing board-wide presentation/membership findings remain. Scoped sync repair is still mn-ac80c9; no global-clean claim."
+  },
+  "application_tests_executed": 0,
+  "runtime_or_installed_acceptance_performed": false,
+  "product_issues_closed": 0
+}

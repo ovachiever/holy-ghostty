@@ -3,11 +3,11 @@ workflow: 2
 manna: mn-78b91f
 track: mn-5db142
 source: 'Erik conversation 2026-11-05: public Connections discovery and confusing 1-of-2 tmux servers warning'
-base_commit: 142f0c6a2b5bfc577dbeb1423a84dc59217dd669
+base_commit: f28d0bbefb8ca501efeb404e811e9f6f2fa252e4
 scope: '[P1][CONNECTIONS] Discover available tmux sources and show clear session status'
 inputs:
 - 'Erik conversation 2026-11-05: public Connections discovery and confusing 1-of-2 tmux servers warning'
-binding: sha256:9db8714ea9d79bd60222cb6c5c52ff4936dda972146c5fe9004800cd312be3d6
+binding: sha256:2b941a5990d40ec823b45926f6b9c079e7f830c4f05aeeff9da1fa3ff10f28c3
 ---
 
 # Handoff: [P1][CONNECTIONS] Discover available tmux sources and show clear session status
@@ -65,6 +65,12 @@ This is a discovery and presentation repair within the existing connectivity des
 - `macos/Tests/HolyGhostty/HolyHostsDiscoveryTests.swift` and `macos/Tests/HostLink/`: extend the relevant production-path tests.
 
 Origin: Erik's 2026-11-04 12:56 screenshot showed 53 sessions alongside "checked 1 of 2 tmux servers" and no server at the unused default socket. On 2026-11-05 he requested public-facing discovery that checks available sources and simply shows what is found. Filing only is authorized in this turn; no implementation or runtime operation has been performed.
+
+### Integration and evidence reuse, 2026-11-05
+
+This remains an independent implementation lane. Coordinate shared view/model/store files with the other Connections lane rather than serializing unrelated work. Installed MacBook acceptance `mn-b6f422` now waits for both repairs and supplies a shared receipt to P7 `mn-5eb745`; final release certification is `mn-3bb820`. Keep focused tests and safe production-view profiling with this implementation. Do not repeat full-fleet restoration or a soak inside this item.
+
+Planning baseline: `f28d0bbefb8ca501efeb404e811e9f6f2fa252e4`. Use current source and relevant earlier receipts when claiming; the baseline is an audit reference, not an instruction to roll back or freeze implementation. This refresh changes work orders only and does not certify or install a build. Release index: `.handoff/HOLY-RELEASE-WORK-ORDER-REFRESH-2026-11-05.md`.
 
 ## Completion
 

@@ -7,7 +7,7 @@ base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[HOST LINK][PHASE 7] Certify the installed two-host build, scale, recovery, and soak'
 inputs:
 - .handoff/HOLY-HOST-LINK-DESIGN-2026-10-19.md at 7039113e1ffc8449a1fad392be0b6756c8869e5f; sha256:a3b36401669e331c31ab8604b00906539ea3356cfdc3133121f5d78d20e678ef; R3 explicit implementation authorization, no historical leak investigation
-binding: sha256:fd197672c87bff36766d3c8f4f8a3ba2b61aa468d1cbfea75e52433a16301be3
+binding: sha256:36b1b63c0599fc3e5cb40ff71b9e6d48b7320d848e26a20bc36eeefb7b21b4ab
 ---
 
 # Handoff: [HOST LINK][PHASE 7] Certify the installed two-host build, scale, recovery, and soak
@@ -50,7 +50,7 @@ Prerequisites: `mn-f2e102`, `mn-21f123`, `mn-b6f422`, `mn-ffc2a4`. Verify canoni
 
 4. Run T18 for seven days including idle/active load, disconnects and at least 10,000 cancellations. Preserve raw bounded evidence, distributions, accounting equations, independent server/channel measurements, and injected versus unexpected failures.
 
-5. Link the accepted receipts for mn-b6f422 and mn-ffc2a4 without auto-closing or rewriting those existing items. Their prior-fix checks supplement, and cannot substitute for, new-link acceptance on the certified build. Publish the consolidated release acceptance report.
+5. Link the accepted receipts for mn-b6f422 and mn-ffc2a4 without auto-closing or rewriting those existing items. Use their current installed outcome checks and map shared receipts to matching P7 obligations. They do not substitute for P7 scale, interruption, cancellation or soak coverage. Publish the consolidated release acceptance report.
 
 6. Certification covers the implemented capabilities: test deltas only if enabled; retain local semantic tests without requiring helper execution. T1 certifies replacement cleanup, never historical incident reproduction. Additional persistent transport purposes require measured need, ownership/accounting and a recorded design update before enablement.
 
@@ -93,3 +93,13 @@ Carry these specific measurements into the already-required certification:
 4. Preserve the current workload denominators and seven-day duration above. Do not replace real terminal attachments with generated rows, count fixture startup as normal startup, or call a short test a soak. Specific failing measurements may require repairs before acceptance; no extra architecture round is assumed.
 
 No P7 tests or field checks are marked complete by this update. Parent `mn-c9746b` remains open.
+
+## Release integration refresh, 2026-11-05
+
+The November 3 entry above is historical. Subsequent installs do not by themselves establish P7 acceptance. The current plan is `.handoff/HOLY-RELEASE-WORK-ORDER-REFRESH-2026-11-05.md`; candidate/build identity must be read when acceptance begins rather than inferred from that earlier entry.
+
+- `mn-ffc2a4` now accounts for every expected row on the current restore path and distinguishes app restart from host restart. `mn-b6f422` now checks current source membership, status, freshness and responsiveness through Host Link, after `mn-78b91f` and `mn-bad108` integrate. Their revised work orders supersede the retired per-session discovery and timestamp-only checks.
+- P7 remains blocked by those two field items. Full release gate `mn-3bb820` now explicitly waits for P7. The tracks remain separate containers with a real item dependency between them.
+- Use one acceptance plan and reference a valid receipt in every matching item; do not repeat a user action because two items ask for its result. Record exact source/app/helper identity and applicability to the integrated candidate. Revalidate changed paths; never carry a fixture-only startup result into installed startup acceptance.
+- Retention `mn-285186` can observe the same seven-day calendar window and the user-owned restore timing without becoming an extra prerequisite for starting P7. Each item retains its own actual evidence and acceptance.
+- T2-S/T3-S/T12/T13-S/T18 denominators and duration above remain unchanged. No live test, session interruption, installation, publishing, or new architecture work is authorized by this planning refresh. No implementation or acceptance item is closed by it.

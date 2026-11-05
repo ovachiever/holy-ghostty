@@ -3,11 +3,11 @@ workflow: 2
 manna: mn-bad108
 track: mn-5db142
 source: 'Erik conversation 2026-11-05: Hosts is very slow to scroll; suspected polling inefficiency'
-base_commit: 142f0c6a2b5bfc577dbeb1423a84dc59217dd669
+base_commit: f28d0bbefb8ca501efeb404e811e9f6f2fa252e4
 scope: '[P1][HOSTS] Fix slow scrolling and excessive refresh work in Connections'
 inputs:
 - 'Erik conversation 2026-11-05: Hosts is very slow to scroll; suspected polling inefficiency'
-binding: sha256:85ecbb0efecf65cfe99f46b38a85fea7ad3fe1c45db26679166e1863cb8a241b
+binding: sha256:8c0df3262e7f8baeb04b278444a48523359e1a845a6d4f97730ddf9fd4c00010
 ---
 
 # Handoff: [P1][HOSTS] Fix slow scrolling and excessive refresh work in Connections
@@ -65,6 +65,12 @@ Related work: `mn-78b91f` covers discovery source enumeration and clear public-f
 - `macos/Sources/HolyGhostty/Remote/HolyRemoteModels.swift` and `Remote/HostLink/`: sorting/grouping, equality, snapshot revisions, and remote observer ownership.
 
 Origin: Erik reports very slow Hosts scrolling on 2026-11-05 and suspects frequent inefficient polling. No runtime profile has yet established the cause. This item records the report and the required repair; no implementation has started.
+
+### Integration and evidence reuse, 2026-11-05
+
+This remains an independent implementation lane. Coordinate shared view/model/store files with the other Connections lane rather than serializing unrelated work. Installed MacBook acceptance `mn-b6f422` now waits for both repairs and supplies a shared receipt to P7 `mn-5eb745`; final release certification is `mn-3bb820`. Keep focused tests and safe production-view profiling with this implementation. Do not repeat full-fleet restoration or a soak inside this item.
+
+Planning baseline: `f28d0bbefb8ca501efeb404e811e9f6f2fa252e4`. Use current source and relevant earlier receipts when claiming; the baseline is an audit reference, not an instruction to roll back or freeze implementation. This refresh changes work orders only and does not certify or install a build. Release index: `.handoff/HOLY-RELEASE-WORK-ORDER-REFRESH-2026-11-05.md`.
 
 ## Completion
 
