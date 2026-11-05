@@ -209,6 +209,18 @@ final class HolyWorkspaceStore: ObservableObject {
         )
     }()
     private let agentStateMonitor = HolyTmuxAgentStateMonitor()
+    /// Holy as a coord-wake/1 host adapter: one consumer identity per machine,
+    /// Holy's own pid as the liveness anchor, every board its sessions work in.
+    private(set) lazy var coordWakeConsumer: HolyCoordWakeConsumer = {
+        let consumer = HolyCoordWakeContract.consumerIdentity(hostName: ProcessInfo.processInfo.hostName)
+        return HolyCoordWakeConsumer(
+            ledger: HolyCoordWakeCLILedger(consumer: consumer),
+            transport: HolyCoordWakeHostTransport(),
+            journal: HolyCoordWakeDatabaseJournal(databaseURL: HolyDatabasePaths.databaseURL),
+            deliveryHostNames: Self.localDeliveryHostNames(),
+            facts: { [weak self] in self?.coordWakeFacts() ?? [] }
+        )
+    }()
     private let workspaceStartedAt = Date()
     private let powerAssertionManager = HolyPowerAssertionManager()
     private var refreshCoordinator: HolySessionRefreshCoordinator?
@@ -229,6 +241,8 @@ final class HolyWorkspaceStore: ObservableObject {
     /// Absent means unknown, which the indicator policy treats as lease-only.
     private var producerProcessAliveBySessionID: [UUID: Bool] = [:]
     private var producerLastOutputAtBySessionID: [UUID: Date] = [:]
+    /// Pane ids of each session's tmux session in its latest register observation.
+    private var agentStatePaneIDsBySessionID: [UUID: [String]] = [:]
     /// Equal-authority lifecycle values are uncertainty, not work. Preserve
     /// the first observed time so the static conflict glyph carries an age.
     private var agentStateConflictBySessionID: [UUID: HolyAgentStateConflictEvidence] = [:]
@@ -300,6 +314,7 @@ final class HolyWorkspaceStore: ObservableObject {
         }
         self.refreshCoordinator = coordinator
         coordinator.start()
+        coordWakeConsumer.start()
 
         NotificationCenter.default.publisher(for: .holyRemoteSessionPaneDied)
             .compactMap { $0.userInfo?["sessionID"] as? UUID }
@@ -478,6 +493,43 @@ final class HolyWorkspaceStore: ObservableObject {
 
     func attentionPresentation(for session: HolySession) -> HolySessionAttentionPresentation {
         attentionPresentation(for: session, coordination: coordination(for: session))
+    }
+
+    /// Coord wake delivery state for the context panel; nil before the first poll.
+    func coordWakeStatus(for session: HolySession) -> HolyCoordWakeSessionStatus? {
+        coordWakeConsumer.status(for: session.id)
+    }
+
+    /// The names coord may record as a local worker's host (`socket.gethostname()`).
+    static func localDeliveryHostNames() -> [String] {
+        var names = [ProcessInfo.processInfo.hostName] + Host.current().names
+        names += names.compactMap { $0.hasSuffix(".local") ? String($0.dropLast(6)) : nil }
+        return Array(Set(names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
+    }
+
+    /// Everything the wake consumer reads about the roster: identity, lifecycle
+    /// registers, process evidence and the board each session works in. No
+    /// screen text and no selection state cross this boundary.
+    func coordWakeFacts() -> [HolyCoordWakeSessionFacts] {
+        sessions.compactMap { session in
+            let launchSpec = session.record.launchSpec
+            guard launchSpec.tmux?.normalized.sessionName?.isEmpty == false else { return nil }
+            let envelope = session.agentStateEnvelope
+            let evidence = HolyCoordWakeSessionEvidence(
+                runtime: session.displayRuntime,
+                lifecycle: envelope?.lifecycle,
+                lifecycleOccurredAt: envelope?.occurredAt,
+                lifecycleReasonCode: envelope?.reasonCode,
+                lifecycleSource: envelope?.source,
+                processExited: session.surfaceView.processProvablyExited,
+                producerProcessAlive: producerProcessAliveBySessionID[session.id],
+                harnessSessionID: session.harnessSessionID,
+                paneIDs: agentStatePaneIDsBySessionID[session.id] ?? [],
+                transportIssue: launchSpec.transport.normalized.isRemote ? session.remoteAttachmentIssue : nil
+            )
+            return HolyCoordWakeSessionFacts(sessionID: session.id, launchSpec: launchSpec, evidence: evidence,
+                                             boardRoot: session.ownership.repositoryRoot ?? session.workingDirectory)
+        }
     }
 
     /// When this session's armed /loop wakeup will fire, if any (mn-f4d77b).
@@ -3649,6 +3701,7 @@ final class HolyWorkspaceStore: ObservableObject {
                 continue
             }
 
+            agentStatePaneIDsBySessionID[session.id] = observation.paneIDs
             let previousConflict = agentStateConflictBySessionID[session.id]
             if observation.integrity == .conflicting {
                 agentStateConflictBySessionID[session.id] = .init(

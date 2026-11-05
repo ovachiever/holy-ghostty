@@ -633,8 +633,13 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect"}
-    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach", "session.create"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect", "coord.wake"}
+    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach", "session.create", "session.notify"}
+    NOTIFY_KEYS = {"pane", "runtime", "expected_pid", "expected_pid_start", "expected_session", "instruction", "request_id", "mode", "sent_at_ms", "confirm_ms"}
+    COORD_WAKE_VERBS = ("list", "role", "request", "waiting", "dispatching", "outcome")
+    COORD_WAKE_OUTCOMES = ("submitted", "unknown", "failed", "released")
+    # The Board CLI's existing 8 MiB stdout/stderr contract (POLICY.md), which the coord CLI shares.
+    COORD_WAKE_OUTPUT_BYTES = 8 * 1024 * 1024
     TARGET_KEYS = {"socket", "server_epoch", "session_id", "created", "uid"}
 
     @staticmethod
@@ -698,6 +703,23 @@ class Operation:
             except (TypeError, ValueError, AttributeError):
                 raise LinkError("invalid_viewer_identity", "admission")
             return
+        if original == "coord.wake":
+            Operation.coord_wake_command(args)
+            if has_body or request["op"] == "mutation.reconcile":
+                raise LinkError("invalid_coord_wake_request", "admission")
+            return
+        if original == "session.notify":
+            Operation.validate_target(args)
+            allowed = Operation.TARGET_KEYS | Operation.NOTIFY_KEYS
+            if request["op"] == "mutation.reconcile":
+                allowed |= {"original_op", "original_operation_id"}
+            if set(args) - allowed or not Operation.NOTIFY_KEYS - {"sent_at_ms", "confirm_ms"} <= set(args) or has_body:
+                raise LinkError("invalid_notify_arguments", "admission")
+            try:
+                notify_request({key: args[key] for key in args if key in Operation.NOTIFY_KEYS})
+            except NotifyError as error:
+                raise LinkError(error.code, "admission") from error
+            return
         if original in ("session.inspect", "session.probe", "session.killVerified"):
             Operation.validate_target(args)
             allowed = Operation.TARGET_KEYS | ({"original_op"} if request["op"] == "mutation.reconcile" else set())
@@ -723,6 +745,54 @@ class Operation:
                 or ("directory" in args and not os.path.isabs(args["directory"])) \
                 or ("executable" in args and args["executable"] not in ("claude", "codex")):
             raise LinkError("invalid_preflight", "admission")
+
+    @staticmethod
+    def coord_wake_command(args):
+        """The coord-wake/1 verbs as fixed argv; every value is data for agent-do's own parser."""
+        allowed = {"directory", "verb", "consumer", "drop_id", "request_id", "revision", "after", "evidence", "waiting", "outcome", "dispatching"}
+        if set(args) - allowed or not {"directory", "verb", "consumer"} <= set(args) or not os.path.isabs(args["directory"]) \
+                or args["verb"] not in Operation.COORD_WAKE_VERBS \
+                or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", args["consumer"]):
+            raise LinkError("invalid_coord_wake_request", "admission")
+        verb = args["verb"]
+        if verb == "list":
+            if set(args) != {"directory", "verb", "consumer"}:
+                raise LinkError("invalid_coord_wake_request", "admission")
+            return ["coord", "drops", "--wake", "--json"]
+        if verb == "role":
+            if set(args) != {"directory", "verb", "consumer"}:
+                raise LinkError("invalid_coord_wake_request", "admission")
+            return ["coord", "role", "set", "overseer", "--territory", "."]
+        if not re.fullmatch(r"drp-[0-9a-f]{1,64}", args.get("drop_id", "")):
+            raise LinkError("invalid_coord_wake_request", "admission")
+        command = ["coord", "drop", "wake", args["drop_id"]]
+        if verb == "request":
+            if set(args) - {"directory", "verb", "consumer", "drop_id", "revision", "after", "evidence"}:
+                raise LinkError("invalid_coord_wake_request", "admission")
+            if "revision" in args:
+                if not re.fullmatch(r"[1-9][0-9]{0,9}", args["revision"]):
+                    raise LinkError("invalid_coord_wake_request", "admission")
+                command += ["--revision", args["revision"]]
+            if "after" in args:
+                if not re.fullmatch(r"wrq-[0-9a-f]{1,64}", args["after"]) or not args.get("evidence", "").strip():
+                    raise LinkError("invalid_coord_wake_request", "admission")
+                command += ["--after", args["after"], "--evidence", args["evidence"]]
+            return command + ["--json"]
+        if not re.fullmatch(r"wrq-[0-9a-f]{1,64}", args.get("request_id", "")):
+            raise LinkError("invalid_coord_wake_request", "admission")
+        command += ["--request", args["request_id"]]
+        if verb == "waiting":
+            if set(args) != {"directory", "verb", "consumer", "drop_id", "request_id", "waiting"} or not args["waiting"].strip():
+                raise LinkError("invalid_coord_wake_request", "admission")
+            return command + ["--waiting", args["waiting"], "--json"]
+        if verb == "dispatching":
+            if set(args) != {"directory", "verb", "consumer", "drop_id", "request_id", "dispatching"} or not args["dispatching"].strip():
+                raise LinkError("invalid_coord_wake_request", "admission")
+            return command + ["--dispatching", args["dispatching"], "--json"]
+        if set(args) != {"directory", "verb", "consumer", "drop_id", "request_id", "outcome", "evidence"} \
+                or args["outcome"] not in Operation.COORD_WAKE_OUTCOMES or not args["evidence"].strip():
+            raise LinkError("invalid_coord_wake_request", "admission")
+        return command + ["--outcome", args["outcome"], "--evidence", args["evidence"], "--json"]
 
     @staticmethod
     def validate_target(args):
@@ -1125,6 +1195,57 @@ class Operation:
         self.require_receipt(output, "HOLY_KILLED")
         return {"status": "applied", "outcome": "killed"}
 
+    def coord_wake(self):
+        """Run one coord-wake/1 verb in the pinned board root as Holy's consumer identity. Reads and ledger writes alike go through agent-do's own lock and idempotency."""
+        args = self.request["args"]
+        command = self.coord_wake_command(args)
+        binary = self.executable("agent-do")
+        if not binary:
+            raise LinkError("dependency_missing", "agent-do")
+        descriptor = os.open(args["directory"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            environment = dict(self.collector.environment)
+            for key in ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "AGENT_DO_COORD_RUNTIME"):
+                environment.pop(key, None)
+            # The helper is the consumer's process on this host: coord verifies
+            # its presence by pid and start time, so a dead helper lapses.
+            environment.update(AGENT_DO_COORD_SESSION=args["consumer"], AGENT_DO_COORD_PID=str(os.getpid()),
+                               AGENT_DO_COORD_PID_START=notify_ps(os.getpid(), "lstart", self.deadline) or "")
+            result = self.bounded_process([binary] + command, self.COORD_WAKE_OUTPUT_BYTES, environment=environment,
+                                          descriptor=descriptor, diagnostic_limit=self.COORD_WAKE_OUTPUT_BYTES)
+            result.update(verb=args["verb"], consumer=args["consumer"], host=socket.gethostname(),
+                          helper_pid=str(os.getpid()))
+            return result
+        finally:
+            os.close(descriptor)
+
+    def session_notify(self, reconcile=False):
+        """Deliver Coord's fixed instruction through the runtime's inbox socket after re-checking the exact target."""
+        args = self.request["args"]
+        row = self.target_row()
+        request = {key: args[key] for key in args if key in self.NOTIFY_KEYS}
+        request["tmux_session_id"] = row["session_id"]
+        if reconcile:
+            request["mode"] = "reconcile"
+        prefix = [self.collector.tmux, "-N", "-L", args["socket"]]
+
+        def dispatching():
+            self.collector.children.require_mutation()
+            self.dispatched = True
+        result = notify_execute(request, prefix, self.collector.environment, self.deadline, dispatching)
+        if result["status"] == "not_sent":
+            if reconcile:
+                return {"status": "unknown", "reason": result["reason"]}
+            # Nothing touched the transport: a precondition, never an unknown outcome.
+            raise LinkError(result["reason"], "precondition")
+        if result["status"] == "unknown":
+            if reconcile:
+                return {"status": "unknown", "evidence": result.get("evidence", "")}
+            raise LinkError("outcome_unknown", "operation")
+        result["status"] = "applied"
+        result["outcome"] = "submitted"
+        return result
+
     def metadata(self, reconcile=False):
         args = self.request["args"]
         row = self.target_row()
@@ -1266,6 +1387,8 @@ class Operation:
             return self.bridge(reconcile=op == "mutation.reconcile")
         if op in ("session.inspect", "session.probe"):
             return self.session()
+        if op == "coord.wake":
+            return self.coord_wake()
         if op == "viewer.inspect":
             return self.viewer_inspect()
         if op in self.WRITES or op == "mutation.reconcile":
@@ -1278,6 +1401,8 @@ class Operation:
                     return self.viewer_detach(reconcile=op == "mutation.reconcile")
                 if op == "session.killVerified" or args.get("original_op") == "session.killVerified":
                     return self.session(reconcile=op == "mutation.reconcile")
+                if op == "session.notify" or args.get("original_op") == "session.notify":
+                    return self.session_notify(reconcile=op == "mutation.reconcile")
                 return self.metadata(reconcile=op == "mutation.reconcile")
         if op in ("board.state", "board.estate"):
             return self.board()

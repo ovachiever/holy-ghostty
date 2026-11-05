@@ -209,7 +209,8 @@ final class HolySession: ObservableObject, Identifiable {
     private var lastModelEvidenceAt: Date?
 
     private static let visibleDerivedStateRefreshInterval: TimeInterval = 1.25
-    private static let backgroundDerivedStateRefreshInterval: TimeInterval = 15
+    /// Shared background cadence: derived-state polls and the coord wake consumer.
+    nonisolated static let backgroundDerivedStateRefreshInterval: TimeInterval = 15
     private static let activeProgressActivityRefreshInterval: TimeInterval = 10
     private static let visibleGitRefreshInterval: TimeInterval = 10
     private static let backgroundGitRefreshInterval: TimeInterval = 120

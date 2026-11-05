@@ -33,7 +33,7 @@ let package = Package(
                 .filter { $0.hasSuffix(".swift") }.map { "Remote/HostLink/" + $0 }
                 + ["Remote/PanePool/HolySSHPanePool.swift", "Remote/PanePool/HolySSHPaneLaunchQueue.swift"]
                 + agentSources.map { "AgentState/" + $0 } + ["Database/HolyDatabaseModels.swift", "Database/HolyDatabase.swift", "Workspace/HolyConvergePlanner.swift", "Workspace/HolyRepairBackoff.swift", "Workspace/HolySessionMutationBatch.swift", "Tmux/HolyTmuxModels.swift", "Git/HolyGitSnapshot.swift"],
-            resources: [.copy("Remote/HostLink/holy_host_identity.py"), .copy("Remote/PanePool/holy_ssh_pool.py"), .copy("Remote/HostLink/holy_host_bootstrap.py"), .copy("Remote/HostLink/holy_host_agent.py"), .copy("Remote/HostLink/holy_host_journal.py"), .copy("Remote/HostLink/holy_host_archive.py"), .copy("Remote/HostLink/holy_host_bridge.py"), .copy("Remote/HostLink/holy_host_inspect.zsh"), .copy("Remote/HostLink/holy_host_create.py"), .copy("Remote/HostLink/holy_host_attach.py"), .copy("Remote/HostLink/holy_managed_tmux.conf")]
+            resources: [.copy("Remote/HostLink/holy_host_identity.py"), .copy("Remote/PanePool/holy_ssh_pool.py"), .copy("Remote/HostLink/holy_host_bootstrap.py"), .copy("Remote/HostLink/holy_host_agent.py"), .copy("Remote/HostLink/holy_host_journal.py"), .copy("Remote/HostLink/holy_host_archive.py"), .copy("Remote/HostLink/holy_host_bridge.py"), .copy("Remote/HostLink/holy_host_inspect.zsh"), .copy("Remote/HostLink/holy_host_create.py"), .copy("Remote/HostLink/holy_host_notify.py"), .copy("Remote/HostLink/holy_host_attach.py"), .copy("Remote/HostLink/holy_managed_tmux.conf")]
         ),
         .testTarget(
             name: "HolyHostLinkCoreTests",

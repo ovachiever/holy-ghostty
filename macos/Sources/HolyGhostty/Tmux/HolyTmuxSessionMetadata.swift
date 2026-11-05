@@ -549,6 +549,9 @@ struct HolyTmuxSessionMetadataUpdateCommand: Sendable, Equatable {
 }
 
 struct HolyTmuxSessionMetadataDeliveryState {
+    /// Holy's established ceiling for repeating a delivery that has not landed.
+    static let maximumRetryAttempts = 5
+
     struct Attempt: Equatable, Sendable {
         let payload: HolyTmuxSessionMetadataPayload
     }
@@ -592,7 +595,7 @@ struct HolyTmuxSessionMetadataDeliveryState {
             retryAttempt = 0
             retryNotBefore = .distantPast
         } else {
-            retryAttempt = min(retryAttempt + 1, 5)
+            retryAttempt = min(retryAttempt + 1, Self.maximumRetryAttempts)
             retryNotBefore = now.addingTimeInterval(pow(2, Double(retryAttempt - 1)))
         }
     }

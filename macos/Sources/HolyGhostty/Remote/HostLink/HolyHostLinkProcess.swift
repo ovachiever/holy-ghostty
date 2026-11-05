@@ -57,6 +57,7 @@ struct HolyHostLinkLaunch: Sendable {
                 + (try Data(bundledProgram(name, extension: ext).utf8)).base64EncodedString() + "').decode('utf-8')\n"
         }
         programs += try bundledProgram("holy_host_identity") + "\n" + bundledProgram("holy_host_create") + "\n"
+            + bundledProgram("holy_host_notify") + "\n"
         return (try String(contentsOf: loader, encoding: .utf8), try Data(programs.utf8) + Data(contentsOf: agent))
     }
 
@@ -65,6 +66,10 @@ struct HolyHostLinkLaunch: Sendable {
     }
 
     static func journalSource() throws -> String { try bundledProgram("holy_host_journal") }
+
+    /// The same inbox delivery implementation the helper runs for `session.notify`,
+    /// executed locally by Holy with its own tmux prefix (local execution stays local).
+    static func notifySource() throws -> String { try bundledProgram("holy_host_notify") + "\nraise SystemExit(notify_main())\n" }
 
     static func bundledProgram(_ name: String, extension resourceExtension: String = "py") throws -> String {
         #if SWIFT_PACKAGE

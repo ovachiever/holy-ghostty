@@ -19,6 +19,7 @@ struct HolyContextPanelView: View {
                         budgetSection(session)
                         timelineSection(session)
                         coordinationSection(session)
+                        HolyCoordWakeSection(consumer: store.coordWakeConsumer, sessionID: session.id)
                         gitSection(session)
                         verificationSection(session)
                         actionsSection(session)
@@ -760,6 +761,124 @@ struct HolyContextPanelView: View {
 }
 
 // MARK: - Coord peer model
+
+/// Coord delivery for the selected session: what Coord wants from it, where
+/// delivery stands, and why. Deterministic text from the ledger and the send
+/// journal; no summarizer. Hidden when nothing is pending and nothing waits.
+struct HolyCoordWakeSection: View {
+    @ObservedObject var consumer: HolyCoordWakeConsumer
+    let sessionID: UUID
+
+    var body: some View {
+        if let status = consumer.statusBySessionID[sessionID], Self.isWorthShowing(status) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Coord")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(HolyGhosttyTheme.halo.opacity(0.55))
+                    .textCase(.uppercase)
+                    .tracking(0.6)
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Self.tint(for: status.phase))
+                        .frame(width: 6, height: 6)
+                    Text(Self.headline(for: status))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HolyGhosttyTheme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let assignment = Self.assignmentLine(status) {
+                    row("Assignment", assignment)
+                }
+                if let reason = status.reason, !reason.isEmpty {
+                    row("Why", reason)
+                }
+                if let needsYou = status.needsYou {
+                    row("Needs you", needsYou)
+                }
+                if !status.waitingOnOthers.isEmpty {
+                    row("Waiting on", status.waitingOnOthers.joined(separator: "\n"))
+                }
+                if let receipt = status.lastReceipt {
+                    row("Last result", receipt + (status.deliveredToAgent == true ? " · the agent's hook saw the prompt" : ""))
+                }
+                if let requestID = status.requestID {
+                    row("Request", requestID)
+                }
+                if let board = status.boardLabel {
+                    row("Source", "\(board) · \(Self.relative(status.observedAt))")
+                }
+                if let issue = consumer.boardIssues[status.boardLabel ?? ""] {
+                    row("Ledger", issue)
+                }
+            }
+            .padding(8)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Self.tint(for: status.phase).opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Self.tint(for: status.phase).opacity(0.15), lineWidth: 0.5)
+            )
+        }
+    }
+
+    static func isWorthShowing(_ status: HolyCoordWakeSessionStatus) -> Bool {
+        status.phase != .nothingPending || !status.waitingOnOthers.isEmpty || status.needsYou != nil
+    }
+
+    static func headline(for status: HolyCoordWakeSessionStatus) -> String {
+        switch status.phase {
+        case .nothingPending: return status.waitingOnOthers.isEmpty ? "Nothing pending" : "Waiting on other agents"
+        case .pending: return "Pending"
+        case .queued: return "Queued while busy"
+        case .heldByOther: return "Held by another Holy"
+        case .dispatching: return "Dispatching"
+        case .submitted: return status.deliveredToAgent == true ? "Notification submitted and read by the agent" : "Notification submitted"
+        case .acknowledged: return "Worker acknowledged"
+        case .uncertain: return "Delivery uncertain"
+        }
+    }
+
+    static func assignmentLine(_ status: HolyCoordWakeSessionStatus) -> String? {
+        guard let id = status.assignmentID else { return status.dropID.map { "drop \($0)" } }
+        return [id, status.assignmentTitle].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static func tint(for phase: HolyCoordWakeSessionStatus.Phase) -> Color {
+        switch phase {
+        case .nothingPending: return HolyGhosttyTheme.textTertiary
+        case .pending, .queued, .heldByOther: return HolyGhosttyTheme.warning
+        case .dispatching, .submitted: return HolyGhosttyTheme.accent
+        case .acknowledged: return HolyGhosttyTheme.success
+        case .uncertain: return HolyGhosttyTheme.danger
+        }
+    }
+
+    static func relative(_ date: Date) -> String {
+        let seconds = Int(Date().timeIntervalSince(date))
+        if seconds < 5 { return "just now" }
+        if seconds < 60 { return "\(seconds)s ago" }
+        return "\(seconds / 60)m ago"
+    }
+
+    private func row(_ key: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(key)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                .frame(width: 70, alignment: .trailing)
+            Text(value)
+                .font(.system(size: 11))
+                .foregroundStyle(HolyGhosttyTheme.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+    }
+}
 
 struct HolyCoordPeer: Identifiable, Equatable {
     let id: String

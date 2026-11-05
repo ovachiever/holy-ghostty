@@ -24,6 +24,10 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         case bridgeInstall = "bridge.install"
         case bridgeRemove = "bridge.remove"
         case reconcile = "mutation.reconcile"
+        /// coord-wake/1 verbs run in a pinned board root as Holy's consumer identity.
+        case coordWake = "coord.wake"
+        /// Coord's fixed instruction delivered through the harness runtime's own inbox socket.
+        case sessionNotify = "session.notify"
     }
 
     let kind: Kind
@@ -33,11 +37,11 @@ struct HolyHostLinkOperation: Sendable, Equatable {
     var operationOrder: UInt64?
     var body: Data?
 
-    var isMutation: Bool { [.metadata, .modelLabel, .boardAction, .bridgeInstall, .bridgeRemove, .sessionKill, .viewerDetach, .sessionCreate].contains(kind) }
+    var isMutation: Bool { [.metadata, .modelLabel, .boardAction, .bridgeInstall, .bridgeRemove, .sessionKill, .viewerDetach, .sessionCreate, .sessionNotify].contains(kind) }
 
     var maximumResultBytes: Int? {
         switch kind {
-        case .archiveQuery, .boardState, .boardEstate, .boardAction:
+        case .archiveQuery, .boardState, .boardEstate, .boardAction, .coordWake:
             // Existing 16 MiB Archive page / two 8 MiB Board streams, at
             // worst six JSON bytes per input byte plus one envelope frame.
             6 * 16 * 1_024 * 1_024 + 65_536
