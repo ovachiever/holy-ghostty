@@ -132,7 +132,9 @@ final class HolySessionSupervisor {
         HolyWorkspaceSnapshot, [HolySession], [UUID: HolySessionAttention], [HolySessionEventDraft]
     ) -> Void
     private let saveWorkspace: SaveWorkspace
-    private let alertCoordinator = HolySessionAlertCoordinator()
+    /// What this supervisor and every session it creates reach outside the app.
+    private let sessionEnvironment: HolySessionEnvironment
+    private let alertCoordinator: HolySessionAlertCoordinator
     private let tmuxRecoveryValidator = HolyTmuxRecoveryValidator()
     private var scheduledPersistTask: Task<Void, Never>?
     private var bufferedMutationEvents: [HolySessionEventDraft] = []
@@ -145,11 +147,14 @@ final class HolySessionSupervisor {
     init(
         ghostty: Ghostty.App,
         seedDefaultSession: Bool,
-        saveWorkspace: @escaping SaveWorkspace = HolyWorkspaceRepository.save
+        saveWorkspace: @escaping SaveWorkspace = HolyWorkspaceRepository.save,
+        sessionEnvironment: HolySessionEnvironment = .production
     ) {
         self.ghostty = ghostty
         self.seedDefaultSession = seedDefaultSession
         self.saveWorkspace = saveWorkspace
+        self.sessionEnvironment = sessionEnvironment
+        self.alertCoordinator = HolySessionAlertCoordinator(inboxAlertStore: sessionEnvironment.alertHistory)
     }
 
     func restoreWorkspace() -> HolyWorkspaceRestoreResult {
@@ -246,7 +251,8 @@ final class HolySessionSupervisor {
 
         let restoredSessions = Self.inRosterOrder(presentRecords).map { record in
             HolySession(record: record, app: app,
-                deferRemoteAttachment: record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil)
+                deferRemoteAttachment: record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil,
+                environment: sessionEnvironment)
         }
         let retainedArchivedSessions = snapshot.archivedSessions
             .filter { !revivedArchiveIDs.contains($0.id) }
@@ -274,7 +280,8 @@ final class HolySessionSupervisor {
             HolyLocalTmuxDefaults.ensureDefaultServerStartedIfNeeded()
             let session = HolySession(
                 record: .init(launchSpec: HolyLocalTmuxDefaults.launchSpec()),
-                app: app
+                app: app,
+                environment: sessionEnvironment
             )
 
             return .init(
@@ -739,7 +746,7 @@ final class HolySessionSupervisor {
             realizedLaunchSpec.rosterOrder = (orders.max() ?? (state.sessions.count - 1)) + 1
             record = .init(launchSpec: realizedLaunchSpec)
         }
-        let session = HolySession(record: record, app: app)
+        let session = HolySession(record: record, app: app, environment: sessionEnvironment)
 
         var nextState = state
         nextState.sessions.append(session)
@@ -799,7 +806,7 @@ final class HolySessionSupervisor {
             launchSpec: launchSpec,
             updatedAt: .now
         )
-        let session = HolySession(record: record, app: app)
+        let session = HolySession(record: record, app: app, environment: sessionEnvironment)
         var nextState = state
         nextState.archivedSessions.removeAll { $0.sourceSessionID == archivedSession.sourceSessionID }
         if nextState.selectedArchivedSessionID == archivedSession.id {
@@ -869,7 +876,9 @@ final class HolySessionSupervisor {
         if record.launchSpec.transport.isRemote { record.launchSpec.initialInput = nil }
 
         var nextState = state
-        nextState.sessions[index] = HolySession(record: record, app: app, paneLaunchIsUserAction: userAction)
+        nextState.sessions[index] = HolySession(
+            record: record, app: app, paneLaunchIsUserAction: userAction, environment: sessionEnvironment
+        )
 
         return .init(state: nextState, pendingEvents: [])
     }
@@ -1531,9 +1540,13 @@ private final class HolySessionAlertCoordinator {
     private var hasEstablishedBaseline = false
     private var previousStates: [UUID: HolySessionAlertState] = [:]
     /// Delivery also lands in the alerts table as history. Notifications are
-    /// the user-facing surface.
-    private let inboxAlertStore = HolyInboxAlertStore()
+    /// the user-facing surface. Nil keeps no history and opens no database.
+    private let inboxAlertStore: HolyInboxAlertStore?
     private var collisionBacklogRetired = false
+
+    init(inboxAlertStore: HolyInboxAlertStore?) {
+        self.inboxAlertStore = inboxAlertStore
+    }
 
     /// One launch-time sweep: collision alerts are retired (2026-08-10), and
     /// the accumulated backlog would otherwise sit unacknowledged in the
@@ -1541,7 +1554,7 @@ private final class HolySessionAlertCoordinator {
     private func retireCollisionAlertBacklogIfNeeded() {
         guard !collisionBacklogRetired else { return }
         collisionBacklogRetired = true
-        let store = inboxAlertStore
+        guard let store = inboxAlertStore else { return }
         Task.detached(priority: .utility) {
             store.acknowledgeAll(ofType: "collision")
         }
@@ -1667,16 +1680,17 @@ private final class HolySessionAlertCoordinator {
 
         // Persist delivery history off the main thread. A failed write never
         // blocks the notification.
-        let store = inboxAlertStore
-        let sessionID = session.id
-        Task.detached(priority: .utility) {
-            store.recordDelivery(
-                sessionID: sessionID,
-                alertType: alertType,
-                severity: requestAttention ? "critical" : "warning",
-                title: title,
-                body: body
-            )
+        if let store = inboxAlertStore {
+            let sessionID = session.id
+            Task.detached(priority: .utility) {
+                store.recordDelivery(
+                    sessionID: sessionID,
+                    alertType: alertType,
+                    severity: requestAttention ? "critical" : "warning",
+                    title: title,
+                    body: body
+                )
+            }
         }
 
         // Route through SurfaceView so foreground presentation, click-to-focus,

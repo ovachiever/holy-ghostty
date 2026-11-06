@@ -8,6 +8,16 @@ actor HolyRemoteTmuxDiscoveryService {
     /// bounds local subprocess pressure per sweep, never the number of sessions.
     /// It no longer derives from the retired SSH control-slot reservation.
     nonisolated static let localInspectionWidth = 6
+    /// The existing budget of one Hosts request: one remote inspection, or one
+    /// local census or session inspection. Never a deadline for the fleet.
+    nonisolated static let hostsRequestBudget: TimeInterval = 30
+    /// How often a refresh may repaint rows while details are still arriving.
+    /// Inspections land several times a second on a large fleet, and a row
+    /// that is being read must not be redrawn under its reader at that rate.
+    /// Counting progress never moves a row, and the last result of every tmux
+    /// server is always published, so nothing waits on this cadence to become
+    /// true: it only spaces out the looks in between.
+    nonisolated static let hostsDetailPublicationInterval: Duration = .milliseconds(250)
     typealias HostsProgress = @MainActor @Sendable ([HolyDiscoveredTmuxSession], HolyHostsDiscoveryProgress) async -> Void
     private static let timeoutQueue = DispatchQueue(
         label: "org.holyghostty.remote-discovery-timeout",
@@ -39,7 +49,7 @@ actor HolyRemoteTmuxDiscoveryService {
         guard !normalizedHost.sshDestination.isEmpty else { return [] }
 
         let result = try await HolyHostLinkHostsAdapter.shared.discover(
-            host: normalizedHost, timeout: timeout ?? 30, onProgress: { _, _ in })
+            host: normalizedHost, timeout: timeout ?? Self.hostsRequestBudget, onProgress: { _, _ in })
         return try inspectedSessions(result, host: normalizedHost, includeHiddenSessions: includeHiddenSessions)
     }
 
@@ -175,7 +185,7 @@ actor HolyRemoteTmuxDiscoveryService {
     func discoverHostsSessions(
         for host: HolyRemoteHostRecord,
         usesSSH: Bool,
-        timeout: TimeInterval = 30,
+        timeout: TimeInterval = HolyRemoteTmuxDiscoveryService.hostsRequestBudget,
         onProgress: @escaping HostsProgress
     ) async throws -> [HolyDiscoveredTmuxSession] {
         let host = host.normalized()
@@ -202,6 +212,7 @@ actor HolyRemoteTmuxDiscoveryService {
 
     private func discoverHostsInventory(
         for host: HolyRemoteHostRecord,
+        detailPublicationInterval: Duration = HolyRemoteTmuxDiscoveryService.hostsDetailPublicationInterval,
         onProgress: HostsProgress,
         using runDiscovery: @escaping @Sendable (String?, String?) async -> HolyProcessRunOutcome
     ) async throws -> [HolyDiscoveredTmuxSession] {
@@ -223,9 +234,15 @@ actor HolyRemoteTmuxDiscoveryService {
                     throw friendlyDiscoveryError(for: host, result: result)
                 }
                 let sessions = try parseHostsSessions(output: result.stdout, host: host, socketName: target.socketName)
-                for session in sessions { inventory[session.id] = session }
+                for var session in sessions {
+                    // The census says who is there. What each session is
+                    // waits for its inspection below.
+                    session.isMetadataComplete = false
+                    inventory[session.id] = session
+                }
                 progress.inspectedSocketCount += 1
                 progress.observedSocketNames.insert(scope)
+                progress.detailCount = inventory.count
             } catch {
                 try Task.checkCancellation()
                 firstFailure = firstFailure ?? error
@@ -234,25 +251,39 @@ actor HolyRemoteTmuxDiscoveryService {
             await onProgress(sortedSessions(Array(inventory.values)), progress)
         }
 
-        // Details: one bounded process per inventoried session, published as
-        // each lands, so the fleet never has to fit inside one deadline.
+        // Details: one bounded process per inventoried session, so the fleet
+        // never has to fit inside one deadline. Rows repaint on a cadence
+        // while results land, and every tmux server's last result is published.
+        let clock = ContinuousClock()
+        var lastPublication = clock.now
         for target in targets {
             let scope = target.socketName ?? "default"
             guard progress.observedSocketNames.contains(scope) else { continue }
             let expected = sortedSessions(inventory.values.filter { $0.tmuxSocketName == target.socketName })
+            var hasUnpublishedDetails = false
             do {
                 try await inspectInventory(
                     expected, host: host, socketName: target.socketName, using: runDiscovery
                 ) { session in
                     inventory[session.id] = session
+                    progress.inspectedDetailCount += 1
+                    hasUnpublishedDetails = true
+                    guard clock.now - lastPublication >= detailPublicationInterval else { return }
                     await onProgress(self.sortedSessions(Array(inventory.values)), progress)
+                    lastPublication = clock.now
+                    hasUnpublishedDetails = false
                 }
                 completedScopes.insert(scope)
+                if hasUnpublishedDetails {
+                    await onProgress(sortedSessions(Array(inventory.values)), progress)
+                    lastPublication = clock.now
+                }
             } catch {
                 try Task.checkCancellation()
                 firstFailure = firstFailure ?? error
                 progress.scopeIssues[scope] = error.localizedDescription
                 await onProgress(sortedSessions(Array(inventory.values)), progress)
+                lastPublication = clock.now
             }
         }
         if completedScopes.isEmpty, let firstFailure { throw firstFailure }
@@ -544,28 +575,44 @@ actor HolyRemoteTmuxDiscoveryService {
                 guard includeHiddenSessions || !session.shouldHideFromDiscovery else { return nil }
                 return session
             }
-            .sorted(by: sessionSortOrder)
+            .holySorted(by: SessionSortKey.init, SessionSortKey.precedes)
     }
 
     private func sortedSessions(_ sessions: [HolyDiscoveredTmuxSession]) -> [HolyDiscoveredTmuxSession] {
-        sessions.sorted(by: sessionSortOrder)
+        sessions.holySorted(by: SessionSortKey.init, SessionSortKey.precedes)
     }
 
-    private func sessionSortOrder(_ lhs: HolyDiscoveredTmuxSession, _ rhs: HolyDiscoveredTmuxSession) -> Bool {
-        if lhs.connectionRuntime != rhs.connectionRuntime {
-            return Self.runtimeSortRank(lhs.connectionRuntime) < Self.runtimeSortRank(rhs.connectionRuntime)
+    /// Runtime, then title, then Holy-managed first, then session name. The
+    /// title is the expensive part, so each row computes it once.
+    private struct SessionSortKey {
+        let runtimeRank: Int
+        let title: String
+        let isHolyManaged: Bool
+        let sessionName: String
+
+        init(_ session: HolyDiscoveredTmuxSession) {
+            runtimeRank = HolyRemoteTmuxDiscoveryService.runtimeSortRank(session.connectionRuntime)
+            title = session.displayTitle
+            isHolyManaged = session.isHolyManaged
+            sessionName = session.sessionName
         }
 
-        let titleComparison = lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle)
-        if titleComparison != .orderedSame {
-            return titleComparison == .orderedAscending
-        }
+        static func precedes(_ lhs: SessionSortKey, _ rhs: SessionSortKey) -> Bool {
+            if lhs.runtimeRank != rhs.runtimeRank {
+                return lhs.runtimeRank < rhs.runtimeRank
+            }
 
-        if lhs.isHolyManaged != rhs.isHolyManaged {
-            return lhs.isHolyManaged && !rhs.isHolyManaged
-        }
+            let titleComparison = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+            if titleComparison != .orderedSame {
+                return titleComparison == .orderedAscending
+            }
 
-        return lhs.sessionName.localizedCaseInsensitiveCompare(rhs.sessionName) == .orderedAscending
+            if lhs.isHolyManaged != rhs.isHolyManaged {
+                return lhs.isHolyManaged && !rhs.isHolyManaged
+            }
+
+            return lhs.sessionName.localizedCaseInsensitiveCompare(rhs.sessionName) == .orderedAscending
+        }
     }
 
     private static func runtimeSortRank(_ runtime: HolySessionRuntime) -> Int {
@@ -903,9 +950,12 @@ extension HolyRemoteTmuxDiscoveryService {
         host: HolyRemoteHostRecord,
         inventory: [String: HostsTestReply],
         details: [String: HostsTestReply],
+        detailPublicationInterval: Duration = HolyRemoteTmuxDiscoveryService.hostsDetailPublicationInterval,
         onProgress: @escaping HostsProgress
     ) async throws -> [HolyDiscoveredTmuxSession] {
-        try await localHostsDiscoveryForTesting(host: host, inventory: inventory, onProgress: onProgress) { socket, sessionName in
+        try await localHostsDiscoveryForTesting(
+            host: host, inventory: inventory, detailPublicationInterval: detailPublicationInterval, onProgress: onProgress
+        ) { socket, sessionName in
             let fixture = details[socket ?? "default"]
             guard case let .output(output) = fixture else { return fixture }
             let row = output.split(whereSeparator: \.isNewline).first { line in
@@ -918,10 +968,13 @@ extension HolyRemoteTmuxDiscoveryService {
     static func localHostsDiscoveryForTesting(
         host: HolyRemoteHostRecord,
         inventory: [String: HostsTestReply],
+        detailPublicationInterval: Duration = HolyRemoteTmuxDiscoveryService.hostsDetailPublicationInterval,
         onProgress: @escaping HostsProgress,
         detail: @escaping @Sendable (String?, String) async -> HostsTestReply?
     ) async throws -> [HolyDiscoveredTmuxSession] {
-        try await shared.discoverHostsInventory(for: host, onProgress: onProgress) { socket, sessionName in
+        try await shared.discoverHostsInventory(
+            for: host, detailPublicationInterval: detailPublicationInterval, onProgress: onProgress
+        ) { socket, sessionName in
             let reply: HostsTestReply? = if let sessionName {
                 await detail(socket, sessionName)
             } else {

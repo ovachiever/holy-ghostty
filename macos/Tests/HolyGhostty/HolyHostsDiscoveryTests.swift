@@ -109,6 +109,7 @@ struct HolyHostsDiscoveryTests {
             host: .init(sshDestination: "studio"),
             inventory: inventory,
             details: details,
+            detailPublicationInterval: .zero,
             onProgress: { await snapshots.append($0, $1) }
         )
         let entries = await snapshots.entries
@@ -116,6 +117,10 @@ struct HolyHostsDiscoveryTests {
         #expect(!entries[1].progress.inventoryComplete)
         #expect(entries[2].progress.inventoryComplete)
         #expect(entries[2].sessions.allSatisfy { $0.runtime == nil })
+        #expect(entries[2].sessions.allSatisfy { $0.isMetadataComplete == false }, "A census row still waits for its inspection")
+        #expect(sessions.allSatisfy { $0.isMetadataComplete })
+        #expect(entries.map(\.progress.inspectedDetailCount) == [0, 0, 0, 1, 2])
+        #expect(entries.last?.progress.detailCount == 2)
         #expect(Set(sessions.map(\.id)).count == 2)
         #expect(Set(sessions.compactMap(\.runtime)) == [.claude, .codex])
         for entry in entries {
@@ -253,9 +258,10 @@ struct HolyHostsDiscoveryTests {
         #expect(sessions.isEmpty)
     }
 
-    /// The detail pass is one bounded process per inventoried session, each
-    /// published as it lands: 96 Studio sessions took 57 s under one process
-    /// (2026-10-13), which no single deadline may be asked to cover.
+    /// The detail pass is one bounded process per inventoried session: 96
+    /// Studio sessions took 57 s under one process (2026-10-13), which no
+    /// single deadline may be asked to cover. With no cadence between
+    /// repaints, each result is published as it lands.
     @Test func detailsAreOneBoundedProcessPerInventoriedSession() async throws {
         let snapshots = HostsDiscoverySnapshots()
         let inspected = HostsDiscoveryInspections()
@@ -263,6 +269,7 @@ struct HolyHostsDiscoveryTests {
         let sessions = try await HolyRemoteTmuxDiscoveryService.localHostsDiscoveryForTesting(
             host: .init(label: "Studio", sshDestination: "studio", tmuxSocketName: "holy"),
             inventory: ["holy": .output(studioInventory)],
+            detailPublicationInterval: .zero,
             onProgress: { await snapshots.append($0, $1) },
             detail: { _, sessionName in
                 await inspected.record(sessionName)
@@ -277,6 +284,206 @@ struct HolyHostsDiscoveryTests {
         let entries = await snapshots.entries
         #expect(entries.count == 1 + 1 + 43)
         #expect(entries.last?.sessions.count == 43)
+    }
+
+    /// One whole-list publication per inspected session was the measured
+    /// cause: with a cadence between repaints, 43 results that land together
+    /// repaint the rows once, and that one repaint carries all of them.
+    @Test func detailResultsRepaintOnACadenceAndTheLastOfEveryServerIsDelivered() async throws {
+        let snapshots = HostsDiscoverySnapshots()
+        let fixture: [String: Reply] = ["holy": .output(studioInventory)]
+        let sessions = try await HolyRemoteTmuxDiscoveryService.localHostsDiscoveryForTesting(
+            host: .init(label: "Studio", sshDestination: "studio", tmuxSocketName: "holy"),
+            inventory: fixture,
+            details: fixture,
+            detailPublicationInterval: .seconds(3_600),
+            onProgress: { await snapshots.append($0, $1) }
+        )
+        let entries = await snapshots.entries
+        #expect(entries.map { $0.sessions.count } == [0, 43, 43], "Start, census, and one repaint for 43 inspections")
+        #expect(entries[1].sessions.allSatisfy { $0.isMetadataComplete == false })
+        let final = try #require(entries.last)
+        #expect(final.sessions.allSatisfy { $0.isMetadataComplete }, "The final update carries every inspection")
+        #expect(final.progress.inspectedDetailCount == 43)
+        #expect(final.progress.detailCount == 43)
+        #expect(Set(final.sessions.map(\.id)) == Set(sessions.map(\.id)))
+        #expect(HolyRemoteTmuxDiscoveryService.hostsDetailPublicationInterval == .milliseconds(250))
+    }
+
+    @Test func aFailedServerStillDeliversItsLastStateUnderTheCadence() async throws {
+        let snapshots = HostsDiscoverySnapshots()
+        do {
+            _ = try await HolyRemoteTmuxDiscoveryService.localHostsDiscoveryForTesting(
+                host: .init(label: "Studio", sshDestination: "studio", tmuxSocketName: "holy"),
+                inventory: ["holy": .output(studioInventory)],
+                details: ["holy": .timeout],
+                detailPublicationInterval: .seconds(3_600),
+                onProgress: { await snapshots.append($0, $1) }
+            )
+            Issue.record("A timed-out sweep must not succeed")
+        } catch {}
+        let latest = try #require(await snapshots.entries.last)
+        #expect(latest.sessions.count == 43)
+        #expect(latest.progress.scopeIssues["holy"] != nil, "The failure is published, not swallowed by the cadence")
+        #expect(latest.sessions.allSatisfy { $0.isMetadataComplete == false })
+    }
+
+    // MARK: Refresh cost
+
+    private func session(
+        _ name: String,
+        socket: String? = "holy",
+        title: String? = nil,
+        runtime: String? = nil,
+        objective: String? = nil,
+        command: String? = nil,
+        attached: Int = 0,
+        git: Bool = false,
+        identity: HolyHostLinkSessionIdentity? = nil,
+        complete: Bool = true,
+        at date: Date = .init(timeIntervalSince1970: 1_000)
+    ) -> HolyDiscoveredTmuxSession {
+        var session = HolyDiscoveredTmuxSession(
+            hostID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
+            hostLabel: "This Mac", hostDestination: "localhost", tmuxSocketName: socket,
+            sessionName: name, title: title, runtimeRawValue: runtime, objective: objective,
+            workingDirectory: "/Users/fixture/Projects/\(name)", bootstrapCommand: command,
+            taskTitle: nil, taskSource: nil,
+            gitSummary: git ? HolyRemoteGitSummary(
+                repositoryRoot: "/Users/fixture/Projects/\(name)", branch: "main", isDetachedHead: false,
+                aheadCount: 0, behindCount: 0, stagedCount: 0, unstagedCount: 1, untrackedCount: 0, conflictedCount: 0
+            ) : nil,
+            attachedClientCount: attached, windowCount: 1, discoveredAt: date
+        )
+        session.liveIdentity = identity
+        session.isMetadataComplete = complete
+        return session
+    }
+
+    /// The system's own names are read once per launch. Sorting, merging and
+    /// drawing a fleet never ask again.
+    @Test func derivingTitlesNeverAsksTheSystemForItsNamesAgain() {
+        // A title that reaches the local-machine check loads the names.
+        _ = session("probe", title: "Ledger").displayTitle
+        let loaded = HolyDiscoveredTmuxSession.localMachineTitleKeyLoadCount
+        #expect(loaded == 1)
+
+        let fleet = (0..<500).map { session("holy-worker-\($0)", title: "Project \($0 % 37)", runtime: "claude") }
+        var progress = HolyHostsDiscoveryProgress(socketCount: 1)
+        progress.observedSocketNames = ["holy"]
+        for _ in 0..<10 {
+            let merged = progress.merging(fleet.shuffled(), retaining: fleet)
+            #expect(merged.count == 500)
+            #expect(HolyHostsSessionList(merged).count == 500)
+        }
+        #expect(HolyDiscoveredTmuxSession.localMachineTitleKeyLoadCount == loaded)
+    }
+
+    @Test func aMomentOfObservationIsNotAChangeToTheList() {
+        let first = session("holy-worker", title: "Ledger", runtime: "claude", at: .init(timeIntervalSince1970: 1_000))
+        let later = session("holy-worker", title: "Ledger", runtime: "claude", at: .init(timeIntervalSince1970: 9_000))
+        #expect(first != later)
+        #expect(first.hasSameDisplay(as: later))
+        let pending = session("holy-worker", title: "Ledger", runtime: "claude", complete: false)
+        #expect(first.hasSameDisplay(as: pending), "Whether an inspection is pending is not drawn")
+        #expect(!first.hasSameDisplay(as: session("holy-worker", title: "Ledger", runtime: "claude", attached: 1)))
+        #expect(!first.hasSameDisplay(as: session("holy-worker", title: "Ledger", runtime: "codex")))
+    }
+
+    /// A census replaces who is there. It must not take back what the last
+    /// inspection found about the same session while the next one is pending.
+    @Test func aNewCensusKeepsKnownDetailsForTheSameSession() throws {
+        let known = session("holy-worker", title: "Ledger", runtime: "claude", attached: 1, git: true)
+        let census = session("holy-worker", attached: 2, complete: false, at: .init(timeIntervalSince1970: 2_000))
+        var progress = HolyHostsDiscoveryProgress(socketCount: 1)
+        progress.observedSocketNames = ["holy"]
+
+        let merged = progress.merging([census], retaining: [known])
+
+        let row = try #require(merged.first)
+        #expect(merged.count == 1)
+        #expect(row.runtime == .claude, "Known runtime survives the census")
+        #expect(row.title == "Ledger")
+        #expect(row.gitSummary != nil)
+        #expect(row.attachedClientCount == 2, "The census's own facts are current")
+        #expect(row.discoveredAt == census.discoveredAt)
+        #expect(!row.isMetadataComplete, "Remembered details are not a fresh inspection")
+
+        // The inspection lands and replaces what was remembered.
+        let inspected = session("holy-worker", title: "Ledger Two", runtime: "codex", attached: 2)
+        let final = progress.merging([inspected], retaining: merged)
+        #expect(final == [inspected])
+    }
+
+    /// Details belong to one session. A different session behind the same
+    /// name never inherits them.
+    @Test func aDifferentIncarnationNeverInheritsDetails() {
+        var progress = HolyHostsDiscoveryProgress(socketCount: 1)
+        progress.observedSocketNames = ["holy"]
+
+        // Local: the registers Holy writes at creation disagree.
+        let knownLocal = session("holy-worker", title: "Ledger", runtime: "claude", objective: "ship the ledger",
+                                 command: "claude", git: true)
+        let otherObjective = session("holy-worker", objective: "something else", command: "claude", complete: false)
+        #expect(progress.merging([otherObjective], retaining: [knownLocal]) == [otherObjective])
+        let otherCommand = session("holy-worker", objective: "ship the ledger", command: "codex", complete: false)
+        #expect(progress.merging([otherCommand], retaining: [knownLocal]) == [otherCommand])
+        // Local: Holy recorded a different runtime for the session now there.
+        let otherRuntime = session("holy-worker", runtime: "codex", objective: "ship the ledger", command: "claude",
+                                   complete: false)
+        #expect(progress.merging([otherRuntime], retaining: [knownLocal]) == [otherRuntime])
+        // Local: a recorded bare shell may still have been refined by inspection.
+        let shellCensus = session("holy-worker", runtime: "shell", objective: "ship the ledger", command: "claude",
+                                  complete: false)
+        #expect(progress.merging([shellCensus], retaining: [knownLocal]).first?.runtime == .claude)
+
+        // Remote: the exact incarnation decides, whatever the name says.
+        let first = HolyHostLinkSessionIdentity(socket: "holy", serverEpoch: String(repeating: "a", count: 64),
+                                               sessionID: "$3", created: "1600000000")
+        let second = HolyHostLinkSessionIdentity(socket: "holy", serverEpoch: String(repeating: "a", count: 64),
+                                                sessionID: "$9", created: "1700000000")
+        let knownRemote = session("worker", title: "Ledger", runtime: "claude", git: true, identity: first)
+        let replacement = session("worker", identity: second, complete: false)
+        let merged = progress.merging([replacement], retaining: [knownRemote])
+        #expect(merged == [replacement], "The old incarnation is gone and lends nothing")
+        let sameIncarnation = session("worker", identity: first, complete: false)
+        #expect(progress.merging([sameIncarnation], retaining: [knownRemote]).first?.runtime == .claude)
+
+        // A census reads a register as written; the inspector prints it on one
+        // line. The same text with its line breaks is still the same session.
+        let inspectedTask = session("worker", title: "Ledger", runtime: "claude", objective: "ship the ledger today",
+                                    command: "claude --resume", git: true, identity: first)
+        let rawCensus = session("worker", objective: "ship the ledger\ntoday\n", command: " claude --resume",
+                                identity: first, complete: false)
+        let kept = progress.merging([rawCensus], retaining: [inspectedTask]).first
+        #expect(kept?.runtime == .claude)
+        #expect(kept?.gitSummary != nil)
+        #expect(kept?.objective == "ship the ledger today", "The row keeps the text it already shows")
+        let otherText = session("worker", objective: "ship the ledger\ntomorrow", command: "claude --resume",
+                                identity: first, complete: false)
+        #expect(progress.merging([otherText], retaining: [inspectedTask]) == [otherText])
+        // A complete row is this refresh's own inspection and inherits nothing.
+        let fresh = session("holy-worker", objective: "ship the ledger", command: "claude")
+        #expect(fresh.inheritingKnownDetails(from: knownLocal) == fresh)
+    }
+
+    @Test func aFailedServerKeepsItsRowsWithTheirDetails() {
+        let retained = session("adopted", socket: nil, title: "Research", runtime: "codex", git: true)
+        let gone = session("holy-old", title: "Old", runtime: "claude")
+        let current = session("holy-new", title: "New", runtime: "claude")
+        var progress = HolyHostsDiscoveryProgress(socketCount: 2)
+        progress.observedSocketNames = ["holy"]
+        progress.scopeIssues["default"] = "no server running on the fixture default socket"
+
+        let merged = progress.merging([current], retaining: [retained, gone])
+
+        #expect(Set(merged.map(\.sessionName)) == ["adopted", "holy-new"])
+        #expect(merged.first { $0.sessionName == "adopted" } == retained, "An unobserved server keeps its rows as they were")
+        let line = HolyHostsActivity(isBusy: false, progress: progress, error: nil,
+                                     lastCompletedAt: .init(timeIntervalSince1970: 0))
+            .statusLine(sessionCount: merged.count)
+        #expect(line.tone == .warning)
+        #expect(line.text.contains("1 tmux server unavailable"), "A retained observation stays labeled")
     }
 
     @Test func invalidHostLinkRouteIsRejectedBeforeLaunch() async throws {

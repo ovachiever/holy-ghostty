@@ -1,14 +1,30 @@
 import SwiftUI
 
+/// Find a session, restore or open it, and see what happened.
+///
+/// The sheet observes `HolyHostsPresentation`, not the workspace store: a
+/// roster or attention update elsewhere never repaints it, and a discovery
+/// update here never repaints the workspace. Host choice, search, selection
+/// and scroll position are the user's; a refresh updates rows where they stand.
 struct HolyRemoteHostsSheet: View {
-    @ObservedObject var store: HolyWorkspaceStore
+    /// Actions only. Never observed.
+    let store: HolyWorkspaceStore
+    @ObservedObject private var hosts: HolyHostsPresentation
     @State private var selectedConnection: HolyConnectionSelection = .local
+    @State private var searchText = ""
     @State private var editorHost: HolyRemoteHostRecord?
-    @State private var selectedDiscoveredSessionIDs: Set<String> = []
     @State private var killConfirmation: HolyDiscoveredKillRequest?
     @State private var agentBridgeStatuses: [UUID: HolyRemoteAgentBridgeHostStatus] = [:]
     @State private var agentBridgeBusyHostIDs: Set<UUID> = []
     @State private var agentBridgeConfirmation: HolyRemoteAgentBridgeConfirmation?
+    @State private var showsHostSettings = false
+    @State private var showsStatusDetails = false
+    @State private var showsBulkResults = false
+
+    init(store: HolyWorkspaceStore) {
+        self.store = store
+        self.hosts = store.hosts
+    }
 
     var body: some View {
         ZStack {
@@ -22,11 +38,13 @@ struct HolyRemoteHostsSheet: View {
                     .frame(height: 0.5)
 
                 HSplitView {
+                    // The split view gives this pane its minimum, so the
+                    // minimum is the width a machine name needs.
                     connectionList
-                        .frame(minWidth: 270, idealWidth: 310, maxWidth: 360, maxHeight: .infinity)
+                        .frame(minWidth: 300, idealWidth: 310, maxWidth: 360, maxHeight: .infinity)
                         .background(HolyGhosttyTheme.bgElevated)
 
-                    connectionDetail
+                    sessionsPane
                         .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
                         .layoutPriority(1)
                 }
@@ -40,13 +58,18 @@ struct HolyRemoteHostsSheet: View {
         }
         .onChange(of: selectedConnection) { _ in
             reloadEditor()
+            // Another connection's list was not on screen, so it may arrive in
+            // order. The search stays: it is what the user is looking for.
+            hosts.sortRows(for: currentScope)
+            hosts.selection.removeAll()
+            showsHostSettings = false
+            showsStatusDetails = false
             refreshIfNeeded()
-            selectedDiscoveredSessionIDs.removeAll()
         }
-        .onChange(of: store.remoteHosts.map(\.id)) { _ in
+        .onChange(of: hosts.remoteHosts.map(\.id)) { _ in
             ensureSelection()
             reloadEditor()
-            let liveHostIDs = Set(store.remoteHosts.map(\.id))
+            let liveHostIDs = Set(hosts.remoteHosts.map(\.id))
             agentBridgeStatuses = agentBridgeStatuses.filter { liveHostIDs.contains($0.key) }
         }
         .confirmationDialog(
@@ -69,7 +92,27 @@ struct HolyRemoteHostsSheet: View {
         } message: { request in
             Text(request.message)
         }
+        .confirmationDialog(
+            killConfirmation?.confirmationTitle ?? "",
+            isPresented: Binding(
+                get: { killConfirmation != nil },
+                set: { if !$0 { killConfirmation = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: killConfirmation
+        ) { request in
+            Button("Kill \(request.countLabel)", role: .destructive) {
+                request.perform()
+                hosts.selection.subtract(request.sessionIDs)
+                killConfirmation = nil
+            }
+            Button("Cancel", role: .cancel) { killConfirmation = nil }
+        } message: { request in
+            Text(request.confirmationMessage)
+        }
     }
+
+    // MARK: - Header
 
     private var header: some View {
         VStack(spacing: 0) {
@@ -87,25 +130,26 @@ struct HolyRemoteHostsSheet: View {
                 Button("Refresh All") { store.refreshConnectionOverview() }
                     .buttonStyle(HolyGhosttyActionButtonStyle())
 
-                Menu("Import") {
-                    Button("SSH Config") { store.importRemoteHostsFromSSHConfig() }
-                    Button("Tailscale Macs") { store.importRemoteHostsFromTailscale() }
+                Menu("Add Host") {
+                    Button("New SSH Host") { addRemoteHost() }
+                    Divider()
+                    Button("Import from SSH Config") { store.importRemoteHostsFromSSHConfig() }
+                    Button("Import Tailscale Macs") { store.importRemoteHostsFromTailscale() }
                 }
                 .buttonStyle(HolyGhosttyActionButtonStyle())
-
-                Button("Add SSH") { addRemoteHost() }
-                    .buttonStyle(HolyGhosttyActionButtonStyle())
+                .fixedSize()
 
                 Button("Done") { store.remoteHostsPresented = false }
                     .buttonStyle(HolyGhosttyActionButtonStyle())
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
-            .padding(.bottom, store.remoteHostImportMessage == nil ? 10 : 8)
+            .padding(.bottom, hosts.importMessage == nil ? 10 : 8)
 
-            if let remoteHostImportMessage = store.remoteHostImportMessage {
+            if let importMessage = hosts.importMessage {
                 HStack {
-                    Text(remoteHostImportMessage)
+                    Text(importMessage)
                         .font(.system(size: 11))
                         .foregroundStyle(HolyGhosttyTheme.textSecondary)
                     Spacer()
@@ -117,6 +161,8 @@ struct HolyRemoteHostsSheet: View {
         .background(HolyGhosttyTheme.bgElevated)
     }
 
+    // MARK: - Host selector
+
     private var connectionList: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 8) {
@@ -127,17 +173,17 @@ struct HolyRemoteHostsSheet: View {
                     subtitle: "Local tmux on this Mac",
                     symbolName: "laptopcomputer",
                     isSelected: selectedConnection == .local,
-                    isBusy: store.localTmuxDiscoveryBusy,
-                    sessionCount: localConnectionSessions.count,
-                    statusText: localConnectionStatusText,
-                    statusColor: localConnectionStatusColor,
+                    isBusy: hosts.activity(for: .local).isBusy,
+                    sessionCount: hosts.rows(for: .local).count,
+                    statusText: connectionStatusText(for: .local, idle: "Default tmux + holy"),
+                    statusColor: connectionStatusColor(for: .local),
                     onSelect: { selectedConnection = .local }
                 )
 
                 connectionGroupLabel("Remote")
                     .padding(.top, 6)
 
-                if store.remoteHosts.isEmpty {
+                if hosts.remoteHosts.isEmpty {
                     Text("Add or import SSH hosts. Local devices and phones are filtered out.")
                         .font(.system(size: 11))
                         .foregroundStyle(HolyGhosttyTheme.textTertiary)
@@ -156,10 +202,10 @@ struct HolyRemoteHostsSheet: View {
                             subtitle: host.subtitle,
                             symbolName: "desktopcomputer",
                             isSelected: selectedConnection == .remote(host.id),
-                            isBusy: store.isRemoteDiscoveryBusy(for: host),
-                            sessionCount: HolyHostsSessionList(store.remoteSessions(for: host)).count,
-                            statusText: remoteConnectionStatusText(for: host),
-                            statusColor: remoteConnectionStatusColor(for: host),
+                            isBusy: hosts.activity(for: .remote(host.id)).isBusy,
+                            sessionCount: hosts.rows(for: .remote(host.id)).count,
+                            statusText: connectionStatusText(for: .remote(host.id), idle: host.tmuxSummary),
+                            statusColor: connectionStatusColor(for: .remote(host.id)),
                             onSelect: { selectRemoteHost(host) }
                         )
                     }
@@ -171,190 +217,223 @@ struct HolyRemoteHostsSheet: View {
         .scrollIndicators(.hidden)
     }
 
-    private var connectionDetail: some View {
-        Group {
-            switch selectedConnection {
-            case .local:
-                localDetail
-            case .remote:
-                if let selectedRemoteHost {
-                    remoteDetail(for: selectedRemoteHost)
-                } else {
-                    localDetail
-                }
-            }
-        }
-    }
+    // MARK: - Sessions
 
-    private var localDetail: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                connectionHero(.init(
-                    title: store.localMachineDisplayName,
-                    subtitle: "Local tmux on this Mac",
-                    symbolName: "laptopcomputer",
-                    status: localDiscoverySummary,
-                    statusColor: localConnectionStatusColor,
-                    sessionCount: localConnectionSessions.count,
-                    isBusy: store.localTmuxDiscoveryBusy
-                )) {
-                    localActionBar
-                }
-                localSessionsSection
-            }
-            .padding(14)
-        }
-        .scrollIndicators(.hidden)
-    }
+    private var sessionsPane: some View {
+        let scope = currentScope
+        let rows = hosts.rows(for: scope)
+        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let visible = needle.isEmpty ? rows : rows.filter { $0.matches(needle) }
+        let selected = visible.filter { hosts.selection.contains($0.id) }
+        let activity = hosts.activity(for: scope)
 
-    private func remoteDetail(for host: HolyRemoteHostRecord) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                connectionHero(.init(
-                    title: host.displayTitle,
-                    subtitle: host.subtitle,
-                    symbolName: "desktopcomputer",
-                    status: discoverySummary(for: host),
-                    statusColor: remoteConnectionStatusColor(for: host),
-                    sessionCount: sortedConnectionSessions(store.remoteSessions(for: host)).count,
-                    isBusy: store.isRemoteDiscoveryBusy(for: host)
-                )) {
-                    remoteActionBar(for: host)
-                }
-                editorSection
-                remoteAgentBridgeSection(for: host)
-                remoteSessionsSection(for: host)
-            }
-            .padding(14)
-        }
-        .scrollIndicators(.hidden)
-    }
+        return VStack(spacing: 0) {
+            toolbar(visible: visible)
 
-    private func titleBlock(title: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(HolyGhosttyTheme.textPrimary)
+            HolyHostsStatusBar(
+                line: activity.statusLine(sessionCount: rows.count),
+                tally: needle.isEmpty
+                    ? Self.runtimeTally(of: rows)
+                    : "\(visible.count) of \(rows.count) match the search",
+                details: connectionDetails + activity.technicalDetails(),
+                showsDetails: $showsStatusDetails
+            )
 
-            Text(subtitle)
-                .font(.system(size: 12))
-                .foregroundStyle(HolyGhosttyTheme.textSecondary)
-        }
-    }
+            Rectangle()
+                .fill(HolyGhosttyTheme.border)
+                .frame(height: 0.5)
 
-    private var localActionBar: some View {
-        HStack(spacing: 6) {
-            Button("Refresh") { store.refreshLocalTmuxSessions() }
-                .buttonStyle(HolyGhosttyActionButtonStyle())
-
-            if !localConnectionSessions.isEmpty {
-                Button("Attach All") {
-                    store.launchLocalTmuxSessions(localConnectionSessions, keepHostsOpen: true)
-                }
-                .buttonStyle(HolyGhosttyActionButtonStyle())
-            }
-        }
-    }
-
-    private func remoteActionBar(for host: HolyRemoteHostRecord) -> some View {
-        let discoveredSessions = store.remoteSessions(for: host)
-
-        return HStack(spacing: 6) {
-            Button("Save", action: saveEditor)
-                .buttonStyle(HolyGhosttyActionButtonStyle())
-
-            Button("Refresh") { store.refreshRemoteSessions(for: host) }
-                .buttonStyle(HolyGhosttyActionButtonStyle())
-
-            if !discoveredSessions.isEmpty {
-                Button("Attach All") {
-                    store.launchRemoteTmuxSessions(discoveredSessions, on: host, keepHostsOpen: true)
-                }
-                .buttonStyle(HolyGhosttyActionButtonStyle())
-            }
-
-            Button("Delete") { store.deleteRemoteHost(host) }
-                .buttonStyle(HolyGhosttyActionButtonStyle())
-        }
-    }
-
-    private func connectionHero<Actions: View>(
-        _ content: HolyConnectionHeroContent,
-        @ViewBuilder actions: () -> Actions
-    ) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: content.symbolName)
-                .font(.system(size: 21, weight: .regular))
-                .foregroundStyle(HolyGhosttyTheme.halo.opacity(0.86))
-                .frame(width: 28)
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(content.title)
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(HolyGhosttyTheme.textPrimary)
-                        .lineLimit(1)
-
-                    Text(content.sessionCount == 1 ? "1 session" : "\(content.sessionCount) sessions")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                        .lineLimit(1)
-                }
-
-                Text(content.subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
-                    .lineLimit(1)
-
-                HStack(spacing: 6) {
-                    if content.isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(HolyGhosttyTheme.halo)
-                    }
-
-                    Text(content.status)
-                        .font(.system(size: 10))
-                        .foregroundStyle(content.statusColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Spacer(minLength: 12)
-
-            actions()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(HolyGhosttyTheme.bgElevated)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(HolyGhosttyTheme.borderActive, lineWidth: 0.6)
+            if visible.isEmpty {
+                emptyState(rows: rows, activity: activity, needle: needle)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HolyHostsRowList(
+                    rows: visible,
+                    statuses: hosts.statuses,
+                    selection: hosts.selection,
+                    onToggleSelected: toggleSelection,
+                    onPrimary: performPrimaryAction,
+                    onKill: { requestKill(ofRowIDs: [$0]) }
                 )
-        )
+                .equatable()
+            }
+
+            Rectangle()
+                .fill(HolyGhosttyTheme.border)
+                .frame(height: 0.5)
+
+            bulkBar(selected: selected)
+        }
+        .background(HolyGhosttyTheme.bg)
     }
 
-    private var localStatusSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            sectionLabel("Connection")
-            detailRow("Type", "Local")
-            detailRow("Address", "This Mac")
-            detailRow("Probe", "Default tmux + holy")
-            detailRow("Discovery", localDiscoverySummary, color: localConnectionStatusColor)
+    private func toolbar(visible: [HolyHostsRow]) -> some View {
+        let visibleIDs = Set(visible.map(\.id))
+        let allSelected = !visibleIDs.isEmpty && visibleIDs.isSubset(of: hosts.selection)
+
+        return HStack(spacing: 8) {
+            Text(connectionTitle)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(HolyGhosttyTheme.textPrimary)
+                .lineLimit(1)
+                .layoutPriority(1)
+
+            HolyHostsSearchField(text: $searchText)
+                .frame(minWidth: 180, maxWidth: .infinity)
+
+            Button(allSelected ? "Clear Selection" : "Select All") {
+                if allSelected {
+                    hosts.selection.subtract(visibleIDs)
+                } else {
+                    hosts.selection.formUnion(visibleIDs)
+                }
+            }
+            .buttonStyle(HolyGhosttyActionButtonStyle())
+            .disabled(visibleIDs.isEmpty)
+
+            Button("Refresh") { refreshCurrentConnection() }
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+
+            if let host = selectedRemoteHost {
+                Button("Host Settings") { showsHostSettings.toggle() }
+                    .buttonStyle(HolyGhosttyActionButtonStyle())
+                    .popover(isPresented: $showsHostSettings, arrowEdge: .bottom) {
+                        hostSettings(for: host)
+                    }
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .background(HolyGhosttyTheme.bgElevated)
+    }
+
+    @ViewBuilder
+    private func emptyState(rows: [HolyHostsRow], activity: HolyHostsActivity, needle: String) -> some View {
+        if !rows.isEmpty {
+            HolyGhosttyEmptyStateView(
+                title: "No matches",
+                subtitle: "No session on \(connectionTitle) matches “\(searchText.trimmingCharacters(in: .whitespacesAndNewlines))”.",
+                symbol: "magnifyingglass"
+            )
+        } else if activity.isBusy {
+            HolyGhosttyEmptyStateView(
+                title: "Looking for sessions",
+                subtitle: "Sessions appear here as each tmux server answers.",
+                symbol: "rectangle.stack"
+            )
+        } else if let error = activity.error {
+            HolyGhosttyEmptyStateView(
+                title: "Could not read sessions",
+                subtitle: error,
+                symbol: "exclamationmark.triangle"
+            )
+        } else {
+            HolyGhosttyEmptyStateView(
+                title: "No tmux sessions found",
+                subtitle: emptyDiscoverySubtitle,
+                symbol: "rectangle.stack"
+            )
         }
     }
 
-    private func remoteStatusSection(for host: HolyRemoteHostRecord) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            sectionLabel("Connection")
-            detailRow("Type", "SSH")
-            detailRow("Address", host.subtitle)
-            detailRow("Probe", host.tmuxSummary)
-            detailRow("Last Checked", host.lastDiscoveredAt.map(Self.timestampString(from:)) ?? "Never")
-            detailRow("Discovery", discoverySummary(for: host), color: remoteConnectionStatusColor(for: host))
+    // MARK: - Bulk bar
+
+    private func bulkBar(selected: [HolyHostsRow]) -> some View {
+        let bulk = hosts.bulkRestore
+        let isRestoring = bulk.map { !$0.isFinished } ?? false
+
+        return HStack(spacing: 10) {
+            Text(selected.isEmpty
+                ? "Select sessions to restore several at once"
+                : (selected.count == 1 ? "1 selected" : "\(selected.count) selected"))
+                .font(.system(size: 11, weight: selected.isEmpty ? .regular : .semibold, design: .rounded))
+                .foregroundStyle(selected.isEmpty ? HolyGhosttyTheme.textTertiary : HolyGhosttyTheme.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if let bulk {
+                HStack(spacing: 6) {
+                    HolyHostsSpinnerSlot(isBusy: isRestoring)
+
+                    Text(bulk.summary)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(bulk.failed.isEmpty ? HolyGhosttyTheme.textSecondary : HolyGhosttyTheme.danger)
+                        .lineLimit(1)
+
+                    Button("Results") { showsBulkResults.toggle() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HolyGhosttyTheme.halo)
+                        .popover(isPresented: $showsBulkResults, arrowEdge: .top) {
+                            HolyHostsBulkResults(restore: bulk)
+                        }
+
+                    if bulk.isFinished {
+                        HolyGhosttyCloseButton(
+                            action: { store.dismissHostsBulkRestore() },
+                            size: .compact,
+                            label: "Dismiss the restore results"
+                        )
+                    }
+                }
+            }
+
+            Button("Restore Selected") {
+                store.requestHostsBulkRestore(selected.map(\.session), on: selectedRemoteHost)
+            }
+            .buttonStyle(HolyGhosttyProminentButtonStyle())
+            .disabled(selected.isEmpty || isRestoring)
+            .opacity(selected.isEmpty || isRestoring ? 0.45 : 1)
+
+            Menu {
+                Button("Kill Selected on Server…", role: .destructive) {
+                    requestKill(ofRowIDs: selected.map(\.id))
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(selected.isEmpty)
+            .help("More actions for the selected sessions")
         }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .background(HolyGhosttyTheme.bgElevated)
+    }
+
+    // MARK: - Host settings
+
+    private func hostSettings(for host: HolyRemoteHostRecord) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                editorSection
+
+                HStack(spacing: 8) {
+                    Button("Save", action: saveEditor)
+                        .buttonStyle(HolyGhosttyActionButtonStyle())
+
+                    Spacer()
+
+                    Button("Delete Host") {
+                        showsHostSettings = false
+                        store.deleteRemoteHost(host)
+                    }
+                    .buttonStyle(HolyGhosttyActionButtonStyle())
+                    .tint(HolyGhosttyTheme.danger)
+                }
+
+                remoteAgentBridgeSection(for: host)
+            }
+            .padding(14)
+        }
+        .frame(width: 460)
+        .frame(minHeight: 380)
+        .background(HolyGhosttyTheme.bg)
+        .onAppear { refreshAgentBridgeStatus(for: host) }
     }
 
     private var editorSection: some View {
@@ -461,323 +540,49 @@ struct HolyRemoteHostsSheet: View {
         )
     }
 
-    private var localSessionsSection: some View {
-        sessionListSection(
-            .init(
-                title: "Tmux Sessions",
-                sessions: localConnectionSessions,
-                isBusy: store.localTmuxDiscoveryBusy,
-                error: store.localTmuxDiscoveryError,
-                progress: store.localHostsDiscoveryProgress,
-                emptyTitle: "No local tmux sessions",
-                emptySubtitle: "No sessions were found on the default tmux server or the holy socket."
-            ),
-            onAttach: { store.launchLocalTmuxSession($0, keepHostsOpen: true) },
-            onAttachMany: { store.launchLocalTmuxSessions($0, keepHostsOpen: true) },
-            onKill: { store.killDiscoveredLocalTmuxSession($0) }
-        )
+    // MARK: - Actions
+
+    private func toggleSelection(_ rowID: String) {
+        hosts.selection.formSymmetricDifference([rowID])
     }
 
-    private func remoteSessionsSection(for host: HolyRemoteHostRecord) -> some View {
-        sessionListSection(
-            .init(
-                title: "Tmux Sessions",
-                sessions: sortedConnectionSessions(store.remoteSessions(for: host)),
-                isBusy: store.isRemoteDiscoveryBusy(for: host),
-                error: store.remoteDiscoveryError(for: host),
-                progress: store.remoteHostsDiscoveryProgress[host.id],
-                emptyTitle: "No tmux sessions found",
-                emptySubtitle: emptyDiscoverySubtitle(for: host)
-            ),
-            onAttach: { store.launchRemoteTmuxSession($0, on: host, keepHostsOpen: true) },
-            onAttachMany: { store.launchRemoteTmuxSessions($0, on: host, keepHostsOpen: true) },
-            onKill: { store.killDiscoveredRemoteTmuxSession($0, on: host) }
-        )
+    /// Restore, retry or open: one request, resolved against the row as it is
+    /// now. The store drops a repeat while the same row is connecting.
+    private func performPrimaryAction(_ rowID: String) {
+        guard let row = hosts.rows(for: currentScope).first(where: { $0.id == rowID }) else { return }
+        store.requestHostsRestore(row.session, on: selectedRemoteHost)
     }
 
-    private func sessionListSection(
-        _ content: HolyConnectionSessionListContent,
-        onAttach: @escaping (HolyDiscoveredTmuxSession) -> Void,
-        onAttachMany: @escaping ([HolyDiscoveredTmuxSession]) -> Void,
-        onKill: @escaping (HolyDiscoveredTmuxSession) -> Void
-    ) -> some View {
-        let visibleIDs = Set(content.sessions.map(\.id))
-        let selectedSessions = content.sessions.filter { selectedDiscoveredSessionIDs.contains($0.id) }
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                sectionLabel(content.title)
-
-                Text(content.sessions.count == 1 ? "1 visible" : "\(content.sessions.count) visible")
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
-
-                Spacer()
-
-                if !content.sessions.isEmpty {
-                    Button(allVisibleSelected(in: visibleIDs) ? "Clear" : "Select All") {
-                        toggleSelectAll(visibleIDs: visibleIDs)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(HolyGhosttyTheme.halo)
-                }
-            }
-
-            if content.isBusy || content.error != nil {
-                HStack(alignment: .top, spacing: 8) {
-                    if content.isBusy {
-                        ProgressView().controlSize(.small).tint(HolyGhosttyTheme.halo)
-                    } else {
-                        Image(systemName: "exclamationmark.triangle")
-                    }
-                    Text(content.progress?.summary(
-                        sessionCount: content.sessions.count,
-                        isBusy: content.isBusy,
-                        error: content.error
-                    ) ?? content.error ?? "Discovering sessions…")
-                    .font(.system(size: 11))
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .foregroundStyle(content.error == nil ? HolyGhosttyTheme.textSecondary : HolyGhosttyTheme.danger)
-                .padding(.vertical, 8)
-            }
-
-            if content.sessions.isEmpty && !content.isBusy && content.error == nil {
-                HolyGhosttyEmptyStateView(
-                    title: content.emptyTitle,
-                    subtitle: content.emptySubtitle,
-                    symbol: "rectangle.stack"
-                )
-                .frame(maxWidth: .infinity)
-            } else if !content.sessions.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(HolyHostsSessionList(content.sessions).groups) { group in
-                        VStack(alignment: .leading, spacing: 0) {
-                            sessionGroupLabel(group.runtime, count: group.sessions.count)
-
-                            VStack(spacing: 0) {
-                                ForEach(group.sessions) { session in
-                                    HolyDiscoveredTmuxSessionRow(
-                                        session: session,
-                                        isSelected: selectedDiscoveredSessionIDs.contains(session.id),
-                                        onToggleSelected: { toggleSelection(for: session) },
-                                        onLaunch: { onAttach(session) },
-                                        onKill: { requestKill(of: session, onKill: onKill) }
-                                    )
-                                }
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(HolyGhosttyTheme.border, lineWidth: 0.6)
-                            )
-                        }
-                    }
-                }
-
-                if !selectedSessions.isEmpty {
-                    bulkActionBar(
-                        for: selectedSessions,
-                        onAttachMany: onAttachMany,
-                        onKill: onKill
-                    )
-                }
-            }
-        }
-        .onChange(of: visibleIDs) { ids in
-            // Drop selections for sessions that are no longer discovered (e.g. after refresh).
-            selectedDiscoveredSessionIDs.formIntersection(ids)
-        }
-        .confirmationDialog(
-            killConfirmation?.confirmationTitle ?? "",
-            isPresented: Binding(
-                get: { killConfirmation != nil },
-                set: { if !$0 { killConfirmation = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: killConfirmation
-        ) { request in
-            Button("Kill \(request.countLabel)", role: .destructive) {
-                request.perform()
-                selectedDiscoveredSessionIDs.subtract(request.sessionIDs)
-                killConfirmation = nil
-            }
-            Button("Cancel", role: .cancel) { killConfirmation = nil }
-        } message: { request in
-            Text(request.confirmationMessage)
+    private func refreshCurrentConnection() {
+        // The user asked, so the list may be put back in order now. What the
+        // refresh then learns is applied to rows where they stand.
+        hosts.sortRows(for: currentScope)
+        switch selectedConnection {
+        case .local:
+            store.refreshLocalTmuxSessions()
+        case .remote:
+            if let host = selectedRemoteHost { store.refreshRemoteSessions(for: host) }
         }
     }
 
-    private func bulkActionBar(
-        for selectedSessions: [HolyDiscoveredTmuxSession],
-        onAttachMany: @escaping ([HolyDiscoveredTmuxSession]) -> Void,
-        onKill: @escaping (HolyDiscoveredTmuxSession) -> Void
-    ) -> some View {
-        HStack(spacing: 8) {
-            Text("\(selectedSessions.count) selected")
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(HolyGhosttyTheme.textPrimary)
-
-            Spacer()
-
-            Button("Attach Selected") {
-                onAttachMany(selectedSessions)
-                selectedDiscoveredSessionIDs.subtract(selectedSessions.map(\.id))
-            }
-            .buttonStyle(HolyGhosttyActionButtonStyle())
-
-            Button("Kill Selected") {
-                requestKill(of: selectedSessions, onKill: onKill)
-            }
-            .buttonStyle(HolyGhosttyActionButtonStyle())
-            .tint(HolyGhosttyTheme.danger)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(HolyGhosttyTheme.bgElevated)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(HolyGhosttyTheme.border, lineWidth: 0.6)
-        )
-    }
-
-    private func allVisibleSelected(in visibleIDs: Set<String>) -> Bool {
-        !visibleIDs.isEmpty && visibleIDs.isSubset(of: selectedDiscoveredSessionIDs)
-    }
-
-    private func toggleSelectAll(visibleIDs: Set<String>) {
-        if allVisibleSelected(in: visibleIDs) {
-            selectedDiscoveredSessionIDs.subtract(visibleIDs)
-        } else {
-            selectedDiscoveredSessionIDs.formUnion(visibleIDs)
-        }
-    }
-
-    private func toggleSelection(for session: HolyDiscoveredTmuxSession) {
-        if selectedDiscoveredSessionIDs.contains(session.id) {
-            selectedDiscoveredSessionIDs.remove(session.id)
-        } else {
-            selectedDiscoveredSessionIDs.insert(session.id)
-        }
-    }
-
-    private func requestKill(
-        of session: HolyDiscoveredTmuxSession,
-        onKill: @escaping (HolyDiscoveredTmuxSession) -> Void
-    ) {
-        requestKill(of: [session], onKill: onKill)
-    }
-
-    private func requestKill(
-        of sessions: [HolyDiscoveredTmuxSession],
-        onKill: @escaping (HolyDiscoveredTmuxSession) -> Void
-    ) {
+    private func requestKill(ofRowIDs rowIDs: [String]) {
+        let wanted = Set(rowIDs)
+        let sessions = hosts.rows(for: currentScope).filter { wanted.contains($0.id) }.map(\.session)
         guard !sessions.isEmpty else { return }
-        killConfirmation = HolyDiscoveredKillRequest(sessions: sessions, onKill: onKill)
-    }
-
-    private func labeledField(_ label: String, text: Binding<String>, placeholder: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(HolyGhosttyTheme.textTertiary)
-
-            TextField(placeholder, text: text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(HolyGhosttyTheme.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(HolyGhosttyTheme.bgSurface)
-                )
-        }
-    }
-
-    private func editorBinding(_ keyPath: WritableKeyPath<HolyRemoteHostRecord, String>) -> Binding<String> {
-        Binding(
-            get: { editorHost?[keyPath: keyPath] ?? "" },
-            set: { value in
-                guard var editorHost else { return }
-                editorHost[keyPath: keyPath] = value
-                self.editorHost = editorHost
+        let host = selectedRemoteHost
+        let store = store
+        killConfirmation = HolyDiscoveredKillRequest(sessions: sessions) { session in
+            if let host {
+                store.killDiscoveredRemoteTmuxSession(session, on: host)
+            } else {
+                store.killDiscoveredLocalTmuxSession(session)
             }
-        )
-    }
-
-    private func editorOptionalBinding(_ keyPath: WritableKeyPath<HolyRemoteHostRecord, String?>) -> Binding<String> {
-        Binding(
-            get: { editorHost?[keyPath: keyPath] ?? "" },
-            set: { value in
-                guard var editorHost else { return }
-                editorHost[keyPath: keyPath] = value.nilIfBlank
-                self.editorHost = editorHost
-            }
-        )
-    }
-
-    private func connectionGroupLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(HolyGhosttyTheme.textTertiary)
-            .textCase(.uppercase)
-            .tracking(0.5)
-            .padding(.horizontal, 6)
-    }
-
-    private func sectionLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(HolyGhosttyTheme.halo.opacity(0.75))
-            .textCase(.uppercase)
-            .tracking(0.5)
-    }
-
-    private func sessionGroupLabel(_ runtime: HolySessionRuntime?, count: Int) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: runtime?.connectionSymbolName ?? "square.dashed")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(runtime?.connectionTint ?? HolyGhosttyTheme.textTertiary)
-                .frame(width: 12)
-
-            Text((runtime?.displayName ?? "Unclassified").uppercased())
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(HolyGhosttyTheme.textSecondary)
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            Text("\(count)")
-                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-    }
-
-    private func detailRow(_ key: String, _ value: String, color: Color = HolyGhosttyTheme.textPrimary) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(key)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                .frame(width: 92, alignment: .leading)
-
-            Text(value)
-                .font(.system(size: 11))
-                .foregroundStyle(color)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func ensureSelection() {
         if case let .remote(id) = selectedConnection,
-           !store.remoteHosts.contains(where: { $0.id == id }) {
+           !hosts.remoteHosts.contains(where: { $0.id == id }) {
             selectedConnection = .local
         }
     }
@@ -789,18 +594,16 @@ struct HolyRemoteHostsSheet: View {
     private func refreshIfNeeded() {
         switch selectedConnection {
         case .local:
-            if store.discoveredLocalTmuxSessions.isEmpty && !store.localTmuxDiscoveryBusy {
+            if hosts.rows(for: .local).isEmpty && !hosts.activity(for: .local).isBusy {
                 store.refreshLocalTmuxSessions()
             }
         case .remote:
-            guard let selectedRemoteHost,
-                  store.remoteSessions(for: selectedRemoteHost).isEmpty,
-                  !store.isRemoteDiscoveryBusy(for: selectedRemoteHost) else {
+            guard let host = selectedRemoteHost,
+                  hosts.rows(for: .remote(host.id)).isEmpty,
+                  !hosts.activity(for: .remote(host.id)).isBusy else {
                 return
             }
-
-            store.refreshRemoteSessions(for: selectedRemoteHost)
-            refreshAgentBridgeStatus(for: selectedRemoteHost)
+            store.refreshRemoteSessions(for: host)
         }
     }
 
@@ -810,12 +613,12 @@ struct HolyRemoteHostsSheet: View {
             selectedConnection = .remote(selectedRemoteHostID)
         }
         reloadEditor()
+        showsHostSettings = true
     }
 
     private func selectRemoteHost(_ host: HolyRemoteHostRecord) {
         store.selectedRemoteHostID = host.id
         selectedConnection = .remote(host.id)
-        refreshAgentBridgeStatus(for: host)
     }
 
     private func saveEditor() {
@@ -826,6 +629,8 @@ struct HolyRemoteHostsSheet: View {
         refreshAgentBridgeStatus(for: editorHost, force: true)
         reloadEditor()
     }
+
+    // MARK: - Agent bridge
 
     private func currentAgentBridgeStatus(
         for host: HolyRemoteHostRecord
@@ -975,113 +780,128 @@ struct HolyRemoteHostsSheet: View {
         }
     }
 
-    private var selectedRemoteHost: HolyRemoteHostRecord? {
-        guard case let .remote(id) = selectedConnection else { return nil }
-        return store.remoteHosts.first(where: { $0.id == id })
+    // MARK: - Derived
+
+    private var currentScope: HolyHostsScope {
+        if case let .remote(id) = selectedConnection, selectedRemoteHost != nil { return .remote(id) }
+        return .local
     }
 
-    private var localConnectionSessions: [HolyDiscoveredTmuxSession] {
-        sortedConnectionSessions(store.discoveredLocalTmuxSessions)
+    private var selectedRemoteHost: HolyRemoteHostRecord? {
+        guard case let .remote(id) = selectedConnection else { return nil }
+        return hosts.remoteHosts.first(where: { $0.id == id })
+    }
+
+    private var connectionTitle: String {
+        selectedRemoteHost?.displayTitle ?? store.localMachineDisplayName
+    }
+
+    private var connectionDetails: [(label: String, value: String)] {
+        if let host = selectedRemoteHost {
+            return [("Type", "SSH"), ("Address", host.subtitle), ("Probe", host.tmuxSummary)]
+        }
+        return [("Type", "Local"), ("Address", "This Mac"), ("Probe", "Default tmux + holy")]
     }
 
     private var sortedRemoteHosts: [HolyRemoteHostRecord] {
-        store.remoteHosts.sorted {
+        hosts.remoteHosts.sorted {
             $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending
         }
     }
 
     private var connectionCountText: String {
-        let count = store.remoteHosts.count + 1
+        let count = hosts.remoteHosts.count + 1
         return count == 1 ? "1 connection" : "\(count) connections"
     }
 
-    private var localConnectionStatusText: String {
-        if let localTmuxDiscoveryError = store.localTmuxDiscoveryError?.nilIfBlank {
-            return localTmuxDiscoveryError
-        }
-
-        return "Default tmux + holy"
+    private func connectionStatusText(for scope: HolyHostsScope, idle: String) -> String {
+        hosts.activity(for: scope).error == nil ? idle : "Refresh failed"
     }
 
-    private var localConnectionStatusColor: Color {
-        store.localTmuxDiscoveryError == nil ? HolyGhosttyTheme.textTertiary : HolyGhosttyTheme.danger
+    private func connectionStatusColor(for scope: HolyHostsScope) -> Color {
+        hosts.activity(for: scope).error == nil ? HolyGhosttyTheme.textTertiary : HolyGhosttyTheme.danger
     }
 
-    private var localDiscoverySummary: String {
-        if let progress = store.localHostsDiscoveryProgress {
-            return progress.summary(
-                sessionCount: localConnectionSessions.count,
-                isBusy: store.localTmuxDiscoveryBusy,
-                error: store.localTmuxDiscoveryError
-            )
-        }
-        if let error = store.localTmuxDiscoveryError?.nilIfBlank {
-            return error
-        }
-
-        if store.localTmuxDiscoveryBusy {
-            return "Refreshing…"
-        }
-
-        let sessions = localConnectionSessions
-        return sessions.count == 1 ? "1 tmux session discovered" : "\(sessions.count) tmux sessions discovered"
-    }
-
-    private func remoteConnectionStatusText(for host: HolyRemoteHostRecord) -> String {
-        if store.remoteDiscoveryError(for: host) != nil { return "Discovery incomplete" }
-        if store.isRemoteDiscoveryBusy(for: host) { return "Discovery in progress" }
-        return discoverySummary(for: host)
-    }
-
-    private func remoteConnectionStatusColor(for host: HolyRemoteHostRecord) -> Color {
-        store.remoteDiscoveryError(for: host) == nil ? HolyGhosttyTheme.textTertiary : HolyGhosttyTheme.danger
-    }
-
-    private func discoverySummary(for host: HolyRemoteHostRecord) -> String {
-        if let progress = store.remoteHostsDiscoveryProgress[host.id] {
-            return progress.summary(
-                sessionCount: HolyHostsSessionList(store.remoteSessions(for: host)).count,
-                isBusy: store.isRemoteDiscoveryBusy(for: host),
-                error: store.remoteDiscoveryError(for: host)
-            )
-        }
-        if let error = store.remoteDiscoveryError(for: host)?.nilIfBlank {
-            return error
-        }
-
-        if store.isRemoteDiscoveryBusy(for: host) {
-            return "Refreshing…"
-        }
-
-        let sessions = store.remoteSessions(for: host)
-        if sessions.isEmpty {
-            return emptyDiscoverySubtitle(for: host)
-        }
-
-        return sessions.count == 1 ? "1 tmux session discovered" : "\(sessions.count) tmux sessions discovered"
-    }
-
-    private func sortedConnectionSessions(_ sessions: [HolyDiscoveredTmuxSession]) -> [HolyDiscoveredTmuxSession] {
-        HolyHostsSessionList(sessions).sessions
-    }
-
-    private func emptyDiscoverySubtitle(for host: HolyRemoteHostRecord) -> String {
-        let explicitSocketName = host.tmuxSocketName?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfBlank
-
-        if explicitSocketName == nil {
+    private var emptyDiscoverySubtitle: String {
+        guard let host = selectedRemoteHost,
+              host.tmuxSocketName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank != nil else {
             return "No sessions were found on the default tmux server or the holy socket."
         }
-
         return "No sessions were found on \(host.tmuxSummary.lowercased())."
     }
 
-    private static func timestampString(from date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+    /// How the fleet divides by agent, read in place of group headers. A row
+    /// keeps its position while its details arrive, so the grouping is told
+    /// here and on each row instead of by moving rows between sections.
+    static func runtimeTally(of rows: [HolyHostsRow]) -> String {
+        var counts: [HolySessionRuntime?: Int] = [:]
+        for row in rows { counts[row.runtime, default: 0] += 1 }
+        let order: [HolySessionRuntime?] = [.claude, .codex, .opencode, .shell, nil]
+        return order.compactMap { runtime in
+            guard let count = counts[runtime], count > 0 else { return nil }
+            return "\(runtime?.displayName ?? "Unclassified") \(count)"
+        }
+        .joined(separator: " · ")
+    }
+
+    // MARK: - Small pieces
+
+    private func labeledField(_ label: String, text: Binding<String>, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(HolyGhosttyTheme.textTertiary)
+
+            TextField(placeholder, text: text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(HolyGhosttyTheme.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(HolyGhosttyTheme.bgSurface)
+                )
+        }
+    }
+
+    private func editorBinding(_ keyPath: WritableKeyPath<HolyRemoteHostRecord, String>) -> Binding<String> {
+        Binding(
+            get: { editorHost?[keyPath: keyPath] ?? "" },
+            set: { value in
+                guard var editorHost else { return }
+                editorHost[keyPath: keyPath] = value
+                self.editorHost = editorHost
+            }
+        )
+    }
+
+    private func editorOptionalBinding(_ keyPath: WritableKeyPath<HolyRemoteHostRecord, String?>) -> Binding<String> {
+        Binding(
+            get: { editorHost?[keyPath: keyPath] ?? "" },
+            set: { value in
+                guard var editorHost else { return }
+                editorHost[keyPath: keyPath] = value.nilIfBlank
+                self.editorHost = editorHost
+            }
+        )
+    }
+
+    private func connectionGroupLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(HolyGhosttyTheme.textTertiary)
+            .textCase(.uppercase)
+            .tracking(0.5)
+            .padding(.horizontal, 6)
+    }
+
+    private func sectionLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(HolyGhosttyTheme.halo.opacity(0.75))
+            .textCase(.uppercase)
+            .tracking(0.5)
     }
 }
 
@@ -1089,6 +909,410 @@ private enum HolyConnectionSelection: Equatable {
     case local
     case remote(UUID)
 }
+
+// MARK: - Search
+
+private struct HolyHostsSearchField: View {
+    @Binding var text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(HolyGhosttyTheme.textTertiary)
+
+            TextField("Search project, agent, task or session", text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(HolyGhosttyTheme.textPrimary)
+
+            Button {
+                text = ""
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .opacity(text.isEmpty ? 0 : 1)
+            .disabled(text.isEmpty)
+            .help("Clear the search")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(HolyGhosttyTheme.bgSurface)
+        )
+    }
+}
+
+// MARK: - Status
+
+/// A spinner's place, held whether or not anything is spinning: a refresh
+/// starting or ending moves nothing beside it, and nothing animates while idle.
+private struct HolyHostsSpinnerSlot: View {
+    let isBusy: Bool
+
+    var body: some View {
+        ZStack {
+            if isBusy {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(HolyGhosttyTheme.halo)
+            }
+        }
+        .frame(width: 16, height: 16)
+    }
+}
+
+/// Freshness and failure in one line that never changes height.
+private struct HolyHostsStatusBar: View {
+    let line: HolyHostsStatusLine
+    let tally: String
+    let details: [(label: String, value: String)]
+    @Binding var showsDetails: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HolyHostsSpinnerSlot(isBusy: line.isBusy)
+
+            Text(line.text)
+                .font(.system(size: 11))
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 8)
+
+            Text(tally)
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                .lineLimit(1)
+
+            Button("Details") { showsDetails.toggle() }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(HolyGhosttyTheme.halo)
+                .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(Array(details.enumerated()), id: \.offset) { _, detail in
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(detail.label)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                                    .frame(width: 104, alignment: .leading)
+
+                                Text(detail.value)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(HolyGhosttyTheme.textPrimary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .frame(width: 440)
+                    .background(HolyGhosttyTheme.bg)
+                }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+        .background(HolyGhosttyTheme.bg)
+    }
+
+    private var color: Color {
+        switch line.tone {
+        case .normal: return HolyGhosttyTheme.textSecondary
+        case .warning: return HolyGhosttyTheme.warning
+        case .danger: return HolyGhosttyTheme.danger
+        }
+    }
+}
+
+// MARK: - List
+
+/// The rows of one connection. Equatable on what it draws, so a status-line or
+/// progress update elsewhere in the sheet does not rebuild it, and lazy, so a
+/// large fleet lays out only the rows on screen.
+private struct HolyHostsRowList: View, Equatable {
+    let rows: [HolyHostsRow]
+    let statuses: [String: HolyHostsRowStatus]
+    let selection: Set<String>
+    let onToggleSelected: (String) -> Void
+    let onPrimary: (String) -> Void
+    let onKill: (String) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rows == rhs.rows && lhs.statuses == rhs.statuses && lhs.selection == rhs.selection
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(rows) { row in
+                    HolyHostsSessionRowView(
+                        row: row,
+                        status: statuses[row.id] ?? .needsViewer,
+                        isSelected: selection.contains(row.id),
+                        onToggleSelected: { onToggleSelected(row.id) },
+                        onPrimary: { onPrimary(row.id) },
+                        onKill: { onKill(row.id) }
+                    )
+                    .equatable()
+                }
+            }
+        }
+    }
+}
+
+/// The fixed measures of a session row. Every row is this tall and ends in
+/// the same two cells, so a row's place follows from its index alone.
+enum HolyHostsRowMetrics {
+    static let height: CGFloat = 46
+    static let horizontalPadding: CGFloat = 12
+    static let spacing: CGFloat = 10
+    /// The primary action cell: Restore, Connecting, Open or Retry.
+    static let actionWidth: CGFloat = 112
+    /// The cell of the secondary-actions button at the end of the row.
+    static let moreWidth: CGFloat = 22
+}
+
+/// One session. Its height never changes: a failure takes the place of the
+/// second line instead of adding one, so a result never pushes the rows below.
+private struct HolyHostsSessionRowView: View, Equatable {
+    let row: HolyHostsRow
+    let status: HolyHostsRowStatus
+    let isSelected: Bool
+    let onToggleSelected: () -> Void
+    let onPrimary: () -> Void
+    let onKill: () -> Void
+    @State private var showsMore = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row && lhs.status == rhs.status && lhs.isSelected == rhs.isSelected
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: HolyHostsRowMetrics.spacing) {
+            Button(action: onToggleSelected) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(isSelected ? HolyGhosttyTheme.halo : HolyGhosttyTheme.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .help(isSelected ? "Deselect session" : "Select session")
+
+            Image(systemName: row.runtime?.connectionSymbolName ?? "square.dashed")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(row.runtime?.connectionTint ?? HolyGhosttyTheme.textTertiary)
+                .frame(width: 18)
+                .help(row.runtime?.displayName ?? "Unclassified")
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HolyGhosttyTheme.textPrimary)
+                    .lineLimit(1)
+
+                Text(secondaryLine)
+                    .font(.system(size: 10))
+                    .foregroundStyle(failure == nil ? HolyGhosttyTheme.textSecondary : HolyGhosttyTheme.danger)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(secondaryLine)
+            }
+            .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(row.activity)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                    .lineLimit(1)
+
+                Text(row.location)
+                    .font(.system(size: 9))
+                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                    .lineLimit(1)
+            }
+            .frame(width: 170, alignment: .trailing)
+
+            primaryAction
+                .frame(width: HolyHostsRowMetrics.actionWidth, alignment: .trailing)
+
+            // A plain button and a popover, not a `Menu`. SwiftUI backs every
+            // `Menu` with an AppKit pop-up button; on a 200-row list that
+            // button measured as the largest single cost of building a row and
+            // of scrolling past one (2026-11-06, mn-bad108 return).
+            Button {
+                showsMore = true
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                    .frame(width: HolyHostsRowMetrics.moreWidth, height: HolyHostsRowMetrics.moreWidth)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("More actions for this session")
+            .popover(isPresented: $showsMore, arrowEdge: .trailing) {
+                Button("Kill Session on Server…", role: .destructive) {
+                    showsMore = false
+                    onKill()
+                }
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+                .tint(HolyGhosttyTheme.danger)
+                .padding(10)
+                .background(HolyGhosttyTheme.bg)
+            }
+        }
+        .padding(.horizontal, HolyHostsRowMetrics.horizontalPadding)
+        .frame(height: HolyHostsRowMetrics.height)
+        .background(isSelected ? HolyGhosttyTheme.halo.opacity(0.12) : HolyGhosttyTheme.bgElevated.opacity(0.72))
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onToggleSelected)
+        .contextMenu {
+            Button(status.actionTitle, action: onPrimary)
+                .disabled(status == .connecting)
+            Divider()
+            Button("Kill Session on Server…", role: .destructive, action: onKill)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(HolyGhosttyTheme.border)
+                .frame(height: 0.5)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("hosts.row.\(row.id)")
+    }
+
+    private var failure: String? {
+        if case let .failed(reason) = status { return reason }
+        return nil
+    }
+
+    private var secondaryLine: String {
+        failure ?? row.detail
+    }
+
+    @ViewBuilder
+    private var primaryAction: some View {
+        switch status {
+        case .connecting:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(HolyGhosttyTheme.halo)
+                Text(status.actionTitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+            // A second click while connecting is a request already made. It
+            // must not fall through to the row and toggle its selection.
+            .contentShape(Rectangle())
+            .onTapGesture {}
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("hosts.action.\(row.id)")
+        case .needsViewer:
+            Button(status.actionTitle, action: onPrimary)
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+                .accessibilityIdentifier("hosts.action.\(row.id)")
+        case .open:
+            Button(status.actionTitle, action: onPrimary)
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+                .tint(HolyGhosttyTheme.success)
+                .overlay(alignment: .leading) {
+                    Circle()
+                        .fill(HolyGhosttyTheme.success)
+                        .frame(width: 5, height: 5)
+                        .offset(x: -9)
+                }
+                .accessibilityIdentifier("hosts.action.\(row.id)")
+        case .failed:
+            Button(status.actionTitle, action: onPrimary)
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(HolyGhosttyTheme.danger.opacity(0.9), lineWidth: 1)
+                )
+                .accessibilityIdentifier("hosts.action.\(row.id)")
+        }
+    }
+}
+
+// MARK: - Bulk results
+
+/// One line per requested session, with what happened to it.
+private struct HolyHostsBulkResults: View {
+    let restore: HolyHostsBulkRestore
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 7) {
+                Text(restore.summary)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HolyGhosttyTheme.textPrimary)
+
+                ForEach(restore.entries) { entry in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: symbol(for: entry))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(color(for: entry))
+                            .frame(width: 14)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.title)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(HolyGhosttyTheme.textPrimary)
+                                .lineLimit(1)
+
+                            Text(text(for: entry))
+                                .font(.system(size: 10))
+                                .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(width: 440)
+        .frame(minHeight: 120, maxHeight: 420)
+        .background(HolyGhosttyTheme.bg)
+    }
+
+    private func text(for entry: HolyHostsBulkRestore.Entry) -> String {
+        switch entry.outcome {
+        case nil: return "Waiting or connecting."
+        case .opened: return "Already open. Nothing new was started."
+        case .restored: return "Restored. The terminal is connected."
+        case let .failed(failure): return failure.summary
+        }
+    }
+
+    private func symbol(for entry: HolyHostsBulkRestore.Entry) -> String {
+        switch entry.outcome {
+        case nil: return "circle.dotted"
+        case .opened, .restored: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private func color(for entry: HolyHostsBulkRestore.Entry) -> Color {
+        switch entry.outcome {
+        case nil: return HolyGhosttyTheme.textTertiary
+        case .opened, .restored: return HolyGhosttyTheme.success
+        case .failed: return HolyGhosttyTheme.danger
+        }
+    }
+}
+
+// MARK: - Supporting types
 
 private struct HolyRemoteAgentBridgeHostStatus {
     let sshDestination: String
@@ -1133,26 +1357,6 @@ private struct HolyRemoteAgentBridgeConfirmation: Identifiable {
             "Holy will read status codes from \(host.sshDestination) without returning its configuration contents."
         }
     }
-}
-
-private struct HolyConnectionHeroContent {
-    let title: String
-    let subtitle: String
-    let symbolName: String
-    let status: String
-    let statusColor: Color
-    let sessionCount: Int
-    let isBusy: Bool
-}
-
-private struct HolyConnectionSessionListContent {
-    let title: String
-    let sessions: [HolyDiscoveredTmuxSession]
-    let isBusy: Bool
-    let error: String?
-    let progress: HolyHostsDiscoveryProgress?
-    let emptyTitle: String
-    let emptySubtitle: String
 }
 
 private struct HolyDiscoveredKillRequest: Identifiable {
@@ -1259,11 +1463,8 @@ private struct HolyConnectionRow: View {
 
                 Spacer(minLength: 8)
 
-                if isBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(HolyGhosttyTheme.halo)
-                }
+                HolyHostsSpinnerSlot(isBusy: isBusy)
+
                 VStack(alignment: .trailing, spacing: 1) {
                     Text("\(sessionCount)")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
@@ -1288,106 +1489,6 @@ private struct HolyConnectionRow: View {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .stroke(isSelected ? HolyGhosttyTheme.halo.opacity(0.36) : HolyGhosttyTheme.border.opacity(0.7), lineWidth: 0.8)
             )
-    }
-}
-
-private struct HolyDiscoveredTmuxSessionRow: View {
-    let session: HolyDiscoveredTmuxSession
-    let isSelected: Bool
-    let onToggleSelected: () -> Void
-    let onLaunch: () -> Void
-    let onKill: () -> Void
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Button(action: onToggleSelected) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 15))
-                    .foregroundStyle(isSelected ? HolyGhosttyTheme.halo : HolyGhosttyTheme.textTertiary)
-            }
-            .buttonStyle(.plain)
-            .help(isSelected ? "Deselect session" : "Select session")
-
-            Image(systemName: session.runtime?.connectionSymbolName ?? "square.dashed")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(session.runtime?.connectionTint ?? HolyGhosttyTheme.textTertiary)
-                .frame(width: 18)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(session.hostsDisplayTitle)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(HolyGhosttyTheme.textPrimary)
-                    .lineLimit(1)
-
-                Text(secondaryLine)
-                    .font(.system(size: 10))
-                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
-                    .lineLimit(1)
-            }
-            .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
-
-            VStack(alignment: .trailing, spacing: 3) {
-                Text(session.connectionRosterSummary)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
-                    .lineLimit(1)
-
-                Text(trailingLine)
-                    .font(.system(size: 9))
-                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                    .lineLimit(1)
-            }
-            .frame(width: 180, alignment: .trailing)
-
-            Button("Attach", action: onLaunch)
-                .buttonStyle(HolyGhosttyActionButtonStyle())
-
-            Button(action: onKill) {
-                Image(systemName: "trash")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(HolyGhosttyTheme.danger)
-            }
-            .buttonStyle(.plain)
-            .help("Kill this tmux session on the server")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background((isSelected ? HolyGhosttyTheme.halo.opacity(0.12) : HolyGhosttyTheme.bgElevated.opacity(0.72)))
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onToggleSelected)
-        .contextMenu {
-            Button("Attach", action: onLaunch)
-            Divider()
-            Button("Kill Session on Server", role: .destructive, action: onKill)
-        }
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(HolyGhosttyTheme.border)
-                .frame(height: 0.5)
-        }
-    }
-
-    private var secondaryLine: String {
-        if let detail = session.unclassifiedHostsDetail { return detail }
-        if let taskTitle = session.taskTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !taskTitle.isEmpty {
-            return taskTitle
-        }
-
-        if let objective = session.objective?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !objective.isEmpty {
-            return objective
-        }
-
-        return session.subtitle
-    }
-
-    private var trailingLine: String {
-        if let gitSummary = session.gitSummary {
-            return "\(gitSummary.branchDisplayName) · \(gitSummary.syncStatusText)"
-        }
-
-        return session.tmuxServerSummary
     }
 }
 

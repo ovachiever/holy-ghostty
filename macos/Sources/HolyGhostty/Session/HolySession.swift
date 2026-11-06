@@ -149,6 +149,36 @@ struct HolyTmuxModelLabelDeliveryState {
     }
 }
 
+/// Everything a supervisor and its sessions reach outside the app: the
+/// terminal command of a viewer, the pool that admits remote viewers, the
+/// writes a session sends to the tmux server that owns it, and the database
+/// its alert history is recorded in. Production renders the real tmux and
+/// Host Link commands and records to the app database. An isolated fixture
+/// owns an inert process and inert writes and records no history, so a test
+/// session can carry a real tmux identity without ever reaching a tmux
+/// server, an SSH host or a database.
+struct HolySessionEnvironment {
+    var panePool: HolySSHPanePool
+    var surfaceConfiguration: @MainActor (HolySessionLaunchSpec, UUID, HolySSHPanePool) -> Ghostty.SurfaceConfiguration
+    var deliverModelLabel: @Sendable (HolyTmuxModelLabelUpdateCommand) async throws -> Bool
+    var deliverSessionMetadata: @Sendable (HolyTmuxSessionMetadataUpdateCommand) async throws -> Bool
+    /// Where alert deliveries are recorded beside their notification. Nil
+    /// records nothing and opens no database.
+    var alertHistory: HolyInboxAlertStore?
+
+    static var production: HolySessionEnvironment {
+        .init(
+            panePool: .shared,
+            surfaceConfiguration: { launchSpec, viewerID, panePool in
+                HolyTmuxCommandBuilder.surfaceConfiguration(for: launchSpec, viewerID: viewerID, panePool: panePool)
+            },
+            deliverModelLabel: { try await $0.deliver() },
+            deliverSessionMetadata: { try await $0.deliver() },
+            alertHistory: HolyInboxAlertStore()
+        )
+    }
+}
+
 @MainActor
 final class HolySession: ObservableObject, Identifiable {
     let id: UUID
@@ -158,6 +188,7 @@ final class HolySession: ObservableObject, Identifiable {
     @Published private(set) var paneAttachmentQueued = false
     private var reportsPaneLaunchExit = false
     private let panePool: HolySSHPanePool
+    private let environment: HolySessionEnvironment
 
     @Published private(set) var record: HolySessionRecord
     @Published private(set) var phase: HolySessionPhase = .active
@@ -221,16 +252,21 @@ final class HolySession: ObservableObject, Identifiable {
         app: ghostty_app_t,
         deferRemoteAttachment: Bool = false,
         paneLaunchIsUserAction: Bool = false,
-        panePool: HolySSHPanePool = .shared
+        panePool: HolySSHPanePool? = nil,
+        environment: HolySessionEnvironment = .production
     ) {
+        var environment = environment
+        if let panePool { environment.panePool = panePool }
+        let panePool = environment.panePool
         self.id = record.id
         self.record = record
         self.panePool = panePool
+        self.environment = environment
         let shouldDefer = deferRemoteAttachment || (record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
             && (record.launchSpec.tmux?.pendingCreateID != nil || record.launchSpec.tmux?.observedIdentity == nil))
         self.awaitsRemoteObservation = shouldDefer
         let queuePane = !shouldDefer && record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
-        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: shouldDefer || queuePane ? nil : HolyTmuxCommandBuilder.surfaceConfiguration(for: record.launchSpec, viewerID: viewerID, panePool: panePool),
+        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: shouldDefer || queuePane ? nil : environment.surfaceConfiguration(record.launchSpec, viewerID, panePool),
             uuid: record.id, startImmediately: !shouldDefer && !queuePane)
         self.activityAt = record.updatedAt
         surfaceView.setFrameSize(Self.detachedSurfaceFallbackSize)
@@ -256,7 +292,7 @@ final class HolySession: ObservableObject, Identifiable {
             self.paneAttachmentQueued = false
             self.reportsPaneLaunchExit = true
             self.surfaceView.startTerminalIO(app,
-                baseConfig: HolyTmuxCommandBuilder.surfaceConfiguration(for: self.record.launchSpec, viewerID: viewer, panePool: pool))
+                baseConfig: self.environment.surfaceConfiguration(self.record.launchSpec, viewer, pool))
             self.surfaceView.sizeDidChange(self.surfaceView.bounds.size)
             self.setSurfaceOcclusionVisible(self.isPresentedInWorkspace)
             if self.surfaceView.surface == nil {
@@ -1206,8 +1242,9 @@ final class HolySession: ObservableObject, Identifiable {
             return
         }
 
+        let deliver = environment.deliverModelLabel
         let work = Task {
-            do { return try await command.deliver() } catch { return false }
+            do { return try await deliver(command) } catch { return false }
         }
         tmuxModelLabelSyncTask = Task { [weak self] in
             let succeeded = await work.value
@@ -1279,8 +1316,9 @@ final class HolySession: ObservableObject, Identifiable {
 
         tmuxSessionMetadataRetryTask?.cancel()
         tmuxSessionMetadataRetryTask = nil
+        let deliver = environment.deliverSessionMetadata
         let work = Task { () -> (Bool, String?) in
-            do { return (try await command.deliver(), nil) } catch { return (false, error.localizedDescription) }
+            do { return (try await deliver(command), nil) } catch { return (false, error.localizedDescription) }
         }
         tmuxSessionMetadataSyncTask = Task { [weak self] in
             let (succeeded, failure) = await work.value

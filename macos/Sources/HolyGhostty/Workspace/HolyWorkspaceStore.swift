@@ -42,19 +42,40 @@ final class HolyWorkspaceStore: ObservableObject {
     @Published private(set) var savedTemplates: [HolySessionTemplate] = []
     @Published private(set) var archivedSessions: [HolyArchivedSession] = []
     @Published private(set) var externalTasks: [HolyExternalTaskRecord] = []
-    @Published private(set) var remoteHosts: [HolyRemoteHostRecord] = []
+    @Published private(set) var remoteHosts: [HolyRemoteHostRecord] = [] {
+        didSet { hosts.setRemoteHosts(remoteHosts) }
+    }
     @Published private(set) var launchProfiles: [HolyLaunchProfile] = []
     @Published private(set) var defaultLaunchProfileID: UUID?
-    @Published private(set) var discoveredLocalTmuxSessions: [HolyDiscoveredTmuxSession] = []
-    @Published private(set) var discoveredRemoteSessionsByHostID: [UUID: [HolyDiscoveredTmuxSession]] = [:]
-    @Published private(set) var localTmuxDiscoveryError: String?
-    @Published private(set) var remoteDiscoveryErrorsByHostID: [UUID: String] = [:]
-    @Published private(set) var localTmuxDiscoveryBusy: Bool = false
-    @Published private(set) var remoteDiscoveryBusyHostIDs: Set<UUID> = []
-    @Published private(set) var localHostsDiscoveryProgress: HolyHostsDiscoveryProgress?
-    @Published private(set) var remoteHostsDiscoveryProgress: [UUID: HolyHostsDiscoveryProgress] = [:]
+    /// What the Hosts sheet shows: inventories, refresh activity and restore
+    /// state. It publishes on its own, so a discovery update repaints that
+    /// sheet and never the roster or the rest of the workspace.
+    let hosts = HolyHostsPresentation()
+    var discoveredLocalTmuxSessions: [HolyDiscoveredTmuxSession] { hosts.sessions(for: .local) }
+    var localTmuxDiscoveryError: String? { hosts.activity(for: .local).error }
+    var localTmuxDiscoveryBusy: Bool { hosts.activity(for: .local).isBusy }
+    var localHostsDiscoveryProgress: HolyHostsDiscoveryProgress? { hosts.activity(for: .local).progress }
     private var remoteMetadataRefreshHostIDs: Set<UUID> = []
-    @Published private(set) var remoteHostImportMessage: String?
+    private(set) var remoteHostImportMessage: String? {
+        didSet { hosts.setImportMessage(remoteHostImportMessage) }
+    }
+    /// One restore in flight per Hosts row. A second request for the same row
+    /// joins the first and receives its outcome.
+    private var hostsRestoreTasks: [String: Task<HolyHostsRestoreOutcome, Never>] = [:]
+    /// The reason each row's last restore failed, until it is retried.
+    private var hostsRestoreFailures: [String: String] = [:]
+    /// Viewers a restore proved attached. Each stands until a refresh that
+    /// began after the proof reports the server's own client count.
+    private var hostsConfirmedViewers: [String: (viewerID: UUID, confirmedAt: Date)] = [:]
+    /// The newest single restore. Only it may bring its terminal forward.
+    private var hostsFocusRequest: UUID?
+    /// Restore attempts actually begun. A joined repeat does not count.
+    private var hostsRestoreAttemptsStarted = 0
+    private let hostsRestore: HolyHostsRestoreDependencies
+    static let hostsRestoreLogger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "org.holyghostty.app",
+        category: "HolyHostsRestore"
+    )
     @Published private(set) var coordinationBySessionID: [UUID: HolySessionCoordination] = [:]
     @Published private(set) var attentionMetadataBySessionID: [UUID: HolySessionAttentionMetadata] = [:]
     /// A delivery problem never clears the authoritative in-app indicator.
@@ -91,7 +112,11 @@ final class HolyWorkspaceStore: ObservableObject {
     /// Kill preflight uses a constant-time identity inventory rather than rich
     /// discovery. Keep it bounded independently from converge so a wedged local
     /// server or SSH hop fails closed without inheriting converge-only policy.
-    private static let terminationDiscoveryTimeoutSeconds: TimeInterval = 10
+    private static let terminationDiscoveryTimeoutSeconds: TimeInterval = lifecycleIdentityBudget
+    /// One identity read before a lifecycle action: the kill preflight above,
+    /// and the check a Hosts restore makes before it starts or reconnects a
+    /// viewer.
+    nonisolated static let lifecycleIdentityBudget: TimeInterval = 10
     @Published var paneLayout: HolyPaneLayout = .single {
         didSet {
             refreshSessionPresentationState()
@@ -208,7 +233,7 @@ final class HolyWorkspaceStore: ObservableObject {
             }
         )
     }()
-    private let agentStateMonitor = HolyTmuxAgentStateMonitor()
+    private let agentStateMonitor: HolyTmuxAgentStateMonitor
     /// Holy as a coord-wake/1 host adapter: one durable consumer identity per
     /// Holy database (minted at the first ledger call and kept beside the send
     /// journal), Holy's own pid as the liveness anchor, every board its
@@ -269,6 +294,28 @@ final class HolyWorkspaceStore: ObservableObject {
     private static let keepAwakeDefaultsKey = "HolyKeepAwakeWhileRemoteAttached"
     typealias LocalDiscovery = @Sendable (HolyRemoteHostRecord, @escaping HolyRemoteTmuxDiscoveryService.HostsProgress) async throws -> [HolyDiscoveredTmuxSession]
     private let localDiscovery: LocalDiscovery
+    /// The Hosts read of one SSH connection. Production asks Host Link.
+    typealias RemoteDiscovery = LocalDiscovery
+    private let remoteDiscovery: RemoteDiscovery
+
+    /// The store's own writes to the app database: saved hosts, launch
+    /// profiles and tasks. Roster state is written by the supervisor's
+    /// `saveWorkspace`. An isolated fixture replaces every one of them, so a
+    /// refresh or an edit made under test can never reach a database.
+    struct Repositories {
+        var saveRemoteHosts: ([HolyRemoteHostRecord]) -> Void
+        var saveLaunchProfiles: (HolyLaunchProfileState) -> Void
+        var saveTasks: ([HolyExternalTaskRecord]) -> Void
+
+        static var appDatabase: Repositories {
+            .init(
+                saveRemoteHosts: { HolyRemoteHostRepository.save($0) },
+                saveLaunchProfiles: { HolyLaunchProfileRepository.save($0) },
+                saveTasks: { HolyTaskRepository.save($0) }
+            )
+        }
+    }
+    private let repositories: Repositories
 
     /// An explicitly supplied supervisor allows isolated lifecycle tests to
     /// exercise real roster mutations without restoring or polling live hosts.
@@ -283,13 +330,25 @@ final class HolyWorkspaceStore: ObservableObject {
             try await HolyRemoteTmuxDiscoveryService.shared.discoverHostsSessions(
                 for: host, usesSSH: false, onProgress: progress
             )
-        }
+        },
+        remoteDiscovery: @escaping RemoteDiscovery = { host, progress in
+            try await HolyRemoteTmuxDiscoveryService.shared.discoverHostsSessions(
+                for: host, usesSSH: true, onProgress: progress
+            )
+        },
+        agentStateMonitor: HolyTmuxAgentStateMonitor = HolyTmuxAgentStateMonitor(),
+        hostsRestore: HolyHostsRestoreDependencies = .production,
+        repositories: Repositories = .appDatabase
     ) {
         self.sessionSupervisor = sessionSupervisor
         self.tmuxSessionKiller = tmuxSessionKiller
         self.restoreStateDirectory = restoreStateDirectory
         self.agentNotificationLedger = agentNotificationLedger ?? HolyAgentNotificationLedger()
         self.localDiscovery = localDiscovery
+        self.remoteDiscovery = remoteDiscovery
+        self.agentStateMonitor = agentStateMonitor
+        self.hostsRestore = hostsRestore
+        self.repositories = repositories
         for notification in [
             NSApplication.didResignActiveNotification,
             NSWindow.didResignKeyNotification,
@@ -1286,7 +1345,7 @@ final class HolyWorkspaceStore: ObservableObject {
                     completedRemoteScopes: completedRemoteScopes
                 )
                 for (hostID, failure) in remoteFailures {
-                    self.remoteDiscoveryErrorsByHostID[hostID] = failure
+                    self.hosts.updateActivity(for: .remote(hostID)) { $0.error = failure }
                 }
                 var identityChanged = false
                 for (sessionID, discovered) in reconciledIdentityBySessionID {
@@ -1509,23 +1568,21 @@ final class HolyWorkspaceStore: ObservableObject {
             let retained = discoveredLocalTmuxSessions.filter {
                 !completedLocalScopes.contains($0.tmuxSocketName ?? "default")
             }
-            discoveredLocalTmuxSessions = (retained + discoveries
-                .filter { $0.host == nil }
-                .map(\.session))
-                .sorted { $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending }
-            localTmuxDiscoveryError = nil
+            publishHostsSessions(retained + discoveries.filter { $0.host == nil }.map(\.session), for: .local)
+            hosts.updateActivity(for: .local) { $0.error = nil }
         }
 
-        for hostID in successfulRemoteHostIDs where remoteHostsDiscoveryProgress[hostID] == nil {
-            let retained = (discoveredRemoteSessionsByHostID[hostID] ?? []).filter {
+        for hostID in successfulRemoteHostIDs where hosts.activity(for: .remote(hostID)).progress == nil {
+            let retained = hosts.sessions(for: .remote(hostID)).filter {
                 !(completedRemoteScopes[hostID] ?? []).contains($0.tmuxSocketName ?? "default")
             }
-            discoveredRemoteSessionsByHostID[hostID] = (retained + discoveries
-                .filter { $0.host?.id == hostID }
-                .map(\.session))
-                .sorted { $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending }
-            remoteDiscoveryErrorsByHostID.removeValue(forKey: hostID)
+            publishHostsSessions(
+                retained + discoveries.filter { $0.host?.id == hostID }.map(\.session),
+                for: .remote(hostID)
+            )
+            hosts.updateActivity(for: .remote(hostID)) { $0.error = nil }
         }
+        refreshHostsRowStatusesIfShown()
     }
 
     @discardableResult
@@ -2508,7 +2565,11 @@ final class HolyWorkspaceStore: ObservableObject {
 
     func presentRemoteHosts() {
         selectedRemoteHostID = selectedRemoteHost?.id ?? remoteHosts.first?.id
+        // Opening the list is the moment it may be put in order. After that a
+        // row keeps its place while discovery fills in around it.
+        hosts.sortAllRows()
         remoteHostsPresented = true
+        refreshHostsRowStatuses()
         refreshConnectionOverview()
     }
 
@@ -2616,10 +2677,7 @@ final class HolyWorkspaceStore: ObservableObject {
     func deleteRemoteHost(_ host: HolyRemoteHostRecord) {
         Task { await HolyHostLinkHostsAdapter.shared.remove(hostID: host.id, destination: host.normalized().sshDestination) }
         remoteHosts.removeAll { $0.id == host.id }
-        discoveredRemoteSessionsByHostID.removeValue(forKey: host.id)
-        remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
-        remoteDiscoveryBusyHostIDs.remove(host.id)
-        remoteHostsDiscoveryProgress.removeValue(forKey: host.id)
+        forgetHostsRestoreState(of: hosts.removeScope(.remote(host.id)))
 
         if selectedRemoteHostID == host.id {
             selectedRemoteHostID = remoteHosts.first?.id
@@ -2642,25 +2700,28 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     func remoteSessions(for host: HolyRemoteHostRecord) -> [HolyDiscoveredTmuxSession] {
-        discoveredRemoteSessionsByHostID[host.id] ?? []
+        hosts.sessions(for: .remote(host.id))
     }
 
     func remoteDiscoveryError(for host: HolyRemoteHostRecord) -> String? {
-        remoteDiscoveryErrorsByHostID[host.id]
+        hosts.activity(for: .remote(host.id)).error
     }
 
     func isRemoteDiscoveryBusy(for host: HolyRemoteHostRecord) -> Bool {
-        remoteDiscoveryBusyHostIDs.contains(host.id)
+        hosts.activity(for: .remote(host.id)).isBusy
     }
 
     func refreshLocalTmuxSessions() {
         guard !localTmuxDiscoveryBusy else { return }
 
-        localTmuxDiscoveryBusy = true
-        localTmuxDiscoveryError = nil
-        localHostsDiscoveryProgress = .init(
-            socketCount: HolyRemoteTmuxDiscoveryService.shared.localProbedSocketNames.count
-        )
+        let startedAt = Date()
+        hosts.updateActivity(for: .local) {
+            $0.isBusy = true
+            $0.error = nil
+            $0.progress = .init(
+                socketCount: HolyRemoteTmuxDiscoveryService.shared.localProbedSocketNames.count
+            )
+        }
         let discover = localDiscovery
 
         Task { [weak self] in
@@ -2672,66 +2733,85 @@ final class HolyWorkspaceStore: ObservableObject {
                 )
                 let sessions = try await discover(host) { [weak self] sessions, progress in
                     guard let self else { return }
-                    self.discoveredLocalTmuxSessions = progress.merging(sessions, retaining: self.discoveredLocalTmuxSessions)
-                    self.localHostsDiscoveryProgress = progress
+                    // The list changes only where a row would be drawn
+                    // differently. Counting progress repaints the status line.
+                    self.publishHostsSessions(
+                        progress.merging(sessions, retaining: self.discoveredLocalTmuxSessions), for: .local
+                    )
+                    self.hosts.updateActivity(for: .local) { $0.progress = progress }
+                    self.refreshHostsRowStatusesIfShown()
                 }
                 await MainActor.run {
                     guard let self else { return }
-                    // Runs every 15s now — skip the publish when nothing moved.
-                    let visible = self.localHostsDiscoveryProgress?.merging(sessions, retaining: self.discoveredLocalTmuxSessions) ?? sessions
-                    if self.discoveredLocalTmuxSessions != visible {
-                        self.discoveredLocalTmuxSessions = visible
-                    }
+                    let visible = self.localHostsDiscoveryProgress?
+                        .merging(sessions, retaining: self.discoveredLocalTmuxSessions) ?? sessions
+                    self.publishHostsSessions(visible, for: .local)
+                    // Roster metadata follows this refresh's own inspections,
+                    // never a remembered row.
                     if self.applyDiscoveredLocalSessionMetadata(sessions) {
                         self.persist()
                     }
-                    self.localTmuxDiscoveryBusy = false
-                    self.localTmuxDiscoveryError = nil
+                    self.hosts.updateActivity(for: .local) {
+                        $0.isBusy = false
+                        $0.error = nil
+                        $0.lastCompletedAt = .now
+                    }
+                    self.finishHostsRefresh(of: .local, startedAt: startedAt)
                 }
             } catch {
                 await MainActor.run {
                     guard let self else { return }
-                    self.localTmuxDiscoveryBusy = false
-                    self.localTmuxDiscoveryError = error.localizedDescription
+                    self.hosts.updateActivity(for: .local) {
+                        $0.isBusy = false
+                        $0.error = error.localizedDescription
+                    }
                 }
             }
         }
     }
 
     func refreshRemoteSessions(for host: HolyRemoteHostRecord) {
-        guard !remoteDiscoveryBusyHostIDs.contains(host.id) else { return }
+        let scope = HolyHostsScope.remote(host.id)
+        guard !hosts.activity(for: scope).isBusy else { return }
 
-        remoteDiscoveryBusyHostIDs.insert(host.id)
-        remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
+        let startedAt = Date()
         // A failed observation cannot erase the last known remote fleet.
-        remoteHostsDiscoveryProgress[host.id] = .init(
-            socketCount: HolyRemoteTmuxDiscoveryService.shared.probedSocketNames(for: host).count
-        )
+        hosts.updateActivity(for: scope) {
+            $0.isBusy = true
+            $0.error = nil
+            $0.progress = .init(
+                socketCount: HolyRemoteTmuxDiscoveryService.shared.probedSocketNames(for: host).count
+            )
+        }
 
+        let discover = remoteDiscovery
         Task { [weak self] in
             do {
-                let sessions = try await HolyRemoteTmuxDiscoveryService.shared.discoverHostsSessions(
-                    for: host,
-                    usesSSH: true
-                ) { [weak self] sessions, progress in
-                    guard let self, self.remoteHostsDiscoveryProgress[host.id] != nil else { return }
-                    self.discoveredRemoteSessionsByHostID[host.id] = sessions
-                    self.remoteHostsDiscoveryProgress[host.id] = progress
-                    if let failure = progress.failure {
-                        self.remoteDiscoveryErrorsByHostID[host.id] = failure
-                    } else if !progress.isStale {
-                        self.remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
+                let sessions = try await discover(host) { [weak self] sessions, progress in
+                    guard let self, self.hosts.activity(for: scope).progress != nil else { return }
+                    self.publishHostsSessions(self.retainingKnownDetails(sessions, in: scope), for: scope)
+                    self.hosts.updateActivity(for: scope) {
+                        $0.progress = progress
+                        if let failure = progress.failure {
+                            $0.error = failure
+                        } else if !progress.isStale {
+                            $0.error = nil
+                        }
                     }
+                    self.refreshHostsRowStatusesIfShown()
                 }
                 await MainActor.run {
-                    guard let self, self.remoteHostsDiscoveryProgress[host.id] != nil else { return }
-                    self.discoveredRemoteSessionsByHostID[host.id] = sessions
-                    self.remoteDiscoveryBusyHostIDs.remove(host.id)
-                    self.remoteDiscoveryErrorsByHostID.removeValue(forKey: host.id)
+                    guard let self, self.hosts.activity(for: scope).progress != nil else { return }
+                    self.publishHostsSessions(self.retainingKnownDetails(sessions, in: scope), for: scope)
+                    self.hosts.updateActivity(for: scope) {
+                        $0.isBusy = false
+                        $0.error = nil
+                        $0.lastCompletedAt = $0.progress?.lastSuccessAt ?? .now
+                    }
                     // A completed rich pass stamps the scopes it could inspect.
                     // Unavailable sibling scopes remain named in progress and
                     // never gain absence authority from this presentation date.
-                    if let progress = self.remoteHostsDiscoveryProgress[host.id],
+                    if let progress = self.hosts.activity(for: scope).progress,
                        !progress.coreInventoryOnly, !progress.isStale, progress.inspectedSocketCount > 0,
                        let completedAt = progress.lastSuccessAt,
                        let index = self.remoteHosts.firstIndex(where: {
@@ -2741,69 +2821,488 @@ final class HolyWorkspaceStore: ObservableObject {
                         self.remoteHosts[index].lastDiscoveredAt = completedAt
                         self.persistRemoteHosts()
                     }
+                    self.finishHostsRefresh(of: scope, startedAt: startedAt)
                 }
             } catch {
                 await MainActor.run {
-                    guard let self, self.remoteHostsDiscoveryProgress[host.id] != nil else { return }
-                    self.remoteDiscoveryBusyHostIDs.remove(host.id)
-                    self.remoteDiscoveryErrorsByHostID[host.id] = error.localizedDescription
+                    guard let self, self.hosts.activity(for: scope).progress != nil else { return }
+                    self.hosts.updateActivity(for: scope) {
+                        $0.isBusy = false
+                        $0.error = error.localizedDescription
+                    }
                 }
             }
         }
     }
 
-    func launchLocalTmuxSession(_ session: HolyDiscoveredTmuxSession, keepHostsOpen: Bool = false) {
-        _ = attachDiscoveredTmuxSession(
-            with: localTmuxLaunchSpec(for: session),
-            synchronizedMetadata: session.synchronizedMetadata
+    /// A remote census row keeps what the last inspection of the same
+    /// incarnation found until this refresh inspects it again.
+    private func retainingKnownDetails(
+        _ sessions: [HolyDiscoveredTmuxSession],
+        in scope: HolyHostsScope
+    ) -> [HolyDiscoveredTmuxSession] {
+        let known = Dictionary(
+            hosts.sessions(for: scope).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
-        if !keepHostsOpen {
-            remoteHostsPresented = false
+        return sessions.map { row in
+            known[row.id].map(row.inheritingKnownDetails(from:)) ?? row
         }
     }
 
-    func launchLocalTmuxSessions(_ sessions: [HolyDiscoveredTmuxSession], keepHostsOpen: Bool = false) {
-        guard !sessions.isEmpty else { return }
+    /// The one way an inventory reaches the Hosts list. A row that leaves the
+    /// list takes its restore state with it, so a session that later appears
+    /// under the same name starts clean.
+    private func publishHostsSessions(_ sessions: [HolyDiscoveredTmuxSession], for scope: HolyHostsScope) {
+        forgetHostsRestoreState(of: hosts.setSessions(sessions, for: scope))
+    }
 
-        for session in sessions {
-            _ = attachDiscoveredTmuxSession(
-                with: localTmuxLaunchSpec(for: session),
-                synchronizedMetadata: session.synchronizedMetadata
+    private func forgetHostsRestoreState(of rowIDs: [String]) {
+        for rowID in rowIDs {
+            hostsRestoreFailures[rowID] = nil
+            hostsConfirmedViewers[rowID] = nil
+        }
+    }
+
+    /// A refresh that began after a restore proved its viewer has now asked
+    /// the server itself, so the server's client count speaks from here on.
+    private func finishHostsRefresh(of scope: HolyHostsScope, startedAt: Date) {
+        let rowIDs = Set(hosts.rows(for: scope).map(\.id))
+        hostsConfirmedViewers = hostsConfirmedViewers.filter { rowID, proof in
+            !rowIDs.contains(rowID) || proof.confirmedAt >= startedAt
+        }
+        refreshHostsRowStatusesIfShown()
+    }
+
+    // MARK: - Hosts restore
+
+    /// Restores one Hosts row. When it succeeds and is still the newest
+    /// request, its terminal comes forward and Hosts closes. A failure leaves
+    /// Hosts open with the reason on the row.
+    func requestHostsRestore(_ session: HolyDiscoveredTmuxSession, on host: HolyRemoteHostRecord?) {
+        let request = UUID()
+        hostsFocusRequest = request
+        Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.restoreDiscoveredSession(session, on: host)
+            guard let sessionID = outcome.sessionID, self.hostsFocusRequest == request,
+                  self.sessions.contains(where: { $0.id == sessionID }) else { return }
+            self.hostsFocusRequest = nil
+            self.handleRosterSelect(sessionID)
+            self.remoteHostsPresented = false
+        }
+    }
+
+    /// Restores the given rows of one connection and keeps Hosts open. Every
+    /// row ends with one outcome. Rows that succeed leave the selection; rows
+    /// that fail stay selected for a deliberate retry.
+    func requestHostsBulkRestore(_ sessions: [HolyDiscoveredTmuxSession], on host: HolyRemoteHostRecord?) {
+        // A bulk restore never brings a terminal forward on its own.
+        hostsFocusRequest = nil
+        Task { [weak self] in
+            _ = await self?.restoreDiscoveredSessions(sessions, on: host)
+        }
+    }
+
+    @discardableResult
+    func restoreDiscoveredSessions(
+        _ sessions: [HolyDiscoveredTmuxSession],
+        on host: HolyRemoteHostRecord?
+    ) async -> HolyHostsBulkRestore {
+        var seen = Set<String>()
+        let requested = sessions.filter { seen.insert($0.id).inserted }
+        var report = HolyHostsBulkRestore(requested.map { (id: $0.id, title: $0.hostsDisplayTitle) })
+        hosts.setBulkRestore(report)
+        guard !requested.isEmpty else { return report }
+
+        // The pane pool's own admission rule: a few opens at once, one per
+        // SSH route. A remote connection is one route, so its rows go in turn.
+        let width = host == nil ? HolySSHPaneLaunchQueue.width : 1
+        await withTaskGroup(of: (String, HolyHostsRestoreOutcome).self) { group in
+            var pending = requested.makeIterator()
+            func startNext() {
+                guard let next = pending.next() else { return }
+                group.addTask { @MainActor [weak self] in
+                    let outcome = await self?.restoreDiscoveredSession(next, on: host)
+                    return (next.id, outcome ?? .failed(.closedBeforeConnecting))
+                }
+            }
+            for _ in 0..<width { startNext() }
+            while let (rowID, outcome) = await group.next() {
+                report.record(outcome, for: rowID)
+                hosts.setBulkRestore(report)
+                if outcome.isSuccess { hosts.selection.remove(rowID) }
+                startNext()
+            }
+        }
+        return report
+    }
+
+    func dismissHostsBulkRestore() {
+        hosts.setBulkRestore(nil)
+    }
+
+    /// The one path from a Hosts row to a usable terminal. At most one runs per
+    /// row: a repeated request joins the attempt in flight.
+    @discardableResult
+    func restoreDiscoveredSession(
+        _ session: HolyDiscoveredTmuxSession,
+        on host: HolyRemoteHostRecord?
+    ) async -> HolyHostsRestoreOutcome {
+        let rowID = session.id
+        if let running = hostsRestoreTasks[rowID] {
+            return await running.value
+        }
+
+        hostsRestoreFailures[rowID] = nil
+        hostsRestoreAttemptsStarted += 1
+        let attempt = Task { @MainActor [weak self] () -> HolyHostsRestoreOutcome in
+            guard let self else { return .failed(.closedBeforeConnecting) }
+            return await self.performHostsRestore(of: session, on: host)
+        }
+        hostsRestoreTasks[rowID] = attempt
+        hosts.setStatus(.connecting, for: rowID)
+
+        let outcome = await attempt.value
+        hostsRestoreTasks[rowID] = nil
+        if let failure = outcome.failure {
+            // A row that left the list while it was connecting has nowhere to
+            // show a reason, and must not hand one to a later namesake.
+            if hosts.containsRow(rowID) { hostsRestoreFailures[rowID] = failure.summary }
+            Self.hostsRestoreLogger.notice(
+                "Hosts restore failed for \(session.sessionName, privacy: .public): \(failure.logSummary, privacy: .public)"
             )
         }
-
-        if !keepHostsOpen {
-            remoteHostsPresented = false
-        }
+        refreshHostsRowStatuses()
+        return outcome
     }
 
-    func launchRemoteTmuxSession(_ session: HolyDiscoveredTmuxSession, on host: HolyRemoteHostRecord, keepHostsOpen: Bool = false) {
-        let launchSpec = remoteTmuxLaunchSpec(for: session, on: host)
+    private func performHostsRestore(
+        of discovered: HolyDiscoveredTmuxSession,
+        on host: HolyRemoteHostRecord?
+    ) async -> HolyHostsRestoreOutcome {
+        let target = HolyHostsRestoreTarget(discovered, on: host)
 
-        _ = attachDiscoveredTmuxSession(
-            with: launchSpec,
-            synchronizedMetadata: session.synchronizedMetadata
-        )
-        if !keepHostsOpen {
-            remoteHostsPresented = false
+        // Ask the server before anything is created or reattached. A row is
+        // what discovery saw a moment ago; only the server knows what is true
+        // now, and a name alone never selects a session.
+        let attachedClientCount: Int
+        switch await hostsRestore.observeTarget(target) {
+        case let .present(count):
+            attachedClientCount = count
+        case .absent:
+            return .failed(.sessionEnded(host: target.hostLabel))
+        case .replaced:
+            return .failed(.sessionReplaced(host: target.hostLabel))
+        case let .unavailable(detail):
+            return .failed(.hostUnavailable(host: target.hostLabel, detail: detail))
         }
+
+        let launchSpec = host.map { remoteTmuxLaunchSpec(for: discovered, on: $0) }
+            ?? localTmuxLaunchSpec(for: discovered)
+        guard let launchKey = HolyTmuxSessionKey(launchSpec: launchSpec),
+              launchSpec.tmux?.normalized.createIfMissing == false else {
+            return .failed(.terminalUnavailable)
+        }
+
+        let sessionID: UUID
+        // Whether this restore put the row in the roster. Only then may it
+        // take the row back out.
+        var openedHere = false
+        if let existing = sessions.first(where: { HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == launchKey }) {
+            // The roster may already name another incarnation of this session
+            // name. It is never retargeted to the one the row describes.
+            guard Self.identity(of: existing.record.launchSpec, admits: discovered) else {
+                return .failed(.rosterConflict(title: existing.displayTitle))
+            }
+            if await hostsViewerIsConnected(existing, target: target, attachedClientCount: attachedClientCount) {
+                return .opened(sessionID: existing.id)
+            }
+            guard sessions.contains(where: { $0 === existing }) else {
+                return .failed(.closedBeforeConnecting)
+            }
+            // A pane already waiting for admission is the reconnection; a
+            // second one would only queue behind it.
+            if existing.viewerState != .starting,
+               let failure = await reconnectHostsSession(existing, to: discovered, launchSpec: launchSpec) {
+                return .failed(failure)
+            }
+            sessionID = existing.id
+        } else if let archived = archivedSessions.first(where: {
+            HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == launchKey
+                && Self.identity(of: $0.record.launchSpec, admits: discovered)
+        }) {
+            guard let readopted = readoptArchivedSession(
+                archived, discoveredLaunchSpec: launchSpec, synchronizedMetadata: discovered.synchronizedMetadata
+            ) else {
+                return .failed(.terminalUnavailable)
+            }
+            sessionID = readopted
+            openedHere = true
+        } else {
+            guard let adopted = adoptDiscoveredSession(with: launchSpec) else {
+                return .failed(.terminalUnavailable)
+            }
+            sessionID = adopted
+            openedHere = true
+        }
+
+        let outcome = await confirmHostsViewer(of: sessionID, target: target)
+        // The session ended or changed hands while the viewer was starting.
+        // A terminal this restore opened must not stay on whatever answers to
+        // the name now: it goes back to history, detached.
+        if openedHere, let failure = outcome.failure, failure.isIdentityLoss,
+           let opened = sessions.first(where: { $0.id == sessionID }) {
+            archive(opened)
+        }
+        return outcome
     }
 
-    func launchRemoteTmuxSessions(_ sessions: [HolyDiscoveredTmuxSession], on host: HolyRemoteHostRecord, keepHostsOpen: Bool = false) {
-        guard !sessions.isEmpty else { return }
+    /// Whether the roster's own viewer is on the session right now. A remote
+    /// viewer is asked for by its exact id, so a client another machine holds
+    /// on the same session never stands in for it. Local tmux reports clients
+    /// only as a count, so a local viewer is held to the converge rule.
+    private func hostsViewerIsConnected(
+        _ session: HolySession,
+        target: HolyHostsRestoreTarget,
+        attachedClientCount: Int
+    ) async -> Bool {
+        guard session.holdsUsableConnection(attachedClientCount: attachedClientCount) else { return false }
+        guard let route = target.route else { return true }
+        guard let identity = session.record.launchSpec.tmux?.observedIdentity ?? target.identity else { return false }
+        return (try? await hostsRestore.remoteViewerStatus(route, identity, session.viewerID)) == "attached"
+    }
 
-        for session in sessions {
-            let launchSpec = remoteTmuxLaunchSpec(for: session, on: host)
+    /// A stored remote binding must be this exact incarnation, or be absent on
+    /// a legacy record that discovery may still bind. Local records carry the
+    /// name contract only.
+    nonisolated private static func identity(
+        of launchSpec: HolySessionLaunchSpec,
+        admits discovered: HolyDiscoveredTmuxSession
+    ) -> Bool {
+        guard launchSpec.transport.isRemote, let stored = launchSpec.tmux?.observedIdentity else { return true }
+        return stored == discovered.liveIdentity
+    }
 
-            _ = attachDiscoveredTmuxSession(
-                with: launchSpec,
-                synchronizedMetadata: session.synchronizedMetadata
+    /// Runs the existing reconnection path for a roster row whose viewer is
+    /// gone. Returns the reason when that path declines.
+    private func reconnectHostsSession(
+        _ session: HolySession,
+        to discovered: HolyDiscoveredTmuxSession,
+        launchSpec: HolySessionLaunchSpec
+    ) async -> HolyHostsRestoreFailure? {
+        let sessionID = session.id
+        var changed = session.applyDiscoveredTmuxIdentity(discovered)
+        changed = session.applyDiscoveredLaunchMetadata(
+            from: launchSpec,
+            synchronizedMetadata: discovered.synchronizedMetadata
+        ) || changed
+        if changed { persist() }
+
+        let reconnected: Bool
+        if session.record.launchSpec.transport.isRemote {
+            reconnected = await reconnectRemoteHostsSession(sessionID)
+        } else {
+            reconnected = await repairAttachment(sessionID: sessionID, userAction: true)
+        }
+        guard !reconnected else { return nil }
+        let issue = sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue
+        return .reconnectRefused(issue ?? "Holy could not reconnect this terminal. Run Sync, then try again.")
+    }
+
+    private func reconnectRemoteHostsSession(_ sessionID: UUID) async -> Bool {
+        if let reconnect = hostsRestore.reconnectRemoteSession {
+            return await reconnect(sessionID)
+        }
+        guard let session = sessions.first(where: { $0.id == sessionID }) else { return false }
+        guard session.awaitsRemoteObservation else {
+            return await repairAttachment(sessionID: sessionID, userAction: true)
+        }
+        // A session still waiting to be verified reconnects only on current
+        // evidence from its host, the same order remote creation follows.
+        let spec = session.record.launchSpec
+        guard let route = spec.transport.normalized.sshDestination, let tmux = spec.tmux?.normalized else {
+            return false
+        }
+        do {
+            let evidence = try await HolyHostLinkHostsAdapter.shared.evidence(
+                host: HolyRemoteHostRecord(
+                    label: spec.transport.hostLabel ?? route,
+                    sshDestination: route,
+                    tmuxSocketName: tmux.observedIdentity?.socket ?? tmux.socketName
+                ),
+                timeout: Self.lifecycleIdentityBudget
             )
+            return await repairAttachment(sessionID: sessionID, remoteEvidence: evidence, userAction: true)
+        } catch {
+            sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue =
+                "Could not verify this session before reconnecting: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Re-links an archived record to its live session through the existing
+    /// re-adoption path, keeping its notes, pins, task context and identity.
+    /// Selection is left alone: the caller decides what comes forward.
+    private func readoptArchivedSession(
+        _ archivedSession: HolyArchivedSession,
+        discoveredLaunchSpec launchSpec: HolySessionLaunchSpec,
+        synchronizedMetadata: HolyTmuxSessionMetadataSnapshot
+    ) -> UUID? {
+        let reconciledLaunchSpec = reconciledArchivedLaunchSpec(
+            archivedSession,
+            discoveredLaunchSpec: launchSpec,
+            synchronizedMetadata: synchronizedMetadata
+        )
+        guard let result = sessionSupervisor.readoptArchivedSession(
+            archivedSession,
+            with: reconciledLaunchSpec,
+            in: currentSessionStoreState
+        ) else {
+            return nil
         }
 
-        if !keepHostsOpen {
-            remoteHostsPresented = false
+        applySessionStoreState(result.state)
+        sessions.first(where: { $0.id == result.sessionID })?
+            .applyDiscoveredLaunchMetadata(
+                from: reconciledLaunchSpec,
+                synchronizedMetadata: synchronizedMetadata,
+                refreshGitSnapshot: false
+            )
+        persist(pendingEvents: result.pendingEvents)
+        return result.sessionID
+    }
+
+    /// Adds a roster row for a discovered session Holy has never held, the way
+    /// Sync adopts one: attach only, never create, and selection left alone.
+    private func adoptDiscoveredSession(with launchSpec: HolySessionLaunchSpec) -> UUID? {
+        guard launchSpec.tmux?.createIfMissing == false,
+              let result = sessionSupervisor.createSession(
+                with: launchSpec, in: currentSessionStoreState, origin: .directLaunch
+              ) else {
+            return nil
         }
+        var state = result.state
+        state.selectedSessionID = selectedSessionID
+        applySessionStoreState(state)
+        persist(pendingEvents: result.pendingEvents)
+        return result.sessionID
+    }
+
+    /// Waits for proof that the viewer is attached, or for the reason it is
+    /// not. A local viewer is proven by its running process together with the
+    /// server counting a client on the session, the converge rule. A remote
+    /// viewer is proven by Host Link for that exact viewer. Either way the
+    /// wait is bounded.
+    private func confirmHostsViewer(
+        of sessionID: UUID,
+        target: HolyHostsRestoreTarget
+    ) async -> HolyHostsRestoreOutcome {
+        let clock = ContinuousClock()
+        let deadline = clock.now + hostsRestore.confirmationBudget
+
+        while true {
+            guard let session = sessions.first(where: { $0.id == sessionID }) else {
+                return .failed(.closedBeforeConnecting)
+            }
+            switch session.viewerState {
+            case let .failed(reason):
+                return .failed(.viewerFailed(reason))
+            case .exited:
+                return .failed(.viewerExited(session.lastTerminalLine))
+            case .starting:
+                break
+            case .running:
+                let viewerID = session.viewerID
+                if let route = target.route {
+                    if let identity = session.record.launchSpec.tmux?.observedIdentity,
+                       (try? await hostsRestore.remoteViewerStatus(route, identity, viewerID)) == "attached" {
+                        return confirmedHostsViewer(viewerID, of: sessionID, rowID: target.rowID)
+                    }
+                } else {
+                    switch await hostsRestore.observeTarget(target) {
+                    case let .present(count) where count > 0:
+                        return confirmedHostsViewer(viewerID, of: sessionID, rowID: target.rowID)
+                    case .absent:
+                        return .failed(.sessionEnded(host: target.hostLabel))
+                    case .replaced:
+                        return .failed(.sessionReplaced(host: target.hostLabel))
+                    case .present, .unavailable:
+                        break
+                    }
+                }
+            }
+
+            guard clock.now < deadline else {
+                return .failed(.timedOut(seconds: Int(hostsRestore.confirmationBudget.components.seconds)))
+            }
+            await hostsRestore.sleep(hostsRestore.confirmationPollInterval)
+        }
+    }
+
+    /// The proof is only as good as the viewer it was about: a viewer that
+    /// exited or was replaced while the server was being asked proves nothing.
+    private func confirmedHostsViewer(
+        _ viewerID: UUID,
+        of sessionID: UUID,
+        rowID: String
+    ) -> HolyHostsRestoreOutcome {
+        guard let session = sessions.first(where: { $0.id == sessionID }) else {
+            return .failed(.closedBeforeConnecting)
+        }
+        guard session.viewerID == viewerID, session.viewerState == .running else {
+            return .failed(.viewerExited(session.lastTerminalLine))
+        }
+        hostsConfirmedViewers[rowID] = (viewerID, .now)
+        return .restored(sessionID: sessionID)
+    }
+
+    /// What each Hosts row offers, from what Holy can prove right now.
+    func refreshHostsRowStatuses() {
+        var rosterByKey: [HolyTmuxSessionKey: HolySession] = [:]
+        for session in sessions {
+            guard let key = HolyTmuxSessionKey(launchSpec: session.record.launchSpec),
+                  rosterByKey[key] == nil else { continue }
+            rosterByKey[key] = session
+        }
+
+        var next: [String: HolyHostsRowStatus] = [:]
+        for (scope, rows) in hosts.rows {
+            let destination: String?
+            switch scope {
+            case .local:
+                destination = nil
+            case let .remote(hostID):
+                guard let host = remoteHosts.first(where: { $0.id == hostID }) else { continue }
+                destination = host.normalized().sshDestination
+            }
+            for row in rows {
+                if hostsRestoreTasks[row.id] != nil {
+                    next[row.id] = .connecting
+                    continue
+                }
+                if let key = HolyTmuxSessionKey(discovered: row.session, sshDestination: destination),
+                   let session = rosterByKey[key],
+                   Self.identity(of: session.record.launchSpec, admits: row.session),
+                   session.viewerState == .running,
+                   row.session.attachedClientCount > 0
+                       || hostsConfirmedViewers[row.id]?.viewerID == session.viewerID {
+                    next[row.id] = .open
+                    continue
+                }
+                if let failure = hostsRestoreFailures[row.id] {
+                    next[row.id] = .failed(failure)
+                }
+            }
+        }
+        hosts.setStatuses(next)
+    }
+
+    /// Row state is only ever read by the Hosts sheet and by a restore in
+    /// flight. Nothing is computed for a closed sheet.
+    private func refreshHostsRowStatusesIfShown() {
+        guard remoteHostsPresented || !hostsRestoreTasks.isEmpty else { return }
+        refreshHostsRowStatuses()
     }
 
     func saveDraftAsTemplate() {
@@ -3560,69 +4059,6 @@ final class HolyWorkspaceStore: ObservableObject {
         return nil
     }
 
-    /// Hosts attach actions reconnect to an existing tmux identity. Reuse the
-    /// current roster record when present, or re-adopt its archive after Clear,
-    /// so user-owned metadata (notes, focus pins, task context) follows the
-    /// session instead of being replaced by a blank discovery-built record.
-    @discardableResult
-    private func attachDiscoveredTmuxSession(
-        with launchSpec: HolySessionLaunchSpec,
-        synchronizedMetadata: HolyTmuxSessionMetadataSnapshot
-    ) -> HolySession? {
-        guard let launchKey = HolyTmuxSessionKey(launchSpec: launchSpec),
-              launchSpec.tmux?.normalized.createIfMissing == false else {
-            return createSession(with: launchSpec, origin: .directLaunch)
-        }
-
-        if let existingSession = sessions.first(where: {
-            HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == launchKey
-        }) {
-            existingSession.applyDiscoveredLaunchMetadata(
-                from: launchSpec,
-                synchronizedMetadata: synchronizedMetadata
-            )
-            selectedSessionID = existingSession.id
-            persist()
-            return existingSession
-        }
-
-        guard let archivedSession = archivedSessions.first(where: {
-            HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == launchKey
-        }) else {
-            return createSession(with: launchSpec, origin: .directLaunch)
-        }
-
-        let reconciledLaunchSpec = reconciledArchivedLaunchSpec(
-            archivedSession,
-            discoveredLaunchSpec: launchSpec,
-            synchronizedMetadata: synchronizedMetadata
-        )
-        let previousSelectedSessionID = selectedSessionID
-        guard let result = sessionSupervisor.readoptArchivedSession(
-            archivedSession,
-            with: reconciledLaunchSpec,
-            in: currentSessionStoreState
-        ) else {
-            return nil
-        }
-
-        applySessionStoreState(result.state)
-        sessions.first(where: { $0.id == result.sessionID })?
-            .applyDiscoveredLaunchMetadata(
-                from: reconciledLaunchSpec,
-                synchronizedMetadata: synchronizedMetadata,
-                refreshGitSnapshot: false
-            )
-        selectedSessionID = result.sessionID
-        var pendingEvents = result.pendingEvents
-        pendingEvents.append(contentsOf: selectionEvents(
-            from: previousSelectedSessionID,
-            to: selectedSessionID
-        ))
-        persist(pendingEvents: pendingEvents)
-        return sessions.first(where: { $0.id == result.sessionID })
-    }
-
     /// Reconfigures the lightweight durable lifecycle reader only when the set
     /// of exact tmux servers changes. One grouped query serves every session on
     /// a host/socket; duplicate roster identities never receive an event.
@@ -3680,10 +4116,10 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func applyAgentStateSnapshot(_ snapshot: HolyTmuxAgentStateSnapshot) {
-        if case .remote = snapshot.endpoint.location, let journal = snapshot.journal,
-           var progress = remoteHostsDiscoveryProgress[snapshot.endpoint.hostID] {
-            progress.journalIssue = journal.issue
-            remoteHostsDiscoveryProgress[snapshot.endpoint.hostID] = progress
+        if case .remote = snapshot.endpoint.location, let journal = snapshot.journal {
+            hosts.updateActivity(for: .remote(snapshot.endpoint.hostID)) {
+                $0.progress?.journalIssue = journal.issue
+            }
         }
         guard snapshot.failure == nil else { return }
 
@@ -4356,15 +4792,15 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func persistTasks() {
-        HolyTaskRepository.save(externalTasks)
+        repositories.saveTasks(externalTasks)
     }
 
     private func persistRemoteHosts() {
-        HolyRemoteHostRepository.save(remoteHosts)
+        repositories.saveRemoteHosts(remoteHosts)
     }
 
     private func persistLaunchProfiles() {
-        HolyLaunchProfileRepository.save(
+        repositories.saveLaunchProfiles(
             .init(
                 profiles: launchProfiles,
                 defaultProfileID: defaultLaunchProfileID
@@ -4801,6 +5237,7 @@ final class HolyWorkspaceStore: ObservableObject {
         )
         refreshAgentStateMonitorIfNeeded()
         sessionSupervisor.sessionBindingsDidChange(for: currentSessionStoreState)
+        refreshHostsRowStatusesIfShown()
     }
 
     private func handleSessionMutations(for ids: [UUID]) {
@@ -4820,6 +5257,7 @@ final class HolyWorkspaceStore: ObservableObject {
         for session in changedSessions {
             sessionSupervisor.sessionDidMutate(session, in: state, attentionBySessionID: attention)
         }
+        refreshHostsRowStatusesIfShown()
     }
 
     private func scheduleAuthoritativeAgentNotificationIfNeeded(
@@ -5418,9 +5856,15 @@ private struct HolyDraftLaunchAssessment {
     let ownershipPreview: HolySessionOwnership?
 }
 
-struct HolyLocalTmuxSessionKey: Equatable {
+struct HolyLocalTmuxSessionKey: Hashable {
     let tmuxSocketName: String?
     let tmuxSessionName: String
+
+    init?(tmuxSocketName: String?, tmuxSessionName: String) {
+        guard let tmuxSessionName = tmuxSessionName.nilIfBlank else { return nil }
+        self.tmuxSocketName = tmuxSocketName?.nilIfBlank
+        self.tmuxSessionName = tmuxSessionName
+    }
 
     init?(launchSpec: HolySessionLaunchSpec) {
         guard launchSpec.transport.normalized.kind == .local,
@@ -5434,10 +5878,18 @@ struct HolyLocalTmuxSessionKey: Equatable {
     }
 }
 
-struct HolyRemoteTmuxSessionKey: Equatable {
+struct HolyRemoteTmuxSessionKey: Hashable {
     let sshDestination: String
     let tmuxSocketName: String?
     let tmuxSessionName: String
+
+    init?(sshDestination: String, tmuxSocketName: String?, tmuxSessionName: String) {
+        guard let sshDestination = sshDestination.nilIfBlank,
+              let tmuxSessionName = tmuxSessionName.nilIfBlank else { return nil }
+        self.sshDestination = sshDestination
+        self.tmuxSocketName = tmuxSocketName?.nilIfBlank
+        self.tmuxSessionName = tmuxSessionName
+    }
 
     init?(launchSpec: HolySessionLaunchSpec) {
         let transport = launchSpec.transport.normalized
@@ -5454,9 +5906,28 @@ struct HolyRemoteTmuxSessionKey: Equatable {
     }
 }
 
-enum HolyTmuxSessionKey: Equatable {
+enum HolyTmuxSessionKey: Hashable {
     case local(HolyLocalTmuxSessionKey)
     case remote(HolyRemoteTmuxSessionKey)
+
+    /// The key a roster record would carry for this discovered session:
+    /// the same fields the launch spec built from the row would hold.
+    init?(discovered session: HolyDiscoveredTmuxSession, sshDestination: String?) {
+        if let sshDestination {
+            guard let key = HolyRemoteTmuxSessionKey(
+                sshDestination: sshDestination,
+                tmuxSocketName: session.tmuxSocketName,
+                tmuxSessionName: session.sessionName
+            ) else { return nil }
+            self = .remote(key)
+        } else {
+            guard let key = HolyLocalTmuxSessionKey(
+                tmuxSocketName: session.tmuxSocketName,
+                tmuxSessionName: session.sessionName
+            ) else { return nil }
+            self = .local(key)
+        }
+    }
 
     init?(launchSpec: HolySessionLaunchSpec) {
         if let remoteKey = HolyRemoteTmuxSessionKey(launchSpec: launchSpec) {
@@ -5559,6 +6030,11 @@ private struct HolyLocalMachineIdentity {
         return false
     }
 
+    /// Runs inside the lazy initializer of `current`, usually on the main
+    /// thread. `waitUntilExit()` spins the run loop while it waits, and a view
+    /// laid out during that spin reads `current` again: a second entry into
+    /// the same once-initializer, which traps. Reading the pipe to its end and
+    /// waiting on the termination handler blocks without running anything.
     private static func scutilValue(_ key: String) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/scutil")
@@ -5566,18 +6042,20 @@ private struct HolyLocalMachineIdentity {
 
         let stdout = Pipe()
         process.standardOutput = stdout
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
 
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return nil
         }
 
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        exited.wait()
         guard process.terminationStatus == 0 else { return nil }
 
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
         return String(data: data, encoding: .utf8)?.nilIfBlank
     }
 }
@@ -5618,6 +6096,19 @@ private extension HolySessionActivityKind {
 
 #if DEBUG
 extension HolyWorkspaceStore {
+    /// Lists remote hosts without saving them, so a fixture can show a remote
+    /// connection that exists nowhere else.
+    func setRemoteHostsForTesting(_ hosts: [HolyRemoteHostRecord]) {
+        remoteHosts = hosts
+    }
+
+    /// Restores still in flight. Zero once every request has an outcome.
+    var hostsRestoresInFlightForTesting: Int { hostsRestoreTasks.count }
+
+    /// Restore attempts begun since launch. A repeat that joined one in
+    /// flight is not an attempt.
+    var hostsRestoreAttemptsForTesting: Int { hostsRestoreAttemptsStarted }
+
     static func terminationCommandForTesting(
         launchSpec: HolySessionLaunchSpec
     ) -> (executablePath: String, arguments: [String])? {

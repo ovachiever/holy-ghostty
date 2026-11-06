@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct HolyRemoteHostRecord: Codable, Equatable, Identifiable {
     let id: UUID
@@ -73,17 +74,31 @@ struct HolyHostsDiscoveryProgress: Equatable {
     var journalIssue: String?
     var scopeIssues: [String: String] = [:]
     var observedSocketNames: Set<String> = []
+    /// Sessions the census listed on the servers it reached, and how many of
+    /// them this refresh has inspected. Progress alone: the rows are already
+    /// on screen, so counting never has to move one.
+    var detailCount = 0
+    var inspectedDetailCount = 0
 
     /// Only a successful census may replace rows for its own namespace.
     /// Refresh start, a failed sibling, and an all-failed refresh retain rows.
+    ///
+    /// A census row that is still waiting for its inspection keeps the details
+    /// the list already shows for that same session, so a refresh adds facts
+    /// and never takes them back for a moment.
     func merging(_ observed: [HolyDiscoveredTmuxSession], retaining previous: [HolyDiscoveredTmuxSession]) -> [HolyDiscoveredTmuxSession] {
         let observedIDs = Set(observed.map(\.id))
         let retained = previous.filter {
             !observedSocketNames.contains($0.tmuxSocketName ?? "default") && !observedIDs.contains($0.id)
         }
-        return (retained + observed).sorted {
-            $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending
+        let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let current = observed.map { row in
+            previousByID[row.id].map(row.inheritingKnownDetails(from:)) ?? row
         }
+        // Ordered by identity, which costs nothing to compare. Where a row
+        // stands on screen belongs to the list, and a title sort on every
+        // publication was the measured main-thread cost.
+        return (retained + current).holySorted(by: \.id, <)
     }
 
     var inventoryComplete: Bool { inspectedSocketCount == socketCount }
@@ -135,12 +150,26 @@ struct HolyHostsSessionList {
         let order: [HolySessionRuntime?] = [.claude, .codex, .opencode, .shell, nil]
         groups = order.compactMap { runtime in
             guard let rows = grouped[runtime], !rows.isEmpty else { return nil }
-            return Group(runtime: runtime, sessions: rows.sorted { lhs, rhs in
-                let comparison = lhs.hostsDisplayTitle.localizedCaseInsensitiveCompare(rhs.hostsDisplayTitle)
+            return Group(runtime: runtime, sessions: rows.holySorted(by: { ($0.hostsDisplayTitle, $0.id) }, { lhs, rhs in
+                let comparison = lhs.0.localizedCaseInsensitiveCompare(rhs.0)
                 if comparison != .orderedSame { return comparison == .orderedAscending }
-                return lhs.id < rhs.id
-            })
+                return lhs.1 < rhs.1
+            }))
         }
+    }
+}
+
+extension Array where Element == HolyDiscoveredTmuxSession {
+    /// Sorts on a key derived once per row. A display title runs several
+    /// regular expressions and a path parse, so recomputing it inside the
+    /// comparator multiplies that work by every comparison the sort makes.
+    func holySorted<Key>(
+        by key: (HolyDiscoveredTmuxSession) -> Key,
+        _ areInIncreasingOrder: (Key, Key) -> Bool
+    ) -> [HolyDiscoveredTmuxSession] {
+        map { (key: key($0), row: $0) }
+            .sorted { areInIncreasingOrder($0.key, $1.key) }
+            .map(\.row)
     }
 }
 
@@ -188,6 +217,109 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
     }
 
     var hostsDisplayTitle: String { runtime == nil ? sessionName : displayTitle }
+
+    /// The same row as seen at another moment. An observation time is not a
+    /// display fact: two refreshes that found nothing new must compare equal.
+    func observed(at date: Date) -> HolyDiscoveredTmuxSession {
+        var copy = HolyDiscoveredTmuxSession(
+            hostID: hostID, hostLabel: hostLabel, hostDestination: hostDestination,
+            tmuxSocketName: tmuxSocketName, sessionName: sessionName, title: title,
+            runtimeRawValue: runtimeRawValue, objective: objective, workingDirectory: workingDirectory,
+            bootstrapCommand: bootstrapCommand, taskTitle: taskTitle, taskSource: taskSource,
+            gitSummary: gitSummary, attachedClientCount: attachedClientCount, windowCount: windowCount,
+            discoveredAt: date
+        )
+        copy.synchronizedMetadata = synchronizedMetadata
+        copy.hasHolySessionOptions = hasHolySessionOptions
+        copy.liveIdentity = liveIdentity
+        copy.isMetadataComplete = isMetadataComplete
+        return copy
+    }
+
+    /// True when a list would draw both rows identically. Neither the moment
+    /// of observation nor whether an inspection is still pending is drawn.
+    func hasSameDisplay(as other: HolyDiscoveredTmuxSession) -> Bool {
+        var comparable = observed(at: other.discoveredAt)
+        comparable.isMetadataComplete = other.isMetadataComplete
+        return comparable == other
+    }
+
+    /// A census row knows who is there; an inspection knows what it is. While
+    /// this refresh's inspection is still pending, the row keeps what the last
+    /// inspection of the same session found, with the census's own facts on
+    /// top. The result stays marked incomplete: it is remembered, not observed.
+    ///
+    /// A remote row is held to its exact incarnation. Local tmux discovery
+    /// reports no incarnation, so a local row inherits only while nothing the
+    /// census itself reads contradicts the remembered details: the registers
+    /// Holy writes once at creation must all still agree.
+    func inheritingKnownDetails(from previous: HolyDiscoveredTmuxSession) -> HolyDiscoveredTmuxSession {
+        guard !isMetadataComplete, id == previous.id, hostID == previous.hostID,
+              liveIdentity == previous.liveIdentity,
+              sessionName == previous.sessionName,
+              hasSameCreationRegisters(as: previous) else {
+            return self
+        }
+        // An inspection never replaces a runtime Holy recorded, other than
+        // refining a bare shell. A different recorded runtime is a different
+        // session behind the same name.
+        if let recordedRuntime = runtimeRawValue, recordedRuntime != HolySessionRuntime.shell.rawValue,
+           recordedRuntime != previous.runtimeRawValue {
+            return self
+        }
+
+        var merged = HolyDiscoveredTmuxSession(
+            hostID: hostID, hostLabel: hostLabel, hostDestination: hostDestination,
+            tmuxSocketName: tmuxSocketName, sessionName: sessionName, title: previous.title,
+            runtimeRawValue: previous.runtimeRawValue, objective: previous.objective,
+            workingDirectory: previous.workingDirectory, bootstrapCommand: previous.bootstrapCommand,
+            taskTitle: previous.taskTitle, taskSource: previous.taskSource,
+            gitSummary: previous.gitSummary, attachedClientCount: attachedClientCount,
+            windowCount: windowCount, discoveredAt: discoveredAt
+        )
+        // A remote census reads the synchronized registers itself; a local
+        // census does not, so only the inspection knows them.
+        merged.synchronizedMetadata = synchronizedMetadata == .empty
+            ? previous.synchronizedMetadata : synchronizedMetadata
+        merged.hasHolySessionOptions = hasHolySessionOptions || previous.hasHolySessionOptions
+        merged.liveIdentity = liveIdentity
+        merged.isMetadataComplete = false
+        return merged
+    }
+
+    /// The registers Holy writes once, when it creates a session: the only
+    /// evidence a name-addressed row carries of which session is behind its
+    /// name. A census reads each raw option and the inspector prints it on one
+    /// line, so two reports of one session may differ in line breaks and
+    /// surrounding space and in nothing else. They are compared without them.
+    struct CreationRegisters: Equatable, Sendable {
+        let objective: String?
+        let command: String?
+        let taskTitle: String?
+        let taskSource: String?
+
+        init(_ session: HolyDiscoveredTmuxSession) {
+            objective = Self.comparable(session.objective)
+            command = Self.comparable(session.bootstrapCommand)
+            taskTitle = Self.comparable(session.taskTitle)
+            taskSource = Self.comparable(session.taskSource)
+        }
+
+        private static let lineBreaks = CharacterSet(charactersIn: "\n\r\u{1F}")
+
+        private static func comparable(_ value: String?) -> String? {
+            value?.components(separatedBy: lineBreaks).joined(separator: " ").holyTrimmed.nilIfEmpty
+        }
+    }
+
+    func hasSameCreationRegisters(as other: HolyDiscoveredTmuxSession) -> Bool {
+        // Nearly always identical as written. Only a difference is normalized.
+        if objective == other.objective, bootstrapCommand == other.bootstrapCommand,
+           taskTitle == other.taskTitle, taskSource == other.taskSource {
+            return true
+        }
+        return CreationRegisters(self) == CreationRegisters(other)
+    }
 
     var unclassifiedHostsDetail: String? {
         guard runtime == nil else { return nil }
@@ -466,9 +598,7 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
             return true
         }
 
-        return localMachineTitleCandidates()
-            .map(normalizedComparisonKey)
-            .contains(key)
+        return localMachineTitleKeys.contains(key)
     }
 
     private static func isGenericWorkspaceName(_ name: String) -> Bool {
@@ -488,18 +618,27 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
         return "✱✳✻✽✢⏺●○◐◓◑◒•·⠂⠄⠆⠇⠋⠐⠴⠼⠿".contains(first)
     }
 
-    private static func localMachineTitleCandidates() -> [String] {
+    /// The names this Mac answers to, normalized once per launch. Asking for
+    /// them is not free: `Host.current().localizedName` is a System
+    /// Configuration round trip and `ProcessInfo.environment` copies the whole
+    /// environment. A sample of the installed app (2026-11-06) caught both
+    /// inside a sort comparator, 41 of 69 main-thread samples deep in a title
+    /// comparison. `HolyLocalMachineIdentity` reads the same names once, too.
+    private static let localMachineTitleKeys: Set<String> = {
+        localMachineTitleKeyLoads.withLock { $0 += 1 }
         let processInfo = ProcessInfo.processInfo
-        return [
+        return Set([
             Host.current().localizedName,
             processInfo.hostName,
             processInfo.environment["HOSTNAME"],
-        ].compactMap { value in
-            guard let trimmed = value?.holyTrimmed.nilIfEmpty else {
-                return nil
-            }
-            return trimmed
-        }
+        ].compactMap { $0?.holyTrimmed.nilIfEmpty }.map(normalizedComparisonKey))
+    }()
+
+    /// How many times this launch asked the system for its own names.
+    private static let localMachineTitleKeyLoads = OSAllocatedUnfairLock(initialState: 0)
+
+    static var localMachineTitleKeyLoadCount: Int {
+        localMachineTitleKeyLoads.withLock { $0 }
     }
 
     private static func normalizedComparisonKey(_ value: String) -> String {
