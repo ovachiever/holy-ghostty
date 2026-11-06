@@ -3109,10 +3109,12 @@ final class HolyWorkspaceStore: ObservableObject {
             case .connected, .notConnected:
                 break
             }
-            // A pane already waiting for admission is the reconnection; a
-            // second one would only queue behind it.
-            if current.viewerState != .starting,
-               let failure = await reconnectHostsSession(current, to: discovered, launchSpec: launchSpec) {
+            if current.viewerState == .starting {
+                // A pane already waiting for admission is the reconnection; a
+                // second one would only queue behind it. The user has now
+                // asked for this one, so it takes a user's turn.
+                await current.promotePaneLaunch()
+            } else if let failure = await reconnectHostsSession(current, to: discovered, launchSpec: launchSpec) {
                 return .failed(failure)
             }
             sessionID = existingID
@@ -3365,7 +3367,9 @@ final class HolyWorkspaceStore: ObservableObject {
                 }
                 let viewerID = session.viewerID
                 if let route = target.route {
-                    if let identity = session.record.launchSpec.tmux?.observedIdentity,
+                    // The proof is asked for the row's own incarnation and
+                    // for no other the record might be bound to.
+                    if let identity = session.record.launchSpec.tmux?.observedIdentity, identity == target.identity,
                        (try? await hostsRestore.remoteViewerStatus(route, identity, viewerID)) == "attached",
                        let outcome = confirmedHostsViewer(viewerID, of: sessionID, rowID: target.rowID) {
                         return outcome

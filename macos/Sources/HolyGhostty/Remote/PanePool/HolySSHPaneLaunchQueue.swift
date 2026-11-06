@@ -47,6 +47,17 @@ actor HolySSHPaneLaunchQueue {
 
     var counts: (waiting: Int, opening: Int) { (waiting.count, active.count) }
 
+    /// Waiting openings a user asked for, as opposed to background ones.
+    var userWaitingCount: Int { waiting.filter(\.userAction).count }
+
+    /// A waiting opening the user has now asked for takes a user's turn. It
+    /// keeps its place among user requests; nothing already opening is touched.
+    func promote(_ id: UUID) {
+        guard let index = waiting.firstIndex(where: { $0.id == id }), !waiting[index].userAction else { return }
+        let work = waiting[index]
+        waiting[index] = Work(id: work.id, route: work.route, userAction: true, start: work.start, fail: work.fail)
+    }
+
     func isOpening(_ id: UUID) -> Bool { active[id] != nil }
 
     private func pump() {

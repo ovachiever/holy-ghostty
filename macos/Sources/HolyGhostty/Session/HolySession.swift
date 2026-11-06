@@ -321,6 +321,13 @@ final class HolySession: ObservableObject, Identifiable {
         }
     }
 
+    /// The user has asked for this terminal while its pane still waits its
+    /// turn to open a connection: it takes a user's turn from here on.
+    func promotePaneLaunch() async {
+        guard paneAttachmentQueued else { return }
+        await panePool.launches.promote(viewerID)
+    }
+
     deinit {
         let viewer = viewerID
         let pool = panePool

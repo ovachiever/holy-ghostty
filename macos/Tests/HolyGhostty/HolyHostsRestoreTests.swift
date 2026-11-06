@@ -892,6 +892,64 @@ struct HolyHostsRestoreTests {
         await queue.complete(background)
     }
 
+    /// Second review, 2026-11-06: a terminal Holy had already queued in the
+    /// background is moved ahead when the user asks for it from Hosts.
+    @Test func aPaneAlreadyQueuedTakesAUsersTurnWhenRestored() async throws {
+        let fixture = try HolyHostsStoreFixture(budget: .seconds(5))
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let route = host.normalized().sshDestination
+        let queue = fixture.viewers.panePool.launches
+        let app = try #require(fixture.host.ghostty.app)
+        // The route is busy with one opening, and a background opening waits.
+        let opening = UUID(), background = UUID()
+        let started = HolyHostsDeliveryLog()
+        await queue.enqueue(.init(id: opening, route: host.sshDestination, userAction: false,
+                                  start: { started.record("opening") }, fail: { _ in }))
+        await queue.enqueue(.init(id: background, route: host.sshDestination, userAction: false,
+                                  start: { started.record("background") }, fail: { _ in }))
+        #expect(await holyHostsWait { started.recorded == ["opening"] })
+
+        // The roster already holds the session, queued the way Sync queues
+        // it: behind the background opening, and not as a user's request.
+        let identity = fixture.identity("$65")
+        var spec = HolySessionLaunchSpec.interactiveShell(title: "Queued")
+        spec.transport = .init(kind: .ssh, hostLabel: host.displayTitle, sshDestination: host.sshDestination)
+        spec.tmux = .init(socketName: fixture.socket, sessionName: "studio-waiting", createIfMissing: false,
+                          observedIdentity: identity)
+        let queued = HolySession(record: .init(launchSpec: spec), app: app, environment: fixture.viewers.environment)
+        store.applySessionStoreStateForTesting(.init(
+            sessions: [queued], savedTemplates: [], archivedSessions: [],
+            selectedSessionID: nil, selectedArchivedSessionID: nil
+        ))
+        for _ in 0..<400 where await queue.counts.waiting < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(await queue.counts.waiting == 2)
+        #expect(await queue.userWaitingCount == 0)
+        #expect(queued.viewerState == .starting)
+
+        let row = fixture.remote("studio-waiting", on: host, identity: identity)
+        store.hosts.setSessions([row], for: .remote(host.id))
+        fixture.server.script(row.id, .present(attachedClientCount: 0))
+        fixture.server.scriptViewer(route: route, "attached")
+        let attempt = Task { await store.restoreDiscoveredSession(row, on: host) }
+        for _ in 0..<400 where await queue.userWaitingCount < 1 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(await queue.userWaitingCount == 1, "The restore gave the waiting pane a user's turn")
+
+        // The opening ahead finishes. The restored pane goes next, before the
+        // background opening that was queued ahead of it.
+        await queue.complete(opening)
+        let outcome = await attempt.value
+
+        #expect(outcome == .restored(sessionID: queued.id))
+        #expect(started.recorded == ["opening"], "The background opening is still waiting")
+        #expect(fixture.viewers.launches(of: "studio-waiting").count == 1, "No second viewer was queued")
+        #expect(store.sessions.count == 1)
+        await queue.complete(queued.viewerID)
+        await queue.complete(background)
+    }
+
     /// Second review, 2026-11-06: a roster record Holy is still creating must
     /// never be "restored" into existence from a Hosts row.
     @Test func aRecordStillBeingCreatedIsNotRestored() async throws {
