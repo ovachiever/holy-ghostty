@@ -7,7 +7,7 @@ base_commit: 0baaf16febbd3d021b06625ccd39ace8c35d049d
 scope: '[P1][STATE] Keep working indicators current and reserve question badges for real input requests'
 inputs:
 - Erik 2026-11-06 screenshots 08:58:39 and 09:00:02; independent indicator investigation
-binding: sha256:96efad37f4b0c69006be5e5c600c04adde32b9d5587dc4d9751672d79c1e27c3
+binding: sha256:6090fc6db7b5db9fcf2fd6b7b49d20577d6006d3514830da89422ef651832707
 ---
 
 # Handoff: [P1][STATE] Keep working indicators current and reserve question badges for real input requests
@@ -153,7 +153,10 @@ Counts are from `xcresulttool`. These are executed tests, not compiled-only.
 - **Lease-expiry alert strength unchanged.** It still requests attention like a question does; only its wording changed. A ruling for Erik, not made here.
 - **Coord wake** reads the same lifecycle evidence and is untouched. Its waiting reason still says "agent may be stalled".
 - **Codex trust** was verified in source on `main`, not against the installed Codex binary's version.
+- **Mixed builds.** A Mac still on an older Holy that views a host whose helper is already generation 8 treats every renewal as a new event: one timeline row and one early save per poll for each busy remote session. Nothing is wrong on screen, but its database grows until that Mac runs this build. Update every viewing Mac together.
 
-Artifacts: `.dev/mn-81584f/`. Lessons logged in this lane: 3 (`les-748ea2`, `les-aa21db`, `les-84c382`). Decisions logged: 2 (`dec-dc6f68`, `dec-e73799`).
+Process note: at 12:05 my first regression file did not compile (a nested `#require`) and broke the shared checkout's build for about two minutes. The Hosts lane (`mn-bad108`) moved to its own worktree as a result. Fixed at 12:07; lesson logged.
+
+Artifacts: `.dev/mn-81584f/`. Lessons logged in this lane: 4 (`les-748ea2`, `les-aa21db`, `les-84c382`, `les-580f3e`). Decisions logged: 2 (`dec-dc6f68`, `dec-e73799`).
 
 **TL;DR (12th grade):** Working agents lost their spinner because Holy ignored every tool finish after the first; that is fixed, and each tool finish now keeps the spinner honest. When Holy truly has heard nothing for 30 minutes it now says so with its own purple dashed ring and the words "No recent progress report", never the question bubble, and looking at the row no longer turns it blue. A late tool report can no longer bring a spinner back after an agent finishes. The fix is committed and tested (162 tests pass on the exact commit); it still needs an independent review and a look in the installed app.
