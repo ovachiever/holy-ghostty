@@ -7,7 +7,7 @@ base_commit: 1426aaf3628c7979ce8b54c1717695d39c4f3b8a
 scope: '[P1][HOSTS] Make session restoration clear, responsive and stable during refresh'
 inputs:
 - 'Erik conversation 2026-11-06: Studio Hosts is unusable, Attach gives no result, refresh loses place; approved investigation and restore-screen design'
-binding: sha256:7d6bca7a2cd586bf11e2e894470d702654e98b0d4aa052ece4e3c1bf2c6cc4a8
+binding: sha256:ca40c77e5b6432a630713e30c2313118db36317cfc5b3d180d7b18610828f699
 ---
 
 # Handoff: [P1][HOSTS] Make session restoration clear, responsive and stable during refresh
@@ -31,6 +31,21 @@ agent-do manna claim mn-bad108
 - Existing related lane `mn-78b91f` and installed field check `mn-b6f422`.
 
 ## Work order
+
+### Verification boundary: isolated fixtures only (Erik, 2026-11-06, binding on every agent)
+
+Erik, 2026-11-06, after this item was claimed: "I do not want it doing any real world test no real restoration or bulk restoration that would screw up my working experience".
+
+This restriction governs every acceptance case and instruction below, and wins wherever another line could be read more broadly:
+
+- Every Restore, Open, Connecting, failure and bulk case in this work order means an isolated fixture test with inert, owned dependencies. None of them authorizes a real restoration, a real bulk restoration, or a live attach or detach.
+- Do not touch Erik's running Holy app, its terminals or sessions, any tmux server (live or test), any SSH host or connection, any live board, or his databases. No install, relaunch or quit of the working app. No session input.
+- Run an app-hosted test only after its startup and every dependency it reaches are shown inert against live state. Otherwise leave it unrun and report the exact check as unrun.
+- Installed and live acceptance stay unperformed in this lane. References below to `mn-b6f422` or to installed checks record a later gate that needs Erik's separate, explicit authorization. They are not permission to test live.
+
+Recorded by the claim-holder at the orchestrator's relay (Coord drop `drp-79f8cf3ede08`); the sentence in quotation marks is Erik's own.
+
+### Report and approved scope
 
 Erik's 2026-11-06 report: on Studio, Hosts is effectively unusable, Attach gives no feedback or visible result, and constant refreshing loses his place. He approved a simple restoration workflow and requested this ticket be prepared for a build agent. This work order supersedes the narrower 2026-11-05 performance-only brief. Filing it does not start implementation or authorize live-session actions.
 
@@ -115,3 +130,148 @@ Release index: `.handoff/HOLY-RELEASE-WORK-ORDER-REFRESH-2026-11-05.md`. Its per
 2. Add a concise return with dispositions for the measured causes and restoration cases, exact executed commands/results, before/after profiling evidence, and any remaining installed gate.
 3. Reseal with `agent-do manna handoff seal mn-bad108`. Save work-order/return copies to iCloud Transfer and Obsidian `+/Holy Artifacts/Manna` using the explicit folder argument.
 4. Return **SUBMITTED for independent review; do not self-close**. If the item is unmanaged, record SUBMITTED in the sealed return rather than claiming the board supports that lifecycle state. The reviewer records source acceptance; installed evidence remains a distinct release requirement.
+
+## Return: SUBMITTED for independent review (claim-holder, 2026-11-06)
+
+**Not self-closed.** `mn-bad108` is unmanaged, so this line is the record of SUBMITTED. The board status stays `in_progress` under my claim until the reviewer rules. Installed acceptance was not performed and is still owed.
+
+Source: `077c0ee57cce1d019f7147b7ed9f95eb8e536c5f` on `main`, not pushed, no PR. It was built in a worktree (`.dev/mn-bad108/lane`, branch `mn-bad108-hosts-restore`) because the shared test target was mid-edit under `mn-81584f`, then rebased onto that lane's commits and fast-forwarded. Foreign edits in the checkout were left as they were.
+
+### What the user gets
+
+- One list per connection, with search and host choice always in reach, and one primary action per row.
+- `Restore`, then `Connecting…`, then `Open`, or the reason and `Retry`, on the row it concerns. A single restore brings the terminal forward and closes Hosts only after the connection is proven. A failure leaves Hosts open.
+- `Restore Selected` keeps Hosts open, counts progress, lists an outcome for every session under Results, and leaves the failures selected.
+- A refresh updates rows where they stand. Host, search, selection and scroll position are the user's.
+- Freshness and failure in one line of fixed height, technical detail behind Details. SSH editing and bridge setup behind Host Settings. Kill behind a secondary button and the context menu, with the same confirmation as before.
+
+### Measured causes
+
+| # | Cause from the investigation | Disposition |
+| --- | --- | --- |
+| 1 | The 15 s timer runs the full census and one inspection per session, publishing the whole inventory after each result. | **Cost removed, fan-out kept.** An unchanged refresh now publishes no rows and nothing through the workspace store (was 131 store publications at 60 sessions, 411 at 200). Detail results repaint at most once per 250 ms and every tmux server's last result is always delivered. The timer still starts one inspection process per session: its job is the live pane path for the roster name, and today only the per-session inspector reports that (the one-query identity census prefers `@holy_working_directory`). A single cheap query needs new tmux command text, which this lane could not verify without contacting a tmux server. |
+| 2 | A new census replaces rows and drops what inspection had found. | **Fixed.** A census row keeps the last inspection's details for the same session until this refresh inspects it: same row, host, exact remote incarnation and session name, and creation registers that agree. A recorded runtime that differs blocks it. Nothing crosses to another incarnation. |
+| 3 | Every publication sorted by display title, and the comparator asked the system for this Mac's name and copied the environment. | **Fixed.** Publications are ordered by identity and the list owns where a row stands. Remaining sorts derive each key once. The Mac's names are read once per launch. |
+| 4 | The sheet observed the whole workspace store, built every row eagerly, regrouped on each pass, and inserted a banner above the rows. | **Fixed.** Hosts state lives in `HolyHostsPresentation`, observed by the sheet alone. The list is lazy, rows are one fixed height and compare equal when nothing they draw changed, and status has its own fixed line. |
+| 5 | Attach on a session Holy already held only selected its row. No health check, no repair, no result. | **Fixed.** One restore path, described below. The old attach functions are gone. |
+
+Also fixed on the way: `HolyLocalMachineIdentity` ran `scutil` with `waitUntilExit()` inside a lazy static initializer. That spins the main run loop, a SwiftUI body re-entered the same static, and the process trapped in `dispatch_once`. It aborted the test host three times before I read the minidump. It now waits without servicing the run loop.
+
+### The restore path
+
+1. Ask the server about the exact target before anything starts: one identity census of its socket for a local row, Host Link's census held to the row's incarnation for a remote one. Ended, replaced or unreachable ends here with the reason.
+2. Classify. A roster record bound to another incarnation is refused, never retargeted. A healthy viewer is opened. A record whose viewer is gone is reconnected through the existing `repairAttachment`. An archived record is re-adopted with its notes, pins, title and identity. Anything else is attached, never created.
+3. Wait, inside the 30 s budget of one Hosts request, for proof: a local viewer by its running process together with the server counting a client (the converge rule), a remote viewer by Host Link's answer for that exact viewer. If the session ended or changed hands meanwhile, the terminal this restore opened goes back to history.
+
+At most one attempt runs per row. A repeat joins it.
+
+### Acceptance cases
+
+All through the production store, supervisor, session and sheet, with fixture dependencies at the outside edge only.
+
+| Case | Evidence (executed) |
+| --- | --- |
+| Existing healthy session | `openBringsTheExistingHealthyTerminalForwardAndStartsNothing`: same record, same viewer, one launch, Hosts closes. |
+| Existing session with an exited viewer | `restoreReconnectsAnExitedViewerThroughTheRealRepairPath`: selection alone leaves it exited; Restore shows Connecting, replaces the viewer through `repairAttachment`, keeps the record and its note. |
+| Archived and newly discovered | `anArchivedSessionIsReadoptedWithItsIdentityAndSavedMetadata`, `aNewlyDiscoveredSessionIsAttachedByItsExactIdentity`. |
+| Identity changes while pending | `aRemoteRowWhoseNameWasReusedIsRefusedBeforeAnythingStarts`, `aRosterRecordBoundToAnotherIncarnationIsNeverRetargeted`, `aSessionReplacedWhileItsViewerStartsIsNotLeftOpen`, `localRegistersThatDisagreeProveAReplacement`, `aRemoteCensusIsHeldToTheRowsExactIncarnation`. |
+| Slow, failed or refused | `aSlowAttachmentShowsConnectingAndNeverSucceedsEarly`, `anAttachmentThatNeverConnectsEndsInsideItsBudget`, `aRefusedAttachmentStartsNothingAndCanBeRetried`, `aSessionThatEndedIsReportedAndNothingIsCreated`, `theReasonAViewerExitedIsItsOwnLastLineNotTheTerminalsNotice`. |
+| Repeated clicks and bulk partial failure | `repeatedRequestsForOneSessionShareOneAttempt`, `aBulkRestoreReportsEverySessionAndKeepsFailuresSelected`, `aSingleFailureLeavesHostsOpenAndOnlyTheNewestSuccessComesForward`, and by real clicks `clickingRestoreRunsTheRealRestoreAndOpensTheTerminal`, `aBulkRestoreShowsItsProgressAndEveryOutcome`. |
+| Unchanged refresh, census and enrichment | `anUnchangedFleetRefreshesWithoutRepaintingRowsOrTheWorkspace`, `aNewCensusKeepsKnownDetailsForTheSameSession`, `aDifferentIncarnationNeverInheritsDetails`, `aMomentOfObservationIsNotAChangeToTheList`, and in the sheet `scrollPositionSelectionAndRowsHoldThroughRefreshAndEnrichment`: three refreshes of 120 sessions leave offset, height and selection unchanged and the list identical pixel for pixel. |
+| Real updates, removals, failed scopes | `realChangesArriveAbsenceIsAuthoritativeAndAFailedServerStaysLabeled`, `aFailedServerKeepsItsRowsWithTheirDetails`, `detailResultsRepaintOnACadenceAndTheLastOfEveryServerIsDelivered`, `aFailedServerStillDeliversItsLastStateUnderTheCadence`, `aRowThatLeavesTheListTakesItsFailureWithIt`. |
+| Open, close, search, host switch during refresh | `openingClosingSearchingAndSwitchingHostsDuringARefreshLeaveNothingBehind`, `aRefreshLeavesNothingBehindWhenHostsClosesAndASecondRequestIsNotASecondRefresh`. |
+| Remote decisions | `aRemoteRestoreIsProvenByItsExactViewer`, `anotherMachinesClientNeverStandsInForHolysOwnRemoteViewer`: a client another machine holds on the same session does not make Holy's terminal count as open. |
+
+### Executed, not merely compiled
+
+Machine: Mac Studio, Apple M3 Ultra (20 performance and 8 efficiency cores), 256 GB, macOS 26.6.1 (25G76), Xcode 26.4.1 (17E202), Debug configuration, display at 60 Hz. Other agents kept the load average between 11 and 15 throughout, on both sides of every comparison.
+
+Every run used the same command through `.dev/mn-bad108/run-tests.zsh`:
+
+```
+cd <tree>/macos && nice -n 10 xcodebuild test -scheme Ghostty -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath <.dev/mn-bad108/dd-…> \
+  -parallel-testing-enabled NO -skip-testing:GhosttyUITests \
+  -only-testing:GhosttyTests/<Suite> … -resultBundlePath <.dev/mn-bad108/results/<run>.xcresult> \
+  CODE_SIGNING_ALLOWED=NO
+```
+
+| Run | Tree | Suites | Result |
+| --- | --- | --- | --- |
+| `run-18-rebased` | `077c0ee57` | `HolyHostsDiscoveryTests`, `HolyHostsPresentationTests`, `HolyHostsRestoreTests`, `HolyHostsSheetTests` | **53 of 53 passed**, 0 failed, 0 skipped |
+| `run-19-profile-rebased` | `077c0ee57` | `HolyHostsProfileTests` (a measurement over four fixtures, not a gate) | completed |
+| `base-01-probe` | `32ef4351f`, unmodified | three probes of the required behavior, written against the old API | **3 of 3 failed**, as the investigation predicted |
+| `base-02-profile` | `32ef4351f`, unmodified | the same profile file, byte for byte (sha256 `043b8948b137…`) | completed |
+
+Compiled only: the whole `GhosttyTests` target builds on `077c0ee57`, including the `mn-81584f` suites. I executed none of the other suites. `HolyRosterInstantKillTests` and `HolyWorkspaceClearLifecycleTests` build a real workspace window (the second orders it front), and the first runs the production tmux command against a fixture socket name, so neither is provably inert under this boundary.
+
+Results, logs and reports stay in `.dev/mn-bad108/` (`results/`, `logs/`, `evidence/`).
+
+### The unmodified build fails the same checks
+
+- `aNewCensusKeepsKnownDetailsForTheSameSession`: the census returned the row with no runtime, title or git summary.
+- Unchanged refresh of 60 sessions: 63 list publications, 131 workspace-store changes, 60 rows downgraded.
+- Attach on a record with no running viewer: the row was selected, the same object stayed, no viewer started and no issue was recorded.
+
+### Profile, same view before and after
+
+The production `HolyRemoteHostsSheet` in an invisible off-screen window, scrolled one step per display frame while the store refreshes from a fixture. One socket of 60 or 200 sessions, local-shaped rows and rows shaped like another host's (host label, git summary and a task on each). The remote-shaped rows travel the local discovery path: Host Link was not exercised. Each inspection answers after 10 ms where a real one takes far longer, so the timeline is compressed and the main-thread work per refresh is what compares. "Late" counts probes of the main queue, two per frame, that ran more than one frame (16.7 ms) behind.
+
+| One unchanged refresh while scrolling | Before `32ef4351f` | After `077c0ee57` |
+| --- | --- | --- |
+| 60 sessions: wall | 17.4 s | 0.27 s |
+| 60 sessions: main-thread CPU | 13,821 ms | 116 ms |
+| 60 sessions: late probes | 1,875 of 1,911 | 1 of 31 |
+| 60 sessions: delay p50 / p95 / max | 176 / 354 / 429 ms | 0 / 13 / 21 ms |
+| 60 sessions: scroll steps delivered | 73 of 1,043 | 15 of 16 |
+| 60 sessions: worst scroll gap | 435 ms | 39 ms |
+| 200 sessions: wall | 134.4 s | 0.56 s |
+| 200 sessions: main-thread CPU | 107,204 ms | 215 ms |
+| 200 sessions: late probes | 14,719 of 14,750 | 2 of 62 |
+| 200 sessions: delay p50 / p95 / max | 391 / 876 / 1,225 ms | 0 / 10 / 24 ms |
+| 200 sessions: scroll steps delivered | 218 of 8,065 | 32 of 33 |
+| 200 sessions: worst scroll gap | 1,230 ms | 38 ms |
+| Workspace-store publications per refresh | 131 and 411 | 0 and 0 |
+| Hosts-model publications per refresh | not applicable | 7 and 9, none of them rows |
+
+Remote-shaped rows gave the same picture on both sides. A burst of three refreshes, a refresh during a search and a refresh with one row in ten changed are in `.dev/mn-bad108/evidence/profile-before-after.md`, with the raw reports beside it.
+
+What remains after the change, stated as measured:
+
+- **Idle scrolling.** Before and after deliver every step. The worst gap after is 16.8 to 18.0 ms against 16.7 ms before, and main-queue delay p95 is 8.6 to 11.2 ms against 4.4 to 8.5 ms. The lazy list builds a row when it first scrolls into view; the old sheet had built every row up front.
+- **Once per refresh** the worst scroll gap is 35 to 39 ms, two to three frames. I did not attribute it.
+- **A search edit during a refresh** costs up to 39 ms of main-queue delay at 200 sessions (9 to 11 of 179 probes late), against 44,753 of 44,813 before.
+- **Row cost.** SwiftUI's `Menu` put an AppKit pop-up button in every row. A probe that scrolls a fresh 200-row list measured 2.1 to 2.4 ms of main-thread time per row built with it and 1.3 to 1.5 ms with the plain button and popover that replaced it, and scrolling rows that already exist fell from about 290 ms to about 235 ms per pass. The probe is kept in `.dev/mn-bad108/experiment/`, not in the tree.
+
+Visuals from fixtures only, synthetic names: `.dev/mn-bad108/evidence/visuals/hosts-normal-list.png`, `hosts-row-states.png` (Open, Connecting, Retry with its reason, Restore), `hosts-bulk-outcome.png`.
+
+### Boundary kept, and one incident
+
+No tmux server, SSH host, board, session, terminal or installed app was contacted, started, stopped or sent input. Nothing was installed, launched or quit. Each run recorded the tmux socket directory before and after (no socket file ever appeared) and the test host's descendants (`login` and `sleep`, the inert fixture viewer; `ld` belongs to the build).
+
+**Incident, self-reported.** The test host is the debug build, bundle `org.holyghostty.app.debug`, and its database is its own file, never the installed app's (the path derives from the bundle id; asserted in every run). I had treated that as sufficient. It was not:
+
+- A sheet test completes a scripted remote refresh. The store then saves the host list, and that save is `DELETE FROM remote_hosts` followed by an insert. Runs 09, 10, 11, 13 and 14 (12:30 to 13:39; run 02 at 12:15 is uncertain) replaced the **debug** database's `remote_hosts` table with one fixture row, `40E53955-BFE7-4F37-A27F-562488569D9E`, "Fixture Studio", whose address Host Link refuses.
+- Every fixture supervisor that held a session also ran the app's alert sweep on that database (the table is empty, so no row changed) and asked macOS for notification permission for the debug bundle (refused each time).
+
+What the table held before is not known. The evidence says empty: every app path that saves a host also writes a host-derived launch profile, and the debug database has only "Local Mac", last updated 2026-09-08, and no SSH session. The exact earlier file is in the local Time Machine snapshot `com.apple.TimeMachine.2026-11-06-121114.local`, which lasts about a day. Every other table is unchanged: read with `mode=ro&immutable=1`, the newest session, event and git rows are from 2026-09-27.
+
+Fixed in this commit: `HolyWorkspaceStore.Repositories` and `HolySessionEnvironment.alertHistory`, both defaulting to production behavior, replaced by fixtures. The runner now compares name, size and modification time of every file in the debug container around a run. From run 15 on, including both runs in the table above, all nine files are identical.
+
+I have not written to that database to clean up. The row is inert; removing it is Erik's decision. Full account: `.dev/mn-bad108/INCIDENT-debug-database-2026-11-06.md`, also sent to the reviewer as Coord drop `drp-56c7bc3a79f4`.
+
+### Not verified here
+
+- **Anything live.** No real restore, attach, detach, tmux server or SSH host. Every restore case above is a fixture.
+- **The remote reconnection leaf.** The decision to reconnect a remote terminal is tested up to an injected boundary. `repairAttachment`'s remote branch and Host Link itself did not run. The remote census reading is tested on census data built in the test.
+- **Local identity.** Local tmux discovery reports no incarnation, so a local row is held to its name and its creation registers, and "is my viewer attached" is the converge rule's client count. A name reused by a session with identical registers is not detectable without new tmux command text.
+- **Remote row labels.** A remote row's `Open` label follows the server's client count. The click verifies Holy's own viewer and reconnects if it is not the one attached.
+- **Rendered text.** SwiftUI exposes no accessibility tree off screen, so the sheet tests read state from pixels, AppKit views and row geometry, and drive it with real mouse events.
+- **Release build and other displays.** Measured in Debug, on one 60 Hz display, on macOS 26.6.1.
+
+### Remaining gates
+
+- Independent source review of this item.
+- Installed acceptance on Studio (local) and from the MacBook (remote), including a real restore and a real bulk restore, under Erik's separate authorization: `mn-b6f422`, then Host Link P7 `mn-5eb745` and release `mn-3bb820`.
+- Coordination with `mn-78b91f`: this change keeps `HolyHostsDiscoveryProgress` and adds `detailCount` and `inspectedDetailCount`; its status model can replace `HolyHostsActivity.statusLine` when it lands.
+- Open, for a lane allowed to run tmux: a census that reports the live pane path, so the 15 s refresh needs no per-session process, and a local incarnation identity.
