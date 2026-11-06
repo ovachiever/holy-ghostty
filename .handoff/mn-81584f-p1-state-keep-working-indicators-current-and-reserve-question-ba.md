@@ -7,7 +7,7 @@ base_commit: 0baaf16febbd3d021b06625ccd39ace8c35d049d
 scope: '[P1][STATE] Keep working indicators current and reserve question badges for real input requests'
 inputs:
 - Erik 2026-11-06 screenshots 08:58:39 and 09:00:02; independent indicator investigation
-binding: sha256:6090fc6db7b5db9fcf2fd6b7b49d20577d6006d3514830da89422ef651832707
+binding: sha256:ef11870e9d9a5ebac8f585b706d7f9c405efebe16796928a43d966107b8ebdbd
 ---
 
 # Handoff: [P1][STATE] Keep working indicators current and reserve question badges for real input requests
@@ -65,6 +65,8 @@ This lane authorizes the scoped implementation when claimed, not installs, insta
 Commit coherent verified code and regression changes with `Manna: mn-81584f`. Append exact receipts and remaining acceptance to this canonical handoff, then reseal with `agent-do manna handoff seal mn-81584f`. Return SUBMITTED for independent review; do not self-close. An unmanaged item's inability to record a formal submission is not permission to close it. Separate source acceptance from installed acceptance, and name the exact pending gate in the return.
 
 ## Report: 2026-11-06, indicator repair, SUBMITTED for independent review
+
+> Returned by independent review the same day with one blocker. The correction report at the end of this file is current where the two differ: the helper is now generation 9, and the write-boundary limit below is closed.
 
 **Outcome.** Source committed as `6d51e7e36` on `main` (local, not pushed). Focused suites executed and green on the exact commit in a clean worktree. The item stays `in_progress`: independent review and installed acceptance are still owed, and nothing here closes it. Claim `claude-9bb86406474d4bf0`; incoming seal verified by recomputing manna's binding (`sha256:88366bbb207f…`) against the board row before any edit.
 
@@ -160,3 +162,106 @@ Process note: at 12:05 my first regression file did not compile (a nested `#requ
 Artifacts: `.dev/mn-81584f/`. Lessons logged in this lane: 4 (`les-748ea2`, `les-aa21db`, `les-84c382`, `les-580f3e`). Decisions logged: 2 (`dec-dc6f68`, `dec-e73799`).
 
 **TL;DR (12th grade):** Working agents lost their spinner because Holy ignored every tool finish after the first; that is fixed, and each tool finish now keeps the spinner honest. When Holy truly has heard nothing for 30 minutes it now says so with its own purple dashed ring and the words "No recent progress report", never the question bubble, and looking at the row no longer turns it blue. A late tool report can no longer bring a spinner back after an agent finishes. The fix is committed and tested (162 tests pass on the exact commit); it still needs an independent review and a look in the installed app.
+
+## Report: 2026-11-06, correction after independent review, SUBMITTED again
+
+**Outcome.** The review's blocker is closed in source: commit `44ecff52a` on `main` (local, not pushed), parent `d9834905a`. It answers `.dev/combined-hosts-indicators-build-20261106/indicator-race/review.md`: the verdict "correction required", its implementation guardrail, and its 20:01 UTC replay. The item stays `in_progress`. This is a second SUBMITTED: independent re-review and installed acceptance are still owed, and nothing here closes it. The work order the review cites, `sha256:6090fc6db7b5…`, is the seal of the first report; recomputed from the committed file and matched against the board's `handoff_digest` before this one was appended. Where this report and the one above disagree, this one is current; the disagreements are listed under "Corrections to the first report".
+
+### What was wrong
+
+1. **The review's blocker: a progress write could erase a question.** The helper read the lifecycle register, looked again, then wrote with a separate `set-option`. A question committed after the second look was overwritten, and both hooks exited 0. The first report called this a limit "a shell hook cannot close". That was wrong: tmux closes it.
+2. **The same boundary from the other side (found while fixing).** A question, finish or prompt that was held up after reading its clock, while a tool completion with a later clock committed first, was then written under its own earlier timestamp. The register held the fact, but every viewer and the host journal that already held the completion discarded it as old and kept the spinner.
+3. **One fact delivered twice at once became two events (found while fixing).** The delivery that lost the race replaced the first with a second token and announced it again.
+4. **My first correction kept an unguarded fallback.** For a register outside the wire alphabet, and for a comparison refused twice, it wrote plainly. The reviewer snapshotted that uncommitted tree at 20:01 UTC and lost a question through it (their `correction-boundary-1793995314707394000`). Removed before the commit.
+
+### What changed
+
+Producer, helper generation 9 (`HolyAgentStateBridge.swift`):
+- **One write, made in the server.** The lifecycle register is written only by `tmux if-shell -F -t "$TMUX_PANE" "#{==:#{@holy_agent_state_v1},$previous}" "set-option -p -t '$TMUX_PANE' @holy_agent_state_v1 '$wire' ; display-message -p HOLY_APPLIED" "display-message -p HOLY_CONFLICT"`. The register must still hold the value the hook measured itself against, or nothing is written. The printed marker is the verdict.
+- **Progress that loses is dropped.** The newer value stands.
+- **A transition that loses decides again** against the value now there. It may find itself a repeat and stand down, or take the next odd millisecond above it. Any overlap of hooks therefore ends as if they had run one after another, and the register only moves forward in time.
+- **No path writes past the comparison.** A register that cannot be named in one (anything outside `A-Za-z0-9._:/|-`), or that tmux refuses while it reads exactly as it did, is left as it is. The hook prints the reason, never the value, to standard error and exits 1.
+- **The pane id is checked** to be `%` and digits before it is quoted into the tmux command. Anything else exits 0, as a pane that is not Holy's does.
+- The second read is gone: the progress path reads the register once. That is one tmux call fewer per tool completion than generation 8.
+- Unchanged: hook commands, the Codex notify adapter, the wire format, the even and odd millisecond rule, the durable-copy repair, the OSC rule, and the whole consumer.
+- Generation 8 keeps its number for the body the review sent back, so the corrected body is 9. Both installers accept any strictly older generation (`0 < n < current`), so 7 to 9 is the same rule as 7 to 8. The remote upgrade fixture now rewinds to 7, the generation read from the installed helper today, instead of "current minus one".
+
+Tests (`HolyAgentProgressSequenceTests.swift`, `HolyAgentStateBridgeTests.swift`, `HolyRemoteAgentStateBridgeServiceTests.swift`):
+- The tmux stand-in emulates the conditional under a lock (a tmux server runs one command at a time), replaces a register in one step, parks a real hook either with its write issued and not yet taken or with its write committed and nothing after it done, counts every write of the lifecycle register that no comparison guarded, and keeps the register's history in commit order.
+- New cases, each for Claude and Codex: a question, a finish and a prompt committed while progress waits to write; the review's two-hook order; a question, finish and prompt held up past newer progress; each of the three delivered twice at once; a hook killed at its write, before and after the commit; a comparison that never agrees; a register outside the wire alphabet; and hooks of every kind running together for six rounds, after which the register's history must be strictly increasing. Every one of them requires zero unguarded writes.
+- `aRegisterLeftBehindItsFinishStillReadsAsFinished` no longer produces its state through the helper, which cannot produce it any more. It seeds what an earlier generation left and checks the consumer's finish witness.
+- `theHelperWritesTheLifecycleRegisterOnlyInsideTheComparison` pins the script: one `set-option` names the register, and it is a branch of the `if-shell` on the line above.
+
+### Why the comparison is trusted
+
+Read, not assumed. The sources are saved with hashes and what each establishes in `.dev/mn-81584f/correction/tmux-source/SOURCES.txt`.
+
+- `if-shell -F` evaluates the format and inserts the chosen branch directly after itself in the same command queue, and the queue runs item after item without returning to the event loop. Read in `cmd-if-shell.c` at tags 3.0, 3.1c, 3.2a (with `cmd_parse_and_insert`), 3.3a, 3.4, 3.5a, 3.6a, 3.7c and 3.8, and in `cmd-queue.c` at 3.8. No other client's command runs between the comparison and the write.
+- Every tmux that accepts the helper's pane options has the conditional: `if-shell -F` arrived in 2.0, `#{==:}` in 2.4, pane options in 3.0 (tmux `CHANGES`).
+- A comparison's operands split at the first top-level comma, and only `#`, `{` and `}` are structural after it (`format.c` 3.8), so a value in the wire alphabet is a literal.
+- Evaluated read-only on the running tmux 3.8, against this pane's real register, with branches that only print: unchanged register, `HOLY_APPLIED`; an older value, `HOLY_CONFLICT`; an empty expectation against a set register, `HOLY_CONFLICT`; an empty expectation against a never-set option, `HOLY_APPLIED` (`correction/tmux-3.8-read-only-evaluation.txt`).
+- The same conditional write is already in production on this server: the Claude model bridge helper wrote this pane's `@holy_model_label` with `if-shell -F … "set-option -p -t '$TMUX_PANE' @… '…' ; set-option …"` (`correction/model-bridge-conditional-write-in-production.txt`).
+- **Not executed: the helper's write on a real tmux server.** Real-tmux mutation tests are outside this lane. See "Not run".
+
+### Verification
+
+Runner as before (`.dev/mn-81584f/run-tests.sh <label> [suites]`). Each run now exports the helper it generated and the stand-in it used under its own label. Counts are from `xcresulttool`; these are executed tests. A parameterized test counts once, however many arguments it runs.
+
+| Run | Tree | Total | Passed | Failed | Skipped |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `test-14-committed-regression-vs-submitted-helper` | isolated worktree at `b3ebfcbc4`; bridge source byte-identical to the reviewed `6d51e7e36` (sha256 `ce88707e…`); the committed regression file | 20 | 12 | 8 | 0 |
+| `test-11-correction-green-final` | the same worktree with the four corrected files | 171 | 171 | 0 | 0 |
+| `test-11s-sequence-stability-1` to `-6` | the same; `HolyAgentProgressSequenceTests` six more times | 20 each | 20 each | 0 | 0 |
+| `test-12-clean-commit-44ecff52a` | clean worktree of the commit, no tracked changes | 171 | 171 | 0 | 0 |
+| `test-13-adjacent-44ecff52a` | the same clean worktree, adjacent suites | 46 | 46 | 0 | 0 |
+
+- **Failing before, on the submitted helper (`test-14`).** The run's exported helper is sha256 `56b481a6…`, the submitted generation 8. Failing: `aComparisonThatNeverAgreesEndsTheHookWithNothingWritten`, `aFactCommittedWhileProgressWaitsToWriteIsNotReplaced`, `aFactDeliveredTwiceAtOnceStaysOneEvent`, `aFactHeldUpPastNewerProgressIsStampedAfterIt`, `aHookKilledAtItsWriteStrandsNoLaterHook`, `aRegisterOutsideTheWireAlphabetIsNeverWrittenOver`, `bothHooksRunToTheirEndAndTheQuestionStands`, `hooksOfEveryKindRunningTogetherOnlyMoveTheRegisterForward`. An earlier draft of the regression failed the same way before any source changed (`test-9-correction-red-submitted-helper`, 20 run, 6 failed).
+- **Per suite on the commit (`test-12`).** `HolyAgentProgressSequenceTests` 20 (which run 49 argument cases), `HolyAgentStateBridgeTests` 27 (every case but the real-tmux one), `HolyAgentStateBridgeInstallerTests` 8, `HolyAgentStateEnvelopeTests` 16, `HolySessionIndicatorPolicyTests` 37, `HolySessionLiveStatusTests` 41, `HolyAgentWorkingLeaseNotificationTests` 7, `HolyRemoteAgentStateBridgeServiceTests` 14, `HolyRosterIndicatorRenderTests` 1.
+- **Adjacent suites on the commit (`test-13`).** `HolyTmuxAgentStateMonitorTests` 27, `HolyCoordWakeReadinessTests` 8, `HolyAgentNotificationLedgerTests` 6, `HolySessionAttentionDwellTests` 5.
+- **Stability.** The sequence suite, which races real hook processes, passed in all nine of its runs on the correction: `test-10` (the build before the refusal message was added), `test-11`, six `test-11s`, and the clean commit `test-12`.
+- **Replay outside Xcode, on the exported files** (`correction/boundary-replay.py`, receipts beside it, summary in `correction/replays.log`). Twelve scenarios for each runtime, real helpers, the suite's own stand-in. Corrected helper (sha256 `2551b56c…`, generation 9): 24 of 24 hold under `/bin/sh` and under `/bin/dash`, zero unguarded writes. Submitted helper (sha256 `56b481a6…`, generation 8): 0 of 24.
+- **The review's two-hook replay** (`correction/review-two-hooks-adapted.py`, a copy with three stated changes; the review's file is untouched). Corrected helper: the question is preserved after both hooks finish, Claude and Codex, both exit 0. Submitted helper: the question is lost, as in the review's own receipt.
+- **The review's extraction probes, unmodified copies, on the commit** (`correction/review-probes-unmodified.log`). `correction-boundary.py` (sha256 `37574b01…`): four of four pass, exit 0; the malformed cases end in refusal before any write. `probe.py` (sha256 `758df5ca…`): the commit after the first read is preserved for both runtimes; its second case injects after a second read that no longer exists, so nothing is injected and the script exits 1. See "What the review's probes need now".
+- **Static.** Strict SwiftLint on the four changed files: no findings. `sh -n`, `dash -n` and `bash -n` clean on the generated helper. The two new shell patterns give the same answers under `sh`, `dash`, `bash` and `zsh` for 27 inputs. `git diff --check` clean. No secret-like text in the commit.
+- **Python, executed, in the isolated tree.** `test_bridge.py` 6 OK. `test_bootstrap.py` 10 OK. `test_source_ownership.py` 9 run, 1 failure that is not from this change: `test_remote_restore_waits_before_starting_io_or_writing_metadata` pins a line of `HolySession.swift` that `git show <commit>:… | grep -c` finds once at `6d51e7e36` and `4589b1e92` and not at all at `077c0ee57` (the Hosts commit) or after. Reported to the Hosts lane and the reviewer (`drp-7b467e309b09`, `drp-189c2f832d8a`); not touched here.
+
+### Not run, by name
+
+- **Every test that puts the new write in front of a real tmux server:** `HolyAgentStateBridgeTests/dcsWrappedOSCTraversesRealTmuxFromHiddenPane`, `HolyHostStateMirrorTests`, `HolyHostLinkMonitoringTests`, and the Python suites that start tmux servers (`test_agent`, `test_operations`, `test_session_operations`, `test_creation`, `test_journal`). They start and kill private tmux servers, which this lane forbids. The first report said the helper path they exercise was unchanged apart from a timestamp. That is no longer true: every write of the lifecycle register now goes through `if-shell`, so these are exactly the tests that would prove the write on a real server, and they are the first thing to run when someone is allowed to.
+- The other Python Host Link suites and the rest of the app's test target: outside this change, not run.
+- No app launch, install, screenshot of the app, live session input, or live register or database write. Live state was read only: `show-options` and `display-message -p` on this lane's own pane, `if-shell` with branches that only print, and, in the installed support folder, the helper's generation line and the model bridge's `if-shell` lines.
+
+### What the review's probes need now
+
+- `probe.py`: the helper reads the lifecycle register once, so "after the second read" never happens. The window that case probed, after the last read and before the write, is now the case "after the first read", which passes, and the parked `before-state-write` point in `correction-boundary.py`.
+- `two-hooks.py`: it copies the helper and stand-in from an earlier run directory and pauses on the old command shapes. Three changes run it on either generation (`correction/review-two-hooks-adapted.py`): take the helper and stand-in as arguments; pause progress after read 1 for generation 9 (read 2 for generation 8); pause the question after its successful write whether that was a `set-option` or an `if-shell` that printed `HOLY_APPLIED`.
+- `correction-boundary.py`: runs unchanged.
+
+### Corrections to the first report
+
+- "One interleaving a shell hook cannot close" (Known limits): wrong. It is closed, and the durable finish register is now a witness for registers written by earlier generations only.
+- "Progress is written … only if the register still holds what the hook read" (What changed): true as intent, false as built. The check was a second read. It is now tmux's comparison.
+- "That path's logic is unchanged apart from the odd-millisecond timestamp" (Not run): no longer true. See above.
+- Remaining acceptance item 3 and the mixed-builds limit say generation 8. Read 9.
+- The 162 and 46 counts are for `6d51e7e36`. The counts for the correction are in the table above.
+
+### Known limits, stated
+
+The first report's limits still stand, except the one corrected above: Claude tools that fail do not renew; an interrupted Claude turn keeps its working claim until the lease runs out; OpenCode does not renew; local uninstall after an upgrade leaves an older Codex notify block; the lease-expiry alert's strength is unchanged; Coord wake is untouched; Codex trust was verified in source, not against the installed binary; mixed builds grow an older viewer's database. Added by this correction:
+
+- **The write has not met a real tmux server in this lane.** Its parts have: the comparison and the verdict were evaluated on the running server, and the same conditional write form is in production here. The helper's own write was run only against the stand-in.
+- **A pane whose register holds a foreign value publishes nothing.** Every hook on it fails, with the reason on standard error, until that value is gone (the pane closes, or someone unsets the option). Nothing in this tree writes such a value: the helper builds wires from validated fields, no Swift source writes this register, and its only other writer, the journal's restore, writes through its own `if-shell` only when the register is empty and validates the value with the same alphabet. I have not read helper generations 1 to 6.
+- **The same refusal applies if tmux's comparison and the pane's own reading disagree,** which they do when an outer scope (window, session or global) carries `@holy_agent_state_v1` and the pane does not (`format.c` `format_find` against `cmd-show-options.c`). Nothing Holy ships sets it there.
+- **A tool completion that is truly later than a question still returns the pane to working,** as in generation 7. The helper cannot tell a tool finishing in a parallel subagent from the answer to the question: it never reads hook input, by design, so it does not know which tool a completion belongs to. Whether Claude Code offers an event for an answered permission prompt I have not checked. What is fixed is the late report and the lost race, not this rule.
+- **Codex reports no question through this bridge.** Its hooks send session start, prompt and tool completion, and its notify adapter sends the finish. The Codex question cases hold the helper to its law; they do not describe something Codex sends today.
+- **The two durable copies are still separate writes** after the lifecycle register, each with its own command, as in generation 7. A hook killed between them leaves the copy to be repaired by the next delivery of the same fact (covered by `aHookKilledAtItsWriteStrandsNoLaterHook`).
+
+### Remaining acceptance (installed, separately coordinated)
+
+As in the first report, with two changes: the installed helper should read `…agent-state.v9` after the first launch, and before any install the real-tmux suites named above should be run by someone allowed to start a private tmux server.
+
+Process notes. At 14:18 I ran `agent-do git commit --help` with my four files staged, meaning to read its usage. The tool takes its first argument as the message, so it committed them under the title `--help` (`94b94d635`). The commit was the tip, held only my four files and was never pushed; I replaced its message within the minute (`git commit --amend -F`, content unchanged), giving `44ecff52a`. Four commits from the Hosts lane landed on main under this work (`077c0ee57`, `b3ebfcbc4`, `df61a8587`, `d9834905a`); none touches a file of this change, and the clean-commit run above is on top of all of them.
+
+Artifacts: `.dev/mn-81584f/` (runs `test-9` to `test-14`) and `.dev/mn-81584f/correction/`. Lessons logged for this correction: 3 (`les-598253`, `les-a544cd`, `les-a6f8e9`). Decisions logged: 1 (`dec-046abe`).
+
+**TL;DR (12th grade):** The reviewer was right: a tool-finished report could still wipe out a real question if the two landed at almost the same instant. Now the terminal multiplexer itself checks, in one step, that nothing newer arrived before it accepts a write, so a question, a finish or a new prompt can no longer be overwritten by something older, and nothing is ever written without that check. The new tests fail on the reviewed version (8 of 20) and pass on the fix: 171 of 171 on the exact commit, and the suite that races real hooks passed in all nine of its runs. One thing is still unproven here because this lane may not start a real tmux server: the fix has only been run against a stand-in, so the existing real-tmux tests should be run before anyone installs it.
