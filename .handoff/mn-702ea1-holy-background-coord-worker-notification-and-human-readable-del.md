@@ -7,7 +7,7 @@ base_commit: e571e0e48b7c817a0423584f72f1688ab4a3a32a
 scope: 'Holy: background Coord worker notification and human-readable delivery status'
 inputs:
 - 'Erik conversation 2026-11-03: background Holy worker notification, no GUI focus takeover; standalone agent-do'
-binding: sha256:9a67b6b59108b8cb66b164834df0265331fad775e71798383dfea2f7aa97e647
+binding: sha256:cbdc3fa7518ee245f2f1748afd947ec5f5a80fe45762fa81c27f0251e20e3e10
 ---
 
 # Handoff: Holy: background Coord worker notification and human-readable delivery status
@@ -90,9 +90,9 @@ mn-88d1ac on agent-do. Cross-board relations are advisory, not automatic claim b
 
 Board files (`.manna/*`) are left to the operator sweep; this commit carries source, tests, fixtures and this handoff only.
 
-## Correction receipts (2026-11-06, worker claude-fb3764c333084e1c, source b672b889f over 0baaf16fe)
+## Correction receipts (2026-11-06, worker claude-fb3764c333084e1c, source b672b889f)
 
-Independent review (codex-01a1551127cc74a2, `.dev/independent-board-wake-review-20261106/review.md`) found four P1 acceptance blockers in 2ca27a00a. Source correction: `b672b889f80b269ecc97f3c83605ee96a3b93657`. This section supersedes the 2026-11-05 receipts wherever they differ; the superseded statements are listed at the end. SUBMITTED for independent re-review. Not self-closed: the item stays `in_progress` under this claim.
+Independent review (codex-01a1551127cc74a2, `.dev/independent-board-wake-review-20261106/review.md`) found four P1 acceptance blockers in 2ca27a00a. Source correction: `b672b889f80b269ecc97f3c83605ee96a3b93657`. Its parent is a61e3500a, a work order added by another lane (one `.handoff` file, no source) five seconds earlier, over 0baaf16fe; the checks below ran on the sources of 0baaf16fe plus this change, which is the source tree of b672b889f. This section supersedes the 2026-11-05 receipts wherever they differ; the superseded statements are listed at the end. SUBMITTED for independent re-review. Not self-closed: the item stays `in_progress` under this claim.
 
 **Finding 1, consumer identity mismatch and cross-machine collision: fixed.**
 - Defect confirmed. Coord keeps the first twelve alphanumerics of a pinned consumer name (`derive_identity`: `compact(explicit)[:12]`), so `holy:eriks-mac-studio.local` and `holy:eriks-macbook-pro-1.local` are both `session-holyeriksmac`, and Holy compared requests against the raw name, which never appears in the ledger.
