@@ -7,7 +7,7 @@ base_commit: 1426aaf3628c7979ce8b54c1717695d39c4f3b8a
 scope: '[P1][HOSTS] Make session restoration clear, responsive and stable during refresh'
 inputs:
 - 'Erik conversation 2026-11-06: Studio Hosts is unusable, Attach gives no result, refresh loses place; approved investigation and restore-screen design'
-binding: sha256:e2ff829037965d837eb65d0f026b1457f93b64d14677e8c7a494f00022ce0570
+binding: sha256:5a08382f60aa6d578ab08ff31de4f0d3116ece8884817039f095dabbc3938fe5
 ---
 
 # Handoff: [P1][HOSTS] Make session restoration clear, responsive and stable during refresh
@@ -131,14 +131,15 @@ Release index: `.handoff/HOLY-RELEASE-WORK-ORDER-REFRESH-2026-11-05.md`. Its per
 3. Reseal with `agent-do manna handoff seal mn-bad108`. Save work-order/return copies to iCloud Transfer and Obsidian `+/Holy Artifacts/Manna` using the explicit folder argument.
 4. Return **SUBMITTED for independent review; do not self-close**. If the item is unmanaged, record SUBMITTED in the sealed return rather than claiming the board supports that lifecycle state. The reviewer records source acceptance; installed evidence remains a distinct release requirement.
 
-## Return: SUBMITTED for independent review (claim-holder, 2026-11-06, second submission)
+## Return: SUBMITTED for independent review (claim-holder, 2026-11-06, third submission)
 
 **Not self-closed.** `mn-bad108` is unmanaged, so this line is the record of SUBMITTED. The board status stays `in_progress` under my claim until the reviewer rules. Installed acceptance was not performed and is still owed.
 
-Source, both on `main`, not pushed, no PR:
+Source, all on `main`, not pushed, no PR:
 
 - `077c0ee57cce1d019f7147b7ed9f95eb8e536c5f`, the change.
-- `df61a858770f0f3055e6bc650d64da9ccd882e9b`, the correction the independent review asked for (Coord drop `drp-e1cc66fa5684`). It is the revision to review and the one the final receipts ran on.
+- `df61a858770f0f3055e6bc650d64da9ccd882e9b`, the correction the independent review asked for (Coord drop `drp-e1cc66fa5684`).
+- `333195644a81e6e91c9d926070d935946892b493`, fixes from a second read of the restore path. **This is the revision to review**, and the one the final receipts ran on. Between the last two sits `44ecff52a` from another lane, which touches none of these files.
 
 Built in a worktree (`.dev/mn-bad108/lane`, branch `mn-bad108-hosts-restore`) because the shared test target was mid-edit under `mn-81584f`, then rebased onto that lane's commits and fast-forwarded. Foreign edits in the checkout were left as they were.
 
@@ -166,6 +167,35 @@ Built in a worktree (`.dev/mn-bad108/lane`, branch `mn-bad108-hosts-restore`) be
 Source pins, `HolyWorkspaceStore.swift`: sha256 `4cb4921b687760ac48093803a571ed2e1641767b4223ce6949fe427d5d8fe789` at `077c0ee57` (the file the review pinned), `42a086661d7943bb54eec3484e0bbb6d606dd1cc9ba9f736610b906a352ace4a` at `df61a8587`. The corrected method hashes to `926f9eb6636c6598a1f9e388d2460e0d82c034a4247c36245a368b1abd041270` under the probe's own extraction.
 
 What the correction costs: a remote session Holy attached outside Hosts says `Restore` until it is opened once from Hosts, because nothing has yet asked the host about its viewer. The first click asks, opens it without starting anything, and the row says `Open` from then on. Each proven remote viewer costs one Host Link question per refresh of its host.
+
+The row-status method is byte for byte the same at `333195644` (same method hash), and the probe exits 0 there too: `.dev/mn-bad108/evidence/reviewer-probe-on-333195644/probe.log`, file sha256 `b3ecd3954b8b56d0f93796c28dc220adfc295562fe587705226ba20740187b9c`.
+
+### A second read, and what it changed
+
+After the correction I had a fresh reader go through the restore path with no build and no tests, and checked each of its findings against the code before acting. It found no way to open the wrong session. It did find the cases below, all real, all fixed in `333195644`. Each test fails when its fix is reverted (run `red-02-eight-fixes-reverted`: the eight fixes marked * reverted in a scratch copy of the store, **8 failed**, 22 passed, file restored byte for byte).
+
+| Finding | Fix | Test |
+| --- | --- | --- |
+| A restore that finished after Hosts was dismissed took the selected terminal away, up to a budget later. | The terminal comes forward only while Hosts is still open. The restore completes either way. * | `aRestoreThatFinishesAfterHostsWasClosedTakesNothingAway` |
+| A new remote terminal queued behind background openings with no priority, and its wait in the queue was charged to the 30 s budget and reported as a started terminal that failed to connect. | Hosts restores take a user's turn in the pane queue. The queue wait and the attach each get one request's budget. A pane that has not had its turn says so. * | `aRestoreWaitingItsTurnSaysSoAndGoesAheadOfBackgroundOpenings` |
+| A viewer question the host could not answer was read as "not attached", so `Open` on a working remote terminal could detach and restart it. | Unanswered is its own result: nothing is touched and the row says the host did not answer. * | `aViewerQuestionThatGoesUnansweredChangesNothing` |
+| Reconnecting a session Holy had created reused its stored launch, which may create the session. One that ended between the check and the viewer would have been created anew and reported restored. | A reconnect from Hosts runs its viewer attach-only. The stored record is unchanged. * | `aReconnectFromHostsOnlyEverAttaches` |
+| A row matching a record Holy was still creating could reach remote creation. | Refused, with its own reason. * | `aRecordStillBeingCreatedIsNotRestored` |
+| On a session that already had a client, the count was above zero before Holy's viewer attached, so a local restore could succeed early. | A new local viewer is proven by one client more than the server counted before it started. A viewer one attempt could not prove is not proven by the same count on the next, and is replaced. * | `aLocalRestoreIsProvenByOneClientMoreThanBefore` |
+| A remote session renamed on its host could be adopted a second time from a row drawn under the old name. | The roster record is found by incarnation first. * | `aRenamedRemoteSessionIsFoundByItsIncarnation` |
+| A bulk restore on a connection that did not answer waited out a request's budget for every row. | The first unanswered row answers for the rest. Every row still gets its outcome. * | `aBulkRestoreStopsAskingAConnectionThatDoesNotAnswer` |
+| A session object replaced by another path during a question read as "closed before it connected". | The record is found again by id, and a proof about a replaced viewer is looked for again. | covered by the suite; no test of its own |
+| A refusal could show an older note left on the row. | Only a reason this attempt produced is shown. | no test of its own |
+| A census row that was never inspected handed its older census facts to the next census. The census and the inspector also disagreed on one flag, republishing some remote rows twice per refresh. | Only inspected details are handed on, and the row keeps the inspector's flag. | `aNewCensusKeepsKnownDetailsForTheSameSession`, extended |
+| An update that changed nothing added an empty entry for a connection nobody refreshed. | Compared with what a reader would see. | `anUpdateThatChangesNothingAddsNoConnection` |
+| Switching hosts cleared the selection, including the failures a running bulk restore leaves selected. | Each connection keeps its own selection. | sheet test, extended |
+| Roster metadata was applied from census rows whose inspection had failed (older than this work). A census reports the directory a session was created in. | Roster metadata follows inspected rows only. | no test of its own |
+
+Tests it showed to be unable to fail were replaced or removed: a counter of a `static let` initializer, a search assertion with an empty search, and two "nothing in flight" checks after tests that start nothing.
+
+Left as it is, on purpose: a list that starts empty is ordered by what the census knows and holds that order while details arrive. The reader proposed sorting once more when the first details land. That moves rows under a user who is already reading, which the work order rules out; the order is refreshed when Hosts is opened, on Refresh, and on a host switch.
+
+Not addressed: the reader could not rule out a Host Link call that never returns, which would leave a row on Connecting. The waits here are bounded between calls, not inside one.
 
 ### What the user gets
 
@@ -204,9 +234,9 @@ All through the production store, supervisor, session and sheet, with fixture de
 | Existing healthy session | `openBringsTheExistingHealthyTerminalForwardAndStartsNothing`: same record, same viewer, one launch, Hosts closes. |
 | Existing session with an exited viewer | `restoreReconnectsAnExitedViewerThroughTheRealRepairPath`: selection alone leaves it exited; Restore shows Connecting, replaces the viewer through `repairAttachment`, keeps the record and its note. |
 | Archived and newly discovered | `anArchivedSessionIsReadoptedWithItsIdentityAndSavedMetadata`, `aNewlyDiscoveredSessionIsAttachedByItsExactIdentity`. |
-| Identity changes while pending | `aRemoteRowWhoseNameWasReusedIsRefusedBeforeAnythingStarts`, `aRosterRecordBoundToAnotherIncarnationIsNeverRetargeted`, `aSessionReplacedWhileItsViewerStartsIsNotLeftOpen`, `localRegistersThatDisagreeProveAReplacement`, `aRemoteCensusIsHeldToTheRowsExactIncarnation`. |
-| Slow, failed or refused | `aSlowAttachmentShowsConnectingAndNeverSucceedsEarly`, `anAttachmentThatNeverConnectsEndsInsideItsBudget`, `aRefusedAttachmentStartsNothingAndCanBeRetried`, `aSessionThatEndedIsReportedAndNothingIsCreated`, `theReasonAViewerExitedIsItsOwnLastLineNotTheTerminalsNotice`, `aRemoteRestoreThatIsNeverConfirmedKeepsItsFailureWhileAnotherClientIsAttached`. |
-| Repeated clicks and bulk partial failure | `repeatedRequestsForOneSessionShareOneAttempt`, `aBulkRestoreReportsEverySessionAndKeepsFailuresSelected`, `aSingleFailureLeavesHostsOpenAndOnlyTheNewestSuccessComesForward`, and by real clicks `clickingRestoreRunsTheRealRestoreAndOpensTheTerminal`, `aBulkRestoreShowsItsProgressAndEveryOutcome`. |
+| Identity changes while pending | `aRemoteRowWhoseNameWasReusedIsRefusedBeforeAnythingStarts`, `aRosterRecordBoundToAnotherIncarnationIsNeverRetargeted`, `aSessionReplacedWhileItsViewerStartsIsNotLeftOpen`, `localRegistersThatDisagreeProveAReplacement`, `aRemoteCensusIsHeldToTheRowsExactIncarnation`, `aRenamedRemoteSessionIsFoundByItsIncarnation`, `aReconnectFromHostsOnlyEverAttaches`, `aRecordStillBeingCreatedIsNotRestored`. |
+| Slow, failed or refused | `aSlowAttachmentShowsConnectingAndNeverSucceedsEarly`, `anAttachmentThatNeverConnectsEndsInsideItsBudget`, `aRefusedAttachmentStartsNothingAndCanBeRetried`, `aSessionThatEndedIsReportedAndNothingIsCreated`, `theReasonAViewerExitedIsItsOwnLastLineNotTheTerminalsNotice`, `aRemoteRestoreThatIsNeverConfirmedKeepsItsFailureWhileAnotherClientIsAttached`, `aRestoreWaitingItsTurnSaysSoAndGoesAheadOfBackgroundOpenings`, `aViewerQuestionThatGoesUnansweredChangesNothing`, `aLocalRestoreIsProvenByOneClientMoreThanBefore`. |
+| Repeated clicks and bulk partial failure | `repeatedRequestsForOneSessionShareOneAttempt`, `aBulkRestoreReportsEverySessionAndKeepsFailuresSelected`, `aBulkRestoreStopsAskingAConnectionThatDoesNotAnswer`, `aSingleFailureLeavesHostsOpenAndOnlyTheNewestSuccessComesForward`, `aRestoreThatFinishesAfterHostsWasClosedTakesNothingAway`, and by real clicks `clickingRestoreRunsTheRealRestoreAndOpensTheTerminal`, `aBulkRestoreShowsItsProgressAndEveryOutcome`. |
 | Unchanged refresh, census and enrichment | `anUnchangedFleetRefreshesWithoutRepaintingRowsOrTheWorkspace`, `aNewCensusKeepsKnownDetailsForTheSameSession`, `aDifferentIncarnationNeverInheritsDetails`, `aMomentOfObservationIsNotAChangeToTheList`, and in the sheet `scrollPositionSelectionAndRowsHoldThroughRefreshAndEnrichment`: three refreshes of 120 sessions leave offset, height and selection unchanged and the list identical pixel for pixel. |
 | Real updates, removals, failed scopes | `realChangesArriveAbsenceIsAuthoritativeAndAFailedServerStaysLabeled`, `aFailedServerKeepsItsRowsWithTheirDetails`, `detailResultsRepaintOnACadenceAndTheLastOfEveryServerIsDelivered`, `aFailedServerStillDeliversItsLastStateUnderTheCadence`, `aRowThatLeavesTheListTakesItsFailureWithIt`. |
 | Open, close, search, host switch during refresh | `openingClosingSearchingAndSwitchingHostsDuringARefreshLeaveNothingBehind`, `aRefreshLeavesNothingBehindWhenHostsClosesAndASecondRequestIsNotASecondRefresh`. |
@@ -228,15 +258,18 @@ cd <tree>/macos && nice -n 10 xcodebuild test -scheme Ghostty -configuration Deb
 
 | Run | Tree | Suites | Result |
 | --- | --- | --- | --- |
-| `run-21-df61a8587` | `df61a8587` | `HolyHostsDiscoveryTests`, `HolyHostsPresentationTests`, `HolyHostsRestoreTests`, `HolyHostsSheetTests` | **55 of 55 passed**, 0 failed, 0 skipped |
-| `run-22-profile-df61a8587` | `df61a8587` | `HolyHostsProfileTests` (a measurement over four fixtures, not a gate) | completed, with the machine at load 30 to 38 |
+| `run-25-333195644` | `333195644` | `HolyHostsDiscoveryTests`, `HolyHostsPresentationTests`, `HolyHostsRestoreTests`, `HolyHostsSheetTests` | **64 of 64 passed**, 0 failed, 0 skipped |
+| `run-26-profile-333195644` | `333195644` | `HolyHostsProfileTests` (a measurement over four fixtures, not a gate) | completed, with the machine at load 41 to 51 |
+| `red-02-eight-fixes-reverted` | `333195644` tests, eight fixes reverted in the store | `HolyHostsRestoreTests` | 22 passed, **8 failed** as intended |
+| `run-21-df61a8587` | `df61a8587` | the same four suites | 55 of 55 passed |
+| `run-22-profile-df61a8587` | `df61a8587` | `HolyHostsProfileTests` | completed, load 30 to 38 |
 | `red-01-correction-on-077c0ee57` | `df61a8587` tests, `077c0ee57` store file | `HolyHostsRestoreTests` | 19 passed, **3 failed** as intended |
 | `run-18-rebased` | `077c0ee57` | the same four suites | 53 of 53 passed |
 | `run-19-profile-rebased` | `077c0ee57` | `HolyHostsProfileTests` | completed, load 12 to 15 |
 | `base-01-probe` | `32ef4351f`, unmodified | three probes of the required behavior, written against the old API | **3 of 3 failed**, as the investigation predicted |
 | `base-02-profile` | `32ef4351f`, unmodified | the same profile file, byte for byte (sha256 `043b8948b137…`) | completed |
 
-Compiled only: the whole `GhosttyTests` target builds on `df61a8587`, including the `mn-81584f` suites. I executed none of the other suites. `HolyRosterInstantKillTests` and `HolyWorkspaceClearLifecycleTests` build a real workspace window (the second orders it front), and the first runs the production tmux command against a fixture socket name, so neither is provably inert under this boundary.
+Compiled only: the whole `GhosttyTests` target builds on `333195644`, including the `mn-81584f` suites. I executed none of the other suites. `HolyRosterInstantKillTests` and `HolyWorkspaceClearLifecycleTests` build a real workspace window (the second orders it front), and the first runs the production tmux command against a fixture socket name, so neither is provably inert under this boundary.
 
 Results, logs and reports stay in `.dev/mn-bad108/` (`results/`, `logs/`, `evidence/`).
 
@@ -250,32 +283,32 @@ Results, logs and reports stay in `.dev/mn-bad108/` (`results/`, `logs/`, `evide
 
 The production `HolyRemoteHostsSheet` in an invisible off-screen window, scrolled one step per display frame while the store refreshes from a fixture. One socket of 60 or 200 sessions, local-shaped rows and rows shaped like another host's (host label, git summary and a task on each). The remote-shaped rows travel the local discovery path: Host Link was not exercised. Each inspection answers after 10 ms where a real one takes far longer, so the timeline is compressed and the main-thread work per refresh is what compares. "Late" counts probes of the main queue, two per frame, that ran more than one frame (16.7 ms) behind.
 
-| One unchanged refresh while scrolling | Before `32ef4351f` (load 11 to 14) | After `077c0ee57` (load 12 to 15) |
+| One unchanged refresh while scrolling | Before `32ef4351f` (load 11 to 14) | After `333195644` (load 41 to 51) |
 | --- | --- | --- |
-| 60 sessions: wall | 17.4 s | 0.27 s |
-| 60 sessions: main-thread CPU | 13,821 ms | 116 ms |
-| 60 sessions: late probes | 1,875 of 1,911 | 1 of 31 |
-| 60 sessions: delay p50 / p95 / max | 176 / 354 / 429 ms | 0 / 13 / 21 ms |
-| 60 sessions: scroll steps delivered | 73 of 1,043 | 15 of 16 |
-| 60 sessions: worst scroll gap | 435 ms | 39 ms |
+| 60 sessions: wall | 17.4 s | 0.28 s |
+| 60 sessions: main-thread CPU | 13,821 ms | 126 ms |
+| 60 sessions: late probes | 1,875 of 1,911 | 1 of 30 |
+| 60 sessions: delay p50 / p95 / max | 176 / 354 / 429 ms | 0 / 14 / 17 ms |
+| 60 sessions: scroll steps delivered | 73 of 1,043 | 16 of 16 |
+| 60 sessions: worst scroll gap | 435 ms | 28 ms |
 | 200 sessions: wall | 134.4 s | 0.56 s |
-| 200 sessions: main-thread CPU | 107,204 ms | 215 ms |
-| 200 sessions: late probes | 14,719 of 14,750 | 2 of 62 |
+| 200 sessions: main-thread CPU | 107,204 ms | 221 ms |
+| 200 sessions: late probes | 14,719 of 14,750 | 1 of 62 |
 | 200 sessions: delay p50 / p95 / max | 391 / 876 / 1,225 ms | 0 / 10 / 24 ms |
-| 200 sessions: scroll steps delivered | 218 of 8,065 | 32 of 33 |
-| 200 sessions: worst scroll gap | 1,230 ms | 38 ms |
+| 200 sessions: scroll steps delivered | 218 of 8,065 | 31 of 33 |
+| 200 sessions: worst scroll gap | 1,230 ms | 40 ms |
 | Workspace-store publications per refresh | 131 and 411 | 0 and 0 |
 | Hosts-model publications per refresh | not applicable | 7 and 9, none of them rows |
 
-The correction leaves the local refresh path this profile measures as it was. Repeated on `df61a8587` while other agents held the machine at load 30 to 38: 0.28 s and 131 ms of main-thread CPU at 60 sessions, 0.57 s and 217 ms at 200, no store publication, every scroll step delivered in both. Under that load one fixture's idle scroll had 3 late probes of 123 and a worst gap of 38 ms.
+The "after" column was measured while other agents held the machine at three to four times the load of the "before" run, which only counts against it. The two earlier revisions gave the same figures: `077c0ee57` at load 12 to 15 (0.27 s and 116 ms at 60 sessions, 0.56 s and 215 ms at 200) and `df61a8587` at load 30 to 38 (0.28 s and 131 ms, 0.57 s and 217 ms).
 
 Remote-shaped rows gave the same picture on both sides. A burst of three refreshes, a refresh during a search and a refresh with one row in ten changed are in `.dev/mn-bad108/evidence/profile-before-after.md`, with the raw reports of all three runs beside it.
 
 What remains after the change, stated as measured:
 
-- **Idle scrolling.** Before and after deliver every step. The worst gap after is 16.8 to 18.0 ms against 16.7 ms before, and main-queue delay p95 is 8.6 to 11.2 ms against 4.4 to 8.5 ms. The lazy list builds a row when it first scrolls into view; the old sheet had built every row up front.
-- **Once per refresh** the worst scroll gap is 35 to 39 ms, two to three frames. I did not attribute it.
-- **A search edit during a refresh** costs up to 39 ms of main-queue delay at 200 sessions (9 to 11 of 179 probes late), against 44,753 of 44,813 before.
+- **Idle scrolling.** Before and after deliver every step. The worst gap after is 16.7 to 17.2 ms against 16.7 ms before, and main-queue delay p95 is 10.6 to 11.7 ms against 4.4 to 8.5 ms. The lazy list builds a row when it first scrolls into view; the old sheet had built every row up front.
+- **Once per refresh** the worst scroll gap is 28 to 40 ms, two to three frames. I did not attribute it.
+- **A search edit during a refresh** costs up to 40 ms of main-queue delay at 200 sessions (11 to 14 of 179 probes late), against 44,753 of 44,813 before.
 - **Row cost.** SwiftUI's `Menu` put an AppKit pop-up button in every row. A probe that scrolls a fresh 200-row list measured 2.1 to 2.4 ms of main-thread time per row built with it and 1.3 to 1.5 ms with the plain button and popover that replaced it, and scrolling rows that already exist fell from about 290 ms to about 235 ms per pass. The probe is kept in `.dev/mn-bad108/experiment/`, not in the tree.
 
 Visuals from fixtures only, synthetic names: `.dev/mn-bad108/evidence/visuals/hosts-normal-list.png`, `hosts-row-states.png` (Open, Connecting, Retry with its reason, Restore), `hosts-bulk-outcome.png`.
@@ -291,7 +324,7 @@ No tmux server, SSH host, board, session, terminal or installed app was contacte
 
 What the table held before is not known. The evidence says empty: every app path that saves a host also writes a host-derived launch profile, and the debug database has only "Local Mac", last updated 2026-09-08, and no SSH session. The exact earlier file is in the local Time Machine snapshot `com.apple.TimeMachine.2026-11-06-121114.local`, which lasts about a day. Every other table is unchanged: read with `mode=ro&immutable=1`, the newest session, event and git rows are from 2026-09-27.
 
-Fixed in `077c0ee57`: `HolyWorkspaceStore.Repositories` and `HolySessionEnvironment.alertHistory`, both defaulting to production behavior, replaced by fixtures. The runner now compares name, size and modification time of every file in the debug container around a run. From run 15 on, including every run in the table above, all nine files are identical.
+Fixed in `077c0ee57`: `HolyWorkspaceStore.Repositories` and `HolySessionEnvironment.alertHistory`, both defaulting to production behavior, replaced by fixtures. The runner now compares name, size and modification time of every file in the debug container around a run. From run 15 on, including every run in the table above and both runs with fixes reverted, all nine files are identical. Since `333195644` a fixture supervisor asks macOS for nothing either (no permission request in run 25), and a fixture that scripts no remote reconnection declines it instead of reaching Host Link.
 
 I have not written to that database to clean up. The row is inert; removing it is Erik's decision. Full account: `.dev/mn-bad108/INCIDENT-debug-database-2026-11-06.md`, sent to the reviewer as Coord drop `drp-56c7bc3a79f4`. The reviewer's own record is `hosts-feedback/test-isolation.md`; it asks for no cleanup or restoration.
 
@@ -299,14 +332,15 @@ I have not written to that database to clean up. The row is inert; removing it i
 
 - **Anything live.** No real restore, attach, detach, tmux server or SSH host. Every restore case above is a fixture.
 - **The remote reconnection leaf.** The decision to reconnect a remote terminal is tested up to an injected boundary. `repairAttachment`'s remote branch and Host Link itself did not run. The remote census reading is tested on census data built in the test.
-- **Local identity.** Local tmux discovery reports no incarnation, so a local row is held to its name and its creation registers, and "is my viewer attached" is the converge rule's client count. A name reused by a session with identical registers is not detectable without new tmux command text.
+- **Local identity.** Local tmux discovery reports no incarnation, so a local row is held to its name and its creation registers. A name reused by a session with identical registers is not detectable without new tmux command text.
+- **Local attachment.** A local tmux server reports clients as a count. A viewer this restore starts is proven by one client more than before. A viewer that was already running, that Hosts did not start, on a session with at least one client is taken as attached, the converge rule: the count cannot say whose client it is.
 - **Remote viewer questions.** The label's proof and its re-check after a refresh are tested against a scripted Host Link answer. The real `viewerInspect` call did not run.
 - **Rendered text.** SwiftUI exposes no accessibility tree off screen, so the sheet tests read state from pixels, AppKit views and row geometry, and drive it with real mouse events.
 - **Release build and other displays.** Measured in Debug, on one 60 Hz display, on macOS 26.6.1.
 
 ### Remaining gates
 
-- Independent re-review of this item at `df61a8587`.
+- Independent re-review of this item at `333195644`.
 - Installed acceptance on Studio (local) and from the MacBook (remote), including a real restore and a real bulk restore, under Erik's separate authorization: `mn-b6f422`, then Host Link P7 `mn-5eb745` and release `mn-3bb820`.
 - Coordination with `mn-78b91f`: this change keeps `HolyHostsDiscoveryProgress` and adds `detailCount` and `inspectedDetailCount`; its status model can replace `HolyHostsActivity.statusLine` when it lands.
 - Open, for a lane allowed to run tmux: a census that reports the live pane path, so the 15 s refresh needs no per-session process, and a local incarnation identity.
