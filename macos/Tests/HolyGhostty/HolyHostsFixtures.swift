@@ -70,6 +70,8 @@ final class HolyHostsViewerScript {
         let sessionName: String?
         let viewerID: UUID
         let behavior: Behavior
+        /// Whether the viewer's command was allowed to create its session.
+        let mayCreateSession: Bool?
     }
 
     private(set) var launches: [Launch] = []
@@ -93,7 +95,10 @@ final class HolyHostsViewerScript {
             surfaceConfiguration: { [self] launchSpec, viewerID, _ in
                 let name = launchSpec.tmux?.sessionName
                 let behavior = name.flatMap { behaviorBySessionName[$0] } ?? .stays
-                launches.append(.init(sessionName: name, viewerID: viewerID, behavior: behavior))
+                launches.append(.init(
+                    sessionName: name, viewerID: viewerID, behavior: behavior,
+                    mayCreateSession: launchSpec.tmux?.createIfMissing
+                ))
                 var config = Ghostty.SurfaceConfiguration()
                 config.command = behavior == .stays ? "/bin/sleep 600" : "/usr/bin/false"
                 config.waitAfterCommand = false
@@ -107,8 +112,10 @@ final class HolyHostsViewerScript {
                 deliveries.record("session-metadata")
                 return true
             },
-            // No alert history: a fixture supervisor opens no database.
-            alertHistory: nil
+            // No alert history and no permission request: a fixture
+            // supervisor opens no database and asks macOS for nothing.
+            alertHistory: nil,
+            requestsNotificationAuthorization: false
         )
     }
 }
@@ -223,14 +230,21 @@ final class HolyHostsServerScript: @unchecked Sendable {
         }
     }
 
-    private func viewerStatus(route: String, viewer: UUID) -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        askedViewers.append(viewer)
-        let index = viewerStatusCounts[route] ?? 0
-        viewerStatusCounts[route] = index + 1
-        guard let sequence = viewerStatuses[route], !sequence.isEmpty else { return "prepared" }
-        return sequence[min(index, sequence.count - 1)]
+    /// Scripted in place of a status: the host could not be asked.
+    static let unanswered = "unanswered"
+
+    private func viewerStatus(route: String, viewer: UUID) throws -> String {
+        let status: String = lock.withLock {
+            askedViewers.append(viewer)
+            let index = viewerStatusCounts[route] ?? 0
+            viewerStatusCounts[route] = index + 1
+            guard let sequence = viewerStatuses[route], !sequence.isEmpty else { return "prepared" }
+            return sequence[min(index, sequence.count - 1)]
+        }
+        if status == Self.unanswered {
+            throw HolyHostLinkFailure(code: "deadline_before_start", stage: "fixture")
+        }
+        return status
     }
 
     func dependencies(
@@ -240,8 +254,11 @@ final class HolyHostsServerScript: @unchecked Sendable {
     ) -> HolyHostsRestoreDependencies {
         HolyHostsRestoreDependencies(
             observeTarget: { [self] in await observe($0) },
-            remoteViewerStatus: { [self] route, _, viewer in viewerStatus(route: route, viewer: viewer) },
-            reconnectRemoteSession: reconnectRemoteSession,
+            remoteViewerStatus: { [self] route, _, viewer in try viewerStatus(route: route, viewer: viewer) },
+            // Never nil: with no stand-in the store would run its own remote
+            // repair, which talks to Host Link. A fixture that scripts no
+            // reconnection declines it.
+            reconnectRemoteSession: reconnectRemoteSession ?? { _ in false },
             confirmationBudget: budget,
             confirmationPollInterval: pollInterval,
             sleep: { try? await Task.sleep(for: $0) }

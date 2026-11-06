@@ -70,6 +70,11 @@ enum HolyHostsRestoreFailure: Equatable, Sendable {
     case viewerFailed(String)
     /// No connection was confirmed inside the budget.
     case timedOut(seconds: Int)
+    /// The terminal has not started: it is still waiting its turn to open a
+    /// connection to this host.
+    case stillQueued(host: String)
+    /// Holy is in the middle of creating a session under this name.
+    case creationPending(title: String)
     /// The row left the roster while it was connecting.
     case closedBeforeConnecting
 
@@ -103,6 +108,10 @@ enum HolyHostsRestoreFailure: Equatable, Sendable {
             return reason
         case let .timedOut(seconds):
             return "Holy started a terminal but could not confirm it connected within \(seconds) seconds."
+        case let .stillQueued(host):
+            return "This terminal is still waiting its turn to connect to \(host). It will attach on its own. Retry to check on it."
+        case let .creationPending(title):
+            return "Holy is still creating a session under this name (\(title)). Wait for it to finish, then refresh."
         case .closedBeforeConnecting:
             return "The terminal was closed before it connected."
         }

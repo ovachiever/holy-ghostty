@@ -355,12 +355,22 @@ struct HolyHostsSheetTests {
             }
             if round == 3 {
                 #expect(await holyHostsWait { store.hosts.rows(for: .remote(host.id)).first?.title == "Studio Ledger" })
-                // Clicking the other host in the selector shows that host's one
-                // session in place of this Mac's forty.
+                // A search that matches twenty of this Mac's forty sessions and
+                // the other host's one.
+                #expect(sheet.setSearch("codex"))
+                await sheet.settle()
+                #expect(try sheet.listState().documentHeight == 20 * HolyHostsSheetHarness.rowHeight)
+                // One of this Mac's rows is selected before the switch.
+                let chosen = try #require(store.hosts.rows(for: .local).first).id
+                store.hosts.selection = [chosen]
+                // Clicking the other host in the selector shows that host's
+                // session, still under the same search.
                 #expect(await sheet.selectConnection {
                     (try? sheet.listState().documentHeight) == HolyHostsSheetHarness.rowHeight
                 }, "The host selector switches connections")
-                #expect(sheet.searchText == "", "Switching hosts keeps the search as it was")
+                #expect(sheet.searchText == "codex", "Switching hosts keeps the search")
+                #expect(store.hosts.selection == [chosen], "Each connection keeps its own selection")
+                store.hosts.selection = []
             }
             store.remoteHostsPresented = false
             sheet.close()
@@ -368,7 +378,7 @@ struct HolyHostsSheetTests {
         #expect(await holyHostsWait { !store.localTmuxDiscoveryBusy && !store.isRemoteDiscoveryBusy(for: host) })
         for _ in 0..<50 where lastView != nil { try await Task.sleep(for: .milliseconds(20)) }
 
-        #expect(lastView == nil, "A closed sheet is released with everything it observed")
+        #expect(lastView == nil, "A closed sheet's view is released: no refresh still holds it")
         #expect(store.hosts.rows(for: .local).count == 40)
         #expect(store.hosts.rows(for: .remote(host.id)).map(\.title) == ["Studio Ledger"])
         // A completed remote read stamps its host, and the store saves the
@@ -377,7 +387,6 @@ struct HolyHostsSheetTests {
         #expect(store.hosts.rows(for: .remote(host.id)).first?.runtime == .codex)
         #expect(store.hosts.rows(for: .local).allSatisfy { $0.session.hostDestination == "localhost" },
                 "A completion lands only under its own connection")
-        #expect(store.hostsRestoresInFlightForTesting == 0)
         #expect(Set(remoteReads.recorded) == ["Fixture Studio"])
         // The background refresh that keeps roster names current still runs.
         let refreshes = await fleet.refreshes

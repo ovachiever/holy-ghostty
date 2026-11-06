@@ -360,23 +360,21 @@ struct HolyHostsDiscoveryTests {
         return session
     }
 
-    /// The system's own names are read once per launch. Sorting, merging and
-    /// drawing a fleet never ask again.
-    @Test func derivingTitlesNeverAsksTheSystemForItsNamesAgain() {
-        // A title that reaches the local-machine check loads the names.
-        _ = session("probe", title: "Ledger").displayTitle
-        let loaded = HolyDiscoveredTmuxSession.localMachineTitleKeyLoadCount
-        #expect(loaded == 1)
-
-        let fleet = (0..<500).map { session("holy-worker-\($0)", title: "Project \($0 % 37)", runtime: "claude") }
+    /// A publication is ordered by identity, which costs nothing to compare
+    /// and does not change when a title does. Where a row stands on screen is
+    /// the list's business; grouping by agent still reads in title order.
+    @Test func aPublicationIsOrderedByIdentityWhateverItsTitlesSay() {
+        let fleet = (0..<500).map { session("holy-worker-\($0)", title: "Project \(499 - $0)", runtime: "claude") }
         var progress = HolyHostsDiscoveryProgress(socketCount: 1)
         progress.observedSocketNames = ["holy"]
-        for _ in 0..<10 {
+        let byIdentity = fleet.map(\.id).sorted()
+        for _ in 0..<5 {
             let merged = progress.merging(fleet.shuffled(), retaining: fleet)
-            #expect(merged.count == 500)
-            #expect(HolyHostsSessionList(merged).count == 500)
+            #expect(merged.map(\.id) == byIdentity)
         }
-        #expect(HolyDiscoveredTmuxSession.localMachineTitleKeyLoadCount == loaded)
+        let grouped = HolyHostsSessionList(fleet.shuffled()).sessions.map(\.hostsDisplayTitle)
+        let byTitle = grouped.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        #expect(grouped == byTitle)
     }
 
     @Test func aMomentOfObservationIsNotAChangeToTheList() {
@@ -408,6 +406,18 @@ struct HolyHostsDiscoveryTests {
         #expect(row.attachedClientCount == 2, "The census's own facts are current")
         #expect(row.discoveredAt == census.discoveredAt)
         #expect(!row.isMetadataComplete, "Remembered details are not a fresh inspection")
+
+        // A second census before any new inspection still remembers.
+        let secondCensus = session("holy-worker", attached: 3, complete: false)
+        let again = progress.merging([secondCensus], retaining: merged).first
+        #expect(again?.runtime == .claude)
+        #expect(again?.attachedClientCount == 3)
+
+        // A row that was only ever a census row has nothing to hand on. The
+        // newer census speaks for itself.
+        let onlyCensus = session("holy-new", title: "Old Title", complete: false)
+        let newerCensus = session("holy-new", title: "New Title", complete: false)
+        #expect(progress.merging([newerCensus], retaining: [onlyCensus]) == [newerCensus])
 
         // The inspection lands and replaces what was remembered.
         let inspected = session("holy-worker", title: "Ledger Two", runtime: "codex", attached: 2)

@@ -61,7 +61,9 @@ struct HolyRemoteHostsSheet: View {
             // Another connection's list was not on screen, so it may arrive in
             // order. The search stays: it is what the user is looking for.
             hosts.sortRows(for: currentScope)
-            hosts.selection.removeAll()
+            // Selection is per row and every action counts only the rows in
+            // view, so each connection keeps its own: the failures of a bulk
+            // restore stay selected while the user looks at another host.
             showsHostSettings = false
             showsStatusDetails = false
             refreshIfNeeded()

@@ -215,9 +215,12 @@ final class HolyHostsPresentation: ObservableObject {
     // MARK: Activity
 
     func updateActivity(for scope: HolyHostsScope, _ update: (inout HolyHostsActivity) -> Void) {
-        var next = activity(for: scope)
+        let current = activity(for: scope)
+        var next = current
         update(&next)
-        guard next != activity[scope] else { return }
+        // Compared with what a reader would see, so a scope nobody refreshed
+        // gains no empty entry from an update that changed nothing.
+        guard next != current else { return }
         activity[scope] = next
     }
 

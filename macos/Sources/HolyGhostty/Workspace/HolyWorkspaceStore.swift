@@ -67,6 +67,10 @@ final class HolyWorkspaceStore: ObservableObject {
     /// Viewers a restore proved attached. Each stands until a refresh that
     /// began after the proof reports the server's own client count.
     private var hostsConfirmedViewers: [String: (viewerID: UUID, confirmedAt: Date)] = [:]
+    /// Local viewers a restore started and could not prove, with the client
+    /// count the server gave before each started. The same count is not proof
+    /// of that viewer on the next attempt either.
+    private var hostsUnprovenViewers: [String: (viewerID: UUID, clientCountBefore: Int)] = [:]
     /// The newest single restore. Only it may bring its terminal forward.
     private var hostsFocusRequest: UUID?
     /// Restore attempts actually begun. A joined repeat does not count.
@@ -932,7 +936,12 @@ final class HolyWorkspaceStore: ObservableObject {
         }
     }
 
-    private func repairAttachment(sessionID: UUID, remoteEvidence: HolyHostLinkEvidence? = nil, userAction: Bool = false) async -> Bool {
+    private func repairAttachment(
+        sessionID: UUID,
+        remoteEvidence: HolyHostLinkEvidence? = nil,
+        userAction: Bool = false,
+        attachOnly: Bool = false
+    ) async -> Bool {
         guard let session = sessions.first(where: { $0.id == sessionID }),
               canReattachSession(session) else { return false }
         if session.record.launchSpec.tmux?.pendingCreateID != nil {
@@ -982,7 +991,9 @@ final class HolyWorkspaceStore: ObservableObject {
         guard let currentSession = sessions.first(where: { $0.id == sessionID }),
               currentSession.record.launchSpec.transport == intendedSpec.transport,
               currentSession.record.launchSpec.tmux == intendedSpec.tmux,
-              let result = sessionSupervisor.reattach(currentSession, in: currentSessionStoreState, userAction: userAction),
+              let result = sessionSupervisor.reattach(
+                currentSession, in: currentSessionStoreState, userAction: userAction, attachOnly: attachOnly
+              ),
               let replacement = result.state.sessions.first(where: { $0.id == sessionID }),
               replacement.paneAttachmentQueued || replacement.surfaceView.surface != nil else {
             return false
@@ -2747,8 +2758,10 @@ final class HolyWorkspaceStore: ObservableObject {
                         .merging(sessions, retaining: self.discoveredLocalTmuxSessions) ?? sessions
                     self.publishHostsSessions(visible, for: .local)
                     // Roster metadata follows this refresh's own inspections,
-                    // never a remembered row.
-                    if self.applyDiscoveredLocalSessionMetadata(sessions) {
+                    // never a remembered row and never a census row whose
+                    // inspection failed: a census reports the directory a
+                    // session was created in, not the one it is in now.
+                    if self.applyDiscoveredLocalSessionMetadata(sessions.filter(\.isMetadataComplete)) {
                         self.persist()
                     }
                     self.hosts.updateActivity(for: .local) {
@@ -2861,6 +2874,7 @@ final class HolyWorkspaceStore: ObservableObject {
         for rowID in rowIDs {
             hostsRestoreFailures[rowID] = nil
             hostsConfirmedViewers[rowID] = nil
+            hostsUnprovenViewers[rowID] = nil
         }
     }
 
@@ -2925,7 +2939,11 @@ final class HolyWorkspaceStore: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             let outcome = await self.restoreDiscoveredSession(session, on: host)
+            // Hosts dismissed while this was connecting: the terminal is
+            // restored all the same, and whatever the user moved on to keeps
+            // the keyboard.
             guard let sessionID = outcome.sessionID, self.hostsFocusRequest == request,
+                  self.remoteHostsPresented,
                   self.sessions.contains(where: { $0.id == sessionID }) else { return }
             self.hostsFocusRequest = nil
             self.handleRosterSelect(sessionID)
@@ -2970,9 +2988,20 @@ final class HolyWorkspaceStore: ObservableObject {
             for _ in 0..<width { startNext() }
             while let (rowID, outcome) = await group.next() {
                 report.record(outcome, for: rowID)
-                hosts.setBulkRestore(report)
                 if outcome.isSuccess { hosts.selection.remove(rowID) }
-                startNext()
+                if host != nil, let failure = outcome.failure, case .hostUnavailable = failure {
+                    // The connection itself did not answer. Every remaining
+                    // row would wait out a request's budget for that same
+                    // answer, so each is given it now.
+                    while let skipped = pending.next() {
+                        report.record(.failed(failure), for: skipped.id)
+                        if hosts.containsRow(skipped.id) { hostsRestoreFailures[skipped.id] = failure.summary }
+                    }
+                    refreshHostsRowStatuses()
+                } else {
+                    startNext()
+                }
+                hosts.setBulkRestore(report)
             }
         }
         return report
@@ -3049,26 +3078,44 @@ final class HolyWorkspaceStore: ObservableObject {
         // Whether this restore put the row in the roster. Only then may it
         // take the row back out.
         var openedHere = false
-        if let existing = sessions.first(where: { HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == launchKey }) {
+        if let existing = hostsRosterSession(for: discovered, on: host, key: launchKey) {
             // The roster may already name another incarnation of this session
             // name. It is never retargeted to the one the row describes.
             guard Self.identity(of: existing.record.launchSpec, admits: discovered) else {
                 return .failed(.rosterConflict(title: existing.displayTitle))
             }
-            if await hostsViewerIsConnected(existing, target: target, attachedClientCount: attachedClientCount) {
-                hostsConfirmedViewers[target.rowID] = (existing.viewerID, .now)
-                return .opened(sessionID: existing.id)
+            // A record Holy is still creating would be created, not restored.
+            guard existing.record.launchSpec.tmux?.pendingCreateID == nil else {
+                return .failed(.creationPending(title: existing.displayTitle))
             }
-            guard sessions.contains(where: { $0 === existing }) else {
+            let existingID = existing.id
+            let askedViewer = existing.viewerID
+            let evidence = await hostsViewerEvidence(existing, target: target, attachedClientCount: attachedClientCount)
+            // Another path may have replaced the session object while the
+            // host was asked. The record is the same; its viewer may not be.
+            guard let current = sessions.first(where: { $0.id == existingID }) else {
                 return .failed(.closedBeforeConnecting)
+            }
+            switch evidence {
+            case .connected where current.viewerID == askedViewer:
+                hostsUnprovenViewers[target.rowID] = nil
+                if hosts.containsRow(target.rowID) { hostsConfirmedViewers[target.rowID] = (askedViewer, .now) }
+                return .opened(sessionID: existingID)
+            case let .unknown(detail):
+                // The host could not be asked about this terminal, which may
+                // be working. Nothing is detached or restarted on a question
+                // that went unanswered.
+                return .failed(.hostUnavailable(host: target.hostLabel, detail: detail))
+            case .connected, .notConnected:
+                break
             }
             // A pane already waiting for admission is the reconnection; a
             // second one would only queue behind it.
-            if existing.viewerState != .starting,
-               let failure = await reconnectHostsSession(existing, to: discovered, launchSpec: launchSpec) {
+            if current.viewerState != .starting,
+               let failure = await reconnectHostsSession(current, to: discovered, launchSpec: launchSpec) {
                 return .failed(failure)
             }
-            sessionID = existing.id
+            sessionID = existingID
         } else if let archived = archivedSessions.first(where: {
             HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == launchKey
                 && Self.identity(of: $0.record.launchSpec, admits: discovered)
@@ -3088,7 +3135,7 @@ final class HolyWorkspaceStore: ObservableObject {
             openedHere = true
         }
 
-        let outcome = await confirmHostsViewer(of: sessionID, target: target)
+        let outcome = await confirmHostsViewer(of: sessionID, target: target, clientCountBefore: attachedClientCount)
         // The session ended or changed hands while the viewer was starting.
         // A terminal this restore opened must not stay on whatever answers to
         // the name now: it goes back to history, detached.
@@ -3099,19 +3146,62 @@ final class HolyWorkspaceStore: ObservableObject {
         return outcome
     }
 
+    /// The roster record a row stands for. A remote row is its incarnation: a
+    /// session renamed on its host is still the same record, whatever name the
+    /// row was drawn with. Everything else is found by host, socket and name.
+    private func hostsRosterSession(
+        for discovered: HolyDiscoveredTmuxSession,
+        on host: HolyRemoteHostRecord?,
+        key: HolyTmuxSessionKey
+    ) -> HolySession? {
+        if let host, let identity = discovered.liveIdentity {
+            let route = host.normalized().sshDestination
+            if let bound = sessions.first(where: {
+                $0.record.launchSpec.tmux?.observedIdentity == identity
+                    && $0.record.launchSpec.transport.normalized.sshDestination == route
+            }) {
+                return bound
+            }
+        }
+        return sessions.first(where: { HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == key })
+    }
+
+    private enum HostsViewerEvidence {
+        case connected
+        case notConnected
+        /// The host could not be asked. Nothing is known either way.
+        case unknown(String)
+    }
+
     /// Whether the roster's own viewer is on the session right now. A remote
     /// viewer is asked for by its exact id, so a client another machine holds
     /// on the same session never stands in for it. Local tmux reports clients
     /// only as a count, so a local viewer is held to the converge rule.
-    private func hostsViewerIsConnected(
+    private func hostsViewerEvidence(
         _ session: HolySession,
         target: HolyHostsRestoreTarget,
         attachedClientCount: Int
-    ) async -> Bool {
-        guard session.holdsUsableConnection(attachedClientCount: attachedClientCount) else { return false }
-        guard let route = target.route else { return true }
-        guard let identity = session.record.launchSpec.tmux?.observedIdentity ?? target.identity else { return false }
-        return (try? await hostsRestore.remoteViewerStatus(route, identity, session.viewerID)) == "attached"
+    ) async -> HostsViewerEvidence {
+        guard session.holdsUsableConnection(attachedClientCount: attachedClientCount) else { return .notConnected }
+        guard let route = target.route else {
+            // A viewer the last attempt started and could not prove is not
+            // proven by the count it failed on. Only a client more than that
+            // says something has attached since.
+            if let unproven = hostsUnprovenViewers[target.rowID], unproven.viewerID == session.viewerID,
+               attachedClientCount <= unproven.clientCountBefore {
+                return .notConnected
+            }
+            return .connected
+        }
+        guard let identity = session.record.launchSpec.tmux?.observedIdentity ?? target.identity else {
+            return .notConnected
+        }
+        do {
+            let status = try await hostsRestore.remoteViewerStatus(route, identity, session.viewerID)
+            return status == "attached" ? .connected : .notConnected
+        } catch {
+            return .unknown(error.localizedDescription)
+        }
     }
 
     /// A stored remote binding must be this exact incarnation, or be absent on
@@ -3133,6 +3223,7 @@ final class HolyWorkspaceStore: ObservableObject {
         launchSpec: HolySessionLaunchSpec
     ) async -> HolyHostsRestoreFailure? {
         let sessionID = session.id
+        let issueBefore = session.remoteAttachmentIssue
         var changed = session.applyDiscoveredTmuxIdentity(discovered)
         changed = session.applyDiscoveredLaunchMetadata(
             from: launchSpec,
@@ -3144,11 +3235,17 @@ final class HolyWorkspaceStore: ObservableObject {
         if session.record.launchSpec.transport.isRemote {
             reconnected = await reconnectRemoteHostsSession(sessionID)
         } else {
-            reconnected = await repairAttachment(sessionID: sessionID, userAction: true)
+            // The server said the session is there. If it has gone by the time
+            // the viewer runs, the viewer fails; it never makes a new session.
+            reconnected = await repairAttachment(sessionID: sessionID, userAction: true, attachOnly: true)
         }
         guard !reconnected else { return nil }
+        // Only a reason this attempt produced. An older note on the row is
+        // not why this one was declined.
         let issue = sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue
-        return .reconnectRefused(issue ?? "Holy could not reconnect this terminal. Run Sync, then try again.")
+        return .reconnectRefused(
+            (issue != issueBefore ? issue : nil) ?? "Holy could not reconnect this terminal. Run Sync, then try again."
+        )
     }
 
     private func reconnectRemoteHostsSession(_ sessionID: UUID) async -> Bool {
@@ -3198,7 +3295,8 @@ final class HolyWorkspaceStore: ObservableObject {
         guard let result = sessionSupervisor.readoptArchivedSession(
             archivedSession,
             with: reconciledLaunchSpec,
-            in: currentSessionStoreState
+            in: currentSessionStoreState,
+            userAction: true
         ) else {
             return nil
         }
@@ -3219,7 +3317,7 @@ final class HolyWorkspaceStore: ObservableObject {
     private func adoptDiscoveredSession(with launchSpec: HolySessionLaunchSpec) -> UUID? {
         guard launchSpec.tmux?.createIfMissing == false,
               let result = sessionSupervisor.createSession(
-                with: launchSpec, in: currentSessionStoreState, origin: .directLaunch
+                with: launchSpec, in: currentSessionStoreState, origin: .directLaunch, userAction: true
               ) else {
             return nil
         }
@@ -3231,16 +3329,23 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     /// Waits for proof that the viewer is attached, or for the reason it is
-    /// not. A local viewer is proven by its running process together with the
-    /// server counting a client on the session, the converge rule. A remote
-    /// viewer is proven by Host Link for that exact viewer. Either way the
-    /// wait is bounded.
+    /// not. A remote viewer is proven by Host Link for that exact viewer. A
+    /// local tmux server reports clients only as a count, so a local viewer is
+    /// proven by its running process together with the server counting one
+    /// client more than it did before the viewer started.
+    ///
+    /// The wait is bounded twice over. A remote pane first waits its turn to
+    /// open a connection, then attaches. Each is a request of the host and
+    /// each gets the budget of one, the attach's from the moment its process
+    /// starts.
     private func confirmHostsViewer(
         of sessionID: UUID,
-        target: HolyHostsRestoreTarget
+        target: HolyHostsRestoreTarget,
+        clientCountBefore: Int
     ) async -> HolyHostsRestoreOutcome {
         let clock = ContinuousClock()
-        let deadline = clock.now + hostsRestore.confirmationBudget
+        var deadline = clock.now + hostsRestore.confirmationBudget
+        var hasStarted = false
 
         while true {
             guard let session = sessions.first(where: { $0.id == sessionID }) else {
@@ -3254,16 +3359,23 @@ final class HolyWorkspaceStore: ObservableObject {
             case .starting:
                 break
             case .running:
+                if !hasStarted {
+                    hasStarted = true
+                    deadline = clock.now + hostsRestore.confirmationBudget
+                }
                 let viewerID = session.viewerID
                 if let route = target.route {
                     if let identity = session.record.launchSpec.tmux?.observedIdentity,
-                       (try? await hostsRestore.remoteViewerStatus(route, identity, viewerID)) == "attached" {
-                        return confirmedHostsViewer(viewerID, of: sessionID, rowID: target.rowID)
+                       (try? await hostsRestore.remoteViewerStatus(route, identity, viewerID)) == "attached",
+                       let outcome = confirmedHostsViewer(viewerID, of: sessionID, rowID: target.rowID) {
+                        return outcome
                     }
                 } else {
                     switch await hostsRestore.observeTarget(target) {
-                    case let .present(count) where count > 0:
-                        return confirmedHostsViewer(viewerID, of: sessionID, rowID: target.rowID)
+                    case let .present(count) where count > clientCountBefore:
+                        if let outcome = confirmedHostsViewer(viewerID, of: sessionID, rowID: target.rowID) {
+                            return outcome
+                        }
                     case .absent:
                         return .failed(.sessionEnded(host: target.hostLabel))
                     case .replaced:
@@ -3275,26 +3387,32 @@ final class HolyWorkspaceStore: ObservableObject {
             }
 
             guard clock.now < deadline else {
+                // A pane that never got its turn has not failed to connect. It
+                // has not started, and says so.
+                guard hasStarted else { return .failed(.stillQueued(host: target.hostLabel)) }
+                if target.route == nil, hosts.containsRow(target.rowID) {
+                    hostsUnprovenViewers[target.rowID] = (session.viewerID, clientCountBefore)
+                }
                 return .failed(.timedOut(seconds: Int(hostsRestore.confirmationBudget.components.seconds)))
             }
             await hostsRestore.sleep(hostsRestore.confirmationPollInterval)
         }
     }
 
-    /// The proof is only as good as the viewer it was about: a viewer that
-    /// exited or was replaced while the server was being asked proves nothing.
+    /// The proof is only as good as the viewer it was about. Nil when another
+    /// path replaced or lost that viewer while the server was being asked:
+    /// the answer was about the old one, so the caller looks again.
     private func confirmedHostsViewer(
         _ viewerID: UUID,
         of sessionID: UUID,
         rowID: String
-    ) -> HolyHostsRestoreOutcome {
+    ) -> HolyHostsRestoreOutcome? {
         guard let session = sessions.first(where: { $0.id == sessionID }) else {
             return .failed(.closedBeforeConnecting)
         }
-        guard session.viewerID == viewerID, session.viewerState == .running else {
-            return .failed(.viewerExited(session.lastTerminalLine))
-        }
-        hostsConfirmedViewers[rowID] = (viewerID, .now)
+        guard session.viewerID == viewerID, session.viewerState == .running else { return nil }
+        hostsUnprovenViewers[rowID] = nil
+        if hosts.containsRow(rowID) { hostsConfirmedViewers[rowID] = (viewerID, .now) }
         return .restored(sessionID: sessionID)
     }
 
@@ -6158,6 +6276,12 @@ extension HolyWorkspaceStore {
 
     /// Restores still in flight. Zero once every request has an outcome.
     var hostsRestoresInFlightForTesting: Int { hostsRestoreTasks.count }
+
+    /// Marks a pending remote creation as already attempted, so a fixture can
+    /// hold such a record without the store trying to create it on a host.
+    func markRemoteCreationAttemptedForTesting(_ pendingID: UUID) {
+        remoteCreationsAttempted.insert(pendingID)
+    }
 
     /// Restore attempts begun since launch. A repeat that joined one in
     /// flight is not an attempt.

@@ -165,6 +165,8 @@ struct HolySessionEnvironment {
     /// Where alert deliveries are recorded beside their notification. Nil
     /// records nothing and opens no database.
     var alertHistory: HolyInboxAlertStore?
+    /// Whether the supervisor may ask macOS for permission to notify.
+    var requestsNotificationAuthorization: Bool
 
     static var production: HolySessionEnvironment {
         .init(
@@ -174,7 +176,8 @@ struct HolySessionEnvironment {
             },
             deliverModelLabel: { try await $0.deliver() },
             deliverSessionMetadata: { try await $0.deliver() },
-            alertHistory: HolyInboxAlertStore()
+            alertHistory: HolyInboxAlertStore(),
+            requestsNotificationAuthorization: true
         )
     }
 }
@@ -252,12 +255,19 @@ final class HolySession: ObservableObject, Identifiable {
         app: ghostty_app_t,
         deferRemoteAttachment: Bool = false,
         paneLaunchIsUserAction: Bool = false,
+        attachOnly: Bool = false,
         panePool: HolySSHPanePool? = nil,
         environment: HolySessionEnvironment = .production
     ) {
         var environment = environment
         if let panePool { environment.panePool = panePool }
         let panePool = environment.panePool
+        // A reconnect asked for from Hosts attaches or fails. The stored
+        // record keeps its own launch spec; only this viewer's command is told
+        // not to create a session that is no longer there. A remote viewer is
+        // already an identity-guarded attach.
+        var viewerLaunchSpec = record.launchSpec
+        if attachOnly { viewerLaunchSpec.tmux?.createIfMissing = false }
         self.id = record.id
         self.record = record
         self.panePool = panePool
@@ -266,7 +276,7 @@ final class HolySession: ObservableObject, Identifiable {
             && (record.launchSpec.tmux?.pendingCreateID != nil || record.launchSpec.tmux?.observedIdentity == nil))
         self.awaitsRemoteObservation = shouldDefer
         let queuePane = !shouldDefer && record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
-        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: shouldDefer || queuePane ? nil : environment.surfaceConfiguration(record.launchSpec, viewerID, panePool),
+        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: shouldDefer || queuePane ? nil : environment.surfaceConfiguration(viewerLaunchSpec, viewerID, panePool),
             uuid: record.id, startImmediately: !shouldDefer && !queuePane)
         self.activityAt = record.updatedAt
         surfaceView.setFrameSize(Self.detachedSurfaceFallbackSize)

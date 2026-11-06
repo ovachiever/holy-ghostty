@@ -30,6 +30,7 @@ struct HolyHostsRestoreTests {
         // A fixture supervisor keeps no alert history, so it opens no database
         // at all: not the installed app's, and not the debug host's own.
         #expect(fixture.viewers.environment.alertHistory == nil)
+        #expect(fixture.viewers.environment.requestsNotificationAuthorization == false)
         #expect(HolySessionEnvironment.production.alertHistory?.databaseURL == HolyDatabasePaths.databaseURL)
         // The store has none either. What it would save lands in the fixture
         // and goes no further.
@@ -595,6 +596,100 @@ struct HolyHostsRestoreTests {
         #expect(fixture.session(named: slow.sessionName)?.viewerState == .running)
     }
 
+    /// Second review, 2026-11-06: Hosts closed while a restore was still
+    /// connecting, and the user moved on.
+    @Test func aRestoreThatFinishesAfterHostsWasClosedTakesNothingAway() async throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let store = fixture.store
+        let row = fixture.local("holy-theta-claude-1f2e3d4c")
+        store.presentRemoteHosts()
+        store.hosts.setSessions([row], for: .local)
+        let gate = fixture.server.hold(row.id)
+        fixture.server.script(row.id, .present(attachedClientCount: 0), .present(attachedClientCount: 1))
+
+        store.requestHostsRestore(row, on: nil)
+        #expect(await holyHostsWait { store.hosts.status(for: row.id) == .connecting })
+        // Done, then on to other work.
+        store.remoteHostsPresented = false
+        let elsewhere = try #require(store.createSession(with: {
+            var spec = HolySessionLaunchSpec.interactiveShell(title: "Elsewhere")
+            spec.workingDirectory = fixture.directory.path
+            return spec
+        }()))
+        #expect(store.selectedSessionID == elsewhere.id)
+
+        gate.open()
+        #expect(await holyHostsWait { store.hostsRestoresInFlightForTesting == 0 })
+        for _ in 0..<5 { await Task.yield() }
+
+        #expect(fixture.session(named: row.sessionName)?.viewerState == .running, "The restore still completes")
+        #expect(store.selectedSessionID == elsewhere.id, "It does not take the keyboard from what the user moved on to")
+        #expect(store.remoteHostsPresented == false)
+    }
+
+    /// Second review, 2026-11-06: on a session that already has a client, the
+    /// server's count is above zero before Holy's viewer has attached.
+    @Test func aLocalRestoreIsProvenByOneClientMoreThanBefore() async throws {
+        let fixture = try HolyHostsStoreFixture(budget: .seconds(1), pollInterval: .milliseconds(20))
+        defer { fixture.close() }
+        let store = fixture.store
+        let row = fixture.local("holy-iota-claude-9a8b7c6d", attached: 1)
+        store.hosts.setSessions([row], for: .local)
+
+        // Somebody else's client is there throughout; Holy's never shows up.
+        fixture.server.script(row.id, .present(attachedClientCount: 1))
+        let unproven = await store.restoreDiscoveredSession(row, on: nil)
+        #expect(unproven == .failed(.timedOut(seconds: 1)), "The other client is not proof of this viewer")
+
+        let unprovenViewer = try #require(fixture.session(named: row.sessionName)).viewerID
+
+        // The retry finds the same count it failed on, so that viewer is still
+        // unproven. It is replaced, and the count rises to two: the new viewer
+        // and the other client.
+        fixture.server.script(row.id, .present(attachedClientCount: 1), .present(attachedClientCount: 1),
+                              .present(attachedClientCount: 2))
+        let proven = await store.restoreDiscoveredSession(row, on: nil)
+        let session = try #require(fixture.session(named: row.sessionName))
+        #expect(proven == .restored(sessionID: session.id))
+        #expect(session.viewerID != unprovenViewer)
+        #expect(fixture.viewers.launches(of: row.sessionName).last?.mayCreateSession == false)
+        #expect(store.hosts.status(for: row.id) == .open)
+    }
+
+    /// Second review, 2026-11-06: a reconnect asked for from Hosts attaches or
+    /// fails. It never makes a new session, whatever the stored record allows.
+    @Test func aReconnectFromHostsOnlyEverAttaches() async throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let store = fixture.store
+        let app = try #require(fixture.host.ghostty.app)
+        let row = fixture.local("holy-kappa-claude-2b3c4d5e")
+        store.hosts.setSessions([row], for: .local)
+
+        // A session Holy created: its stored record may create it again.
+        var spec = HolySessionLaunchSpec.interactiveShell(title: "Kappa")
+        spec.tmux = .init(socketName: fixture.socket, sessionName: row.sessionName, createIfMissing: true)
+        fixture.viewers.behaviorBySessionName[row.sessionName] = .exits
+        let record = HolySession(record: .init(launchSpec: spec), app: app, environment: fixture.viewers.environment)
+        store.applySessionStoreStateForTesting(.init(
+            sessions: [record], savedTemplates: [], archivedSessions: [],
+            selectedSessionID: nil, selectedArchivedSessionID: nil
+        ))
+        #expect(await holyHostsWait { fixture.session(named: row.sessionName)?.viewerState == .exited })
+        #expect(fixture.viewers.launches(of: row.sessionName).last?.mayCreateSession == true)
+
+        fixture.viewers.behaviorBySessionName[row.sessionName] = .stays
+        fixture.server.script(row.id, .present(attachedClientCount: 0), .present(attachedClientCount: 1))
+        let outcome = await store.restoreDiscoveredSession(row, on: nil)
+
+        #expect(outcome == .restored(sessionID: record.id))
+        #expect(fixture.viewers.launches(of: row.sessionName).last?.mayCreateSession == false,
+                "The reconnecting viewer was told to attach only")
+        #expect(fixture.session(named: row.sessionName)?.record.launchSpec.tmux?.createIfMissing == true,
+                "The stored record is unchanged")
+    }
+
     // MARK: Remote decision path
 
     @Test func aRemoteRestoreIsProvenByItsExactViewer() async throws {
@@ -715,6 +810,178 @@ struct HolyHostsRestoreTests {
         #expect(store.hosts.status(for: row.id) == .open, "Open follows proof of this viewer")
         #expect(fixture.server.viewerQuestions.allSatisfy { $0 == session.viewerID })
         await fixture.viewers.panePool.launches.complete(session.viewerID)
+    }
+
+    /// Second review, 2026-11-06: a question the host could not answer is
+    /// not an answer. A working terminal is not restarted on it.
+    @Test func aViewerQuestionThatGoesUnansweredChangesNothing() async throws {
+        let reconnects = HolyHostsServerScript()
+        let fixture = try HolyHostsStoreFixture(reconnectRemoteSession: { sessionID in
+            reconnects.recordRemoteReconnect(sessionID)
+            return true
+        })
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let route = host.normalized().sshDestination
+        let row = fixture.remote("studio-busy", on: host, identity: fixture.identity("$51"), attached: 1)
+        store.hosts.setSessions([row], for: .remote(host.id))
+        fixture.server.script(row.id, .present(attachedClientCount: 0))
+        fixture.server.scriptViewer(route: route, "attached")
+        _ = await store.restoreDiscoveredSession(row, on: host)
+        let session = try #require(fixture.session(named: row.sessionName))
+        let viewer = session.viewerID
+
+        fixture.server.script(row.id, .present(attachedClientCount: 1))
+        fixture.server.scriptViewer(route: route, HolyHostsServerScript.unanswered)
+        let outcome = await store.restoreDiscoveredSession(row, on: host)
+
+        guard case .failed(.hostUnavailable) = outcome else {
+            Issue.record("An unanswered question is reported as such, got \(outcome)")
+            return
+        }
+        #expect(reconnects.remoteReconnectRequests.isEmpty, "Nothing was reconnected")
+        #expect(fixture.session(named: row.sessionName)?.viewerID == viewer, "The terminal was left as it was")
+        #expect(fixture.viewers.launches(of: row.sessionName).count == 1)
+        await fixture.viewers.panePool.launches.complete(viewer)
+    }
+
+    /// Second review, 2026-11-06: a pane that has not had its turn to open a
+    /// connection has not failed to connect, and a restore the user asked for
+    /// goes ahead of background openings on its route.
+    @Test func aRestoreWaitingItsTurnSaysSoAndGoesAheadOfBackgroundOpenings() async throws {
+        let fixture = try HolyHostsStoreFixture(budget: .milliseconds(400))
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let route = host.normalized().sshDestination
+        let queue = fixture.viewers.panePool.launches
+        // The route is busy: one opening under way, one background opening waiting.
+        let opening = UUID(), background = UUID()
+        let started = HolyHostsDeliveryLog()
+        await queue.enqueue(.init(id: opening, route: host.sshDestination, userAction: false,
+                                  start: { started.record("opening") }, fail: { _ in }))
+        await queue.enqueue(.init(id: background, route: host.sshDestination, userAction: false,
+                                  start: { started.record("background") }, fail: { _ in }))
+        #expect(await holyHostsWait { started.recorded == ["opening"] })
+
+        let row = fixture.remote("studio-queued", on: host, identity: fixture.identity("$61"))
+        store.hosts.setSessions([row], for: .remote(host.id))
+        fixture.server.script(row.id, .present(attachedClientCount: 0))
+        fixture.server.scriptViewer(route: route, "attached")
+
+        let waiting = await store.restoreDiscoveredSession(row, on: host)
+        #expect(waiting == .failed(.stillQueued(host: host.displayTitle)), "Nothing started, and it says so")
+        let session = try #require(fixture.session(named: row.sessionName))
+        #expect(session.viewerState == .starting)
+        #expect(fixture.viewers.launches(of: row.sessionName).isEmpty)
+
+        // The opening ahead of it finishes. The restore goes next, before the
+        // background opening that was queued first.
+        await queue.complete(opening)
+        #expect(await holyHostsWait { fixture.session(named: row.sessionName)?.viewerState == .running })
+        #expect(started.recorded == ["opening"], "The background opening is still waiting")
+
+        fixture.server.script(row.id, .present(attachedClientCount: 1))
+        let retried = await store.restoreDiscoveredSession(row, on: host)
+        #expect(retried == .opened(sessionID: session.id))
+        #expect(store.hosts.status(for: row.id) == .open)
+        await queue.complete(session.viewerID)
+        await queue.complete(background)
+    }
+
+    /// Second review, 2026-11-06: a roster record Holy is still creating must
+    /// never be "restored" into existence from a Hosts row.
+    @Test func aRecordStillBeingCreatedIsNotRestored() async throws {
+        let fixture = try HolyHostsStoreFixture(reconnectRemoteSession: { _ in
+            Issue.record("A pending creation must never reach reconnection")
+            return false
+        })
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let app = try #require(fixture.host.ghostty.app)
+        var spec = HolySessionLaunchSpec.interactiveShell(title: "Being created")
+        spec.transport = .init(kind: .ssh, hostLabel: host.displayTitle, sshDestination: host.sshDestination)
+        let pendingID = UUID()
+        spec.tmux = .init(socketName: fixture.socket, sessionName: "studio-new", createIfMissing: true,
+                          pendingCreateID: pendingID)
+        let pending = HolySession(record: .init(launchSpec: spec), app: app, deferRemoteAttachment: true,
+                                  environment: fixture.viewers.environment)
+        // The fixture holds the record as it is; nothing tries to create it.
+        store.markRemoteCreationAttemptedForTesting(pendingID)
+        store.applySessionStoreStateForTesting(.init(
+            sessions: [pending], savedTemplates: [], archivedSessions: [],
+            selectedSessionID: nil, selectedArchivedSessionID: nil
+        ))
+        let row = fixture.remote("studio-new", on: host, identity: fixture.identity("$71"))
+        fixture.server.script(row.id, .present(attachedClientCount: 0))
+
+        let outcome = await store.restoreDiscoveredSession(row, on: host)
+
+        #expect(outcome == .failed(.creationPending(title: pending.displayTitle)))
+        #expect(fixture.viewers.launches.isEmpty)
+        #expect(store.sessions.count == 1)
+    }
+
+    /// Second review, 2026-11-06: a remote session renamed on its host is the
+    /// same incarnation. A row drawn under the old name finds its record.
+    @Test func aRenamedRemoteSessionIsFoundByItsIncarnation() async throws {
+        let fixture = try HolyHostsStoreFixture(reconnectRemoteSession: { _ in true })
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let route = host.normalized().sshDestination
+        let identity = fixture.identity("$81")
+        let renamed = fixture.remote("studio-new-name", on: host, identity: identity)
+        fixture.server.script(renamed.id, .present(attachedClientCount: 0))
+        fixture.server.scriptViewer(route: route, "attached")
+        let first = await store.restoreDiscoveredSession(renamed, on: host)
+        let session = try #require(fixture.session(named: "studio-new-name"))
+        #expect(first == .restored(sessionID: session.id))
+
+        // A row that still carries the old name, for the same incarnation.
+        let stale = fixture.remote("studio-old-name", on: host, identity: identity, attached: 1)
+        #expect(stale.id == renamed.id, "A remote row is its incarnation, not its name")
+        fixture.server.script(stale.id, .present(attachedClientCount: 1))
+        let second = await store.restoreDiscoveredSession(stale, on: host)
+
+        #expect(second == .opened(sessionID: session.id))
+        #expect(store.sessions.count == 1, "No second record for the same session")
+        #expect(fixture.viewers.launches.count == 1)
+        await fixture.viewers.panePool.launches.complete(session.viewerID)
+    }
+
+    /// Second review, 2026-11-06: a bulk restore on a connection that does not
+    /// answer does not spend a request's budget on every remaining row.
+    @Test func aBulkRestoreStopsAskingAConnectionThatDoesNotAnswer() async throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let rows = (0..<4).map { fixture.remote("studio-\($0)", on: host, identity: fixture.identity("$9\($0)")) }
+        store.hosts.setSessions(rows, for: .remote(host.id))
+        store.hosts.selection = Set(rows.map(\.id))
+        for row in rows { fixture.server.script(row.id, .unavailable("The link is down.")) }
+
+        let report = await store.restoreDiscoveredSessions(rows, on: host)
+
+        #expect(report.isFinished)
+        #expect(report.failed.count == 4, "Every requested session has its outcome")
+        #expect(rows.map { fixture.server.observeCount($0.id) } == [1, 0, 0, 0], "The connection was asked once")
+        #expect(store.hosts.selection == Set(rows.map(\.id)), "The failures stay selected")
+        let statuses = rows.map { store.hosts.status(for: $0.id) }
+        let failures = statuses.filter { status in
+            if case .failed = status { return true }
+            return false
+        }
+        #expect(failures.count == 4, "Each row shows the reason")
+        #expect(fixture.viewers.launches.isEmpty)
     }
 
     /// Independent review, 2026-11-06: a remote row says Open on proof of

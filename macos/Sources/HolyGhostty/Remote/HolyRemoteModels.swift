@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 struct HolyRemoteHostRecord: Codable, Equatable, Identifiable {
     let id: UUID
@@ -195,6 +194,10 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
     let discoveredAt: Date
     var liveIdentity: HolyHostLinkSessionIdentity?
     var isMetadataComplete = true
+    /// Set on a census row that carries the details an earlier inspection of
+    /// the same session found. Never drawn: it only says where the details
+    /// came from, so a row nobody ever inspected has nothing to hand on.
+    var remembersInspection = false
 
     var id: String {
         if let identity = liveIdentity {
@@ -233,14 +236,17 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
         copy.hasHolySessionOptions = hasHolySessionOptions
         copy.liveIdentity = liveIdentity
         copy.isMetadataComplete = isMetadataComplete
+        copy.remembersInspection = remembersInspection
         return copy
     }
 
     /// True when a list would draw both rows identically. Neither the moment
-    /// of observation nor whether an inspection is still pending is drawn.
+    /// of observation, nor whether an inspection is still pending, nor where
+    /// the details came from is drawn.
     func hasSameDisplay(as other: HolyDiscoveredTmuxSession) -> Bool {
         var comparable = observed(at: other.discoveredAt)
         comparable.isMetadataComplete = other.isMetadataComplete
+        comparable.remembersInspection = other.remembersInspection
         return comparable == other
     }
 
@@ -260,6 +266,9 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
               hasSameCreationRegisters(as: previous) else {
             return self
         }
+        // Only an inspection has details to keep. A row that was only ever a
+        // census row would hand on older census facts in place of these.
+        guard previous.isMetadataComplete || previous.remembersInspection else { return self }
         // An inspection never replaces a runtime Holy recorded, other than
         // refining a bare shell. A different recorded runtime is a different
         // session behind the same name.
@@ -281,9 +290,12 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
         // census does not, so only the inspection knows them.
         merged.synchronizedMetadata = synchronizedMetadata == .empty
             ? previous.synchronizedMetadata : synchronizedMetadata
-        merged.hasHolySessionOptions = hasHolySessionOptions || previous.hasHolySessionOptions
+        // The inspector and the census decide this differently. The row keeps
+        // the inspector's answer, the one it already shows.
+        merged.hasHolySessionOptions = previous.hasHolySessionOptions
         merged.liveIdentity = liveIdentity
         merged.isMetadataComplete = false
+        merged.remembersInspection = true
         return merged
     }
 
@@ -625,7 +637,6 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
     /// inside a sort comparator, 41 of 69 main-thread samples deep in a title
     /// comparison. `HolyLocalMachineIdentity` reads the same names once, too.
     private static let localMachineTitleKeys: Set<String> = {
-        localMachineTitleKeyLoads.withLock { $0 += 1 }
         let processInfo = ProcessInfo.processInfo
         return Set([
             Host.current().localizedName,
@@ -633,13 +644,6 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
             processInfo.environment["HOSTNAME"],
         ].compactMap { $0?.holyTrimmed.nilIfEmpty }.map(normalizedComparisonKey))
     }()
-
-    /// How many times this launch asked the system for its own names.
-    private static let localMachineTitleKeyLoads = OSAllocatedUnfairLock(initialState: 0)
-
-    static var localMachineTitleKeyLoadCount: Int {
-        localMachineTitleKeyLoads.withLock { $0 }
-    }
 
     private static func normalizedComparisonKey(_ value: String) -> String {
         let scalars = value

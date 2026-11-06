@@ -154,7 +154,10 @@ final class HolySessionSupervisor {
         self.seedDefaultSession = seedDefaultSession
         self.saveWorkspace = saveWorkspace
         self.sessionEnvironment = sessionEnvironment
-        self.alertCoordinator = HolySessionAlertCoordinator(inboxAlertStore: sessionEnvironment.alertHistory)
+        self.alertCoordinator = HolySessionAlertCoordinator(
+            inboxAlertStore: sessionEnvironment.alertHistory,
+            requestsAuthorization: sessionEnvironment.requestsNotificationAuthorization
+        )
     }
 
     func restoreWorkspace() -> HolyWorkspaceRestoreResult {
@@ -728,7 +731,8 @@ final class HolySessionSupervisor {
         in state: HolySessionStoreState,
         origin: HolySessionEventOrigin,
         sourceTemplateID: UUID? = nil,
-        relaunchedFrom archivedSession: HolyArchivedSession? = nil
+        relaunchedFrom archivedSession: HolyArchivedSession? = nil,
+        userAction: Bool = false
     ) -> HolySessionCreationResult? {
         guard let app = ghostty.app else { return nil }
         var realizedLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
@@ -746,7 +750,9 @@ final class HolySessionSupervisor {
             realizedLaunchSpec.rosterOrder = (orders.max() ?? (state.sessions.count - 1)) + 1
             record = .init(launchSpec: realizedLaunchSpec)
         }
-        let session = HolySession(record: record, app: app, environment: sessionEnvironment)
+        let session = HolySession(
+            record: record, app: app, paneLaunchIsUserAction: userAction, environment: sessionEnvironment
+        )
 
         var nextState = state
         nextState.sessions.append(session)
@@ -789,7 +795,8 @@ final class HolySessionSupervisor {
     func readoptArchivedSession(
         _ archivedSession: HolyArchivedSession,
         with launchSpec: HolySessionLaunchSpec,
-        in state: HolySessionStoreState
+        in state: HolySessionStoreState,
+        userAction: Bool = false
     ) -> HolySessionCreationResult? {
         guard let app = ghostty.app,
               !state.sessions.contains(where: {
@@ -806,7 +813,9 @@ final class HolySessionSupervisor {
             launchSpec: launchSpec,
             updatedAt: .now
         )
-        let session = HolySession(record: record, app: app, environment: sessionEnvironment)
+        let session = HolySession(
+            record: record, app: app, paneLaunchIsUserAction: userAction, environment: sessionEnvironment
+        )
         var nextState = state
         nextState.archivedSessions.removeAll { $0.sourceSessionID == archivedSession.sourceSessionID }
         if nextState.selectedArchivedSessionID == archivedSession.id {
@@ -865,7 +874,12 @@ final class HolySessionSupervisor {
         sessions = records.compactMap { byID[$0.id] }
     }
 
-    func reattach(_ session: HolySession, in state: HolySessionStoreState, userAction: Bool = false) -> HolySessionStoreMutationResult? {
+    func reattach(
+        _ session: HolySession,
+        in state: HolySessionStoreState,
+        userAction: Bool = false,
+        attachOnly: Bool = false
+    ) -> HolySessionStoreMutationResult? {
         guard let app = ghostty.app,
               let index = state.sessions.firstIndex(where: { $0.id == session.id }) else {
             return nil
@@ -877,7 +891,8 @@ final class HolySessionSupervisor {
 
         var nextState = state
         nextState.sessions[index] = HolySession(
-            record: record, app: app, paneLaunchIsUserAction: userAction, environment: sessionEnvironment
+            record: record, app: app, paneLaunchIsUserAction: userAction, attachOnly: attachOnly,
+            environment: sessionEnvironment
         )
 
         return .init(state: nextState, pendingEvents: [])
@@ -1544,8 +1559,10 @@ private final class HolySessionAlertCoordinator {
     private let inboxAlertStore: HolyInboxAlertStore?
     private var collisionBacklogRetired = false
 
-    init(inboxAlertStore: HolyInboxAlertStore?) {
+    init(inboxAlertStore: HolyInboxAlertStore?, requestsAuthorization: Bool) {
         self.inboxAlertStore = inboxAlertStore
+        // A supervisor that may not ask has, for this purpose, already asked.
+        self.authorizationRequested = !requestsAuthorization
     }
 
     /// One launch-time sweep: collision alerts are retired (2026-08-10), and

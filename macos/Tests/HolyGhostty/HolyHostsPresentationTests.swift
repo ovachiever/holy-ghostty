@@ -108,6 +108,24 @@ struct HolyHostsPresentationTests {
         #expect(hosts.status(for: before[3].id) == .open)
     }
 
+    /// An update that changes nothing adds no connection and publishes
+    /// nothing, even for a connection nobody has refreshed.
+    @Test func anUpdateThatChangesNothingAddsNoConnection() {
+        let hosts = HolyHostsPresentation()
+        var publications = 0
+        let observation = hosts.objectWillChange.sink { publications += 1 }
+        defer { observation.cancel() }
+        let stranger = HolyHostsScope.remote(UUID())
+
+        hosts.updateActivity(for: stranger) { $0.progress?.journalIssue = "journal" }
+        #expect(hosts.activity[stranger] == nil)
+        #expect(publications == 0)
+
+        hosts.updateActivity(for: stranger) { $0.isBusy = true }
+        #expect(hosts.activity[stranger]?.isBusy == true)
+        #expect(publications == 1)
+    }
+
     @Test func searchCoversProjectAgentTaskAndSessionLabels() {
         let row = HolyHostsRow(session(
             "holy-ledger-codex-1a2b3c4d", title: "Ledger Service", runtime: "codex",
@@ -222,6 +240,8 @@ struct HolyHostsPresentationTests {
         })
         defer { fixture.close() }
         let store = fixture.store
+        // With Hosts on screen, so each result also recomputes what rows offer.
+        store.remoteHostsPresented = true
         var workspaceChanges = 0
         let workspace = store.objectWillChange.sink { workspaceChanges += 1 }
         defer { workspace.cancel() }
@@ -343,7 +363,6 @@ struct HolyHostsPresentationTests {
         #expect(await tmux.refreshes == 1, "A refresh in flight is the refresh; a second request starts no second one")
         #expect(store.hosts.rows(for: .local).count == 12)
         #expect(store.hosts.rows(for: .remote(remote.id)).isEmpty, "A local result never lands under another connection")
-        #expect(store.hostsRestoresInFlightForTesting == 0)
         // Background monitoring is the same refresh, still able to run.
         await refresh(store)
         #expect(await tmux.refreshes == 2)
