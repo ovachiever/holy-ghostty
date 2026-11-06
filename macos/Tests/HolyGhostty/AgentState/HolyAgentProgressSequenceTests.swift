@@ -297,31 +297,339 @@ struct HolyAgentProgressSequenceTests {
         #expect(viewer.kind(now: finished.occurredAt.addingTimeInterval(1)) == .unread)
     }
 
-    // The one interleaving a shell hook cannot close: the finish lands
-    // after the helper's last look and before its write, so the latest
-    // register ends up behind the finish. The durable finish register still
-    // witnesses the order, and every viewer reads the session as finished.
+    // The independent review's blocker (2026-11-06). A progress hook had
+    // taken its last look at the register; a question was committed; the
+    // progress write then landed on top of it and the pane showed a spinner
+    // over a request for input. Both hooks here are the real helper. The
+    // stand-in parks the progress hook with its write issued and not yet at
+    // the server, which is the latest moment another hook can still commit.
+    @Test(
+        arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex],
+        HolyAgentTransitionFixture.allCases
+    )
+    func aFactCommittedWhileProgressWaitsToWriteIsNotReplaced(
+        source: String, fact: HolyAgentTransitionFixture
+    ) throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: source)
+        defer { fixture.remove() }
+        let session = "conversation-write-boundary"
+        let claim = try fixture.seed(
+            source: source, lifecycle: .working, reason: "tool-complete", session: session, age: 120
+        )
+        var warmViewer = HolyAgentProgressViewer()
+        try warmViewer.poll(fixture)
+        #expect(warmViewer.envelope == claim)
+
+        let progress = try fixture.park(
+            [source, "working", "tool-complete", session], at: .beforeStateWrite
+        )
+        #expect(try fixture.run(fact.arguments(source: source, session: session)) == 0)
+        let committed = try fixture.latest()
+        #expect(committed.lifecycle == fact.lifecycle)
+        #expect(committed.reasonCode == fact.reason)
+        #expect(committed.occurredAtMilliseconds > claim.occurredAtMilliseconds)
+
+        #expect(try progress.resume() == 0)
+        #expect(try fixture.latest() == committed)
+        #expect(try fixture.journaled(HolyAgentStateTransport.tmuxOption) == committed.wireValue)
+        if let durable = fact.durableOption {
+            #expect(fixture.register(durable) == committed.wireValue)
+        }
+        // A viewer that was watching, and one that arrives afterwards (a
+        // relaunch, another Mac): both read the fact, neither a spinner.
+        var coldViewer = HolyAgentProgressViewer()
+        try coldViewer.poll(fixture)
+        try warmViewer.poll(fixture)
+        let after = committed.occurredAt.addingTimeInterval(1)
+        #expect(coldViewer.envelope == committed)
+        #expect(warmViewer.envelope == committed)
+        #expect(coldViewer.kind(now: after) == fact.kind)
+        #expect(warmViewer.kind(now: after) == fact.kind)
+        #expect(fixture.unconditionalStateWrites == 0)
+    }
+
+    // The same boundary in the order the review replayed it: the question
+    // hook has committed and not yet mirrored; the progress hook, parked at
+    // its write, runs to its end first; then the question hook finishes.
+    @Test(arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex])
+    func bothHooksRunToTheirEndAndTheQuestionStands(source: String) throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: source)
+        defer { fixture.remove() }
+        let session = "conversation-two-hooks"
+        try fixture.seed(source: source, lifecycle: .working, reason: "tool-complete", session: session, age: 120)
+
+        let progress = try fixture.park(
+            [source, "working", "tool-complete", session], at: .beforeStateWrite
+        )
+        let asking = try fixture.park(
+            HolyAgentTransitionFixture.question.arguments(source: source, session: session),
+            at: .afterStateWrite
+        )
+        let question = try fixture.latest()
+        #expect(question.lifecycle == .needsUser)
+
+        #expect(try progress.resume() == 0)
+        #expect(try fixture.latest() == question)
+        #expect(try asking.resume() == 0)
+        #expect(try fixture.latest() == question)
+        #expect(try fixture.journaled(HolyAgentStateTransport.tmuxOption) == question.wireValue)
+        var viewer = HolyAgentProgressViewer()
+        try viewer.poll(fixture)
+        #expect(viewer.kind(now: question.occurredAt.addingTimeInterval(1)) == .needsUser)
+        #expect(fixture.unconditionalStateWrites == 0)
+    }
+
+    // The boundary from the other side. A question, a finish or a prompt is
+    // held up after reading its clock; a tool completion that read a later
+    // clock commits first. The fact is still the last thing that happened,
+    // so it must also carry the later timestamp: a viewer or a journal that
+    // already holds the completion would otherwise discard the fact as old
+    // and keep the spinner.
+    @Test(
+        arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex],
+        HolyAgentTransitionFixture.allCases
+    )
+    func aFactHeldUpPastNewerProgressIsStampedAfterIt(
+        source: String, fact: HolyAgentTransitionFixture
+    ) throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: source)
+        defer { fixture.remove() }
+        let session = "conversation-held-up"
+        try fixture.seed(source: source, lifecycle: .working, reason: "tool-complete", session: session, age: 120)
+        var warmViewer = HolyAgentProgressViewer()
+        try warmViewer.poll(fixture)
+
+        let delayed = try fixture.park(
+            fact.arguments(source: source, session: session), at: .beforeStateWrite
+        )
+        #expect(try fixture.run([source, "working", "tool-complete", session]) == 0)
+        let completion = try fixture.latest()
+        #expect(completion.reasonCode == "tool-complete")
+        try warmViewer.poll(fixture)
+        #expect(warmViewer.envelope == completion)
+
+        #expect(try delayed.resume() == 0)
+        let committed = try fixture.latest()
+        #expect(committed.lifecycle == fact.lifecycle)
+        #expect(committed.reasonCode == fact.reason)
+        #expect(committed.occurredAtMilliseconds > completion.occurredAtMilliseconds)
+        #expect(committed.occurredAtMilliseconds % 2 == 1)
+        #expect(try fixture.journaled(HolyAgentStateTransport.tmuxOption) == committed.wireValue)
+        if let durable = fact.durableOption {
+            #expect(fixture.register(durable) == committed.wireValue)
+        }
+        try warmViewer.poll(fixture)
+        #expect(warmViewer.envelope == committed)
+        #expect(warmViewer.kind(now: committed.occurredAt.addingTimeInterval(1)) == fact.kind)
+        #expect(fixture.unconditionalStateWrites == 0)
+    }
+
+    // A harness can deliver one fact twice at once. The delivery that loses
+    // the write finds its own fact already in the register and stands down:
+    // one event, one announcement, one durable copy.
+    @Test(
+        arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex],
+        HolyAgentTransitionFixture.allCases
+    )
+    func aFactDeliveredTwiceAtOnceStaysOneEvent(
+        source: String, fact: HolyAgentTransitionFixture
+    ) throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: source)
+        defer { fixture.remove() }
+        let session = "conversation-delivered-twice"
+        try fixture.seed(source: source, lifecycle: .working, reason: "tool-complete", session: session, age: 120)
+
+        let first = try fixture.park(
+            fact.arguments(source: source, session: session), at: .beforeStateWrite
+        )
+        #expect(try fixture.run(fact.arguments(source: source, session: session)) == 0)
+        let committed = try fixture.latest()
+        let announced = try fixture.ttyBytes()
+        #expect(announced.count > 0)
+
+        #expect(try first.resume() == 0)
+        #expect(try fixture.latest() == committed)
+        #expect(try fixture.ttyBytes() == announced)
+        if let durable = fact.durableOption {
+            #expect(fixture.register(durable) == committed.wireValue)
+        }
+        #expect(try fixture.journaled(HolyAgentStateTransport.tmuxOption) == committed.wireValue)
+        #expect(fixture.unconditionalStateWrites == 0)
+    }
+
+    // The write is one tmux command, not a lock a hook holds. A hook killed
+    // with its write issued, or with its write committed and nothing after
+    // it done, leaves nothing for a later hook to wait on.
+    @Test(arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex])
+    func aHookKilledAtItsWriteStrandsNoLaterHook(source: String) throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: source)
+        defer { fixture.remove() }
+        let session = "conversation-killed"
+        let claim = try fixture.seed(
+            source: source, lifecycle: .working, reason: "tool-complete", session: session, age: 120
+        )
+
+        let unwritten = try fixture.park(
+            [source, "working", "tool-complete", session], at: .beforeStateWrite
+        )
+        unwritten.kill()
+        #expect(try fixture.latest() == claim)
+        #expect(try fixture.run(HolyAgentTransitionFixture.question.arguments(source: source, session: session)) == 0)
+        let question = try fixture.latest()
+        #expect(question.lifecycle == .needsUser)
+
+        // Dead with the finish in the latest register and no durable copy,
+        // no journal row and no announcement.
+        let finish = HolyAgentTransitionFixture.finish.arguments(source: source, session: session)
+        let halfDone = try fixture.park(finish, at: .afterStateWrite)
+        halfDone.kill()
+        let finished = try fixture.latest()
+        #expect(finished.lifecycle == .finished)
+        #expect(finished.occurredAtMilliseconds > question.occurredAtMilliseconds)
+        #expect(fixture.register(HolyAgentStateTransport.tmuxLastFinishedOption) == nil)
+
+        // The harness delivers the finish again: the same event is repaired,
+        // not a second one minted.
+        #expect(try fixture.run(finish) == 0)
+        #expect(try fixture.latest() == finished)
+        #expect(fixture.register(HolyAgentStateTransport.tmuxLastFinishedOption) == finished.wireValue)
+        #expect(try fixture.journaled(HolyAgentStateTransport.tmuxOption) == finished.wireValue)
+
+        #expect(try fixture.run([source, "working", "user-prompt", session]) == 0)
+        #expect(try fixture.run([source, "working", "tool-complete", session]) == 0)
+        var viewer = HolyAgentProgressViewer()
+        try viewer.poll(fixture)
+        #expect(viewer.kind() == .working)
+        #expect(fixture.unconditionalStateWrites == 0)
+    }
+
+    // The review's guardrail (2026-11-06): no path may write past the
+    // comparison. If tmux refuses a comparison and the register then reads
+    // exactly as it did, the comparison cannot be trusted for that pane, and
+    // a reread followed by a plain write would reopen the very window this
+    // change closes. The hook ends, having written nothing, and says so.
+    @Test(arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex])
+    func aComparisonThatNeverAgreesEndsTheHookWithNothingWritten(source: String) throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: source)
+        defer { fixture.remove() }
+        let session = "conversation-refused"
+        let claim = try fixture.seed(
+            source: source, lifecycle: .working, reason: "tool-complete", session: session, age: 120
+        )
+
+        for fact in HolyAgentTransitionFixture.allCases {
+            let refused = try fixture.report(
+                fact.arguments(source: source, session: session), refusingComparison: true
+            )
+            #expect(refused.status == 1)
+            #expect(refused.complaint.contains("tmux refused the comparison"))
+            #expect(refused.complaint.contains("nothing was written"))
+            #expect(try fixture.latest() == claim)
+            if let durable = fact.durableOption {
+                #expect(fixture.register(durable) == nil)
+            }
+        }
+        // Progress that is refused is progress that lost: nothing to report.
+        #expect(try fixture.run(
+            [source, "working", "tool-complete", session], refusingComparison: true
+        ) == 0)
+        #expect(try fixture.latest() == claim)
+        #expect(try fixture.ttyBytes().isEmpty)
+        #expect(fixture.unconditionalStateWrites == 0)
+
+        // The same pane, once tmux answers again.
+        #expect(try fixture.run(HolyAgentTransitionFixture.question.arguments(source: source, session: session)) == 0)
+        #expect(try fixture.latest().lifecycle == .needsUser)
+    }
+
+    // A register holding something no hook wrote cannot be named inside a
+    // tmux comparison. It is not written over without one either: that it
+    // is malformed says nothing about whether a real question is about to
+    // land on it. Every hook on that pane fails until the value is gone.
+    @Test(arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex])
+    func aRegisterOutsideTheWireAlphabetIsNeverWrittenOver(source: String) throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: source)
+        defer { fixture.remove() }
+        let session = "conversation-foreign-register"
+        let foreign = "left by #{pane_id}, somebody else"
+        try fixture.set(HolyAgentStateTransport.tmuxOption, to: foreign)
+
+        let hooks = [[source, "working", "tool-complete", session]]
+            + HolyAgentTransitionFixture.allCases.map { $0.arguments(source: source, session: session) }
+        for arguments in hooks {
+            let refused = try fixture.report(arguments)
+            #expect(refused.status == 1)
+            #expect(refused.complaint.contains("a value no Holy hook writes"))
+            #expect(refused.complaint.contains("nothing was written"))
+            // The reason, never the value: a foreign register is not Holy's to repeat.
+            #expect(!refused.complaint.contains("somebody else"))
+        }
+        for fact in HolyAgentTransitionFixture.allCases {
+            if let durable = fact.durableOption {
+                #expect(fixture.register(durable) == nil)
+            }
+        }
+        #expect(fixture.register(HolyAgentStateTransport.tmuxOption) == foreign)
+        #expect(try fixture.ttyBytes().isEmpty)
+        #expect(fixture.unconditionalStateWrites == 0)
+        #expect(fixture.comparisonsIssued == 0)
+    }
+
+    // Hooks of every kind running at once, round after round. Whatever
+    // order the server takes their writes in, the lifecycle register only
+    // moves forward: no value is replaced by an older one, so no viewer and
+    // no journal is left holding a fact the pane has gone behind.
+    @Test(arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex])
+    func hooksOfEveryKindRunningTogetherOnlyMoveTheRegisterForward(source: String) throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: source)
+        defer { fixture.remove() }
+        let session = "conversation-mixed"
+        #expect(try fixture.run([source, "working", "user-prompt", session]) == 0)
+
+        for _ in 0 ..< HolyAgentStateHelperFixture.parallelBatches {
+            var hooks = Array(
+                repeating: [source, "working", "tool-complete", session],
+                count: HolyAgentStateHelperFixture.hooksPerParallelBatch
+            )
+            hooks += HolyAgentTransitionFixture.allCases.map { $0.arguments(source: source, session: session) }
+            let statuses = try fixture.runTogether(hooks.shuffled())
+            #expect(statuses.allSatisfy { $0 == 0 }, "a hook failed: \(statuses)")
+        }
+
+        let history = try fixture.stateHistory()
+        #expect(history.count > HolyAgentStateHelperFixture.parallelBatches)
+        for (earlier, later) in zip(history, history.dropFirst()) {
+            #expect(
+                later == earlier || later.occurredAtMilliseconds > earlier.occurredAtMilliseconds,
+                "\(later.wireValue) replaced the newer \(earlier.wireValue)"
+            )
+        }
+        #expect(try fixture.latest() == history.last)
+        #expect(fixture.unconditionalStateWrites == 0)
+
+        // One more hook on its own: pane and journal agree exactly.
+        #expect(try fixture.run([source, "working", "tool-complete", session]) == 0)
+        #expect(try fixture.journaled(HolyAgentStateTransport.tmuxOption) == fixture.latest().wireValue)
+    }
+
+    // A register can still be found behind its finish: helpers before
+    // generation 9 wrote without the comparison, and a host keeps its helper
+    // until its bridge is upgraded. The durable finish register witnesses
+    // the order, and every viewer reads the session as finished.
     @Test(arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex])
     func aRegisterLeftBehindItsFinishStillReadsAsFinished(source: String) throws {
         let fixture = try HolyAgentStateHelperFixture(runtime: source)
         defer { fixture.remove() }
         let session = "conversation-left-behind"
-        try fixture.seed(source: source, lifecycle: .working, reason: "tool-complete", session: session, age: 120)
-        // Stamped after this hook's clock reading, as a concurrent Stop is.
+        let overwritten = try fixture.seed(
+            source: source, lifecycle: .working, reason: "tool-complete", session: session, age: 30
+        )
         let finished = try HolyAgentStateEnvelope(
             source: source, lifecycle: .finished,
-            occurredAtMilliseconds: Int64((Date().timeIntervalSince1970 + 30) * 1_000),
-            eventToken: "concurrent-stop", sessionID: session, reasonCode: "turn-finished"
+            occurredAtMilliseconds: overwritten.occurredAtMilliseconds + 5_000,
+            eventToken: "earlier-generation-stop", sessionID: session, reasonCode: "turn-finished"
         )
-
-        #expect(try fixture.run(
-            source, "working", "tool-complete", session,
-            committing: finished, afterStateRead: 2
-        ) == 0)
-        let overwritten = try fixture.latest()
-        #expect(overwritten.lifecycle == .working)
-        #expect(overwritten.occurredAtMilliseconds < finished.occurredAtMilliseconds)
-        #expect(fixture.register(HolyAgentStateTransport.tmuxLastFinishedOption) == finished.wireValue)
+        try fixture.set(HolyAgentStateTransport.tmuxLastFinishedOption, to: finished.wireValue)
 
         // A viewer that never saw the finish arrive (a relaunch, another Mac).
         var coldViewer = HolyAgentProgressViewer()
@@ -387,9 +695,17 @@ struct HolyAgentProgressSequenceTests {
     // that the script is the generation the installer will accept.
     @Test func theGeneratedHelperCanBeExportedForTheSavedProbe() throws {
         #expect(HolyAgentStateBridge.isOwnedHelperScript(HolyAgentStateBridge.helperScript))
-        guard let path = ProcessInfo.processInfo.environment["HOLY_AGENT_HELPER_EXPORT"] else { return }
-        try Data(HolyAgentStateBridge.helperScript.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
-        #expect(try String(contentsOfFile: path, encoding: .utf8) == HolyAgentStateBridge.helperScript)
+        let environment = ProcessInfo.processInfo.environment
+        // The stand-in goes out beside it, so a replay outside this suite
+        // runs the same two files these cases ran.
+        for (variable, script) in [
+            ("HOLY_AGENT_HELPER_EXPORT", HolyAgentStateBridge.helperScript),
+            ("HOLY_AGENT_TMUX_STAND_IN_EXPORT", HolyAgentStateHelperFixture.standIn),
+        ] {
+            guard let path = environment[variable] else { continue }
+            try Data(script.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+            #expect(try String(contentsOfFile: path, encoding: .utf8) == script)
+        }
     }
 
     // A register write that fails is reported, announces nothing, and leaves
@@ -493,8 +809,98 @@ struct HolyAgentProgressViewer {
     }
 }
 
+/// The lifecycle facts a harness reports beside its tool completions, as
+/// the installed hooks pass them to the helper. Claude reports all three.
+/// Codex reports the prompt and the finish; the helper takes a question
+/// from any source, so the cases hold it to the same law.
+enum HolyAgentTransitionFixture: String, CaseIterable, Sendable {
+    case question
+    case finish
+    case prompt
+
+    var lifecycle: HolyAgentLifecycleState {
+        switch self {
+        case .question: .needsUser
+        case .finish: .finished
+        case .prompt: .working
+        }
+    }
+
+    var reason: String {
+        switch self {
+        case .question: "permission"
+        case .finish: "turn-finished"
+        case .prompt: "user-prompt"
+        }
+    }
+
+    /// The independent register this fact is also copied to, if it has one.
+    var durableOption: String? {
+        switch self {
+        case .question: nil
+        case .finish: HolyAgentStateTransport.tmuxLastFinishedOption
+        case .prompt: HolyAgentStateTransport.tmuxLastUsedOption
+        }
+    }
+
+    /// What the roster draws once this fact is the newest and unread.
+    var kind: HolySessionAttentionKind {
+        switch self {
+        case .question: .needsUser
+        case .finish: .unread
+        case .prompt: .working
+        }
+    }
+
+    /// The helper's arguments. Codex names a finished turn by its own
+    /// identifier and passes the conversation beside it.
+    func arguments(source: String, session: String) -> [String] {
+        let head = [source, lifecycle.rawValue, reason]
+        if self == .finish, source == HolyAgentStateSource.codex {
+            return head + [session + ":turn-1", session]
+        }
+        return head + [session]
+    }
+}
+
 /// The real generated helper beside a file-backed tmux stand-in.
 final class HolyAgentStateHelperFixture {
+    /// Where the stand-in can park a hook: with its write of the lifecycle
+    /// register issued and not yet at the server, or with that write
+    /// committed and nothing after it done.
+    enum ParkingPoint: String {
+        case beforeStateWrite = "before-state-write"
+        case afterStateWrite = "after-state-write"
+    }
+
+    /// A hook the stand-in is holding at a `ParkingPoint`.
+    final class ParkedHook {
+        private let process: Process
+        private let resumeURL: URL
+
+        fileprivate init(process: Process, resumeURL: URL) {
+            self.process = process
+            self.resumeURL = resumeURL
+        }
+
+        /// Lets the hook run to its end and returns its exit status.
+        func resume() throws -> Int32 {
+            try Data().write(to: resumeURL)
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+
+        /// The hook dies where it stands, as it does when its harness is
+        /// killed. What it had its stand-in doing is abandoned with it.
+        func kill() {
+            Darwin.kill(process.processIdentifier, SIGKILL)
+            process.waitUntilExit()
+        }
+    }
+
+    /// How often `park` looks for the stand-in's "parked" file.
+    private static let parkingPollInterval: TimeInterval = 0.005
+
     let root: URL
     private let helperURL: URL
     private let binURL: URL
@@ -596,14 +1002,13 @@ final class HolyAgentStateHelperFixture {
         _ session: String,
         count: Int
     ) throws -> [Int32] {
-        let processes = try (0 ..< count).map { _ -> Process in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = [helperURL.path, source, lifecycle, reason, session]
-            process.environment = baseEnvironment
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+        try runTogether(Array(repeating: [source, lifecycle, reason, session], count: count))
+    }
+
+    /// Starts one hook per argument list before waiting on any of them.
+    func runTogether(_ hooks: [[String]]) throws -> [Int32] {
+        let processes = try hooks.map { arguments -> Process in
+            let process = hook(arguments, environment: baseEnvironment)
             try process.run()
             return process
         }
@@ -611,6 +1016,89 @@ final class HolyAgentStateHelperFixture {
             process.waitUntilExit()
             return process.terminationStatus
         }
+    }
+
+    /// Runs one hook to its end. `refusingComparison` makes the stand-in
+    /// answer every compare-and-set as if the register had changed.
+    func run(_ arguments: [String], refusingComparison: Bool = false) throws -> Int32 {
+        try report(arguments, refusingComparison: refusingComparison).status
+    }
+
+    /// The same, with what the hook wrote to standard error.
+    func report(
+        _ arguments: [String], refusingComparison: Bool = false
+    ) throws -> (status: Int32, complaint: String) {
+        var environment = baseEnvironment
+        if refusingComparison {
+            environment["HOLY_FAKE_TMUX_REFUSE_COMPARISON"] = "1"
+        }
+        let process = hook(arguments, environment: environment)
+        let complaint = Pipe()
+        process.standardError = complaint
+        try process.run()
+        let data = complaint.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(bytes: data, encoding: .utf8) ?? "")
+    }
+
+    /// Starts one hook and returns once the stand-in has parked it.
+    func park(_ arguments: [String], at point: ParkingPoint) throws -> ParkedHook {
+        let name = UUID().uuidString
+        var environment = baseEnvironment
+        environment["HOLY_FAKE_TMUX_PARK_AT"] = point.rawValue
+        environment["HOLY_FAKE_TMUX_PARK_NAME"] = name
+        let process = hook(arguments, environment: environment)
+        try process.run()
+        let parked = stateURL.appendingPathComponent(".parked-\(name)")
+        while !FileManager.default.fileExists(atPath: parked.path) {
+            try #require(process.isRunning, "the hook ended before it reached \(point.rawValue)")
+            Thread.sleep(forTimeInterval: Self.parkingPollInterval)
+        }
+        return ParkedHook(process: process, resumeURL: stateURL.appendingPathComponent(".resume-\(name)"))
+    }
+
+    private func hook(_ arguments: [String], environment: [String: String]) -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [helperURL.path] + arguments
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        return process
+    }
+
+    /// Every value the helper committed to the lifecycle register, in the
+    /// order the stand-in took the writes.
+    func stateHistory() throws -> [HolyAgentStateEnvelope] {
+        try String(contentsOf: stateURL.appendingPathComponent(".state-history"), encoding: .utf8)
+            .split(separator: "\n")
+            .map { try HolyAgentStateEnvelope(wireValue: String($0)) }
+    }
+
+    /// How many times a hook wrote the lifecycle register with a plain
+    /// `set-option`, which no comparison guards.
+    var unconditionalStateWrites: Int {
+        lineCount(".unconditional-state-writes")
+    }
+
+    /// How many compare-and-set commands hooks issued on the lifecycle
+    /// register.
+    var comparisonsIssued: Int {
+        lineCount(".state-comparisons")
+    }
+
+    private func lineCount(_ name: String) -> Int {
+        guard let log = try? String(contentsOf: stateURL.appendingPathComponent(name), encoding: .utf8) else {
+            return 0
+        }
+        return log.split(separator: "\n").count
+    }
+
+    /// Puts a value in a register without any hook, as a test's starting
+    /// state: something an earlier helper, or nobody Holy knows, left there.
+    func set(_ option: String, to value: String) throws {
+        try write(value, to: option)
     }
 
     /// The host journal's copy of one register, read with the system sqlite3.
@@ -692,15 +1180,38 @@ final class HolyAgentStateHelperFixture {
         try Data(value.utf8).write(to: stateURL.appendingPathComponent(String(option.dropFirst())), options: .atomic)
     }
 
+    /// The stand-in, for the case that exports it beside the helper.
+    static var standIn: String { tmuxStandIn }
+
     /// `tmux` as the helper and its journal call it, backed by one file per
-    /// option. `HOLY_FAKE_TMUX_COMMIT_AFTER_STATE_READ` lets a test commit
-    /// another hook's fact right after the helper's Nth read of the
-    /// lifecycle register, which is how two hooks interleave on a real pane.
+    /// option. Two hooks interleave on a real pane, and a test has three
+    /// ways to arrange that: `HOLY_FAKE_TMUX_COMMIT_AFTER_STATE_READ`
+    /// commits another hook's fact right after the helper's Nth read of the
+    /// lifecycle register; `HOLY_FAKE_TMUX_PARK_AT` holds a real hook at its
+    /// write while other real hooks run; and hooks started together simply
+    /// race. `if-shell -F` is tmux's compare-and-set: a tmux server runs one
+    /// command at a time, and the stand-in takes a lock for the same effect.
     private static let tmuxStandIn = #"""
     #!/bin/sh
     state=${HOLY_FAKE_TMUX_STATE_DIR:?}
     last=""
     for argument in "$@"; do last=$argument; done
+    # Holds this hook at one point of its run until the test resumes it or
+    # removes the fixture.
+    park() {
+      [ "${HOLY_FAKE_TMUX_PARK_AT:-}" = "$1" ] || return 0
+      : > "$state/.parked-$HOLY_FAKE_TMUX_PARK_NAME"
+      until [ -e "$state/.resume-$HOLY_FAKE_TMUX_PARK_NAME" ]; do
+        [ -d "$state" ] || exit 1
+        sleep 0.01
+      done
+    }
+    # Replaces a register in one step, so no reader sees half a value, and
+    # keeps the lifecycle register's history in the order it was written.
+    commit() {
+      printf '%s' "$2" > "$state/$1.$$" && mv -f "$state/$1.$$" "$state/$1" || return 1
+      [ "$1" != "holy_agent_state_v1" ] || printf '%s\n' "$2" >> "$state/.state-history"
+    }
     case "$1" in
       list-panes)
         /usr/bin/python3 - "$last" "$state" <<'PYTMUX'
@@ -735,9 +1246,9 @@ final class HolyAgentStateHelperFixture {
           reads=$(( $(cat "$state/.state-reads" 2>/dev/null || printf 0) + 1 ))
           printf '%s' "$reads" > "$state/.state-reads"
           if [ "$reads" -eq "$HOLY_FAKE_TMUX_COMMIT_AFTER_STATE_READ" ]; then
-            printf '%s' "$HOLY_FAKE_TMUX_COMMIT_WIRE" > "$state/$name"
+            commit "$name" "$HOLY_FAKE_TMUX_COMMIT_WIRE"
             if [ -n "${HOLY_FAKE_TMUX_COMMIT_FINISHED:-}" ]; then
-              printf '%s' "$HOLY_FAKE_TMUX_COMMIT_WIRE" > "$state/holy_agent_last_finished_v1"
+              commit holy_agent_last_finished_v1 "$HOLY_FAKE_TMUX_COMMIT_WIRE"
             fi
           fi
         fi
@@ -751,11 +1262,76 @@ final class HolyAgentStateHelperFixture {
           esac
           shift
         done
+        if [ "$option" = "@holy_agent_state_v1" ]; then
+          # A write no comparison guards. The cases count these.
+          printf '%s\n' "$value" >> "$state/.unconditional-state-writes"
+          park before-state-write
+        fi
         if [ -n "${HOLY_FAKE_TMUX_FAIL_OPTION:-}" ] && [ "$option" = "$HOLY_FAKE_TMUX_FAIL_OPTION" ]; then
           exit 1
         fi
         if [ -n "$option" ]; then
-          printf '%s' "$value" > "$state/$(printf '%s' "$option" | sed 's/^@//')"
+          commit "$(printf '%s' "$option" | sed 's/^@//')" "$value" || exit 1
+        fi
+        [ "$option" != "@holy_agent_state_v1" ] || park after-state-write
+        ;;
+      if-shell)
+        # The one form the helper issues:
+        #   if-shell -F -t <pane> '#{==:#{@<option>},<expected>}' '<then>' '<else>'
+        # with branches made of `set-option` and `display-message -p`.
+        case "$*" in
+          *'#{@holy_agent_state_v1}'*)
+            printf '%s\n' "$$" >> "$state/.state-comparisons"
+            park before-state-write
+            ;;
+        esac
+        /usr/bin/python3 - "$state" "$$" "$@" <<'PYTMUX' || exit 1
+    import fcntl, os, pathlib, re, shlex, sys
+    state, owner, words = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[4:]
+    formatted = False
+    while words and words[0].startswith("-"):
+        flag = words.pop(0)
+        formatted = formatted or flag == "-F"
+        if flag == "-t":
+            words.pop(0)
+    comparison = None
+    if formatted and len(words) in (2, 3):
+        comparison = re.fullmatch(r"#\{==:#\{@([a-z0-9_]+)\},([^#,{}]*)\}", words[0])
+    if comparison is None:
+        sys.exit(1)
+    name, expected = comparison.groups()
+    with open(state / ".server", "a") as server:
+        fcntl.flock(server, fcntl.LOCK_EX)
+        register = state / name
+        current = register.read_text() if register.exists() else ""
+        agrees = current == expected and not os.environ.get("HOLY_FAKE_TMUX_REFUSE_COMPARISON")
+        branch = words[1] if agrees else (words[2] if len(words) == 3 else "")
+        command = []
+        for word in shlex.split(branch) + [";"]:
+            if word != ";":
+                command.append(word)
+            elif command[:1] == ["set-option"]:
+                option = next(item for item in command if item.startswith("@"))
+                if option == os.environ.get("HOLY_FAKE_TMUX_FAIL_OPTION"):
+                    sys.exit(1)
+                target = state / option[1:]
+                scratch = target.with_name(target.name + "." + owner)
+                scratch.write_text(command[-1])
+                os.replace(scratch, target)
+                if option == "@holy_agent_state_v1":
+                    with open(state / ".state-history", "a") as history:
+                        history.write(command[-1] + "\n")
+                    (state / (".wrote-state-" + owner)).touch()
+                command = []
+            elif command[:2] == ["display-message", "-p"]:
+                print(command[-1])
+                command = []
+            elif command:
+                sys.exit(1)
+    PYTMUX
+        if [ -e "$state/.wrote-state-$$" ]; then
+          rm -f "$state/.wrote-state-$$"
+          park after-state-write
         fi
         ;;
       *) exit 1 ;;

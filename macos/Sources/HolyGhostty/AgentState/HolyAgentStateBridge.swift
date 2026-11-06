@@ -27,11 +27,14 @@ enum HolyAgentStateBridge {
     /// protocol. Bumping it lets the installer replace an older Holy-owned
     /// helper/plugin without treating a modified current generation as ours.
     ///
-    /// Generation 8 changes only the helper's body: a working report that is
-    /// not a prompt is progress and renews the claim. Hook commands, the
+    /// Generations 8 and 9 change only the helper's body. In 8, a working
+    /// report that is not a prompt is progress and renews the claim. In 9,
+    /// the lifecycle register is written by tmux's compare-and-set, so a
+    /// hook can no longer replace a value committed after it last read the
+    /// register; 8 did not pass independent review. Hook commands, the
     /// Codex notify adapter and the wire format are byte-for-byte what
     /// generation 7 installed, so no harness has anything new to trust.
-    static let generationVersion = 8
+    static let generationVersion = 9
     static let openCodePluginFileName = "holy-agent-state.ts"
     static let codexNotifyAdapterFileName = "holy-codex-turn-complete.py"
     static let helperOwnershipMarkerPrefix =
@@ -434,6 +437,15 @@ enum HolyAgentStateBridge {
     /// timestamp, because a viewer's lease measures the newest evidence.
     /// Progress never outranks a fact at least as new as itself, so a hook
     /// delayed past a finish or a question cannot put the spinner back.
+    ///
+    /// Hooks overlap. The lifecycle register is therefore written only by
+    /// tmux's compare-and-set (`if-shell -F`): the value a hook measured
+    /// itself against must still be the register's value at the instant of
+    /// the write, or nothing is written. Progress that loses is dropped; a
+    /// transition that loses decides again against the value now there. Any
+    /// overlap of hooks ends as if they had run one after another, and the
+    /// register only moves forward in time. No path writes it without the
+    /// comparison: where the comparison cannot be made, the hook fails.
     static let helperScript = #"""
     #!/bin/sh
     \#(helperOwnershipMarker)
@@ -480,6 +492,13 @@ enum HolyAgentStateBridge {
     # managed tmux pane. In a normal terminal or headless harness run it is a
     # quiet no-op, and it must never emit Holy's reserved OSC into that tty.
     [ -n "${TMUX_PANE:-}" ] || exit 0
+    # tmux names a pane `%` and a number. The pane is quoted into a tmux
+    # command further down, so nothing else is accepted as one.
+    case "$TMUX_PANE" in
+      %|%*[!0123456789]*) exit 0 ;;
+      %*) ;;
+      *) exit 0 ;;
+    esac
     command -v tmux >/dev/null 2>&1 || exit 0
     holy_owner=$(tmux display-message -p -t "$TMUX_PANE" '#{@holy_agent_state_owner_v1}' 2>/dev/null || true)
     holy_runtime=$(tmux display-message -p -t "$TMUX_PANE" '#{@holy_runtime}' 2>/dev/null || true)
@@ -536,11 +555,55 @@ enum HolyAgentStateBridge {
       now_ms=$((now_ms - now_ms % 2 + 1))
     fi
 
-    previous=""
+    # A register value can be named inside a tmux comparison when it is made
+    # only of the wire alphabet and the field separator, as everything this
+    # helper has ever written is. The empty register can be named too.
+    register_is_comparable() {
+      case "$1" in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/\|-]*) return 1 ;;
+      esac
+      return 0
+    }
+
+    # Hooks also interleave. Between this hook's reading of the register and
+    # its write another hook can commit a question, a finish or a newer
+    # report, and a write that ignored that would put an older value on top
+    # of a newer one. So the write is tmux's own compare-and-set. One
+    # `if-shell -F` compares the register with the value this hook measured
+    # itself against and replaces it only if it still holds; the server runs
+    # the comparison and the write as one step, with no other client's
+    # command between them, and prints which of the two happened.
+    #
+    # When the register has moved on, progress is dropped: the newer value
+    # stands. A transition is a fact and is not dropped for losing a race.
+    # It reads the register again and decides again against what is there
+    # now, which may make it a repeat or give it a later timestamp, then
+    # tries again. Every further attempt answers a write some other hook
+    # completed, so the loop ends when the other hooks do, and the register
+    # only moves forward.
+    #
+    # Nothing is ever written past the comparison. A register that cannot
+    # be named in one, or that tmux refused while it reads exactly as it
+    # did, is left as it is and the hook reports failure: a write that
+    # skipped the comparison could land on a question committed a moment
+    # before it, which is the fault the comparison exists to prevent.
+    latest_persisted=0
     reuse_previous=0
     renewal=0
-    if [ -n "${TMUX_PANE:-}" ] && command -v tmux >/dev/null 2>&1; then
+    refused=0
+    refused_value=""
+    refusal=""
+    wire=""
+    while :; do
       previous=$(tmux show-options -pqv -t "$TMUX_PANE" @holy_agent_state_v1 2>/dev/null || true)
+      if ! register_is_comparable "$previous"; then
+        refusal="the lifecycle register holds a value no Holy hook writes"
+        break
+      fi
+      if [ "$refused" -eq 1 ] && [ "$previous" = "$refused_value" ]; then
+        refusal="tmux refused the comparison and the lifecycle register reads as it did"
+        break
+      fi
       previous_source=$(printf '%s' "$previous" | cut -d '|' -f 2)
       previous_lifecycle=$(printf '%s' "$previous" | cut -d '|' -f 3)
       previous_session=$(printf '%s' "$previous" | cut -d '|' -f 6)
@@ -556,6 +619,7 @@ enum HolyAgentStateBridge {
         && [ "$previous_reason" = "$reason" ]; then
         same_fact=1
       fi
+      reuse_previous=0
       if [ "$progress" -eq 1 ]; then
         # Evidence never outranks a fact at least as new as itself. A hook
         # delayed past a finish, a question or a prompt finds that fact in
@@ -602,52 +666,62 @@ enum HolyAgentStateBridge {
           now_ms=$((previous_ms + 1 + previous_ms % 2))
         fi
       fi
-    fi
 
-    if [ "$reuse_previous" -eq 1 ]; then
-      wire=$previous
-    else
-      if [ "$progress" -eq 1 ]; then
-        # Progress is the same evidence whichever hook reports it, so its
-        # token comes from the timestamp alone, as the identity register's
-        # does: two reports in one millisecond write one identical value.
-        event_token="$now_ms-progress"
+      if [ "$reuse_previous" -eq 1 ]; then
+        wire=$previous
       else
-        event_token="$now_ms-$$"
+        if [ "$progress" -eq 1 ]; then
+          # Progress is the same evidence whichever hook reports it, so its
+          # token comes from the timestamp alone, as the identity register's
+          # does: two reports in one millisecond write one identical value.
+          event_token="$now_ms-progress"
+        else
+          event_token="$now_ms-$$"
+        fi
+        wire="v1|$source|$lifecycle|$now_ms|$event_token|$session|$reason"
       fi
-      wire="v1|$source|$lifecycle|$now_ms|$event_token|$session|$reason"
+
+      verdict=$(tmux if-shell -F -t "$TMUX_PANE" "#{==:#{@holy_agent_state_v1},$previous}" \
+        "set-option -p -t '$TMUX_PANE' @holy_agent_state_v1 '$wire' ; display-message -p HOLY_APPLIED" \
+        "display-message -p HOLY_CONFLICT" 2>/dev/null || true)
+      case "$verdict" in
+        HOLY_APPLIED)
+          latest_persisted=1
+          break
+          ;;
+        HOLY_CONFLICT)
+          if [ "$progress" -eq 1 ]; then
+            mirror_state || exit 1
+            exit 0
+          fi
+          refused=1
+          refused_value=$previous
+          ;;
+        *)
+          # tmux gave no verdict, so nothing was written.
+          break
+          ;;
+      esac
+    done
+    if [ -n "$refusal" ]; then
+      # The reason only. The register's value is never echoed.
+      printf 'Holy agent state: %s; nothing was written.\n' "$refusal" >&2
     fi
 
-    latest_persisted=0
     finish_persisted=1
     use_persisted=1
-    if [ -n "${TMUX_PANE:-}" ] && command -v tmux >/dev/null 2>&1; then
-      if [ "$progress" -eq 1 ]; then
-        # Another hook may have committed while this one ran. Progress only
-        # restates the fact it was measured against; when the register has
-        # moved on, the newer fact stands and this report is dropped.
-        current=$(tmux show-options -pqv -t "$TMUX_PANE" @holy_agent_state_v1 2>/dev/null || true)
-        if [ "$current" != "$previous" ]; then
-          mirror_state || exit 1
-          exit 0
-        fi
+    if [ "$lifecycle" = "finished" ]; then
+      finish_persisted=0
+      if [ "$latest_persisted" -eq 1 ] \
+        && tmux set-option -pq -t "$TMUX_PANE" @holy_agent_last_finished_v1 "$wire" 2>/dev/null; then
+        finish_persisted=1
       fi
-      if tmux set-option -pq -t "$TMUX_PANE" @holy_agent_state_v1 "$wire" 2>/dev/null; then
-        latest_persisted=1
-      fi
-      if [ "$lifecycle" = "finished" ]; then
-        finish_persisted=0
-        if [ "$latest_persisted" -eq 1 ] \
-          && tmux set-option -pq -t "$TMUX_PANE" @holy_agent_last_finished_v1 "$wire" 2>/dev/null; then
-          finish_persisted=1
-        fi
-      fi
-      if [ "$reason" = "user-prompt" ]; then
-        use_persisted=0
-        if [ "$latest_persisted" -eq 1 ] \
-          && tmux set-option -pq -t "$TMUX_PANE" @holy_agent_last_used_v1 "$wire" 2>/dev/null; then
-          use_persisted=1
-        fi
+    fi
+    if [ "$reason" = "user-prompt" ]; then
+      use_persisted=0
+      if [ "$latest_persisted" -eq 1 ] \
+        && tmux set-option -pq -t "$TMUX_PANE" @holy_agent_last_used_v1 "$wire" 2>/dev/null; then
+        use_persisted=1
       fi
     fi
 

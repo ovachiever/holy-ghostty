@@ -255,8 +255,8 @@ struct HolyRemoteAgentStateBridgeServiceTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.openCodeURL.path))
     }
 
-    // mn-81584f: the generation 8 helper has to reach hosts that already
-    // run generation 7. The Codex notify block and adapter both carry the
+    // mn-81584f: the new helper has to reach hosts that already run
+    // generation 7. The Codex notify block and adapter both carry the
     // generation in their marker, and the transaction recognized only the
     // current one, so every such host read "blocked" and could not upgrade.
     @Test func aHostOnThePreviousGenerationUpgradesInPlaceAndKeepsItsOwnSettings() async throws {
@@ -444,11 +444,15 @@ private final class Fixture {
         case futureGeneration
     }
 
-    /// Rewrites every Holy-owned artifact as the previous generation left
-    /// it: the same files under the older marker, and a helper whose body
-    /// differs (generation 7's did).
+    /// The generation hosts run today, read from the installed helper's
+    /// marker on 2026-11-06. It is two behind the current one: generation 8
+    /// did not pass independent review.
+    static let installedGeneration = 7
+
+    /// Rewrites every Holy-owned artifact as that generation left it: the
+    /// same files under the older marker, and a helper whose body differs.
     func rewindToPreviousGeneration() throws {
-        let previous = HolyAgentStateBridge.generationVersion - 1
+        let previous = Self.installedGeneration
         try restamp(helperURL, prefix: HolyAgentStateBridge.helperOwnershipMarkerPrefix, generation: previous)
         try write(
             try String(contentsOf: helperURL, encoding: .utf8) + "# body as generation \(previous) wrote it\n",
@@ -484,7 +488,7 @@ private final class Fixture {
                 helperURL,
                 prefix: HolyAgentStateBridge.helperOwnershipMarkerPrefix,
                 generation: HolyAgentStateBridge.generationVersion + 1,
-                from: HolyAgentStateBridge.generationVersion - 1
+                from: Self.installedGeneration
             )
         }
     }
