@@ -950,6 +950,176 @@ struct HolyHostsRestoreTests {
         await queue.complete(background)
     }
 
+    // MARK: Viewer turnover during a question
+
+    /// Replaces the roster's terminal for one record the way converge or a
+    /// repair does: a new session object for the same record, with a new
+    /// viewer, admitted by the fixture's own pane queue.
+    @MainActor
+    private func replaceViewer(
+        of sessionID: UUID, in fixture: HolyHostsStoreFixture
+    ) async throws -> HolySession {
+        let store = fixture.store
+        let old = try #require(store.sessions.first { $0.id == sessionID })
+        let app = try #require(fixture.host.ghostty.app)
+        let replacement = HolySession(record: old.record, app: app, environment: fixture.viewers.environment)
+        store.applySessionStoreStateForTesting(.init(
+            sessions: store.sessions.map { $0.id == sessionID ? replacement : $0 },
+            savedTemplates: [], archivedSessions: [],
+            selectedSessionID: nil, selectedArchivedSessionID: nil
+        ))
+        await fixture.viewers.panePool.launches.complete(old.viewerID)
+        _ = await holyHostsWait { replacement.viewerState == .running }
+        return replacement
+    }
+
+    /// Independent review, 2026-11-06 (viewer turnover): while the host is
+    /// being asked about a terminal, another path replaces it. The answer is
+    /// about the old viewer. The replacement is asked about in its own
+    /// right before anything is decided, whatever the old answer was.
+    @Test(arguments: ["attached", "prepared"])
+    func aViewerReplacedDuringItsQuestionIsAskedAboutBeforeAnyDecision(oldAnswer: String) async throws {
+        let reconnects = HolyHostsDeliveryLog()
+        let fixture = try HolyHostsStoreFixture(reconnectRemoteSession: { _ in
+            reconnects.record("reconnect")
+            return true
+        })
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let route = host.normalized().sshDestination
+        let row = fixture.remote("studio-turnover", on: host, identity: fixture.identity("$75"), attached: 1)
+        store.hosts.setSessions([row], for: .remote(host.id))
+        fixture.server.script(row.id, .present(attachedClientCount: 0))
+        fixture.server.scriptViewer(route: route, "attached")
+        _ = await store.restoreDiscoveredSession(row, on: host)
+        let first = try #require(fixture.session(named: row.sessionName))
+        let old = first.viewerID
+        let replaced = HolyHostsDeliveryLog()
+
+        // The next question is answered for the old viewer, but by the time
+        // the answer lands the record has a new one, which is attached.
+        fixture.server.script(row.id, .present(attachedClientCount: 1))
+        fixture.server.scriptViewer(route: route, oldAnswer, "attached")
+        fixture.server.whileAnsweringViewer { [self] in
+            guard replaced.recorded.isEmpty else { return }
+            replaced.record("once")
+            _ = try? await self.replaceViewer(of: first.id, in: fixture)
+        }
+        let outcome = await store.restoreDiscoveredSession(row, on: host)
+        fixture.server.whileAnsweringViewer(nil)
+
+        let current = try #require(fixture.session(named: row.sessionName))
+        #expect(current.viewerID != old, "The terminal was replaced during the question")
+        #expect(fixture.server.viewerQuestions.suffix(2) == [old, current.viewerID],
+                "The replacement was asked about in its own right")
+        #expect(outcome == .opened(sessionID: first.id), "An attached replacement is opened, not restarted")
+        #expect(reconnects.recorded.isEmpty, "The old answer \(oldAnswer) authorized nothing about the replacement")
+        #expect(store.hosts.status(for: row.id) == .open, "The proof is about the replacement")
+        await fixture.viewers.panePool.launches.complete(current.viewerID)
+    }
+
+    /// The same turnover, and the replacement turns out not to be attached:
+    /// the ordinary reconnection still runs, for the viewer that was asked,
+    /// and only after it was asked.
+    @Test func aReplacementFoundDisconnectedIsReconnectedAfterItsOwnQuestion() async throws {
+        let reconnects = HolyHostsDeliveryLog()
+        let later = HolyHostsStoreLater()
+        let fixture = try HolyHostsStoreFixture(reconnectRemoteSession: { sessionID in
+            // What is reconnected, and whether the host had been asked about
+            // it by then.
+            if let fixture = later.fixture,
+               let viewer = fixture.store.sessions.first(where: { $0.id == sessionID })?.viewerID {
+                let asked = fixture.server.viewerQuestions.contains(viewer)
+                reconnects.record(viewer.uuidString + (asked ? " asked first" : " never asked"))
+            }
+            return true
+        })
+        defer { fixture.close() }
+        let store = fixture.store
+        later.fixture = fixture
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let route = host.normalized().sshDestination
+        let row = fixture.remote("studio-turnover-2", on: host, identity: fixture.identity("$76"), attached: 1)
+        store.hosts.setSessions([row], for: .remote(host.id))
+        fixture.server.script(row.id, .present(attachedClientCount: 0))
+        fixture.server.scriptViewer(route: route, "attached")
+        _ = await store.restoreDiscoveredSession(row, on: host)
+        let first = try #require(fixture.session(named: row.sessionName))
+        let old = first.viewerID
+        let replaced = HolyHostsDeliveryLog()
+
+        fixture.server.script(row.id, .present(attachedClientCount: 1))
+        // Old viewer: not attached. Replacement: not attached either, and
+        // attached once it has been reconnected.
+        fixture.server.scriptViewer(route: route, "prepared", "prepared", "attached")
+        fixture.server.whileAnsweringViewer { [self] in
+            guard replaced.recorded.isEmpty else { return }
+            replaced.record("once")
+            _ = try? await self.replaceViewer(of: first.id, in: fixture)
+        }
+        let outcome = await store.restoreDiscoveredSession(row, on: host)
+        fixture.server.whileAnsweringViewer(nil)
+
+        let current = try #require(fixture.session(named: row.sessionName))
+        #expect(current.viewerID != old)
+        #expect(Array(fixture.server.viewerQuestions.suffix(3).prefix(2)) == [old, current.viewerID])
+        #expect(reconnects.recorded == [current.viewerID.uuidString + " asked first"],
+                "Only the viewer that was asked about is reconnected, after its question")
+        #expect(outcome == .restored(sessionID: first.id))
+        await fixture.viewers.panePool.launches.complete(current.viewerID)
+    }
+
+    /// A terminal replaced again while its replacement is being asked about
+    /// is left exactly as it is.
+    @Test func aTerminalReplacedTwiceDuringItsQuestionsIsLeftAlone() async throws {
+        let reconnects = HolyHostsDeliveryLog()
+        let fixture = try HolyHostsStoreFixture(reconnectRemoteSession: { _ in
+            reconnects.record("reconnect")
+            return true
+        })
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let route = host.normalized().sshDestination
+        let row = fixture.remote("studio-turnover-3", on: host, identity: fixture.identity("$77"), attached: 1)
+        store.hosts.setSessions([row], for: .remote(host.id))
+        fixture.server.script(row.id, .present(attachedClientCount: 0))
+        fixture.server.scriptViewer(route: route, "attached")
+        _ = await store.restoreDiscoveredSession(row, on: host)
+        let first = try #require(fixture.session(named: row.sessionName))
+        // Every viewer the record has had, oldest first.
+        let seen = HolyHostsDeliveryLog()
+        seen.record(first.viewerID.uuidString)
+
+        fixture.server.script(row.id, .present(attachedClientCount: 1))
+        fixture.server.scriptViewer(route: route, "prepared")
+        fixture.server.whileAnsweringViewer { [self] in
+            if let replacement = try? await self.replaceViewer(of: first.id, in: fixture) {
+                seen.record(replacement.viewerID.uuidString)
+            }
+        }
+        let outcome = await store.restoreDiscoveredSession(row, on: host)
+        fixture.server.whileAnsweringViewer(nil)
+
+        guard case .failed(.hostUnavailable) = outcome else {
+            Issue.record("A terminal that keeps changing is refused, got \(outcome)")
+            return
+        }
+        let viewers = seen.recorded
+        #expect(viewers.count == 3, "Replaced during the first question and again during the second")
+        #expect(fixture.server.viewerQuestions.suffix(2).map(\.uuidString) == Array(viewers.prefix(2)))
+        #expect(reconnects.recorded.isEmpty, "Nothing was reconnected")
+        #expect(fixture.session(named: row.sessionName)?.viewerID.uuidString == viewers.last,
+                "The latest terminal is untouched")
+        if let last = viewers.last.flatMap(UUID.init(uuidString:)) {
+            await fixture.viewers.panePool.launches.complete(last)
+        }
+    }
+
     /// Second review, 2026-11-06: a roster record Holy is still creating must
     /// never be "restored" into existence from a Hosts row.
     @Test func aRecordStillBeingCreatedIsNotRestored() async throws {

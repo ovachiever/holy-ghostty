@@ -3089,15 +3089,33 @@ final class HolyWorkspaceStore: ObservableObject {
                 return .failed(.creationPending(title: existing.displayTitle))
             }
             let existingID = existing.id
-            let askedViewer = existing.viewerID
-            let evidence = await hostsViewerEvidence(existing, target: target, attachedClientCount: attachedClientCount)
-            // Another path may have replaced the session object while the
-            // host was asked. The record is the same; its viewer may not be.
-            guard let current = sessions.first(where: { $0.id == existingID }) else {
+            var askedViewer = existing.viewerID
+            var evidence = await hostsViewerEvidence(existing, target: target, attachedClientCount: attachedClientCount)
+            // Another path may have replaced the session object, and with it
+            // the viewer, while the host was asked. The record is the same;
+            // the answer is about the viewer it was asked for, and it says
+            // nothing about a replacement. A replacement is asked about in
+            // its own right, once: a terminal that changes again during that
+            // question is left exactly as it is.
+            guard var current = sessions.first(where: { $0.id == existingID }) else {
                 return .failed(.closedBeforeConnecting)
             }
+            if current.viewerID != askedViewer {
+                askedViewer = current.viewerID
+                evidence = await hostsViewerEvidence(current, target: target, attachedClientCount: attachedClientCount)
+                guard let replacement = sessions.first(where: { $0.id == existingID }) else {
+                    return .failed(.closedBeforeConnecting)
+                }
+                guard replacement.viewerID == askedViewer else {
+                    return .failed(.hostUnavailable(
+                        host: target.hostLabel,
+                        detail: "The terminal was replaced while the host was asked about it, twice. Retry."
+                    ))
+                }
+                current = replacement
+            }
             switch evidence {
-            case .connected where current.viewerID == askedViewer:
+            case .connected:
                 hostsUnprovenViewers[target.rowID] = nil
                 if hosts.containsRow(target.rowID) { hostsConfirmedViewers[target.rowID] = (askedViewer, .now) }
                 return .opened(sessionID: existingID)
@@ -3106,7 +3124,7 @@ final class HolyWorkspaceStore: ObservableObject {
                 // be working. Nothing is detached or restarted on a question
                 // that went unanswered.
                 return .failed(.hostUnavailable(host: target.hostLabel, detail: detail))
-            case .connected, .notConnected:
+            case .notConnected:
                 break
             }
             if current.viewerState == .starting {

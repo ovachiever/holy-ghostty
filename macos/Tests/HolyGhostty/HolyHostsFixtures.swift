@@ -160,6 +160,7 @@ final class HolyHostsServerScript: @unchecked Sendable {
     private var viewerStatusCounts: [String: Int] = [:]
     private var askedViewers: [UUID] = []
     private var remoteReconnects: [UUID] = []
+    private var beforeViewerAnswer: (@MainActor @Sendable () async -> Void)?
 
     /// The answers for one row, in order, counted from this call. The last
     /// one repeats.
@@ -189,6 +190,12 @@ final class HolyHostsServerScript: @unchecked Sendable {
         viewerStatuses[route] = statuses
         viewerStatusCounts[route] = 0
         lock.unlock()
+    }
+
+    /// Runs on the main actor before each answer about a viewer, so a test
+    /// can change the roster while the host is being asked.
+    func whileAnsweringViewer(_ action: (@MainActor @Sendable () async -> Void)?) {
+        lock.withLock { beforeViewerAnswer = action }
     }
 
     /// Every viewer Host Link was asked about, in order.
@@ -254,7 +261,10 @@ final class HolyHostsServerScript: @unchecked Sendable {
     ) -> HolyHostsRestoreDependencies {
         HolyHostsRestoreDependencies(
             observeTarget: { [self] in await observe($0) },
-            remoteViewerStatus: { [self] route, _, viewer in try viewerStatus(route: route, viewer: viewer) },
+            remoteViewerStatus: { [self] route, _, viewer in
+                if let action = lock.withLock({ beforeViewerAnswer }) { await action() }
+                return try viewerStatus(route: route, viewer: viewer)
+            },
             // Never nil: with no stand-in the store would run its own remote
             // repair, which talks to Host Link. A fixture that scripts no
             // reconnection declines it.
@@ -411,4 +421,11 @@ func holyHostsTmuxSocketFiles() -> Set<String> {
     let root = ProcessInfo.processInfo.environment["TMUX_TMPDIR"] ?? "/private/tmp"
     let directory = root + "/tmux-\(getuid())"
     return Set((try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [])
+}
+
+/// A fixture reference a closure can read once the fixture it is part of
+/// exists.
+@MainActor
+final class HolyHostsStoreLater {
+    var fixture: HolyHostsStoreFixture?
 }
