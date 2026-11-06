@@ -7,7 +7,7 @@ base_commit: 44ecff52a5b38c80955cfa53d7bae9e714a2469c
 scope: '[P1][HOSTS] Finish late-review restore corrections and independent acceptance'
 inputs:
 - Coordinator review 2026-11-06; late secondary review of mn-bad108 after df61a8587 source acceptance
-binding: sha256:d2faa818e030da7ebf8e05c597c73dcbefb82c16d9cd69679669b307ae59531e
+binding: sha256:a447756a5815de4ffb77e5c2392211dcbd44e900b6212548c4a3f5d3f97bea28
 ---
 
 # Handoff: [P1][HOSTS] Finish late-review restore corrections and independent acceptance
@@ -57,9 +57,10 @@ Source on `main`, not pushed, no PR:
 
 - `333195644a81e6e91c9d926070d935946892b493`, the late-review corrections. It carries the trailer `Manna: mn-bad108` because it was committed before this item existed and before I knew `mn-bad108` had been closed.
 - `062c252d0`, the source-ownership pin, trailer `Manna: mn-08f9f5`.
-- `5139bc5b2c29165505ed9198cd9924ba734a647c`, the last two points of the secondary review: a pane already queued is moved ahead, and the remote proof is held to the row's incarnation. **This is the revision to review**, and the one the final receipts ran on.
+- `5139bc5b2c29165505ed9198cd9924ba734a647c`, the last two points of the secondary review: a pane already queued is moved ahead, and the remote proof is held to the row's incarnation.
+- `fed2f088ad4846b87133e687feb3f6ba43ce86a1`, the viewer-turnover correction from the independent executed finding (`drp-005a6c7d2151` r2, `viewer-turnover-review.md`), with its three race regressions. **This is the revision to review**, and the one the final receipts ran on. It is separate from the queue-priority correction in `5139bc5b2`.
 
-They sit on `0c38ef2b3` and `44ecff52a` from the indicator lane, which touch none of these files. This return was first sealed at `e292e0a1d` and is resealed here for `5139bc5b2`; the reader's own messages reached me only afterwards, and two of its points were still open.
+They sit on `0c38ef2b3` and `44ecff52a` from the indicator lane, which touch none of these files. This return was first sealed at `e292e0a1d`, resealed for `5139bc5b2` at `d3e8bd7d4`, and is resealed here for `fed2f088a`. The `5139bc5b2` return said L5 was fixed with no test; the reviewer's probe showed it was not fixed where it mattered. That statement is corrected below.
 
 One correction to my own record: I resealed and committed the `mn-bad108` work order at 14:22 (`4912f274a`) without noticing the item had been closed at 20:10:58Z. That changed a closed item's seal. Its work order is now restored byte for byte to the accepted `d9834905a` text and its seal is again `sha256:e2ff829037965d837eb65d0f026b1457f93b64d14677e8c7a494f00022ce0570`. The later material lives here instead.
 
@@ -73,7 +74,7 @@ The reader inspected `077c0ee57`, read-only. I checked each finding against the 
 | M2 | A queued remote pane had no user priority and its queue wait was charged to the attach budget, reported as a started terminal that failed. | **Fixed.** Hosts adoptions take a user's turn in the pane queue, and a pane Holy had already queued in the background is given one when the user restores it (`5139bc5b2`). Queue wait and attach each get one request's budget, the attach's from the moment its process starts. A pane that has not had its turn says so (`stillQueued`). | `aRestoreWaitingItsTurnSaysSoAndGoesAheadOfBackgroundOpenings`, reverted; `aPaneAlreadyQueuedTakesAUsersTurnWhenRestored`, reverted on its own in run `red-03-promotion-reverted` (1 failed, 30 passed) |
 | M3 | A list that starts empty is ordered by census facts and not re-ordered when details land. | **Retained, by the work order.** Rows hold their place through initial discovery. The order is refreshed when Hosts opens, on Refresh and on a host switch. No first-fill sort was added. | `aRowKeepsItsPlaceWhileItsDetailsArrive` |
 | M4 | A thrown viewer check was read as "not attached", so `Open` on a working remote terminal could detach and restart it. | **Fixed.** Unanswered is its own result: nothing is touched, the row says the host did not answer. | `aViewerQuestionThatGoesUnansweredChangesNothing`, reverted |
-| L5 | An object-identity check after an await read a session replaced by another path as closed or exited. | **Fixed.** The record is found again by id; a proof about a replaced viewer returns to the loop. | no test of its own |
+| L5 | An object-identity check after an await read a session replaced by another path as closed or exited. | **Corrected at `fed2f088a`, after an executed finding.** My `5139bc5b2` return called this fixed with no test. That was true only of the confirmation loop, which finds the record again by id and keeps polling when the viewer has changed. The decision in `performHostsRestore` still acted on the answer about the old viewer: an attached replacement inherited the old viewer's proof and was reported Open unasked, and a disconnected old answer reconnected the replacement unasked. The reviewer's `viewer-turnover.py` failed both replacement cases at `5139bc5b2`. Now the record is found again after the await; a changed viewer is asked about once, in its own right; a record that changes again during that question is refused with its own reason and left as it is. | `aViewerReplacedDuringItsQuestionIsAskedAboutBeforeAnyDecision` (old answer attached, and prepared), `aReplacementFoundDisconnectedIsReconnectedAfterItsOwnQuestion`, `aTerminalReplacedTwiceDuringItsQuestionsIsLeftAlone`; all three reverted in `red-05-turnover-reverted` |
 | L6 | `.opened` recorded no proof. | **Already fixed** in `df61a8587`. | `aRemoteRestoreThatIsNeverConfirmedKeepsItsFailureWhileAnotherClientIsAttached` |
 | L7 | A reconnect of a session Holy created reused a launch that may create the session. | **Fixed.** A reconnect from Hosts runs its viewer attach-only; the stored record is unchanged. | `aReconnectFromHostsOnlyEverAttaches`, reverted |
 | L8 | A refusal could show an older note left on the row. | **Fixed.** Only a reason this attempt produced is shown. | no test of its own |
@@ -102,7 +103,23 @@ Tests the reader called unable to fail:
 | Fixture stores asked macOS for notification permission | **Fixed.** Run 25 has no such request. |
 | Profile suite keeps production dependencies | **Retained.** The file must compile on the unmodified tree to be the same file on both sides; it creates no host and no session, and its runs leave the debug container untouched. |
 | Pixel comparison could flake with overlay scrollers | **Not reproduced** in any run from 11 to 25. |
-| Not covered: a session object replaced during verification | **Still not covered** (L5 has no test of its own). |
+| Not covered: a session object replaced during verification | **Covered at `fed2f088a`.** The fixture's `whileAnsweringViewer` runs a main-actor action before each answer about a viewer, so a test replaces the roster object inside the question, deterministically, with the record's own launch spec and a viewer admitted by the fixture's pane queue. |
+
+### Viewer turnover: the executed finding
+
+The reviewer extracted `performHostsRestore` from `5139bc5b2`, compiled it against inert stubs, and replaced the roster object inside the evidence call. Both replacement cases reconnected a viewer nobody had asked about (`viewer-turnover-5139.log`, receipt `viewer-turnover-1793997453981210000`). My 65 tests passed on that revision because none of them changed the roster between the question and the decision.
+
+`fed2f088a` changes the existing-record branch only. After the evidence await the record is found again by id. If its viewer is the one that was asked about, the answer stands. If not, the replacement is asked about once, in its own right; if the record has changed again by then, the restore is refused with its own reason ("The terminal was replaced while the host was asked about it, twice. Retry.") and nothing is touched. Only an answer about the current viewer decides: attached opens it and records the proof for that viewer, so the row says Open; not attached runs the ordinary reconnection for that viewer. The unanswered case is unchanged. The probe's anchors and stubs needed no change: the method still begins at `private func performHostsRestore(` and ends at the roster-record comment, and it uses no new case or dependency.
+
+Three regressions, all in `HolyHostsRestoreTests`, each a real store with the fixture's inert dependencies:
+
+| Test | Old answer | Replacement | Expected, and checked |
+| --- | --- | --- | --- |
+| `aViewerReplacedDuringItsQuestionIsAskedAboutBeforeAnyDecision`, two cases | attached; prepared | attached | questions `[old, new]`, `.opened`, no reconnect, row `.open` |
+| `aReplacementFoundDisconnectedIsReconnectedAfterItsOwnQuestion` | prepared | prepared, then attached after the reconnect | questions `[old, new, new]`, exactly one reconnect, of the new viewer, recorded as already asked about at that moment; `.restored` |
+| `aTerminalReplacedTwiceDuringItsQuestionsIsLeftAlone` | prepared | replaced again during its own question | `.failed(.hostUnavailable)`, no reconnect, the third viewer untouched |
+
+Mutation, honestly: the first reverted run (`red-04-turnover-reverted`, the `5139bc5b2` store with the new tests) failed only two of the three. The disconnected-replacement test checked which viewer was reconnected and not whether it had been asked about first, and the old code reconnects the same viewer, only unasked. The reconnect stand-in now records whether the host had been asked about that viewer at the moment of the reconnect ("asked first" / "never asked"); `red-05-turnover-reverted` fails all three, the disconnected one with "never asked", the reviewer's finding in the fixture's own words.
 
 ### The source-ownership pin
 
@@ -111,7 +128,7 @@ Tests the reader called unable to fail:
 The old expectation named a call site; the contract is the conditional in front of it. `062c252d0` pins the contract where it now lives: the conditional `shouldDefer || queuePane ? nil :` in front of the environment's configuration, a queued pane rendering its command only inside its opening permit, the environment's production value as the one place the builder is asked, and production as the default for every session and supervisor.
 
 - Before, on `333195644`: `/usr/bin/python3 -B -m unittest discover -s macos/Tests/HostLink -p test_source_ownership.py` ran 9 tests, **1 failed**.
-- After, on `062c252d0` and again on `5139bc5b2`: 9 tests, **OK**.
+- After, on `062c252d0`, again on `5139bc5b2`, and again on `fed2f088a`: 9 tests, **OK**.
 - In scratch copies of the tree, never the lane itself, the updated test **fails** when the conditional is removed, when production stops asking the builder, and when production stops being the default.
 
 I ran only that file. The other Host Link Python suites start and stop tmux servers and were not run.
@@ -122,6 +139,13 @@ Same machine and command as the `mn-bad108` return: Mac Studio M3 Ultra, 256 GB,
 
 | Run | Tree | What | Result |
 | --- | --- | --- | --- |
+| `run-31-viewer-turnover` | `fed2f088a` (the working tree whose bytes were committed; store sha256 `4036385f7ad50ab4…`) | `HolyHostsDiscoveryTests`, `HolyHostsPresentationTests`, `HolyHostsRestoreTests`, `HolyHostsSheetTests` | **68 of 68 passed**, 76 runs, 0 failed, 0 skipped; both cases of the parameterized turnover test ran |
+| `red-05-turnover-reverted` | `fed2f088a` tests, the `5139bc5b2` store | `HolyHostsRestoreTests` | 31 passed, **3 failed** as intended |
+| `red-04-turnover-reverted` | the same, before the disconnected test was tightened | `HolyHostsRestoreTests` | 32 passed, 2 failed: the weak test, since corrected |
+| `run-30-viewer-turnover` | the fix and the tests before that tightening | the same four suites | 68 of 68 passed |
+| static pin | `fed2f088a` | `test_source_ownership.py` | 9 of 9 passed |
+| reviewer's `viewer-turnover.py`, unmodified | `HOLY_HOSTS_REVIEW_REVISION=fed2f088a`; method sha256 `c43ad52d479a1746…` | stable connected, stable disconnected, replaced connected, replaced disconnected | exit 0, **4 of 4**; receipt `hosts-feedback/viewer-turnover-1794005621191958000/receipt.json` |
+| reviewer's `probe.py`, unmodified | `fed2f088a` store file, sha256 `4036385f7ad50ab4…`; row-status method sha256 unchanged `926f9eb6636c6598…` | the four row-label cases | exit 0, 4 of 4; `.dev/mn-bad108/evidence/reviewer-probe-on-fed2f088a/probe.log` |
 | `run-28-5139bc5b2` | `5139bc5b2` | `HolyHostsDiscoveryTests`, `HolyHostsPresentationTests`, `HolyHostsRestoreTests`, `HolyHostsSheetTests` | **65 of 65 passed**, 0 failed, 0 skipped |
 | `run-29-profile-5139bc5b2` | `5139bc5b2` | `HolyHostsProfileTests`, a measurement | completed, machine at load 11 to 13 |
 | `red-03-promotion-reverted` | `5139bc5b2` tests, the promotion removed from the store | `HolyHostsRestoreTests` | 30 passed, **1 failed** as intended |
@@ -144,7 +168,7 @@ Profile on `5139bc5b2`, at the same machine load as the baseline run (11 to 13 a
 
 Still measurable after: once per refresh the worst scroll gap is 29 to 43 ms, a search edit during a refresh at 200 sessions costs up to 41 ms of main-queue delay, and idle scrolling delivers every step with a p95 delay of 10 to 12 ms against 4 to 9 ms before. Tables for every revision: `.dev/mn-bad108/evidence/profile-before-after.md`.
 
-Compiled only: the whole `GhosttyTests` target builds on `5139bc5b2`. No other suite was executed.
+Compiled only: the whole `GhosttyTests` target builds on `fed2f088a` (every `xcodebuild test` above compiles the whole target before `-only-testing` selects what runs). No other suite was executed.
 
 ### Passed on, not mine
 
@@ -158,7 +182,7 @@ The debug-database incident is unchanged and its report stands: `.dev/mn-bad108/
 
 ### Remaining
 
-- Independent review of `333195644`, `062c252d0` and `5139bc5b2`.
+- Independent review of `333195644`, `062c252d0`, `5139bc5b2` and `fed2f088a`.
 - Rebuild of the combined candidate from the accepted revision, by the coordinator.
 - Installed acceptance under `mn-b6f422` and the existing release gates, on Erik's separate authorization.
 - Open for a lane allowed to run tmux: a census that reports the live pane path, and a local incarnation identity.
