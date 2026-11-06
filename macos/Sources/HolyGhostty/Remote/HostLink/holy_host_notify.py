@@ -5,7 +5,26 @@ socket per session (docs: cross-session-messaging, "The session's inbox
 socket"); the runtime reads a JSON line arriving there between tool calls, or
 starts a new turn with it when the session is idle, and drops a frame whose
 `session_id` is not the receiving session's own id. Holy's local runner and the
-Host Link helper (`session.notify`) share this one implementation. Python 3.9+.
+Host Link helper (`session.notify`, `session.notifyReceipt`) share this one
+implementation. Python 3.9+.
+
+Four facts stay separate and only the first is ever claimed here:
+1. socket write: this program wrote one request's frame to the socket the
+   recipient process owns. The send record below is the evidence, keyed by the
+   request id and naming the frame.
+2. runtime receipt: the runtime gives a sender no delivery receipt, and the
+   recipient's inbound-message settings can hold or refuse the frame (docs:
+   "Control inbound messages"). Nothing here observes it, so nothing claims it.
+3. worker acknowledgment and 4. resolution: Coord's own `drop ack` and
+   `drop resolve`, written by the worker and never by a host.
+
+The send record is the host's own send journal (coord-wake/1, host obligation
+1), kept where the socket lives so it outlives the consumer that asked. One
+file per request id is published exclusively, with its content complete,
+immediately before the socket is opened: at most one delivery ever sends for a
+request id. A request with no record can be sealed unsent, exclusively, which
+makes "not sent" a fact the store enforces rather than an inference from
+silence. Unrelated terminal activity is never evidence of anything.
 """
 import json
 import os
@@ -17,7 +36,8 @@ import sys
 import time
 import uuid
 
-NOTIFY_CONTRACT = "holy-notify/1"
+NOTIFY_CONTRACT = "holy-notify/2"
+NOTIFY_MODES = ("deliver", "receipt", "store")
 # Runtimes with a documented inbox channel. Every other runtime stays pending
 # with a reason; terminal text is never a delivery channel here.
 NOTIFY_INBOX_RUNTIMES = ("claude",)
@@ -33,14 +53,19 @@ NOTIFY_BYPASS_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-sk
 NOTIFY_LIFECYCLE_READY = ("finished", "failed", "idle")
 NOTIFY_SHELLS = ("zsh", "bash", "fish", "sh", "dash", "tcsh", "csh", "ksh", "login")
 NOTIFY_PANE_FIELDS = ("pane_id", "pane_dead", "pane_pid", "pane_current_command", "session_id", "session_name",
-                      "@holy_agent_state_v1", "@holy_agent_last_used_v1", "@holy_harness_identity_v1", "@holy_runtime")
-# Host Link's diagnostic retention bound (POLICY.md: 4,096-byte diagnostic prefix); an inbox reply is diagnostic.
-NOTIFY_REPLY_BYTES = 4096
+                      "@holy_agent_state_v1", "@holy_harness_identity_v1", "@holy_runtime")
 # The versioned note/title register bound the helper already enforces for metadata values (holy_host_agent.metadata).
 NOTIFY_INSTRUCTION_BYTES = 4096
 NOTIFY_MIN_SHARED_HEX = 12  # coord publishes a 12-hex session key; see HolyHarnessSessionIdentity
-# The private operation-lock cancellation polling quantum (POLICY.md: 20 ms), reused for the register watch.
-NOTIFY_POLL_QUANTUM_SECONDS = 0.02
+# Coord mints request ids as "wrq-" plus hex (agent-do `wake_request`); the
+# coord.wake validator enforces the same grammar. It is also a safe file name.
+NOTIFY_REQUEST_ID = r"wrq-[0-9a-f]{1,64}"
+NOTIFY_STORE_ID = r"[0-9a-f]{32}"  # uuid4().hex
+# The helper's private mode-0700 state directory (POLICY.md) and the send records inside it.
+NOTIFY_STATE_DIRECTORY = "~/.holy-host-link"
+NOTIFY_RECORD_DIRECTORY = "notify"
+NOTIFY_STORE_FILE = "store.json"
+NOTIFY_DELIVER_KEYS = ("pane", "runtime", "expected_pid", "expected_pid_start", "expected_session", "instruction", "request_id")
 
 
 class NotifyError(Exception):
@@ -51,30 +76,37 @@ class NotifyError(Exception):
 
 def notify_request(value):
     """Typed request. Strings only; nothing here is shell syntax."""
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or value.get("mode") not in NOTIFY_MODES:
         raise NotifyError("invalid_notify_request", "admission")
-    required = {"pane", "runtime", "expected_pid", "expected_pid_start", "expected_session", "instruction",
-                "request_id", "mode"}
-    optional = {"tmux_session_id", "sent_at_ms", "confirm_ms", "budget_ms", "tmux_prefix"}
+    mode = value["mode"]
+    required = {"mode"} | {"deliver": set(NOTIFY_DELIVER_KEYS), "receipt": {"request_id"}, "store": set()}[mode]
+    optional = {"budget_ms"} | {"deliver": {"tmux_session_id", "tmux_prefix", "expected_store"},
+                                "receipt": {"expected_store"}, "store": set()}[mode]
     if not required.issubset(value) or set(value) - required - optional:
         raise NotifyError("invalid_notify_request", "admission")
-    for key in required | (optional - {"tmux_prefix"}):
+    for key in (required | optional) - {"tmux_prefix"}:
         if key in value and (not isinstance(value[key], str) or "\x00" in value[key]):
             raise NotifyError("invalid_notify_request", "admission")
-    if not re.fullmatch(r"%[0-9]+", value["pane"]) or value["mode"] not in ("deliver", "reconcile") \
+    if "request_id" in value and not re.fullmatch(NOTIFY_REQUEST_ID, value["request_id"]):
+        raise NotifyError("invalid_notify_request", "admission")
+    if value.get("expected_store") and not re.fullmatch(NOTIFY_STORE_ID, value["expected_store"]):
+        raise NotifyError("invalid_notify_request", "admission")
+    if value.get("budget_ms") and not re.fullmatch(r"[0-9]{1,19}", value["budget_ms"]):
+        raise NotifyError("invalid_notify_request", "admission")
+    if mode != "deliver":
+        return value
+    # A delivery names the exact recipient incarnation Coord pinned in its
+    # dispatch receipt. Every part is required: a missing one is refused, never
+    # filled in from whatever the terminal holds now.
+    if not re.fullmatch(r"%[0-9]+", value["pane"]) \
             or not re.fullmatch(r"[1-9][0-9]{0,9}", value["expected_pid"]) \
             or not value["expected_pid_start"].strip() \
-            or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", value["request_id"]) \
+            or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", value["expected_session"]) \
             or not value["instruction"].strip() or len(value["instruction"].encode("utf-8")) > NOTIFY_INSTRUCTION_BYTES \
             or any(ord(char) < 32 and char not in "\n\t" for char in value["instruction"]):
         raise NotifyError("invalid_notify_request", "admission")
-    if value["expected_session"] and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", value["expected_session"]):
-        raise NotifyError("invalid_notify_request", "admission")
     if "tmux_session_id" in value and value["tmux_session_id"] and not re.fullmatch(r"\$[0-9]+", value["tmux_session_id"]):
         raise NotifyError("invalid_notify_request", "admission")
-    for key in ("sent_at_ms", "confirm_ms", "budget_ms"):
-        if key in value and value[key] and not re.fullmatch(r"[0-9]{1,19}", value[key]):
-            raise NotifyError("invalid_notify_request", "admission")
     prefix = value.get("tmux_prefix", ["tmux"])
     if not isinstance(prefix, list) or not prefix or any(not isinstance(item, str) or "\x00" in item for item in prefix):
         raise NotifyError("invalid_notify_request", "admission")
@@ -209,7 +241,7 @@ def notify_envelope_fields(wire):
 
 
 def notify_verify(request, tmux_prefix, environment, deadline):
-    """Every fact re-checked immediately before the transport is touched. Raises NotifyError."""
+    """Every fact of the pinned recipient incarnation, re-checked immediately before the transport is touched. Raises NotifyError."""
     pid = int(request["expected_pid"])
     row = notify_pane_row(tmux_prefix, request["pane"], environment, deadline)
     if row["pane_id"] != request["pane"]:
@@ -246,130 +278,284 @@ def notify_verify(request, tmux_prefix, environment, deadline):
         raise NotifyError("lifecycle_source_mismatch")
     if latest[2] not in NOTIFY_LIFECYCLE_READY:
         raise NotifyError("lifecycle_" + latest[2].replace("-", "_"))
+    # The pane's own identity register must name the pinned session. A pane
+    # that publishes no identity is not proof of anything and is refused.
     identity = notify_envelope_fields(row["@holy_harness_identity_v1"])
-    identity_session = identity[5] if identity else ""
-    expected = request["expected_session"]
-    if expected and identity_session and not notify_shares_identity(expected, identity_session):
+    if identity is None or not identity[5]:
+        raise NotifyError("harness_identity_unpublished")
+    if not notify_shares_identity(request["expected_session"], identity[5]):
         raise NotifyError("harness_identity_mismatch")
     socket_path, reason = notify_inbox_socket(pid, deadline)
     if socket_path is None:
         raise NotifyError(reason)
-    return {"row": row, "pid": pid, "pid_start": start, "socket": socket_path,
-            "identity": "register" if identity_session else "process",
-            "lifecycle": latest[2], "pre_used": row["@holy_agent_last_used_v1"]}
+    return {"pid": pid, "pid_start": start, "socket": socket_path, "lifecycle": latest[2], "identity": identity[5]}
 
 
-def notify_frame(request, session_id):
-    frame = {"type": "user", "uuid": str(uuid.uuid5(uuid.NAMESPACE_URL, "holy-notify:" + request["request_id"])),
+def notify_frame_uuid(request_id):
+    """One frame identity per coord request: the send record names it."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "holy-notify:" + request_id))
+
+
+def notify_frame(request):
+    # The runtime drops a frame whose session_id is not its own: a recycled pid
+    # or socket can never receive this message.
+    frame = {"type": "user", "uuid": notify_frame_uuid(request["request_id"]), "session_id": request["expected_session"],
              "message": {"role": "user", "content": request["instruction"]}}
-    if session_id:
-        # The runtime drops a frame whose session_id is not its own: a recycled
-        # pid or socket can never receive this message.
-        frame["session_id"] = session_id
     return json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
 
 
 def notify_send(path, frame, deadline):
-    """One connection, one line, at most once. Returns (state, evidence)."""
+    """One connection, one line, at most once. Returns (state, detail): written, not_written or interrupted."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise NotifyError("deadline_before_start", "admission")
+        return "not_written", "deadline_before_connect"
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     client.settimeout(remaining)
     try:
         try:
             client.connect(path)
         except (FileNotFoundError, ConnectionRefusedError) as error:
-            return "not_sent", "inbox_connect_refused:" + type(error).__name__
+            return "not_written", "inbox_connect_refused:" + type(error).__name__
         except (socket.timeout, OSError) as error:
-            return "not_sent", "inbox_connect_failed:" + type(error).__name__
+            return "not_written", "inbox_connect_failed:" + type(error).__name__
         try:
             client.sendall(frame)
         except (socket.timeout, OSError) as error:
-            # Bytes may have reached the runtime. A missing receipt is unknown.
-            return "unknown", "inbox_send_interrupted:" + type(error).__name__
+            # Bytes may have reached the runtime. This is unknown, never a failure.
+            return "interrupted", "inbox_send_interrupted:" + type(error).__name__
         try:
             client.shutdown(socket.SHUT_WR)
         except OSError:
             pass
-        reply = bytearray()
-        try:
-            client.settimeout(max(0.001, deadline - time.monotonic()))
-            while len(reply) < NOTIFY_REPLY_BYTES:
-                block = client.recv(NOTIFY_REPLY_BYTES - len(reply))
-                if not block:
-                    break
-                reply.extend(block)
-        except (socket.timeout, OSError):
-            pass
-        return "submitted", "inbox_line_written:%d_bytes" % len(frame) + (";reply:" + reply.decode("utf-8", "replace")[:NOTIFY_REPLY_BYTES] if reply else "")
+        return "written", "inbox_line_written:%d_bytes" % len(frame)
     finally:
         client.close()
 
 
-def notify_confirm(tmux_prefix, pane, environment, pre_used, deadline):
-    """Did the runtime's own UserPromptSubmit hook advance the committed-prompt register?"""
-    while True:
-        try:
-            row = notify_pane_row(tmux_prefix, pane, environment, deadline)
-        except NotifyError:
-            return None
-        used = row["@holy_agent_last_used_v1"]
-        if used and used != pre_used:
-            fields = notify_envelope_fields(used)
-            if fields and fields[6] == "user-prompt":
-                return used
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(NOTIFY_POLL_QUANTUM_SECONDS)
+def notify_now_ms():
+    return str(int(time.time() * 1000))
 
 
-def notify_execute(request, tmux_prefix, environment, deadline, dispatching=lambda: None):
-    """Verify, then send once. Result statuses: submitted, not_sent, unknown."""
-    request = notify_request(request)
+def notify_private_directory(path):
+    """A directory only this user can enter, created mode 0700 when absent."""
     try:
-        facts = notify_verify(request, tmux_prefix, environment, deadline)
-    except NotifyError as error:
-        return {"status": "not_sent", "reason": error.code, "contract": NOTIFY_CONTRACT}
-    evidence = "inbox %s; pid %d started %s; pane %s; lifecycle %s; identity %s" % (
-        facts["socket"], facts["pid"], facts["pid_start"], request["pane"], facts["lifecycle"], facts["identity"])
-    if request["mode"] == "reconcile":
-        return notify_reconcile(request, tmux_prefix, environment, facts, evidence)
-    dispatching()
-    state, transport = notify_send(facts["socket"], notify_frame(request, request["expected_session"]), deadline)
-    result = {"status": state, "evidence": evidence + "; " + transport, "contract": NOTIFY_CONTRACT,
-              "sent_at_ms": str(int(time.time() * 1000)), "socket": facts["socket"], "pid": str(facts["pid"])}
-    if state == "submitted":
-        confirm = int(request.get("confirm_ms") or "0") / 1000
-        delivered = notify_confirm(tmux_prefix, request["pane"], environment, facts["pre_used"],
-                                   min(deadline, time.monotonic() + confirm)) if confirm > 0 else None
-        result["delivered"] = "register" if delivered else ""
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise NotifyError("unsafe_send_record_directory")
+    return path
+
+
+class NotifyStore:
+    """The host's send journal: one record per coord request id, and one identity for the store itself.
+
+    A record is published with its content complete, either exclusively (the
+    name did not exist: a hard link) or by atomic replacement of its own
+    creator's earlier state. The store identity is minted once; a store that
+    was deleted and recreated has a different identity, so it can never vouch
+    for a time before it existed.
+    """
+    def __init__(self):
+        try:
+            root = notify_private_directory(os.path.expanduser(NOTIFY_STATE_DIRECTORY))
+            self.directory = notify_private_directory(os.path.join(root, NOTIFY_RECORD_DIRECTORY))
+            if self._load(NOTIFY_STORE_FILE) is None:
+                self._publish(NOTIFY_STORE_FILE, {"id": uuid.uuid4().hex, "created_at_ms": notify_now_ms()}, exclusive=True)
+            identity = (self._load(NOTIFY_STORE_FILE) or {}).get("id")
+        except OSError as error:
+            raise NotifyError("send_record_store_unavailable:" + type(error).__name__) from None
+        if not isinstance(identity, str) or not re.fullmatch(NOTIFY_STORE_ID, identity):
+            raise NotifyError("send_record_store_unreadable")
+        self.identity = identity
+
+    def _load(self, name):
+        """The decoded file, None when absent, {} when present and not a JSON object."""
+        try:
+            with open(os.path.join(self.directory, name), "rb") as stream:
+                value = json.loads(stream.read().decode("utf-8"))
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def _publish(self, name, value, exclusive):
+        final = os.path.join(self.directory, name)
+        temporary = os.path.join(self.directory, ".%s.%d.%s.tmp" % (name, os.getpid(), uuid.uuid4().hex))
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            if exclusive:
+                try:
+                    os.link(temporary, final)
+                except FileExistsError:
+                    return False
+            else:
+                os.replace(temporary, final)
+                temporary = None
+            parent = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+            return True
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+
+    def read(self, request_id):
+        """The request's record, None when no delivery or seal ever claimed it."""
+        value = self._load(request_id + ".json")
+        if value is None:
+            return None
+        return value if isinstance(value.get("state"), str) else {"state": "unreadable"}
+
+    def claim(self, request_id, record):
+        """Exclusive: True only for the one caller that created the record."""
+        return self._publish(request_id + ".json", record, exclusive=True)
+
+    def complete(self, request_id, record):
+        """The claimant replaces its own record with the completed state."""
+        return self._publish(request_id + ".json", record, exclusive=False)
+
+
+def notify_result(record, store, **extra):
+    """What a send record establishes. Only `written` is a submission and only `not_written`/`void` are non-delivery."""
+    state = record.get("state", "unreadable")
+    request_id = record.get("request_id", "")
+    result = {"contract": NOTIFY_CONTRACT, "store": store.identity, "record": state}
+    result.update(extra)
+    if state == "written":
+        result.update(
+            status="submitted", sent_at_ms=record.get("completed_at_ms", ""), socket=record.get("socket", ""),
+            pid=record.get("pid", ""), frame_uuid=record.get("frame_uuid", ""),
+            evidence="send record %s: frame %s written to %s (pid %s started %s; session %s; pane %s), %s bytes at %s ms; "
+                     "a socket write, not a runtime receipt" % (
+                         request_id, record.get("frame_uuid", ""), record.get("socket", ""), record.get("pid", ""),
+                         record.get("pid_start", ""), record.get("session", ""), record.get("pane", ""),
+                         record.get("bytes", ""), record.get("completed_at_ms", "")))
+    elif state == "not_written":
+        result.update(status="not_sent", reason=record.get("detail") or "not_written",
+                      evidence="send record %s: nothing was written: %s" % (request_id, record.get("detail", "")))
+    elif state == "void":
+        result.update(status="not_sent", reason="request_sealed_unsent",
+                      evidence="send record %s: sealed unsent at %s ms; no delivery claimed the request and none can now"
+                               % (request_id, record.get("sealed_at_ms", "")))
+    elif state == "sending":
+        result.update(status="unknown",
+                      evidence="send record %s: a delivery claimed the request at %s ms and recorded no completion; "
+                               "the frame may have been written" % (request_id, record.get("claimed_at_ms", "")))
+    elif state == "interrupted":
+        result.update(status="unknown",
+                      evidence="send record %s: the write was interrupted (%s); bytes may have reached the inbox"
+                               % (request_id, record.get("detail", "")))
+    else:
+        result.update(status="unknown", evidence="send record %s is present and unreadable" % request_id)
     return result
 
 
-def notify_reconcile(request, tmux_prefix, environment, facts, evidence):
-    """After a lost receipt: only the runtime's committed-prompt register establishes submission."""
-    sent_at = int(request.get("sent_at_ms") or "0")
-    used = notify_envelope_fields(facts["pre_used"]) if facts["pre_used"] else None
-    if used and used[6] == "user-prompt" and used[3].isdecimal() and sent_at and int(used[3]) >= sent_at:
-        return {"status": "submitted", "evidence": evidence + "; user-prompt register at %s after send %d" % (used[3], sent_at),
-                "contract": NOTIFY_CONTRACT, "reconciled": "register"}
-    return {"status": "unknown", "evidence": evidence + "; no committed prompt newer than the send; the runtime may hold or queue it",
-            "contract": NOTIFY_CONTRACT, "reconciled": "none"}
+def notify_receipt(request, store):
+    """What the host's own send record says about one request. The recipient is never consulted."""
+    request_id = request["request_id"]
+    record = store.read(request_id)
+    if record is None:
+        expected = request.get("expected_store", "")
+        if not expected or expected != store.identity:
+            why = ("this host's store %s is not the store %s pinned before dispatch" % (store.identity, expected)) if expected \
+                else "no store was pinned before dispatch"
+            return {"status": "unknown", "contract": NOTIFY_CONTRACT, "store": store.identity, "record": "absent",
+                    "evidence": "no send record for %s, and absence proves nothing here: %s" % (request_id, why)}
+        # The store that existed before dispatch holds no record: no delivery
+        # reached the socket. Seal the request id so none ever can.
+        try:
+            store.claim(request_id, {"contract": NOTIFY_CONTRACT, "state": "void", "request_id": request_id,
+                                     "sealed_at_ms": notify_now_ms(), "store": store.identity})
+        except OSError as error:
+            return {"status": "unknown", "contract": NOTIFY_CONTRACT, "store": store.identity, "record": "absent",
+                    "evidence": "no send record for %s and it could not be sealed: %s" % (request_id, type(error).__name__)}
+        record = store.read(request_id) or {"state": "unreadable", "request_id": request_id}
+    return notify_result(record, store)
+
+
+def notify_execute(request, tmux_prefix, environment, deadline, dispatching=lambda: None):
+    """One typed request. Result statuses: submitted, not_sent, unknown; `ready` for the store identity."""
+    request = notify_request(request)
+    mode = request["mode"]
+    try:
+        store = NotifyStore()
+    except NotifyError as error:
+        # Without the send record nothing may be sent and nothing can be established.
+        if mode == "deliver":
+            return {"status": "not_sent", "reason": error.code, "contract": NOTIFY_CONTRACT}
+        return {"status": "unknown", "evidence": error.code, "contract": NOTIFY_CONTRACT}
+    if mode == "store":
+        return {"status": "ready", "store": store.identity, "contract": NOTIFY_CONTRACT}
+    if mode == "receipt":
+        return notify_receipt(request, store)
+    request_id = request["request_id"]
+    earlier = store.read(request_id)
+    if earlier is not None:
+        # At most one delivery per request id: an earlier claim or seal answers, the socket stays untouched.
+        return notify_result(earlier, store, replayed="send record")
+    try:
+        facts = notify_verify(request, tmux_prefix, environment, deadline)
+    except NotifyError as error:
+        return {"status": "not_sent", "reason": error.code, "contract": NOTIFY_CONTRACT, "store": store.identity}
+    dispatching()
+    frame = notify_frame(request)
+    record = {"contract": NOTIFY_CONTRACT, "state": "sending", "request_id": request_id, "store": store.identity,
+              "frame_uuid": notify_frame_uuid(request_id), "session": request["expected_session"],
+              "pid": str(facts["pid"]), "pid_start": facts["pid_start"], "pane": request["pane"],
+              "socket": facts["socket"], "lifecycle": facts["lifecycle"], "claimed_at_ms": notify_now_ms()}
+    try:
+        claimed = store.claim(request_id, record)
+    except OSError as error:
+        return {"status": "not_sent", "reason": "send_record_claim_failed:" + type(error).__name__,
+                "contract": NOTIFY_CONTRACT, "store": store.identity}
+    if not claimed:
+        return notify_result(store.read(request_id) or {"state": "unreadable", "request_id": request_id}, store,
+                             replayed="send record")
+    state, detail = notify_send(facts["socket"], frame, deadline)
+    record.update(state=state, detail=detail, bytes=str(len(frame)), completed_at_ms=notify_now_ms())
+    try:
+        store.complete(request_id, record)
+        return notify_result(record, store)
+    except OSError as error:
+        # The record still says `sending`; this receipt is the only place the completed state exists.
+        return notify_result(record, store, record_persisted="false:" + type(error).__name__)
 
 
 def notify_main():
-    """Local entry point: one JSON request argument, one JSON result on stdout."""
+    """Local entry point: one JSON request argument, one JSON result on stdout.
+
+    Exit 1 with status `error` means the request was refused before anything
+    ran. Every later path prints a receipt; a crash prints none, and a caller
+    must read a missing receipt as unknown, never as non-delivery.
+    """
     try:
         if len(sys.argv) != 2:
             raise NotifyError("invalid_notify_request", "admission")
         request = notify_request(json.loads(sys.argv[1]))
-        environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")}
-        budget = int(request.get("budget_ms") or "10000") / 1000
-        result = notify_execute(request, request.get("tmux_prefix", ["tmux"]), environment, time.monotonic() + budget)
-        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-        return 0
+        if not request.get("budget_ms"):
+            raise NotifyError("invalid_notify_request", "admission")
     except (NotifyError, ValueError) as error:
-        print(json.dumps({"status": "error", "reason": getattr(error, "code", type(error).__name__),
+        print(json.dumps({"status": "error", "reason": getattr(error, "code", "invalid_notify_request"),
                           "contract": NOTIFY_CONTRACT}, separators=(",", ":")))
         return 1
+    environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")}
+    deadline = time.monotonic() + int(request["budget_ms"]) / 1000
+    result = notify_execute(request, request.get("tmux_prefix", ["tmux"]), environment, deadline)
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return 0

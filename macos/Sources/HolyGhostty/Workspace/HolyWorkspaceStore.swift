@@ -209,12 +209,14 @@ final class HolyWorkspaceStore: ObservableObject {
         )
     }()
     private let agentStateMonitor = HolyTmuxAgentStateMonitor()
-    /// Holy as a coord-wake/1 host adapter: one consumer identity per machine,
-    /// Holy's own pid as the liveness anchor, every board its sessions work in.
+    /// Holy as a coord-wake/1 host adapter: one durable consumer identity per
+    /// Holy database (minted at the first ledger call and kept beside the send
+    /// journal), Holy's own pid as the liveness anchor, every board its
+    /// sessions work in.
     private(set) lazy var coordWakeConsumer: HolyCoordWakeConsumer = {
-        let consumer = HolyCoordWakeContract.consumerIdentity(hostName: ProcessInfo.processInfo.hostName)
+        let identity = HolyCoordWakeConsumerIdentityStore(databaseURL: HolyDatabasePaths.databaseURL)
         return HolyCoordWakeConsumer(
-            ledger: HolyCoordWakeCLILedger(consumer: consumer),
+            ledger: HolyCoordWakeCLILedger(identity: { try identity.identity() }),
             transport: HolyCoordWakeHostTransport(),
             journal: HolyCoordWakeDatabaseJournal(databaseURL: HolyDatabasePaths.databaseURL),
             deliveryHostNames: Self.localDeliveryHostNames(),
@@ -500,9 +502,15 @@ final class HolyWorkspaceStore: ObservableObject {
         coordWakeConsumer.status(for: session.id)
     }
 
-    /// The names coord may record as a local worker's host (`socket.gethostname()`).
+    /// The names coord may record as a local worker's host. Coord writes
+    /// `socket.gethostname()`, the kernel's own host name, so that exact value
+    /// comes first; the resolver's names follow, and they can be wrong or
+    /// change with the network (this machine has answered with another
+    /// machine's name).
     static func localDeliveryHostNames() -> [String] {
-        var names = [ProcessInfo.processInfo.hostName] + Host.current().names
+        var buffer = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN) + 1)
+        let kernelName = gethostname(&buffer, buffer.count) == 0 ? String(cString: buffer) : ""
+        var names = [kernelName, ProcessInfo.processInfo.hostName] + Host.current().names
         names += names.compactMap { $0.hasSuffix(".local") ? String($0.dropLast(6)) : nil }
         return Array(Set(names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
     }

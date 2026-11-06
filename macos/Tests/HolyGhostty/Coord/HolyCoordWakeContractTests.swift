@@ -166,9 +166,53 @@ struct HolyCoordWakeContractTests {
         #expect(heldByConsumer.demands[0].notification.request?.consumer == "session-holyfixturea")
     }
 
-    @Test func consumerIdentityIsStablePerHostAndSafeForTheWire() {
-        #expect(HolyCoordWakeContract.consumerIdentity(hostName: "Eriks-Mac-Studio.local") == "holy:eriks-mac-studio.local")
-        #expect(HolyCoordWakeContract.consumerIdentity(hostName: "Eriks-Mac-Studio.local") == HolyCoordWakeContract.consumerIdentity(hostName: "eriks-mac-studio.LOCAL"))
-        #expect(HolyCoordWakeContract.consumerIdentity(hostName: "a b/c|d") == "holy:abcd")
+    @Test func consumerIdentityIsDistinctPerInstallInsideTheCharactersCoordKeeps() throws {
+        // Coord keeps the first twelve alphanumerics of the pinned name. The old `holy:<hostname>`
+        // scheme put the difference between two machines past that point: both read below fold to
+        // `holyeriksmac`, which is what the real CLI returned for each (identity-collision.json).
+        let compacted: (String) -> String = { name in
+            String(name.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(HolyCoordWakeContract.coordConsumerKeyLength))
+        }
+        #expect(compacted("holy:eriks-mac-studio.local") == compacted("holy:eriks-macbook-pro-1.local"))
+
+        var generator = SystemRandomNumberGenerator()
+        // Enough draws to catch a constant or repeating generator; each has eight base-36 characters of its own.
+        let draws = HolyCoordWakeContract.consumerIdentityAlphabet.count
+        let minted = (0..<draws).map { _ in HolyCoordWakeContract.mintConsumerIdentity(using: &generator) }
+        for identity in minted {
+            #expect(HolyCoordWakeContract.isConsumerIdentity(identity), "\(identity)")
+            #expect(identity.count == HolyCoordWakeContract.coordConsumerKeyLength && identity.hasPrefix("holy"))
+            // Coord's compaction is the identity function on it: nothing is cut and nothing folds.
+            #expect(compacted(identity) == identity)
+            // The helper's `coord.wake` validator and the delivery grammar both accept it.
+            #expect(identity.range(of: "^[A-Za-z0-9._:/-]{1,128}$", options: .regularExpression) != nil)
+        }
+        #expect(Set(minted).count == minted.count, "installs must not share an identity")
+        for rejected in ["holy:eriks-mac-studio.local", "holy1a2b3c4", "holy1a2b3c4d5", "HOLY1A2B3C4D", "moly1a2b3c4d", "holy1a2b-c4d", ""] {
+            #expect(!HolyCoordWakeContract.isConsumerIdentity(rejected), "\(rejected)")
+        }
+    }
+
+    @Test func aDispatchReceiptPinsTheWholeRecipientAndEveryPartIsRequired() throws {
+        // The real dispatch-started receipt (agent-do 882291a).
+        let receipt = try #require(try HolyCoordWakeFixtures.reply("dispatch-started").receipt)
+        #expect(receipt.phase == "dispatch-started")
+        let mark = try #require(receipt.request?.dispatch)
+        let recipient = try #require(mark.recipient)
+        #expect(recipient.pid != nil && recipient.pidStart != nil && recipient.session != nil && recipient.agentId != nil)
+        #expect(mark.instruction == HolyCoordWakeContract.fallbackInstruction)
+        // That fixture worker registered outside tmux: Coord pinned no pane, so no delivery can be bound.
+        #expect(recipient.pane == nil)
+        #expect(HolyCoordWakeIncarnation(pinned: recipient) == nil)
+        #expect(HolyCoordWakeIncarnation.missingParts(of: recipient) == ["pane"])
+        var complete = recipient
+        complete.pane = "%5"
+        let pinned = try #require(HolyCoordWakeIncarnation(pinned: complete))
+        #expect(pinned.pid == recipient.pid && pinned.pane == "%5" && pinned.session == recipient.session)
+        #expect(pinned.differences(from: pinned).isEmpty)
+        var moved = complete
+        moved.pid = (recipient.pid ?? 0) + 1
+        #expect(HolyCoordWakeIncarnation(pinned: moved)?.differences(from: pinned) == ["pid \(pinned.pid) → \(pinned.pid + 1)"])
+        #expect(HolyCoordWakeIncarnation.missingParts(of: nil) == ["session", "pid", "process start", "pane"])
     }
 }

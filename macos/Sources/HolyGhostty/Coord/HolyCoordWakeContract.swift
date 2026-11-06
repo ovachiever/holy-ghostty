@@ -7,15 +7,41 @@ import Foundation
 enum HolyCoordWakeContract {
     static let version = "coord-wake/1"
 
-    /// Holy's consumer identity on one host. Stable across relaunches so a
-    /// restarted Holy settles its own open requests first (contract: a
-    /// consumer that restarts under the same id is the same consumer).
-    static func consumerIdentity(hostName: String) -> String {
-        let compact = hostName.lowercased().unicodeScalars.filter { scalar in
-            CharacterSet.alphanumerics.contains(scalar) || scalar == "." || scalar == "-"
+    /// Coord keeps the first twelve alphanumerics of a pinned consumer name as
+    /// its agent id (`derive_identity`: `compact(explicit)[:12]`, agent-do
+    /// `tools/agent-coord` at 882291a). Whatever tells two Holy installs apart
+    /// has to sit inside those characters: `holy:eriks-mac-studio.local` and
+    /// `holy:eriks-macbook-pro-1.local` both fold to `session-holyeriksmac`,
+    /// one consumer that would hold, dispatch and settle the other's requests.
+    static let coordConsumerKeyLength = 12
+    static let consumerIdentityMarker = "holy"
+    /// Coord's compaction keeps `[a-z0-9]`; the random part uses that alphabet.
+    static let consumerIdentityAlphabet = Array("0123456789abcdefghijklmnopqrstuvwxyz")
+
+    /// A new install identity: the marker, then random characters up to the
+    /// length Coord keeps, so Coord's own mapping is one to one on it. It is
+    /// minted once per Holy database and stored beside the send journal: a
+    /// restarted Holy is the same consumer (it settles its own requests
+    /// first), and another machine, or another database on this machine, is a
+    /// different one. A host name is neither stable nor distinct enough.
+    static func mintConsumerIdentity<Generator: RandomNumberGenerator>(using generator: inout Generator) -> String {
+        let random = (consumerIdentityMarker.count..<coordConsumerKeyLength).map { _ in
+            consumerIdentityAlphabet[Int.random(in: consumerIdentityAlphabet.indices, using: &generator)]
         }
-        return "holy:" + String(String.UnicodeScalarView(compact))
+        return consumerIdentityMarker + String(random)
     }
+
+    static func isConsumerIdentity(_ value: String) -> Bool {
+        value.count == coordConsumerKeyLength && value.hasPrefix(consumerIdentityMarker)
+            && value.allSatisfy { consumerIdentityAlphabet.contains($0) }
+    }
+
+    /// What a submitted wake does and does not prove. Claude Code gives a
+    /// sender no delivery receipt, and the receiving session's inbound-message
+    /// settings can hold or refuse a frame
+    /// (code.claude.com/docs/en/cross-session-messaging, "Control inbound
+    /// messages", read 2026-11-06). A socket write is never shown as read.
+    static let runtimeReceiptLimit = "No runtime receipt exists: Claude Code returns none, and the worker's inbound-message settings can hold or refuse the message. The worker's own ack is the next proof."
 
     static let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
@@ -112,6 +138,72 @@ struct HolyCoordWakeDispatch: Codable, Equatable, Sendable {
     var evidence: String?
     var instruction: String?
     var recipient: HolyCoordWakeDispatchRecipient?
+}
+
+/// One recipient incarnation: the facts Coord pins in
+/// `request.dispatch.recipient` when dispatch starts. A delivery is bound to
+/// exactly these and every part is required. A missing or changed part is
+/// refused; it is never filled in from the listing or from whatever the
+/// terminal holds now (coord-wake/1, host obligation 2).
+struct HolyCoordWakeIncarnation: Codable, Equatable, Sendable {
+    let agentID: String?
+    /// The harness session id the worker's own process recorded.
+    let session: String
+    let pid: Int
+    let pidStart: String
+    let pane: String
+
+    init?(agentID: String?, session: String?, pid: Int?, pidStart: String?, pane: String?) {
+        guard let session = session?.wakeNonBlank, let pid, let pidStart = pidStart?.wakeNonBlank,
+              let pane = pane?.wakeNonBlank else { return nil }
+        self.agentID = agentID?.wakeNonBlank
+        self.session = session
+        self.pid = pid
+        self.pidStart = pidStart
+        self.pane = pane
+    }
+
+    /// The incarnation a dispatch receipt pinned.
+    init?(pinned recipient: HolyCoordWakeDispatchRecipient?) {
+        self.init(agentID: recipient?.agentId, session: recipient?.session, pid: recipient?.pid,
+                  pidStart: recipient?.pidStart, pane: recipient?.pane)
+    }
+
+    /// The incarnation a listing shows; readiness is evaluated against it.
+    init?(listed demand: HolyCoordWakeDemand) {
+        let harness = demand.recipientHarness
+        self.init(agentID: demand.recipient.agentId, session: harness?.session, pid: harness?.pid,
+                  pidStart: harness?.pidStart, pane: harness?.pane)
+    }
+
+    static func missingParts(of recipient: HolyCoordWakeDispatchRecipient?) -> [String] {
+        var missing: [String] = []
+        if recipient?.session?.wakeNonBlank == nil { missing.append("session") }
+        if recipient?.pid == nil { missing.append("pid") }
+        if recipient?.pidStart?.wakeNonBlank == nil { missing.append("process start") }
+        if recipient?.pane?.wakeNonBlank == nil { missing.append("pane") }
+        return missing
+    }
+
+    /// Every part that differs from the incarnation readiness was evaluated on.
+    func differences(from listed: HolyCoordWakeIncarnation) -> [String] {
+        var changed: [String] = []
+        if let mine = agentID, let theirs = listed.agentID, mine != theirs { changed.append("agent \(theirs) → \(mine)") }
+        if session != listed.session { changed.append("session \(listed.session) → \(session)") }
+        if pid != listed.pid { changed.append("pid \(listed.pid) → \(pid)") }
+        if pidStart != listed.pidStart { changed.append("process start \(listed.pidStart) → \(pidStart)") }
+        if pane != listed.pane { changed.append("pane \(listed.pane) → \(pane)") }
+        return changed
+    }
+
+    var summary: String { "pid \(pid) started \(pidStart); session \(session); pane \(pane)" }
+}
+
+private extension String {
+    var wakeNonBlank: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 }
 
 struct HolyCoordWakeOutcomeRecord: Codable, Equatable, Sendable {

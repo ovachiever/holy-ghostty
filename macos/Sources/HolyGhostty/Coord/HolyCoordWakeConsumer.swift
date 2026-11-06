@@ -18,6 +18,11 @@ struct HolyCoordWakeSessionFacts: Equatable, Sendable {
 
 /// The compact, inspectable delivery state of one session: what Coord wants
 /// from it, where delivery stands, and why. Shown on the context panel.
+///
+/// `submitted` means one thing: the host's send record shows this request's
+/// frame written to the worker's inbox socket. Whether the runtime accepted it
+/// is not observable and is never shown; `acknowledged` is the worker's own
+/// `drop ack`; a resolved drop leaves the ledger's demands altogether.
 struct HolyCoordWakeSessionStatus: Equatable, Sendable {
     enum Phase: String, Equatable, Sendable, CaseIterable {
         case nothingPending = "nothing pending"
@@ -40,7 +45,6 @@ struct HolyCoordWakeSessionStatus: Equatable, Sendable {
     var observedAt: Date
     /// Last verified transport result, with its source and time.
     var lastReceipt: String?
-    var deliveredToAgent: Bool?
     /// A held reason only a human can settle (pending or ambiguous recipient).
     var needsYou: String?
     /// Drops this session filed that still wait on another agent.
@@ -59,6 +63,15 @@ struct HolyCoordWakeSessionStatus: Equatable, Sendable {
 /// is busy, delivers through the runtime's inbox when the worker is idle, and
 /// records every transport fact separately from the worker's own ack. It never
 /// selects a session, focuses a window or touches the terminal.
+///
+/// Three rules carry the safety of it:
+/// - Ownership is decided on Coord's own id for this consumer, and sending is
+///   authorized only by Holy's own journal entry for the request.
+/// - A delivery is bound to the recipient Coord pinned in its dispatch
+///   receipt; a missing or changed recipient is refused.
+/// - Once the transport may have started, the outcome is unknown until the
+///   host's send record for that exact request says otherwise. Silence, a
+///   missing receipt and unrelated terminal activity establish nothing.
 @MainActor
 final class HolyCoordWakeConsumer: ObservableObject {
     @Published private(set) var statusBySessionID: [UUID: HolyCoordWakeSessionStatus] = [:]
@@ -67,6 +80,10 @@ final class HolyCoordWakeConsumer: ObservableObject {
 
     /// Repeated failed deliveries stop at Holy's existing delivery retry ceiling.
     static var maximumFailedAttempts: Int { HolyTmuxSessionMetadataDeliveryState.maximumRetryAttempts }
+
+    /// App-hosted tests start the host app. A consumer polling there would
+    /// register on, and deliver to, the developer's live boards and workers.
+    static var isHostedByTests: Bool { ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil }
 
     private let ledger: any HolyCoordWakeLedger
     private let transport: any HolyCoordWakeTransport
@@ -99,8 +116,10 @@ final class HolyCoordWakeConsumer: ObservableObject {
         self.facts = facts
     }
 
+    var isRunning: Bool { pollTask != nil }
+
     func start() {
-        guard pollTask == nil else { return }
+        guard pollTask == nil, !Self.isHostedByTests else { return }
         let interval = pollInterval
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -135,12 +154,21 @@ final class HolyCoordWakeConsumer: ObservableObject {
         var issues: [String: String] = [:]
         for (board, members) in boards.sorted(by: { $0.key.label < $1.key.label }) {
             do {
+                // Listing first: a board whose agent-do predates the contract
+                // refuses here, before Holy has registered anything on it.
+                let listing = try await ledger.list(board: board)
+                guard let consumer = listing.canonicalConsumer else {
+                    throw HolyCoordWakeLedgerError.malformed("coord did not say who this consumer is; whose requests are whose cannot be decided")
+                }
                 if !declaredRoles.contains(board) {
                     try await ledger.declareReadOnlyRole(board: board)
                     declaredRoles.insert(board)
                 }
-                let listing = try await ledger.list(board: board)
-                await process(listing, board: board, members: members, statuses: &statuses, observed: observed)
+                let context = Context(board: board, consumer: consumer,
+                                      instruction: listing.list.instruction ?? HolyCoordWakeContract.fallbackInstruction,
+                                      hostNames: board.isRemote ? [listing.hostName].compactMap { $0 } : deliveryHostNames,
+                                      observed: observed)
+                await process(listing.list, context, members: members, statuses: &statuses)
             } catch {
                 let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
                 issues[board.label] = message
@@ -155,64 +183,68 @@ final class HolyCoordWakeConsumer: ObservableObject {
         lastPollAt = observed
     }
 
-    /// One demand, the roster session it addresses and the board it came from.
+    /// One board's listing and who Coord says this consumer is on it.
+    private struct Context {
+        let board: HolyCoordWakeBoard
+        /// Coord's canonical id for this consumer, from the listing.
+        let consumer: String
+        let instruction: String
+        let hostNames: [String]
+        let observed: Date
+    }
+
+    /// One demand and the roster session it addresses.
     private struct Scope {
         let demand: HolyCoordWakeDemand
         let member: HolyCoordWakeSessionFacts
-        let board: HolyCoordWakeBoard
-        let instruction: String
-        let hostNames: [String]
+        let context: Context
     }
 
     // MARK: - One board
 
     private func process(
-        _ listing: HolyCoordWakeLedgerListing, board: HolyCoordWakeBoard, members: [HolyCoordWakeSessionFacts],
-        statuses: inout [UUID: HolyCoordWakeSessionStatus], observed: Date
+        _ list: HolyCoordWakeDemandList, _ context: Context, members: [HolyCoordWakeSessionFacts],
+        statuses: inout [UUID: HolyCoordWakeSessionStatus]
     ) async {
-        let hostNames = board.isRemote ? [listing.hostName].compactMap { $0 } : deliveryHostNames
-        let instruction = listing.list.instruction ?? HolyCoordWakeContract.fallbackInstruction
-        for demand in listing.list.demands {
+        let blank = HolyCoordWakeSessionStatus(phase: .nothingPending, boardLabel: context.board.label, observedAt: context.observed)
+        // Host obligation 4: before claiming anything, settle every request
+        // already in dispatch or unknown that this consumer can speak for.
+        for demand in list.demands where Self.isOutstanding(demand) {
+            let member = Self.resolve(demand, among: members)
+            var status = member.flatMap { statuses[$0.sessionID] } ?? blank
+            Self.describe(demand, into: &status)
+            await settleOutstanding(demand, member: member, context, status: &status)
+            if let member { statuses[member.sessionID] = status }
+        }
+        for demand in list.demands where !Self.isOutstanding(demand) {
             guard let demandID = demand.demandId, !inFlightDemandIDs.contains(demandID),
                   let member = Self.resolve(demand, among: members) else { continue }
-            var status = statuses[member.sessionID] ?? .init(phase: .nothingPending, boardLabel: board.label, observedAt: observed)
+            var status = statuses[member.sessionID] ?? blank
             Self.describe(demand, into: &status)
             let request = demand.notification.request
-            let mine = request?.consumer == ledger.consumer
-            let scope = Scope(demand: demand, member: member, board: board, instruction: instruction, hostNames: hostNames)
+            let scope = Scope(demand: demand, member: member, context: context)
             switch demand.notification.state {
             case "wanted":
                 await handleWanted(scope, status: &status)
             case "requested", "pending readiness":
-                if mine {
+                // Coord's id for the holder against Coord's id for this consumer: never the name Holy pinned.
+                if request?.consumer == context.consumer {
                     await handleReservation(scope, status: &status)
                 } else {
                     status.phase = .heldByOther
                     status.reason = "held by \(request?.consumerLabel ?? request?.consumer ?? "another consumer") since \(request?.requestedAt ?? "?")"
                 }
-            case "dispatching":
-                if mine {
-                    await settleDispatching(scope, status: &status)
-                } else {
-                    status.phase = .uncertain
-                    status.reason = "\(request?.consumerLabel ?? "another consumer") entered dispatch at \(request?.dispatch?.at ?? "?"); its outcome is not recorded yet"
-                }
             case "submitted":
                 status.phase = .submitted
-                status.reason = "awaiting the worker's own acknowledgment"
+                status.reason = Self.awaitingAcknowledgment
                 status.lastReceipt = "submitted \(request?.outcome?.at ?? "") by \(request?.consumerLabel ?? request?.consumer ?? "?")"
-                if let requestID = request?.id, let entry = try? journal.load(requestID: requestID) {
-                    status.deliveredToAgent = entry.deliveredToAgent
-                }
-            case "unknown":
-                await settleUnknown(scope, mine: mine, status: &status)
             default:
                 status.phase = .pending
                 status.reason = "notification state \(demand.notification.state)"
             }
             statuses[member.sessionID] = status
         }
-        for demand in listing.list.held {
+        for demand in list.held {
             if let member = Self.resolve(demand, among: members),
                var status = statuses[member.sessionID], status.phase == .nothingPending {
                 Self.describe(demand, into: &status)
@@ -231,9 +263,16 @@ final class HolyCoordWakeConsumer: ObservableObject {
             }
             Self.recordOwnership(of: demand, members: members, statuses: &statuses)
         }
-        for demand in listing.list.demands {
+        for demand in list.demands {
             Self.recordOwnership(of: demand, members: members, statuses: &statuses)
         }
+    }
+
+    static let awaitingAcknowledgment = "written to the worker's inbox; awaiting the worker's own acknowledgment"
+
+    /// Dispatch started, or an outcome nobody could establish: settled before anything is claimed.
+    private static func isOutstanding(_ demand: HolyCoordWakeDemand) -> Bool {
+        demand.notification.state == "dispatching" || demand.notification.state == "unknown"
     }
 
     private static func describe(_ demand: HolyCoordWakeDemand, into status: inout HolyCoordWakeSessionStatus) {
@@ -273,9 +312,9 @@ final class HolyCoordWakeConsumer: ObservableObject {
     // MARK: - Wanted
 
     private func handleWanted(_ scope: Scope, status: inout HolyCoordWakeSessionStatus) async {
-        let (demand, member, board) = (scope.demand, scope.member, scope.board)
+        let (demand, member, board) = (scope.demand, scope.member, scope.context.board)
         let readiness = HolyCoordWakeReadinessPolicy.evaluate(member.evidence, recipient: demand.recipientHarness,
-                                                              deliveryHostNames: scope.hostNames, now: now())
+                                                              deliveryHostNames: scope.context.hostNames, now: now())
         if case let .undeliverable(reason) = readiness {
             status.phase = .pending
             status.reason = reason
@@ -300,32 +339,67 @@ final class HolyCoordWakeConsumer: ObservableObject {
             status.phase = refusal.isHeldByAnotherConsumer ? .heldByOther : (refusal.isOutstandingUnknown ? .uncertain : .pending)
             status.reason = refusal.error
         case let .receipt(receipt):
-            guard let requestID = receipt.request?.id, let demandID = demand.demandId else {
+            guard let request = receipt.request, let demandID = demand.demandId else {
                 status.phase = .pending
                 status.reason = "coord returned no request id"
                 return
             }
-            status.requestID = requestID
-            var entry = HolyCoordWakeJournalEntry(requestID: requestID, demandID: demandID, dropID: demand.drop.id,
-                                                  boardRoot: board.root, route: board.route, sessionID: member.sessionID,
-                                                  step: .reserved, updatedAt: now())
-            try? journal.save(entry)
+            status.requestID = request.id
+            guard request.consumer == scope.context.consumer else {
+                status.phase = .pending
+                status.reason = "coord attributed request \(request.id) to \(request.consumer ?? "nobody"), not to this consumer (\(scope.context.consumer)); not acting on it"
+                return
+            }
+            // The journal entry is what authorizes a send. No entry, no reservation.
+            var entry: HolyCoordWakeJournalEntry
+            do {
+                entry = try journal.load(requestID: request.id) ?? HolyCoordWakeJournalEntry(
+                    requestID: request.id, demandID: demandID, dropID: demand.drop.id, boardRoot: board.root, route: board.route,
+                    sessionID: member.sessionID, consumer: scope.context.consumer, step: .reserved, updatedAt: now())
+                try journal.save(entry)
+            } catch {
+                let failure = "send journal unavailable: \(error.localizedDescription)"
+                _ = try? await ledger.outcome(board: board, dropID: demand.drop.id, requestID: request.id, outcome: .released,
+                                              evidence: "reservation released: \(failure)")
+                status.phase = .pending
+                status.reason = "\(failure); the reservation was released"
+                return
+            }
             switch readiness {
             case let .waiting(reason):
-                await recordWaiting(reason, board: board, dropID: demand.drop.id, requestID: requestID, status: &status)
+                await recordWaiting(reason, board: board, dropID: demand.drop.id, requestID: request.id, status: &status)
             case let .ready(evidence):
-                await dispatch(scope, requestID: requestID, evidence: evidence, entry: &entry, status: &status)
+                await dispatch(scope, requestID: request.id, evidence: evidence, entry: &entry, status: &status)
             case .undeliverable:
                 break
             }
         }
     }
 
+    /// A reservation Coord attributes to this consumer. A reservation has no
+    /// dispatch mark, so nothing can have been sent for it; a restarted
+    /// consumer under the same id is the same consumer and carries it on.
+    /// Holy journals it before going further: without a journal entry there is
+    /// no send.
     private func handleReservation(_ scope: Scope, status: inout HolyCoordWakeSessionStatus) async {
-        let (demand, member, board) = (scope.demand, scope.member, scope.board)
+        let (demand, member, board) = (scope.demand, scope.member, scope.context.board)
         guard let requestID = demand.notification.request?.id, let demandID = demand.demandId else { return }
+        var entry: HolyCoordWakeJournalEntry
+        do {
+            entry = try journal.load(requestID: requestID) ?? HolyCoordWakeJournalEntry(
+                requestID: requestID, demandID: demandID, dropID: demand.drop.id, boardRoot: board.root, route: board.route,
+                sessionID: member.sessionID, consumer: scope.context.consumer, step: .reserved, updatedAt: now())
+            try journal.save(entry)
+        } catch {
+            let failure = "send journal unavailable: \(error.localizedDescription)"
+            _ = try? await ledger.outcome(board: board, dropID: demand.drop.id, requestID: requestID, outcome: .released,
+                                          evidence: "reservation released: \(failure)")
+            status.phase = .pending
+            status.reason = "\(failure); the reservation was released"
+            return
+        }
         let readiness = HolyCoordWakeReadinessPolicy.evaluate(member.evidence, recipient: demand.recipientHarness,
-                                                              deliveryHostNames: scope.hostNames, now: now())
+                                                              deliveryHostNames: scope.context.hostNames, now: now())
         switch readiness {
         case let .waiting(reason):
             await recordWaiting(reason, board: board, dropID: demand.drop.id, requestID: requestID, status: &status)
@@ -335,9 +409,6 @@ final class HolyCoordWakeConsumer: ObservableObject {
             status.phase = .pending
             status.reason = reason
         case let .ready(evidence):
-            var entry = (try? journal.load(requestID: requestID)) ?? HolyCoordWakeJournalEntry(
-                requestID: requestID, demandID: demandID, dropID: demand.drop.id, boardRoot: board.root,
-                route: board.route, sessionID: member.sessionID, step: .reserved, updatedAt: now())
             await dispatch(scope, requestID: requestID, evidence: evidence, entry: &entry, status: &status)
         }
     }
@@ -354,72 +425,115 @@ final class HolyCoordWakeConsumer: ObservableObject {
 
     // MARK: - Dispatch
 
+    /// The delivery target is the recipient Coord pinned, nothing else.
     static func deliveryTarget(
-        _ demand: HolyCoordWakeDemand, member: HolyCoordWakeSessionFacts, requestID: String, instruction: String
-    ) -> HolyCoordWakeDeliveryTarget? {
-        guard let harness = demand.recipientHarness, let pid = harness.pid, let pidStart = harness.pidStart,
-              let pane = harness.pane ?? (member.evidence.paneIDs.count == 1 ? member.evidence.paneIDs.first : nil) else {
-            return nil
-        }
-        return .init(sessionID: member.sessionID, launchSpec: member.launchSpec, pane: pane, runtime: member.evidence.runtime,
-                     expectedPID: pid, expectedPIDStart: pidStart,
-                     expectedSession: harness.session ?? member.evidence.harnessSessionID ?? "",
-                     instruction: instruction, requestID: requestID)
+        _ recipient: HolyCoordWakeIncarnation, member: HolyCoordWakeSessionFacts, requestID: String, instruction: String, sendStore: String?
+    ) -> HolyCoordWakeDeliveryTarget {
+        .init(sessionID: member.sessionID, launchSpec: member.launchSpec, pane: recipient.pane, runtime: member.evidence.runtime,
+              expectedPID: recipient.pid, expectedPIDStart: recipient.pidStart, expectedSession: recipient.session,
+              instruction: instruction, requestID: requestID, sendStore: sendStore)
     }
 
     private func dispatch(
         _ scope: Scope, requestID: String, evidence: String,
         entry: inout HolyCoordWakeJournalEntry, status: inout HolyCoordWakeSessionStatus
     ) async {
-        let (demand, member, board) = (scope.demand, scope.member, scope.board)
+        let (demand, member, board) = (scope.demand, scope.member, scope.context.board)
         guard let demandID = demand.demandId else { return }
-        guard let target = Self.deliveryTarget(demand, member: member, requestID: requestID, instruction: scope.instruction) else {
+        guard let listed = HolyCoordWakeIncarnation(listed: demand) else {
             status.phase = .pending
-            status.reason = "coord recorded no process anchor or pane for the worker"
+            status.reason = "coord recorded no complete process, session and pane for the worker"
+            return
+        }
+        // Obligation 3: at most one send per request id. A journal already
+        // past `reserved` means the transport may have run for this request,
+        // whatever the ledger shows now.
+        guard entry.step == .reserved else {
+            status.phase = .uncertain
+            status.reason = "the send journal for \(requestID) is already at \(entry.step.rawValue); it is not sent again"
             return
         }
         inFlightDemandIDs.insert(demandID)
         defer { inFlightDemandIDs.remove(demandID) }
-        let dispatchEvidence = "\(evidence); request \(requestID)"
+        // Pin the worker host's send-record store before the dispatch mark.
+        // Only a store that existed before dispatch can later establish that
+        // nothing was sent.
+        entry.sendStore = await transport.sendStore(route: board.route)
+        entry.updatedAt = now()
+        do {
+            try journal.save(entry)
+        } catch {
+            status.phase = .pending
+            status.reason = "send journal unavailable before dispatch: \(error.localizedDescription)"
+            return
+        }
         let reply: HolyCoordWakeReply
         do {
-            reply = try await ledger.dispatching(board: board, dropID: demand.drop.id, requestID: requestID, evidence: dispatchEvidence)
+            reply = try await ledger.dispatching(board: board, dropID: demand.drop.id, requestID: requestID,
+                                                 evidence: "\(evidence); request \(requestID)")
         } catch {
             status.phase = .pending
             status.reason = "dispatch mark not recorded: \((error as? LocalizedError)?.errorDescription ?? String(describing: error))"
             return
         }
-        if case let .refusal(refusal) = reply {
+        let receipt: HolyCoordWakeReceipt
+        switch reply {
+        case let .refusal(refusal):
+            // Nothing was marked and nothing is sent; the reservation stands or the demand moved.
             status.phase = refusal.isDoNotSend ? .pending : .uncertain
             status.reason = refusal.error
-            entry.step = .receiptRecorded
-            entry.outcome = "not sent"
             entry.evidence = "dispatch refused: \(refusal.error)"
             entry.updatedAt = now()
             try? journal.save(entry)
             return
+        case let .receipt(value):
+            receipt = value
+        }
+        // Coord's mark stands from here. Holy has not touched the transport yet,
+        // so every refusal below is a recorded failure with nothing sent.
+        guard receipt.request?.id == requestID, let mark = receipt.request?.dispatch else {
+            await record(.notSent(reason: "coord's dispatch receipt carried no dispatch record for \(requestID)"),
+                         demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
+            return
+        }
+        guard let pinned = HolyCoordWakeIncarnation(pinned: mark.recipient) else {
+            let missing = HolyCoordWakeIncarnation.missingParts(of: mark.recipient).joined(separator: ", ")
+            await record(.notSent(reason: "coord's dispatch receipt pinned no complete recipient (missing \(missing)); a delivery cannot be bound to it"),
+                         demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
+            return
+        }
+        let changed = pinned.differences(from: listed)
+        guard changed.isEmpty else {
+            // Readiness was established for the listed incarnation and Coord
+            // pinned another. Neither is sent to: the old one is no longer the
+            // authorized recipient and the new one has not been found ready.
+            await record(.notSent(reason: "the recipient changed between the listing and the dispatch mark (\(changed.joined(separator: "; "))); neither incarnation was sent to"),
+                         demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
+            return
         }
         entry.step = .dispatchRecorded
+        entry.recipient = pinned
+        entry.dispatchedAt = mark.at
         entry.updatedAt = now()
         do {
             try journal.save(entry)
         } catch {
             // Obligation 1: never send for a request the journal does not show as dispatch recorded.
-            let failure = "send journal write failed before the transport was touched: \(error)"
-            _ = try? await ledger.outcome(board: board, dropID: demand.drop.id, requestID: requestID, outcome: .failed, evidence: failure)
-            status.phase = .pending
-            status.reason = failure
+            await record(.notSent(reason: "send journal write failed before the transport was touched: \(error.localizedDescription)"),
+                         demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
             return
         }
         status.phase = .dispatching
         status.reason = nil
+        let target = Self.deliveryTarget(pinned, member: member, requestID: requestID,
+                                         instruction: mark.instruction ?? scope.context.instruction, sendStore: entry.sendStore)
         let result = await transport.deliver(target)
-        entry.step = .sent
-        entry.updatedAt = now()
-        try? journal.save(entry)
         await record(result, demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
     }
 
+    /// Save what the transport established, then tell Coord. The result is
+    /// durable in the journal before the ledger hears it, so a crash between
+    /// the two replays the same result instead of asking again.
     private func record(
         _ result: HolyCoordWakeDeliveryResult, demand: HolyCoordWakeDemand, board: HolyCoordWakeBoard, requestID: String,
         entry: inout HolyCoordWakeJournalEntry, status: inout HolyCoordWakeSessionStatus
@@ -427,14 +541,12 @@ final class HolyCoordWakeConsumer: ObservableObject {
         let outcome: HolyCoordWakeOutcome
         let evidence: String
         switch result {
-        case let .submitted(detail, sentAt, delivered):
+        case let .submitted(detail, sentAt):
             outcome = .submitted
             evidence = detail
             entry.sentAtMilliseconds = sentAt
-            entry.deliveredToAgent = delivered
             status.phase = .submitted
-            status.reason = "awaiting the worker's own acknowledgment"
-            status.deliveredToAgent = delivered
+            status.reason = Self.awaitingAcknowledgment
         case let .notSent(reason):
             outcome = .failed
             evidence = "nothing sent: \(reason)"
@@ -446,89 +558,83 @@ final class HolyCoordWakeConsumer: ObservableObject {
             status.phase = .uncertain
             status.reason = detail
         }
+        entry.step = .sent
         entry.outcome = outcome.rawValue
         entry.evidence = evidence
+        entry.updatedAt = now()
+        try? journal.save(entry)
         let recorded = try? await ledger.outcome(board: board, dropID: demand.drop.id, requestID: requestID, outcome: outcome, evidence: evidence)
         if case .receipt = recorded {
             entry.step = .receiptRecorded
+            entry.updatedAt = now()
+            try? journal.save(entry)
         }
-        entry.updatedAt = now()
-        try? journal.save(entry)
         status.lastReceipt = "\(outcome.rawValue) \(ISO8601DateFormatter().string(from: now())): \(evidence)"
     }
 
     // MARK: - Recovery
 
-    /// A dispatch mark of this consumer with no outcome: settle it from the
-    /// journal and the transport, never from the absence of a receipt.
-    private func settleDispatching(_ scope: Scope, status: inout HolyCoordWakeSessionStatus) async {
-        let (demand, member, board, instruction) = (scope.demand, scope.member, scope.board, scope.instruction)
-        guard let requestID = demand.notification.request?.id, let demandID = demand.demandId else { return }
-        var entry = (try? journal.load(requestID: requestID)) ?? HolyCoordWakeJournalEntry(
-            requestID: requestID, demandID: demandID, dropID: demand.drop.id, boardRoot: board.root, route: board.route,
-            sessionID: member.sessionID, step: .reserved, updatedAt: now())
-        let journaled = (try? journal.load(requestID: requestID)) != nil
-        switch (journaled, entry.step) {
-        case (false, _):
-            await record(.unknown(evidence: "no send journal entry for \(requestID); a missing receipt proves nothing"),
-                         demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
-        case (true, .reserved), (true, .dispatchRecorded):
-            await record(.notSent(reason: "send journal: dispatch recorded, transport never called"),
-                         demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
-        case (true, .sent), (true, .receiptRecorded):
-            if let outcome = entry.outcome.flatMap(HolyCoordWakeOutcome.init(rawValue:)), outcome != .released {
-                let result: HolyCoordWakeDeliveryResult = switch outcome {
-                case .submitted: .submitted(evidence: entry.evidence ?? "journal", sentAtMilliseconds: entry.sentAtMilliseconds,
-                                            deliveredToAgent: entry.deliveredToAgent ?? false)
-                case .failed: .notSent(reason: entry.evidence ?? "journal")
-                case .unknown, .released: .unknown(evidence: entry.evidence ?? "journal")
-                }
-                await record(result, demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
-                return
-            }
-            guard let target = Self.deliveryTarget(demand, member: member, requestID: requestID, instruction: instruction) else {
-                await record(.unknown(evidence: "sent per journal; the worker's process anchor is gone so nothing can re-check it"),
-                             demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
-                return
-            }
-            let result = await transport.reconcile(target, sentAtMilliseconds: entry.sentAtMilliseconds)
-            switch result {
-            case .submitted:
-                await record(result, demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
-            case let .notSent(reason):
-                await record(.unknown(evidence: "sent per journal; reconciliation could not re-check the worker: \(reason)"),
-                             demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
-            case .unknown:
-                await record(result, demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
-            }
+    /// A determinate transport result Holy already saved for this request.
+    private static func savedResult(_ entry: HolyCoordWakeJournalEntry) -> HolyCoordWakeDeliveryResult? {
+        guard entry.step == .sent || entry.step == .receiptRecorded, let evidence = entry.evidence else { return nil }
+        switch entry.outcome.flatMap(HolyCoordWakeOutcome.init(rawValue:)) {
+        case .submitted:
+            return .submitted(evidence: evidence, sentAtMilliseconds: entry.sentAtMilliseconds)
+        case .failed:
+            let prefix = "nothing sent: "
+            return .notSent(reason: evidence.hasPrefix(prefix) ? String(evidence.dropFirst(prefix.count)) : evidence)
+        case .unknown, .released, nil:
+            return nil
         }
     }
 
-    /// An unknown outcome holds the demand until transport evidence settles it.
-    private func settleUnknown(_ scope: Scope, mine: Bool, status: inout HolyCoordWakeSessionStatus) async {
-        let (demand, member, board, instruction) = (scope.demand, scope.member, scope.board, scope.instruction)
+    /// A request in dispatch or unknown. A journal entry at `dispatchRecorded`
+    /// means the transport may have started: only the host's send record for
+    /// this request id settles it. `submitted` needs the record of the written
+    /// frame; `failed` needs the record sealed unsent or a refusal the host
+    /// recorded. Everything else stays unknown and nothing is requested again.
+    private func settleOutstanding(
+        _ demand: HolyCoordWakeDemand, member: HolyCoordWakeSessionFacts?, _ context: Context,
+        status: inout HolyCoordWakeSessionStatus
+    ) async {
+        let dispatching = demand.notification.state == "dispatching"
         status.phase = .uncertain
         status.reason = demand.notification.unknown?.detail ?? "the transport outcome is unknown"
-        guard let request = demand.notification.request else { return }
-        let holderGone = request.consumerPresence != "active"
-        guard mine || holderGone, let target = Self.deliveryTarget(demand, member: member, requestID: request.id, instruction: instruction) else { return }
-        let entry = try? journal.load(requestID: request.id)
-        let result = await transport.reconcile(target, sentAtMilliseconds: entry?.sentAtMilliseconds)
-        guard case let .submitted(evidence, _, delivered) = result else { return }
-        let reply = try? await ledger.outcome(board: board, dropID: demand.drop.id, requestID: request.id, outcome: .submitted,
-                                              evidence: "established by reconciliation: \(evidence)")
-        if case .receipt = reply {
-            status.phase = .submitted
-            status.reason = "awaiting the worker's own acknowledgment"
-            status.deliveredToAgent = delivered
-            status.lastReceipt = "submitted (reconciled) \(ISO8601DateFormatter().string(from: now()))"
-            if var saved = entry {
-                saved.outcome = HolyCoordWakeOutcome.submitted.rawValue
-                saved.evidence = evidence
-                saved.deliveredToAgent = delivered
-                saved.step = .receiptRecorded
-                saved.updatedAt = now()
-                try? journal.save(saved)
+        guard let request = demand.notification.request, let demandID = demand.demandId else { return }
+        let mine = request.consumer == context.consumer
+        let label = request.consumerLabel ?? request.consumer ?? "another consumer"
+        if dispatching {
+            status.reason = mine
+                ? "dispatch started at \(request.dispatch?.at ?? "?"); what the transport did is not recorded yet"
+                : "\(label) entered dispatch at \(request.dispatch?.at ?? "?"); its outcome is not recorded yet"
+        }
+        // A live holder records its own outcome. Nobody speaks for it.
+        guard mine || request.consumerPresence != "active", !inFlightDemandIDs.contains(demandID) else { return }
+        let saved = try? journal.load(requestID: request.id)
+        // Holy speaks only for requests it made (its journal has them, under
+        // this identity or an earlier one) and for workers on its own roster.
+        guard mine || saved != nil || member != nil else { return }
+        var entry = saved ?? HolyCoordWakeJournalEntry(
+            requestID: request.id, demandID: demandID, dropID: demand.drop.id, boardRoot: context.board.root, route: context.board.route,
+            sessionID: member?.sessionID, consumer: request.consumer, step: .reserved, updatedAt: now())
+        if let replay = Self.savedResult(entry) {
+            // The transport returned and Holy saved its result; Coord never heard it.
+            await record(replay, demand: demand, board: context.board, requestID: request.id, entry: &entry, status: &status)
+            return
+        }
+        let result = await transport.receipt(requestID: request.id, route: context.board.route, sendStore: entry.sendStore)
+        switch result {
+        case .submitted, .notSent:
+            await record(result, demand: demand, board: context.board, requestID: request.id, entry: &entry, status: &status)
+        case let .unknown(evidence):
+            let journalState = saved.map { "send journal at \($0.step.rawValue)" } ?? "no send journal entry for \(request.id)"
+            let detail = "\(journalState); \(evidence)"
+            if dispatching {
+                // Say so in the ledger instead of leaving a dispatch mark with no outcome.
+                await record(.unknown(evidence: detail), demand: demand, board: context.board, requestID: request.id,
+                             entry: &entry, status: &status)
+            } else {
+                status.reason = detail
             }
         }
     }

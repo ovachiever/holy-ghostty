@@ -80,7 +80,7 @@ struct HolyCoordWakeReadinessTests {
         let target = HolyCoordWakeDeliveryTarget(sessionID: UUID(), launchSpec: .localTmuxClientShell(title: "t", workingDirectory: "/"),
                                                  pane: "%5", runtime: .claude, expectedPID: 4242, expectedPIDStart: "x", expectedSession: "s",
                                                  instruction: "i", requestID: "wrq-1")
-        let fields = HolyCoordWakeHostTransport.requestFields(target, mode: "deliver", sentAtMilliseconds: nil, remote: false)
+        let fields = HolyCoordWakeHostTransport.deliveryFields(target)
         #expect(fields["mode"] == "deliver" && fields["pane"] == "%5" && fields["expected_pid"] == "4242")
         #expect(!fields.keys.contains { $0.contains("key") || $0.contains("text") || $0.contains("screen") })
     }
@@ -100,7 +100,11 @@ struct HolyCoordWakeReadinessTests {
         // No process anchor at all: nothing to re-check against, so nothing to send to.
         #expect(evaluate(evidence(), harness(pid: nil)) == .undeliverable(reason: "coord recorded no process anchor (pid and start time) for the worker"))
         #expect(evaluate(evidence(), nil) == .undeliverable(reason: "coord recorded no harness facts for the worker"))
-        #expect(evaluate(evidence(panes: ["%1", "%2"]), harness(pane: nil)) == .undeliverable(reason: "worker pane unknown: coord recorded none and the session has 2 panes"))
+        // Coord pins pane and session in its dispatch receipt; a record without one can never be bound, even on a one-pane session.
+        #expect(evaluate(evidence(panes: ["%1", "%2"]), harness(pane: nil)) == .undeliverable(reason: "coord recorded no pane for the worker; a delivery cannot be bound to it"))
+        #expect(evaluate(evidence(panes: ["%5"]), harness(pane: nil)) == .undeliverable(reason: "coord recorded no pane for the worker; a delivery cannot be bound to it"))
+        #expect(evaluate(evidence(), harness(session: nil)) == .undeliverable(reason: "coord recorded no harness session for the worker; a delivery cannot be bound to it"))
+        #expect(evaluate(evidence(harnessID: nil), harness()) == .undeliverable(reason: "this session has published no harness identity to check coord's against"))
     }
 
     @Test func otherHostsRuntimesAndDisconnectedLinksAreExplicit() {

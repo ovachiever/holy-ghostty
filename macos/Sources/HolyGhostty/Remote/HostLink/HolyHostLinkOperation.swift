@@ -28,6 +28,9 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         case coordWake = "coord.wake"
         /// Coord's fixed instruction delivered through the harness runtime's own inbox socket.
         case sessionNotify = "session.notify"
+        /// What the host's own send record says about one notify request, or that
+        /// record store's identity. Reads the host's files; never touches a session.
+        case sessionNotifyReceipt = "session.notifyReceipt"
     }
 
     let kind: Kind

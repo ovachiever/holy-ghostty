@@ -801,7 +801,11 @@ struct HolyCoordWakeSection: View {
                     row("Waiting on", status.waitingOnOthers.joined(separator: "\n"))
                 }
                 if let receipt = status.lastReceipt {
-                    row("Last result", receipt + (status.deliveredToAgent == true ? " · the agent's hook saw the prompt" : ""))
+                    row("Last result", receipt)
+                }
+                if status.phase == .submitted {
+                    // A socket write is all Holy can know. Say so beside it.
+                    row("Runtime", HolyCoordWakeContract.runtimeReceiptLimit)
                 }
                 if let requestID = status.requestID {
                     row("Request", requestID)
@@ -836,7 +840,7 @@ struct HolyCoordWakeSection: View {
         case .queued: return "Queued while busy"
         case .heldByOther: return "Held by another Holy"
         case .dispatching: return "Dispatching"
-        case .submitted: return status.deliveredToAgent == true ? "Notification submitted and read by the agent" : "Notification submitted"
+        case .submitted: return "Notification written to the worker's inbox"
         case .acknowledged: return "Worker acknowledged"
         case .uncertain: return "Delivery uncertain"
         }

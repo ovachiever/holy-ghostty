@@ -633,9 +633,16 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect", "coord.wake"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect", "coord.wake", "session.notifyReceipt"}
     WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach", "session.create", "session.notify"}
-    NOTIFY_KEYS = {"pane", "runtime", "expected_pid", "expected_pid_start", "expected_session", "instruction", "request_id", "mode", "sent_at_ms", "confirm_ms"}
+    NOTIFY_KEYS = {"pane", "runtime", "expected_pid", "expected_pid_start", "expected_session", "instruction", "request_id", "mode", "expected_store"}
+    # Everything agent-do, coord or manna would read as the caller's own harness
+    # identity (agent-do `PROBE_STRIP`, coord `THREAD_CANDIDATES`, `detect_runtime`,
+    # manna's session pins). Holy's consumer is never the session that launched it.
+    COORD_CONSUMER_STRIP = ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "MANNA_OPERATOR", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                            "CLAUDE_THREAD_ID", "CLAUDE_AGENT_ID", "CLAUDECODE", "CODEX_THREAD_ID", "TMUX", "TMUX_PANE",
+                            "AGENT_DO_COORD_SESSION", "AGENT_DO_COORD_PID", "AGENT_DO_COORD_PID_START", "AGENT_DO_COORD_RUNTIME",
+                            "AGENT_DO_COORD_MODEL")
     COORD_WAKE_VERBS = ("list", "role", "request", "waiting", "dispatching", "outcome")
     COORD_WAKE_OUTCOMES = ("submitted", "unknown", "failed", "released")
     # The Board CLI's existing 8 MiB stdout/stderr contract (POLICY.md), which the coord CLI shares.
@@ -713,10 +720,20 @@ class Operation:
             allowed = Operation.TARGET_KEYS | Operation.NOTIFY_KEYS
             if request["op"] == "mutation.reconcile":
                 allowed |= {"original_op", "original_operation_id"}
-            if set(args) - allowed or not Operation.NOTIFY_KEYS - {"sent_at_ms", "confirm_ms"} <= set(args) or has_body:
+            # The mutation delivers; receipts and the store identity are the read operation's.
+            if set(args) - allowed or not Operation.NOTIFY_KEYS - {"expected_store"} <= set(args) or has_body \
+                    or args["mode"] != "deliver":
                 raise LinkError("invalid_notify_arguments", "admission")
             try:
                 notify_request({key: args[key] for key in args if key in Operation.NOTIFY_KEYS})
+            except NotifyError as error:
+                raise LinkError(error.code, "admission") from error
+            return
+        if original == "session.notifyReceipt":
+            if has_body or request["op"] == "mutation.reconcile" or args.get("mode") not in ("receipt", "store"):
+                raise LinkError("invalid_notify_arguments", "admission")
+            try:
+                notify_request(dict(args))
             except NotifyError as error:
                 raise LinkError(error.code, "admission") from error
             return
@@ -1205,12 +1222,13 @@ class Operation:
         descriptor = os.open(args["directory"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             environment = dict(self.collector.environment)
-            for key in ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "AGENT_DO_COORD_RUNTIME"):
+            for key in self.COORD_CONSUMER_STRIP:
                 environment.pop(key, None)
             # The helper is the consumer's process on this host: coord verifies
             # its presence by pid and start time, so a dead helper lapses.
             environment.update(AGENT_DO_COORD_SESSION=args["consumer"], AGENT_DO_COORD_PID=str(os.getpid()),
-                               AGENT_DO_COORD_PID_START=notify_ps(os.getpid(), "lstart", self.deadline) or "")
+                               AGENT_DO_COORD_PID_START=notify_ps(os.getpid(), "lstart", self.deadline) or "",
+                               AGENT_DO_COORD_RUNTIME="other")
             result = self.bounded_process([binary] + command, self.COORD_WAKE_OUTPUT_BYTES, environment=environment,
                                           descriptor=descriptor, diagnostic_limit=self.COORD_WAKE_OUTPUT_BYTES)
             result.update(verb=args["verb"], consumer=args["consumer"], host=socket.gethostname(),
@@ -1220,13 +1238,24 @@ class Operation:
             os.close(descriptor)
 
     def session_notify(self, reconcile=False):
-        """Deliver Coord's fixed instruction through the runtime's inbox socket after re-checking the exact target."""
+        """Deliver Coord's fixed instruction through the runtime's inbox socket after re-checking the exact pinned recipient."""
         args = self.request["args"]
-        row = self.target_row()
         request = {key: args[key] for key in args if key in self.NOTIFY_KEYS}
-        request["tmux_session_id"] = row["session_id"]
         if reconcile:
-            request["mode"] = "reconcile"
+            # After a lost reply only this host's own send record speaks. The
+            # live target is not consulted: it may be gone, and whatever the
+            # terminal shows now says nothing about this request.
+            receipt = {"mode": "receipt", "request_id": request["request_id"]}
+            if request.get("expected_store"):
+                receipt["expected_store"] = request["expected_store"]
+            result = notify_execute(receipt, [], self.collector.environment, self.deadline)
+            if result["status"] == "submitted":
+                return dict(result, status="applied", outcome="submitted")
+            if result["status"] == "not_sent":
+                return dict(result, status="not_applied", outcome="not_sent")
+            return dict(result, status="unknown")
+        row = self.target_row()
+        request["tmux_session_id"] = row["session_id"]
         prefix = [self.collector.tmux, "-N", "-L", args["socket"]]
 
         def dispatching():
@@ -1234,17 +1263,15 @@ class Operation:
             self.dispatched = True
         result = notify_execute(request, prefix, self.collector.environment, self.deadline, dispatching)
         if result["status"] == "not_sent":
-            if reconcile:
-                return {"status": "unknown", "reason": result["reason"]}
-            # Nothing touched the transport: a precondition, never an unknown outcome.
+            # A refused precondition, a sealed request or a connection that never opened: nothing was written.
             raise LinkError(result["reason"], "precondition")
         if result["status"] == "unknown":
-            if reconcile:
-                return {"status": "unknown", "evidence": result.get("evidence", "")}
             raise LinkError("outcome_unknown", "operation")
-        result["status"] = "applied"
-        result["outcome"] = "submitted"
-        return result
+        return dict(result, status="applied", outcome="submitted")
+
+    def notify_receipt(self):
+        """What this host's send record says about one request, or the record store's identity. Never touches a session."""
+        return notify_execute(dict(self.request["args"]), [], self.collector.environment, self.deadline)
 
     def metadata(self, reconcile=False):
         args = self.request["args"]
@@ -1389,6 +1416,8 @@ class Operation:
             return self.session()
         if op == "coord.wake":
             return self.coord_wake()
+        if op == "session.notifyReceipt":
+            return self.notify_receipt()
         if op == "viewer.inspect":
             return self.viewer_inspect()
         if op in self.WRITES or op == "mutation.reconcile":

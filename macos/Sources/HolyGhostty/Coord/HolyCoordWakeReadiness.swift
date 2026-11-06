@@ -84,14 +84,23 @@ enum HolyCoordWakeReadinessPolicy {
         guard recipient.pid != nil, recipient.pidStart?.nilIfBlankWake != nil else {
             return .undeliverable(reason: "coord recorded no process anchor (pid and start time) for the worker")
         }
-        if recipient.pane?.nilIfBlankWake == nil, evidence.paneIDs.count != 1 {
-            return .undeliverable(reason: "worker pane unknown: coord recorded none and the session has \(evidence.paneIDs.count) panes")
+        // Coord pins the process, its start, the harness session and the pane
+        // in its dispatch receipt, and a delivery is bound to all four. A
+        // worker whose record lacks one cannot be pinned, so it is never
+        // requested: nothing is filled in from the roster's own guess.
+        guard let pane = recipient.pane?.nilIfBlankWake else {
+            return .undeliverable(reason: "coord recorded no pane for the worker; a delivery cannot be bound to it")
         }
-        if let recipientSession = recipient.session?.nilIfBlankWake, let own = evidence.harnessSessionID?.nilIfBlankWake,
-           !HolyHarnessSessionIdentity.matches(own, recipientSession) {
+        guard let recipientSession = recipient.session?.nilIfBlankWake else {
+            return .undeliverable(reason: "coord recorded no harness session for the worker; a delivery cannot be bound to it")
+        }
+        guard let own = evidence.harnessSessionID?.nilIfBlankWake else {
+            return .undeliverable(reason: "this session has published no harness identity to check coord's against")
+        }
+        if !HolyHarnessSessionIdentity.matches(own, recipientSession) {
             return .undeliverable(reason: "coord names a different harness session than this row")
         }
-        if let pane = recipient.pane?.nilIfBlankWake, !evidence.paneIDs.isEmpty, !evidence.paneIDs.contains(pane) {
+        if !evidence.paneIDs.isEmpty, !evidence.paneIDs.contains(pane) {
             return .undeliverable(reason: "worker pane \(pane) is not a pane of this session")
         }
         if recipient.process == "gone" {
@@ -136,10 +145,8 @@ enum HolyCoordWakeReadinessPolicy {
                 let remaining = Int(ceil(runtimeIdleInterval - age))
                 return .waiting(reason: "settling: \(lifecycle.rawValue) \(Int(age)) s ago; a Stop hook may still continue the turn (\(remaining) s)")
             }
-            let identity = evidence.harnessSessionID.map { "harness \($0)" } ?? "harness identity unpublished"
             let process = "worker pid \(recipient.pid ?? 0) \(recipient.process ?? "unverified")"
-            let pane = recipient.pane ?? evidence.paneIDs.first ?? "pane unknown"
-            return .ready(evidence: "lifecycle \(lifecycle.rawValue)\(evidence.lifecycleReasonCode.map { "/\($0)" } ?? "") \(Int(age)) s ago; \(process); pane \(pane); \(identity); inbox socket delivery")
+            return .ready(evidence: "lifecycle \(lifecycle.rawValue)\(evidence.lifecycleReasonCode.map { "/\($0)" } ?? "") \(Int(age)) s ago; \(process); pane \(pane); harness \(own); inbox socket delivery")
         }
     }
 }

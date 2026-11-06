@@ -250,7 +250,8 @@ the existing bounded repair backoff, without replaying an unresolved write. The
 helper keeps one receipt plus a high-water mark; an evicted old operation cannot
 execute again. A new helper requires app-side reconciliation.
 
-A private mode-0700 `~/.holy-host-link` directory holds one mode-0600 lock file.
+A private mode-0700 `~/.holy-host-link` directory holds one mode-0600 lock file
+(and the Coord wake send records, see the last section).
 Cooperating helpers lock a byte range derived from the exact target. The fixed
 file avoids accumulating a lock file per departed session. Every tmux write also
 checks account, socket/server incarnation and immutable session coordinates,
@@ -557,3 +558,55 @@ Receipt: `.handoff/HOLY-HOST-LINK-P6-COMPLETION-2026-11-03.md`, with source pins
 executed tests, archived originals and the separate `mn-92f3fc` lifecycle repair.
 P7 still owns installed startup, full restore, network recovery, real fleet scale
 and the sustained two-host soak. Passing isolated fixtures does not certify those.
+
+## Coord wake operations (mn-702ea1)
+
+Three typed operations serve Holy as a `coord-wake/1` host adapter. None starts
+a server, types into a terminal or selects anything.
+
+| Operation | Class | What it does |
+|---|---|---|
+| `coord.wake` | read | One fixed-argv contract verb in a pinned board root, as Holy's consumer. agent-do owns the ledger write and its lock. |
+| `session.notify` | mutation | One frame to the runtime inbox socket of the recipient Coord pinned, after re-checking pane, process, start, harness identity, lifecycle and socket ownership. Durable intent, target lock. |
+| `session.notifyReceipt` | read | What this host's send record says about one request, or the record store's identity. Touches no session. |
+
+**Consumer identity.** The helper's process is the consumer's liveness anchor
+on this host. Every variable agent-do, coord or manna would read as the
+caller's own harness identity is removed before the call
+(`COORD_CONSUMER_STRIP`, mirrored by `HolyCoordWakeCLILedger.strippedEnvironment`):
+a consumer must never register with a pane, a claim proof or a harness runtime.
+
+**Send record.** `~/.holy-host-link/notify/` (mode 0700) is this host's send
+journal, one mode-0600 file per coord request id, written by the process that
+touches the socket so it outlives the consumer that asked. A record is
+published with its content complete, exclusively (hard link), immediately
+before the socket is opened: at most one delivery ever sends for a request id,
+whoever asks and however often. States: `sending` (claimed, no completion),
+`written` (frame id, socket, process, bytes), `not_written` (the connection
+never opened), `interrupted` (the write failed part way) and `void`.
+
+**What establishes what.** Only `written` is a submission, and it is a socket
+write: the runtime returns no delivery receipt and its inbound-message settings
+can hold or refuse a frame, so nothing here claims the runtime or the agent
+read it. Only `not_written` and `void` are non-delivery. `sending`,
+`interrupted`, an unreadable record and a missing record are unknown. A pane
+register, a prompt timestamp or any other terminal activity is never read as
+evidence about a request.
+
+**Sealing.** `store.json` carries the store's identity, minted once. A request
+with no record is sealed `void` only when the caller names the store identity
+it read before dispatch and this store still has it: then no delivery reached
+the socket, and the seal makes sure none can. A store that was deleted and
+recreated has another identity and vouches for nothing before it existed.
+
+**Reconciliation.** `mutation.reconcile` for `session.notify` answers from the
+send record alone (`applied`, `not_applied`, `unknown`). It does not look up
+the session, which may be gone.
+
+**Retention.** Records are evidence and the at-most-once guard; nothing deletes
+them. One small file per wake request.
+
+Contracts: `macos/Tests/HostLink/test_notify.py` (no tmux server is started or
+stopped by it; a stub answers the one pane read) and the Swift suites under
+`macos/Tests/HolyGhostty/Coord/`. Installed and live acceptance are not claimed
+here: field check `mn-aefa29`.

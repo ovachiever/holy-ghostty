@@ -20,6 +20,14 @@ struct HolyCoordWakeLedgerListing: Equatable, Sendable {
     /// The hostname of the machine the ledger was read on. Remote helpers report
     /// theirs; locally Holy supplies its own names.
     let hostName: String?
+
+    /// Who Coord says this consumer is (`consumer.agent_id`). Coord maps the
+    /// pinned name to its own id; requests carry that id, so ownership is
+    /// decided on it and never on the name Holy passed in.
+    var canonicalConsumer: String? {
+        guard let value = list.consumer?.agentId?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
+    }
 }
 
 enum HolyCoordWakeLedgerError: Error, Equatable, LocalizedError {
@@ -40,7 +48,6 @@ enum HolyCoordWakeLedgerError: Error, Equatable, LocalizedError {
 /// The coord-wake/1 verbs. Every implementation runs agent-do's own CLI; Holy
 /// never edits the ledger files.
 protocol HolyCoordWakeLedger: Sendable {
-    var consumer: String { get }
     func declareReadOnlyRole(board: HolyCoordWakeBoard) async throws
     func list(board: HolyCoordWakeBoard) async throws -> HolyCoordWakeLedgerListing
     func request(board: HolyCoordWakeBoard, dropID: String, revision: Int?, after: String?, evidence: String?) async throws -> HolyCoordWakeReply
@@ -113,13 +120,30 @@ final class HolyCoordWakeCLILedger: HolyCoordWakeLedger, @unchecked Sendable {
     typealias LocalRunner = @Sendable (HolyMannaProcessInvocation, TimeInterval) async throws -> HolyMannaProcessOutput
     typealias RemoteRunner = @Sendable (String, HolyHostLinkOperation) async throws -> HolyHostLinkOperationResult
     typealias BinaryLocator = @Sendable () async -> String?
+    typealias Identity = @Sendable () throws -> String
 
-    let consumer: String
+    /// Everything agent-do, coord or manna would read as the caller's own
+    /// harness identity (agent-do `PROBE_STRIP`, coord `THREAD_CANDIDATES` and
+    /// `detect_runtime`, manna's session pins). Holy is often launched from an
+    /// agent's shell and inherits that agent's environment; its consumer must
+    /// never register as that agent, carry its claim proof, or anchor to its
+    /// pane. The Host Link helper strips the same names (`COORD_CONSUMER_STRIP`).
+    static let strippedEnvironment = [
+        "MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "MANNA_OPERATOR", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_THREAD_ID", "CLAUDE_AGENT_ID", "CLAUDECODE", "CODEX_THREAD_ID", "TMUX", "TMUX_PANE",
+        "AGENT_DO_COORD_SESSION", "AGENT_DO_COORD_PID", "AGENT_DO_COORD_PID_START", "AGENT_DO_COORD_RUNTIME",
+        "AGENT_DO_COORD_MODEL",
+    ]
+    /// Coord's runtime label for a participant that is no agent harness (`RUNTIMES`).
+    static let consumerRuntime = "other"
+
+    private let identity: Identity
     private let localRunner: LocalRunner
     private let remoteRunner: RemoteRunner
     private let locateBinary: BinaryLocator
     private let lock = NSLock()
     private var ownStart: String?
+    private var resolvedIdentity: String?
 
     /// Reads and ledger writes reuse the Board's existing agent-do budgets.
     static var readTimeout: TimeInterval { HolyMannaBoardClient.estateTimeout }
@@ -127,16 +151,51 @@ final class HolyCoordWakeCLILedger: HolyCoordWakeLedger, @unchecked Sendable {
     /// The Board client's stderr detail bound (`HolyMannaBoardClient.checkedRun` keeps 400 characters).
     static let diagnosticTailCharacters = 400
 
+    /// `identity` is the durable install identity. It is resolved at the first
+    /// ledger call, not at construction, so building the adapter writes nothing.
     init(
-        consumer: String,
+        identity: @escaping Identity,
         localRunner: @escaping LocalRunner = { try await HolyMannaProcessRunner.run($0, $1) },
         remoteRunner: @escaping RemoteRunner = { try await HolyHostLinkHostsAdapter.routes.perform(route: $0, operation: $1) },
         locateBinary: @escaping BinaryLocator = { await HolyBoardExecutableResolver.agentDo.binaryPath() }
     ) {
-        self.consumer = consumer
+        self.identity = identity
         self.localRunner = localRunner
         self.remoteRunner = remoteRunner
         self.locateBinary = locateBinary
+    }
+
+    /// The name Holy pins as `AGENT_DO_COORD_SESSION`. Coord's own id for it
+    /// comes back in every listing and receipt; that id decides ownership.
+    func consumerName() throws -> String {
+        if let cached = lock.withLock({ resolvedIdentity }) { return cached }
+        let value: String
+        do {
+            value = try identity()
+        } catch let error as HolyCoordWakeLedgerError {
+            throw error
+        } catch {
+            throw HolyCoordWakeLedgerError.unavailable("consumer identity: \(error.localizedDescription)")
+        }
+        guard HolyCoordWakeContract.isConsumerIdentity(value) else {
+            throw HolyCoordWakeLedgerError.unavailable("consumer identity \(value) is not a Holy install identity")
+        }
+        lock.withLock { resolvedIdentity = value }
+        return value
+    }
+
+    /// The local invocation: `env -u` removes every inherited harness identity,
+    /// then agent-do runs as Holy's own consumer anchored to Holy's pid.
+    static func localInvocation(binary: String, verb: HolyCoordWakeVerb, root: String, consumer: String,
+                                processID: Int32, processStart: String) -> HolyMannaProcessInvocation {
+        .init(
+            executablePath: "/usr/bin/env",
+            arguments: strippedEnvironment.flatMap { ["-u", $0] } + [
+                "AGENT_DO_COORD_SESSION=" + consumer, "AGENT_DO_COORD_PID=" + String(processID),
+                "AGENT_DO_COORD_PID_START=" + processStart, "AGENT_DO_COORD_RUNTIME=" + consumerRuntime, binary,
+            ] + verb.arguments,
+            currentDirectoryPath: root, environment: [:], stdin: nil,
+            displayCommand: "agent-do " + verb.arguments.joined(separator: " "))
     }
 
     func declareReadOnlyRole(board: HolyCoordWakeBoard) async throws {
@@ -195,6 +254,7 @@ final class HolyCoordWakeCLILedger: HolyCoordWakeLedger, @unchecked Sendable {
 
     private func run(_ verb: HolyCoordWakeVerb, board: HolyCoordWakeBoard) async throws -> Output {
         let timeout = verb.isRead ? Self.readTimeout : Self.writeTimeout
+        let consumer = try consumerName()
         if let route = board.route {
             var arguments = verb.hostLinkArguments
             arguments["directory"] = board.root
@@ -215,14 +275,8 @@ final class HolyCoordWakeCLILedger: HolyCoordWakeLedger, @unchecked Sendable {
         guard let binary = await locateBinary() else {
             throw HolyCoordWakeLedgerError.unavailable("agent-do was not found in Holy's runtime environment")
         }
-        let invocation = HolyMannaProcessInvocation(
-            executablePath: binary, arguments: verb.arguments, currentDirectoryPath: board.root,
-            environment: [
-                "AGENT_DO_COORD_SESSION": consumer,
-                "AGENT_DO_COORD_PID": String(getpid()),
-                "AGENT_DO_COORD_PID_START": await ownProcessStart(),
-            ],
-            stdin: nil, displayCommand: "agent-do " + verb.arguments.joined(separator: " "))
+        let invocation = Self.localInvocation(binary: binary, verb: verb, root: board.root, consumer: consumer,
+                                              processID: getpid(), processStart: await ownProcessStart())
         do {
             let output = try await localRunner(invocation, timeout)
             return .init(stdout: output.stdout, stderr: output.stderr, exitCode: output.exitCode, hostName: nil)
