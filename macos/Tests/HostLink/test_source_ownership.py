@@ -99,7 +99,25 @@ class SourceOwnershipTests(unittest.TestCase):
 
     def test_remote_restore_waits_before_starting_io_or_writing_metadata(self):
         session = (ROOT / "macos/Sources/HolyGhostty/Session/HolySession.swift").read_text()
-        self.assertIn("shouldDefer || queuePane ? nil : HolyTmuxCommandBuilder.surfaceConfiguration", session)
+        # A deferred or queued session is built with no surface configuration,
+        # so nothing starts I/O. The configuration now comes through the
+        # session's environment; the conditional in front of it is the same.
+        self.assertIn("shouldDefer || queuePane ? nil : environment.surfaceConfiguration(", session)
+        # A queued pane renders its command only inside its opening permit.
+        start = session.split("    private func enqueuePaneAttachment(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("self.surfaceView.startTerminalIO(app,", start)
+        self.assertIn("baseConfig: self.environment.surfaceConfiguration(", start)
+        # Production still renders the tmux and Host Link commands: the
+        # environment's production value is the only place the builder is
+        # asked for a surface configuration, and it is every session's default.
+        production = session.split("    static var production: HolySessionEnvironment {", 1)[1].split("\n    }", 1)[0]
+        self.assertIn(
+            "HolyTmuxCommandBuilder.surfaceConfiguration(for: launchSpec, viewerID: viewerID, panePool: panePool)",
+            production)
+        self.assertEqual(session.count("HolyTmuxCommandBuilder.surfaceConfiguration("), 1)
+        self.assertIn("environment: HolySessionEnvironment = .production", session)
+        supervisor = (ROOT / "macos/Sources/HolyGhostty/Supervisor/HolySessionSupervisor.swift").read_text()
+        self.assertIn("sessionEnvironment: HolySessionEnvironment = .production", supervisor)
         for function in ("requestTmuxModelLabel(", "requestTmuxSessionMetadataSync("):
             body = session.split("    private func " + function, 1)[1]
             self.assertIn("guard !awaitsRemoteObservation else { return }", body.split("\n    }", 1)[0])
