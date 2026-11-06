@@ -435,6 +435,17 @@ struct HolyHostsRestoreTests {
             return
         }
         #expect(reason.contains("could not confirm it connected"))
+
+        // A client turning up on the session afterwards is not a retry. The
+        // reason stays on the row until the row is tried again.
+        store.hosts.setSessions([fixture.local(row.sessionName, attached: 1)], for: .local)
+        store.refreshHostsRowStatuses()
+        #expect(store.hosts.status(for: row.id) == .failed(reason))
+
+        fixture.server.script(row.id, .present(attachedClientCount: 1))
+        let retried = await store.restoreDiscoveredSession(row, on: nil)
+        #expect(retried == .opened(sessionID: try #require(fixture.session(named: row.sessionName)).id))
+        #expect(store.hosts.status(for: row.id) == .open)
     }
 
     @Test func aRefusedAttachmentStartsNothingAndCanBeRetried() async throws {
@@ -655,5 +666,121 @@ struct HolyHostsRestoreTests {
         #expect(fixture.viewers.launches(of: row.sessionName).count == 1)
         #expect(fixture.session(named: row.sessionName)?.viewerID == viewer)
         await fixture.viewers.panePool.launches.complete(viewer)
+    }
+
+    /// Independent review, 2026-11-06: the server counts a client, the
+    /// terminal process runs, and Host Link never confirms this viewer. The
+    /// row must show the failure and Retry. It must not say Open.
+    @Test func aRemoteRestoreThatIsNeverConfirmedKeepsItsFailureWhileAnotherClientIsAttached() async throws {
+        let fixture = try HolyHostsStoreFixture(budget: .seconds(2), reconnectRemoteSession: { _ in true })
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let route = host.normalized().sshDestination
+        // Another machine holds a client on the session throughout.
+        let row = fixture.remote("studio-shared", on: host, identity: fixture.identity("$31"), attached: 1)
+        store.hosts.setSessions([row], for: .remote(host.id))
+        fixture.server.script(row.id, .present(attachedClientCount: 1))
+        fixture.server.scriptViewer(route: route, "prepared")
+
+        let failed = await store.restoreDiscoveredSession(row, on: host)
+
+        guard case .failed(.timedOut) = failed else {
+            Issue.record("An unconfirmed viewer is a failed restore, got \(failed)")
+            return
+        }
+        let session = try #require(fixture.session(named: row.sessionName))
+        #expect(session.viewerState == .running, "The terminal process runs. It was never confirmed attached.")
+        guard case let .failed(reason) = store.hosts.status(for: row.id) else {
+            Issue.record("The row must show the failure, got \(store.hosts.status(for: row.id))")
+            return
+        }
+        #expect(reason.contains("could not confirm it connected"))
+
+        // More clients from elsewhere change nothing about this viewer.
+        store.hosts.setSessions(
+            [fixture.remote("studio-shared", on: host, identity: fixture.identity("$31"), attached: 2)],
+            for: .remote(host.id)
+        )
+        store.refreshHostsRowStatuses()
+        #expect(store.hosts.status(for: row.id) == .failed(reason), "Another machine's client cannot erase the failure")
+
+        // A deliberate retry, and this time the host confirms this viewer.
+        fixture.server.script(row.id, .present(attachedClientCount: 2))
+        fixture.server.scriptViewer(route: route, "attached")
+        let retried = await store.restoreDiscoveredSession(row, on: host)
+
+        #expect(retried == .opened(sessionID: session.id))
+        #expect(store.hosts.status(for: row.id) == .open, "Open follows proof of this viewer")
+        #expect(fixture.server.viewerQuestions.allSatisfy { $0 == session.viewerID })
+        await fixture.viewers.panePool.launches.complete(session.viewerID)
+    }
+
+    /// Independent review, 2026-11-06: a remote row says Open on proof of
+    /// Holy's own viewer and on nothing else, and that proof is asked for
+    /// again whenever a refresh brings newer word from the host.
+    @Test func aRemoteRowSaysOpenOnlyWhileHolysOwnViewerIsProven() async throws {
+        let listed = HolyHostsRowBox()
+        let fixture = try HolyHostsStoreFixture(
+            remoteDiscovery: { _, _ in listed.rows },
+            reconnectRemoteSession: { _ in true }
+        )
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        store.remoteHostsPresented = true
+        let route = host.normalized().sshDestination
+        let identity = fixture.identity("$41")
+        func report(attached: Int) async {
+            listed.rows = [fixture.remote("studio-ledger", on: host, identity: identity, attached: attached)]
+            store.refreshRemoteSessions(for: host)
+            _ = await holyHostsWait { !store.isRemoteDiscoveryBusy(for: host) }
+        }
+        await report(attached: 0)
+        let row = try #require(store.hosts.rows(for: .remote(host.id)).first)
+        #expect(store.hosts.status(for: row.id) == .needsViewer)
+
+        // Restored and proven: Open.
+        fixture.server.script(row.id, .present(attachedClientCount: 0))
+        fixture.server.scriptViewer(route: route, "attached")
+        let restored = await store.restoreDiscoveredSession(row.session, on: host)
+        let session = try #require(fixture.session(named: row.session.sessionName))
+        #expect(restored == .restored(sessionID: session.id))
+        #expect(store.hosts.status(for: row.id) == .open)
+
+        // A refresh reports two clients. The host is asked about this viewer
+        // again, and its answer keeps the row Open.
+        var asked = fixture.server.viewerQuestions.count
+        await report(attached: 2)
+        #expect(await holyHostsWait { fixture.server.viewerQuestions.count > asked })
+        #expect(store.hosts.status(for: row.id) == .open)
+
+        // Holy's viewer drops while the other machine stays attached. The
+        // terminal process still runs and the server still counts a client.
+        fixture.server.scriptViewer(route: route, "prepared")
+        await report(attached: 1)
+        #expect(await holyHostsWait { store.hosts.status(for: row.id) == .needsViewer },
+                "Another machine's client is not Holy's connection")
+        #expect(session.viewerState == .running)
+
+        // A refresh proves nothing on its own. A click does: the host confirms
+        // this viewer and the row says Open again.
+        fixture.server.scriptViewer(route: route, "attached")
+        await report(attached: 1)
+        #expect(store.hosts.status(for: row.id) == .needsViewer)
+        fixture.server.script(row.id, .present(attachedClientCount: 1))
+        let opened = await store.restoreDiscoveredSession(row.session, on: host)
+        #expect(opened == .opened(sessionID: session.id))
+        #expect(store.hosts.status(for: row.id) == .open)
+
+        // A server that counts no client has answered already: nobody is
+        // attached, so the proof ends without another question.
+        asked = fixture.server.viewerQuestions.count
+        await report(attached: 0)
+        #expect(store.hosts.status(for: row.id) == .needsViewer)
+        #expect(fixture.server.viewerQuestions.count == asked)
+        await fixture.viewers.panePool.launches.complete(session.viewerID)
     }
 }

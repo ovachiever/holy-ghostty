@@ -2864,12 +2864,52 @@ final class HolyWorkspaceStore: ObservableObject {
         }
     }
 
-    /// A refresh that began after a restore proved its viewer has now asked
-    /// the server itself, so the server's client count speaks from here on.
+    /// A proof that a viewer is attached is as old as the moment it was
+    /// taken. A refresh that began after it brings newer word from the server.
+    ///
+    /// Locally that word is the client count, which speaks from here on. For
+    /// a remote session a count of zero says nobody is attached, and ends the
+    /// proof. Any other count says only that somebody is, so the host is
+    /// asked about this exact viewer again and the proof stands or falls on
+    /// its answer.
     private func finishHostsRefresh(of scope: HolyHostsScope, startedAt: Date) {
-        let rowIDs = Set(hosts.rows(for: scope).map(\.id))
-        hostsConfirmedViewers = hostsConfirmedViewers.filter { rowID, proof in
-            !rowIDs.contains(rowID) || proof.confirmedAt >= startedAt
+        let rows = hosts.rows(for: scope)
+        switch scope {
+        case .local:
+            for row in rows where (hostsConfirmedViewers[row.id]?.confirmedAt).map({ $0 < startedAt }) == true {
+                hostsConfirmedViewers[row.id] = nil
+            }
+        case let .remote(hostID):
+            let route = remoteHosts.first(where: { $0.id == hostID })?.normalized().sshDestination
+            var unverified: [(rowID: String, viewerID: UUID, identity: HolyHostLinkSessionIdentity)] = []
+            for row in rows {
+                guard let proof = hostsConfirmedViewers[row.id], proof.confirmedAt < startedAt else { continue }
+                guard row.session.attachedClientCount > 0, let identity = row.session.liveIdentity else {
+                    hostsConfirmedViewers[row.id] = nil
+                    continue
+                }
+                unverified.append((row.id, proof.viewerID, identity))
+            }
+            if let route, !unverified.isEmpty {
+                Task { [weak self] in await self?.reverifyHostsViewers(unverified, route: route) }
+            } else {
+                for entry in unverified { hostsConfirmedViewers[entry.rowID] = nil }
+            }
+        }
+        refreshHostsRowStatusesIfShown()
+    }
+
+    /// Asks the host about each viewer whose proof a refresh has outlived.
+    /// Only "attached", for that exact viewer, keeps the proof.
+    private func reverifyHostsViewers(
+        _ entries: [(rowID: String, viewerID: UUID, identity: HolyHostLinkSessionIdentity)],
+        route: String
+    ) async {
+        for entry in entries {
+            let status = try? await hostsRestore.remoteViewerStatus(route, entry.identity, entry.viewerID)
+            // A restore may have proven a newer viewer while the host was asked.
+            guard hostsConfirmedViewers[entry.rowID]?.viewerID == entry.viewerID else { continue }
+            hostsConfirmedViewers[entry.rowID] = status == "attached" ? (entry.viewerID, .now) : nil
         }
         refreshHostsRowStatusesIfShown()
     }
@@ -3016,6 +3056,7 @@ final class HolyWorkspaceStore: ObservableObject {
                 return .failed(.rosterConflict(title: existing.displayTitle))
             }
             if await hostsViewerIsConnected(existing, target: target, attachedClientCount: attachedClientCount) {
+                hostsConfirmedViewers[target.rowID] = (existing.viewerID, .now)
                 return .opened(sessionID: existing.id)
             }
             guard sessions.contains(where: { $0 === existing }) else {
@@ -3258,6 +3299,16 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     /// What each Hosts row offers, from what Holy can prove right now.
+    ///
+    /// A restore that failed keeps its reason on the row until that row is
+    /// tried again, whatever attaches to the session in the meantime.
+    ///
+    /// A row says Open only on evidence about Holy's own viewer. For a remote
+    /// row that is the proof a restore or an open recorded for this exact
+    /// viewer: a client another machine holds on the same session counts for
+    /// nothing. A local tmux server reports its clients only as a count, so a
+    /// local row also accepts the converge rule, a running viewer on a session
+    /// the server counts a client on.
     func refreshHostsRowStatuses() {
         var rosterByKey: [HolyTmuxSessionKey: HolySession] = [:]
         for session in sessions {
@@ -3269,29 +3320,32 @@ final class HolyWorkspaceStore: ObservableObject {
         var next: [String: HolyHostsRowStatus] = [:]
         for (scope, rows) in hosts.rows {
             let destination: String?
+            let clientCountIsEvidence: Bool
             switch scope {
             case .local:
                 destination = nil
+                clientCountIsEvidence = true
             case let .remote(hostID):
                 guard let host = remoteHosts.first(where: { $0.id == hostID }) else { continue }
                 destination = host.normalized().sshDestination
+                clientCountIsEvidence = false
             }
             for row in rows {
                 if hostsRestoreTasks[row.id] != nil {
                     next[row.id] = .connecting
                     continue
                 }
+                if let failure = hostsRestoreFailures[row.id] {
+                    next[row.id] = .failed(failure)
+                    continue
+                }
                 if let key = HolyTmuxSessionKey(discovered: row.session, sshDestination: destination),
                    let session = rosterByKey[key],
                    Self.identity(of: session.record.launchSpec, admits: row.session),
                    session.viewerState == .running,
-                   row.session.attachedClientCount > 0
-                       || hostsConfirmedViewers[row.id]?.viewerID == session.viewerID {
+                   hostsConfirmedViewers[row.id]?.viewerID == session.viewerID
+                       || (clientCountIsEvidence && row.session.attachedClientCount > 0) {
                     next[row.id] = .open
-                    continue
-                }
-                if let failure = hostsRestoreFailures[row.id] {
-                    next[row.id] = .failed(failure)
                 }
             }
         }

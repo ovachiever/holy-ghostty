@@ -28,6 +28,17 @@ final class HolyHostsTestHost {
     }
 }
 
+/// The rows a fixture connection reports, changeable between refreshes.
+final class HolyHostsRowBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: [HolyDiscoveredTmuxSession] = []
+
+    var rows: [HolyDiscoveredTmuxSession] {
+        get { lock.withLock { held } }
+        set { lock.withLock { held = newValue } }
+    }
+}
+
 /// Everything a fixture session tried to send to its tmux server.
 final class HolyHostsDeliveryLog: @unchecked Sendable {
     private let lock = NSLock()
