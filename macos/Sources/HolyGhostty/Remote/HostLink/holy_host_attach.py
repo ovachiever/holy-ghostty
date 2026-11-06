@@ -26,7 +26,9 @@ def attach():
     binary = shutil.which("tmux")
     if not binary:
         raise ValueError("tmux is unavailable")
-    prefix = [binary, "-N", "-L", target["socket"]]
+    # Pane SSH pins LC_ALL=C for diagnostics. Without -u, tmux replaces the
+    # identity's tab separators (and non-ASCII socket paths) with underscores.
+    prefix = [binary, "-u", "-N", "-L", target["socket"]]
     def read(fmt):
         return subprocess.check_output(prefix + ["display-message", "-p", "-t", target["session_id"] + ":", fmt],
             stderr=subprocess.PIPE, timeout=5).decode("utf-8").removesuffix("\n")

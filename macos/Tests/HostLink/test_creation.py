@@ -5,9 +5,12 @@ import json
 import os
 from pathlib import Path
 import pty
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -257,3 +260,89 @@ class CreationTests(unittest.TestCase):
                 if master is not None:
                     os.close(master)
                 helper.close(); fixture.close()
+
+
+class AttachmentLocaleTests(unittest.TestCase):
+    """Real attach under the pool's locale, on a naturally exiting private server."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(prefix="holy-attach-locale-")
+        self.addCleanup(self.folder.cleanup)
+        self.finished = Path(self.folder.name) / "finished"
+        self.socket = "holy-attach-locale-" + uuid.uuid4().hex[:12]
+        self.env = dict(agent.clean_environment(), HOME=self.folder.name, LC_ALL="C", LANG="C", TERM="xterm-256color")
+        self.tmux = shutil.which("tmux")
+        self.assertIsNotNone(self.tmux)
+        self.prefix = [self.tmux, "-u", "-N", "-L", self.socket]
+        # The fixture's only program exits on its own flag, with a safety deadline.
+        # Cleanup never sends a server/session kill command, even on failure.
+        program = ("import pathlib,time; end=time.monotonic()+30\n"
+                   f"while not pathlib.Path({str(self.finished)!r}).exists() and time.monotonic()<end: time.sleep(.02)")
+        subprocess.check_call([self.tmux, "-u", "-L", self.socket, "-f", "/dev/null",
+            "new-session", "-d", "-s", "fixture", shlex.join([sys.executable, "-c", program])], env=self.env)
+        self.addCleanup(self.finish_fixture)
+        children = agent.Children()
+        collector = agent.Collector(self.tmux, agent.boot_identity(children), children)
+        collector.environment = dict(self.env, LC_ALL="en_US.UTF-8")
+        rows = []
+        collector.collect(self.socket, threading.Event(), 5, rows.append)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.target = {"socket": self.socket, "server_epoch": row["server_epoch"],
+                       "session_id": row["session_id"], "created": row["session_created"],
+                       "viewer_id": str(uuid.uuid4())}
+
+    def finish_fixture(self):
+        self.finished.touch()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = subprocess.run(self.prefix + ["has-session"], env=self.env, capture_output=True, timeout=2)
+            if result.returncode != 0:
+                return
+            time.sleep(.02)
+        self.fail("private fixture did not exit naturally")
+
+    def run_tmux(self, *args):
+        return subprocess.check_output(self.prefix + list(args), env=self.env, timeout=5).strip()
+
+    def test_exact_attachment_in_c_locale_and_utf8_direct_and_bundled(self):
+        source = AGENT.with_name("holy_host_identity.py").read_text() + "\n" + AGENT.with_name("holy_host_attach.py").read_text()
+        for locale in ("C", "en_US.UTF-8"):
+            for mode in ("direct", "bundled"):
+                with self.subTest(locale=locale, mode=mode):
+                    entry = [str(AGENT.with_name("holy_host_attach.py"))] if mode == "direct" else ["-c", source]
+                    master, slave = pty.openpty()
+                    process = None
+                    try:
+                        process = subprocess.Popen([sys.executable, *entry, json.dumps(self.target)],
+                            env=dict(self.env, LC_ALL=locale), stdin=slave, stdout=slave, stderr=slave,
+                            start_new_session=True)
+                        os.close(slave); slave = None
+                        deadline = time.monotonic() + 5
+                        while process.poll() is None and time.monotonic() < deadline:
+                            if self.run_tmux("display-message", "-p", "-t", self.target["session_id"] + ":", "#{session_attached}") == b"1":
+                                break
+                            time.sleep(.01)
+                        os.set_blocking(master, False)
+                        try:
+                            output = os.read(master, 65536).decode(errors="replace")
+                        except (BlockingIOError, OSError):
+                            output = ""
+                        self.assertIsNone(process.poll(), output)
+                        self.assertEqual(self.run_tmux("list-clients", "-F", "#{I/e:HOLY_VIEWER_ID}").decode(), self.target["viewer_id"])
+                    finally:
+                        if process and process.poll() is None:
+                            process.terminate(); process.wait(timeout=5)  # Only our attached client.
+                        if slave is not None:
+                            os.close(slave)
+                        os.close(master)
+
+    def test_changed_creation_and_server_are_still_refused_in_c_locale(self):
+        for change, reason in (({"created": str(int(self.target["created"]) + 1)}, "session identity changed"),
+                               ({"server_epoch": "0" * 64}, "server identity changed")):
+            with self.subTest(change=change):
+                result = subprocess.run([sys.executable, str(AGENT.with_name("holy_host_attach.py")),
+                    json.dumps(dict(self.target, **change))], env=self.env, capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(("HOLY_ATTACH_REFUSED: " + reason).encode(), result.stderr)
+                self.assertEqual(self.run_tmux("list-clients"), b"")
