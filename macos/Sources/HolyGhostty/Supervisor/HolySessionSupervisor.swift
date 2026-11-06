@@ -1252,7 +1252,9 @@ final class HolySessionSupervisor {
         .init(
             phase: session.phase,
             runtimeTelemetry: session.runtimeTelemetry,
-            agentStateEventID: session.agentStateEnvelope?.eventIdentity
+            // The fact, not the delivery: a working claim renewed by each
+            // tool completion is one timeline transition, not one per tool.
+            agentStateEventID: session.agentStateEnvelope?.lifecycleFactIdentity
         )
     }
 }

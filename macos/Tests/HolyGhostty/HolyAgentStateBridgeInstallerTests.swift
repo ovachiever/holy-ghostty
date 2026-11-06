@@ -175,6 +175,93 @@ struct HolyAgentStateBridgeInstallerTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.paths.codexNotifyAdapterURL.path))
     }
 
+    // mn-81584f: what this Mac has installed today is generation 7. The app
+    // repairs an out-of-date owned footprint on launch, so the new helper
+    // arrives through that path with every unrelated hook left in place and
+    // no hook command rewritten.
+    @Test func theGenerationSevenFootprintUpgradesInPlaceAndKeepsEveryForeignHook() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.writeJSON([
+            "theme": "dark",
+            "hooks": [
+                "PostToolUse": [["matcher": "Bash", "hooks": [["type": "command", "command": "keep-claude-post-tool"]]]],
+                "Stop": [["hooks": [["type": "command", "command": "keep-claude-stop"]]]],
+            ],
+        ], to: fixture.paths.claudeSettingsURL)
+        try fixture.writeJSON([
+            "trust": ["external": true],
+            "hooks": ["PostToolUse": [["hooks": [["type": "command", "command": "keep-codex-post-tool"]]]]],
+        ], to: fixture.paths.codexHooksURL)
+        let userConfig = "# keep this comment\nmodel = \"gpt-5.4\"\n"
+        try fixture.write(userConfig, to: fixture.paths.codexConfigURL)
+        #expect(try HolyAgentStateBridgeInstaller.install(paths: fixture.paths) == .installed)
+        let claudeBefore = try Data(contentsOf: fixture.paths.claudeSettingsURL)
+        let codexBefore = try Data(contentsOf: fixture.paths.codexHooksURL)
+        let configBefore = try Data(contentsOf: fixture.paths.codexConfigURL)
+
+        // Rewind the three generated files to what generation 7 wrote.
+        let seven = { (current: String, prefix: String) in
+            current.replacingOccurrences(
+                of: "\(prefix)\(HolyAgentStateBridge.generationVersion)\n", with: "\(prefix)7\n"
+            )
+        }
+        try fixture.write(
+            seven(HolyAgentStateBridge.helperScript, HolyAgentStateBridge.helperOwnershipMarkerPrefix)
+                + "# the generation 7 body differed\n",
+            to: fixture.paths.helperURL
+        )
+        try fixture.write(
+            seven(
+                HolyAgentStateBridge.openCodePlugin(helperURL: fixture.paths.helperURL),
+                HolyAgentStateBridge.openCodePluginOwnershipMarkerPrefix
+            ),
+            to: fixture.paths.openCodePluginURL
+        )
+        try fixture.write(
+            seven(
+                HolyAgentStateBridge.codexNotifyAdapter(helperURL: fixture.paths.helperURL),
+                HolyAgentStateBridge.codexNotifyAdapterOwnershipMarkerPrefix
+            ),
+            to: fixture.paths.codexNotifyAdapterURL
+        )
+        // The Codex notify block keeps the marker of the generation that
+        // wrote it. Locally that older block already points at Holy's
+        // adapter, so it stays exactly as it is and still counts as current.
+        let sevenConfig = seven(
+            try #require(String(data: configBefore, encoding: .utf8)),
+            HolyAgentStateBridge.codexNotifyConfigurationMarkerPrefix
+        )
+        #expect(sevenConfig != String(data: configBefore, encoding: .utf8))
+        try fixture.write(sevenConfig, to: fixture.paths.codexConfigURL)
+
+        #expect(
+            try HolyAgentStateBridgeInstaller.installationState(paths: fixture.paths)
+                == .needsRepair("Holy's agent-state bridge files or hooks are out of date")
+        )
+        #expect(try HolyAgentStateBridgeInstaller.install(paths: fixture.paths) == .installed)
+        #expect(try HolyAgentStateBridgeInstaller.installationState(paths: fixture.paths) == .installed)
+        #expect(try String(contentsOf: fixture.paths.helperURL, encoding: .utf8) == HolyAgentStateBridge.helperScript)
+        #expect(
+            try String(contentsOf: fixture.paths.codexNotifyAdapterURL, encoding: .utf8)
+                == HolyAgentStateBridge.codexNotifyAdapter(helperURL: fixture.paths.helperURL)
+        )
+        #expect(
+            try String(contentsOf: fixture.paths.openCodePluginURL, encoding: .utf8)
+                == HolyAgentStateBridge.openCodePlugin(helperURL: fixture.paths.helperURL)
+        )
+        // Hooks and Codex configuration come through byte for byte.
+        #expect(try Data(contentsOf: fixture.paths.claudeSettingsURL) == claudeBefore)
+        #expect(try Data(contentsOf: fixture.paths.codexHooksURL) == codexBefore)
+        #expect(try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8) == sevenConfig)
+        let claude = try fixture.readJSON(fixture.paths.claudeSettingsURL)
+        #expect(fixture.commands(in: claude).contains("keep-claude-post-tool"))
+        #expect(fixture.commands(in: claude).contains("keep-claude-stop"))
+        #expect(claude["theme"] as? String == "dark")
+        #expect(fixture.commands(in: try fixture.readJSON(fixture.paths.codexHooksURL)).contains("keep-codex-post-tool"))
+        #expect(try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8).hasSuffix(userConfig))
+    }
+
     @Test func emptyFootprintStillRequiresFirstTimeConsent() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

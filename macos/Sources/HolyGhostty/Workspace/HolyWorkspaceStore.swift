@@ -3372,22 +3372,15 @@ final class HolyWorkspaceStore: ObservableObject {
                 isProminent: true,
                 becameAvailableAt: eventOccurredAt
             )
+        case .unverifiedWork:
+            // An expired working claim is a diagnostic about Holy's evidence,
+            // never a request for the human: it has its own face and label.
+            return .unverifiedWork(envelope: envelope, deliveryIssueDetail: deliveryIssueDetail)
         case .needsUser:
             // The question bubble is reserved for an agent that literally has
             // questions (an ordered list awaiting your pick). A failed turn
             // demands the same attention but must not wear that face.
             let agentFailed = envelope?.lifecycle == .failed
-            if let envelope, envelope.lifecycle == .working {
-                return .init(
-                    kind: .needsUser,
-                    symbolName: "exclamationmark.bubble.fill",
-                    title: "Agent may be stalled",
-                    detail: [HolyAgentNotificationPolicy.workingLeaseEvidenceDetail(for: envelope), deliveryIssueDetail]
-                        .compactMap(\.self).joined(separator: " · "),
-                    isProminent: true,
-                    becameAvailableAt: HolyAgentNotificationPolicy.workingLeaseExpiresAt(for: envelope)
-                )
-            }
             return .init(
                 kind: .needsUser,
                 symbolName: agentFailed ? "exclamationmark.bubble.fill" : "questionmark.bubble.fill",
@@ -3777,7 +3770,13 @@ final class HolyWorkspaceStore: ObservableObject {
                session.captureHarnessSessionIdentity(from: identity) {
                 attentionEvidenceChanged = true
             }
-            if let envelope = observation.envelope {
+            // The durable finish register is also an ordering witness: a
+            // latest register older than it is a hook that committed out of
+            // order, and the finish is what this session last did.
+            if let envelope = HolyAgentStateIngestion.latest(
+                current: observation.envelope,
+                lastFinished: observation.lastFinishedEnvelope
+            ) {
                 if session.applyAgentStateEnvelope(envelope, observedAt: observation.observedAt) {
                     attentionEvidenceChanged = true
                 }
@@ -3981,7 +3980,9 @@ final class HolyWorkspaceStore: ObservableObject {
     private func startAttentionClock() {
         guard attentionClockCancellable == nil else { return }
 
-        attentionClockCancellable = Timer.publish(every: 60, on: .main, in: .common)
+        attentionClockCancellable = Timer.publish(
+            every: HolySessionIndicatorPolicy.leaseClockResolution, on: .main, in: .common
+        )
             .autoconnect()
             .sink { [weak self] date in
                 self?.attentionClock = date
@@ -4942,7 +4943,9 @@ final class HolyWorkspaceStore: ObservableObject {
             title = "Agent needs you"
             requestAttention = true
         case .working:
-            title = "Agent may be stalled"
+            // The lease-expiry alert: the same plain diagnostic the roster
+            // shows, never worded as a question or a failure.
+            title = HolySessionIndicatorPolicy.unverifiedWorkTitle
             requestAttention = true
         case .idle, .ended:
             return
@@ -4958,8 +4961,12 @@ final class HolyWorkspaceStore: ObservableObject {
         )
         session.surfaceView.showUserNotification(
             title: "\(title): \(session.title)",
-            body: [session.displayTitle, envelope.lifecycle == .working
-                ? HolyAgentNotificationPolicy.workingLeaseEvidenceDetail(for: envelope) : envelope.reasonCode]
+            body: ([session.displayTitle] + (envelope.lifecycle == .working
+                ? [
+                    HolySessionIndicatorPolicy.unverifiedWorkExplanation,
+                    HolyAgentNotificationPolicy.workingLeaseEvidenceDetail(for: envelope),
+                ]
+                : [envelope.reasonCode]))
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
                 .joined(separator: " · "),
             requireFocus: false,

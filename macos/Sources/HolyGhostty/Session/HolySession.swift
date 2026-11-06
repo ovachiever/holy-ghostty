@@ -1393,10 +1393,13 @@ final class HolySession: ObservableObject, Identifiable {
         _ envelope: HolyAgentStateEnvelope,
         observedAt: Date = .now
     ) -> Bool {
-        if let current = agentStateEnvelope {
-            guard !envelope.isDuplicate(of: current), envelope.isNewer(than: current) else {
-                return false
-            }
+        // One acceptance law for both delivery paths: replays and
+        // out-of-order deliveries are dropped, and a renewal waits at most
+        // one tick of the lease clock.
+        guard HolyAgentStateIngestion.replaces(
+            envelope, held: agentStateEnvelope, heldSince: agentStateObservedAt, at: observedAt
+        ) else {
+            return false
         }
 
         agentStateEnvelope = envelope

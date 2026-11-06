@@ -305,6 +305,133 @@ struct HolyAgentStateEnvelopeTests {
         )
     }
 
+    // mn-81584f: each completed tool is its own working event. A consumer
+    // must tell that renewal (one fact, later evidence) from a transition.
+    @Test func onlyALaterRestatementOfTheSameWorkingFactIsARenewal() throws {
+        let claim = try working(at: 1_000, event: "tool-1")
+        #expect(try working(at: 2_000, event: "tool-2").renewsWorkingClaim(of: claim))
+        // Not later, another conversation, another harness, another reason.
+        #expect(!(try working(at: 1_000, event: "tool-2").renewsWorkingClaim(of: claim)))
+        #expect(!(try working(at: 999, event: "tool-0").renewsWorkingClaim(of: claim)))
+        #expect(!(try working(at: 2_000, event: "tool-2", session: "other").renewsWorkingClaim(of: claim)))
+        #expect(!(try working(at: 2_000, event: "tool-2", source: "codex").renewsWorkingClaim(of: claim)))
+        #expect(!(try working(at: 2_000, event: "tool-2", reason: "input-resolved").renewsWorkingClaim(of: claim)))
+        // A prompt is human use, never progress; and no other lifecycle renews.
+        let prompt = try working(at: 1_000, event: "prompt-1", reason: HolyAgentStateTransport.humanUseReasonCode)
+        #expect(!(try working(at: 2_000, event: "prompt-2", reason: HolyAgentStateTransport.humanUseReasonCode)
+                .renewsWorkingClaim(of: prompt)))
+        #expect(!(try working(at: 2_000, event: "tool-1").renewsWorkingClaim(of: prompt)))
+        let finished = try HolyAgentStateEnvelope(
+            source: HolyAgentStateSource.claude, lifecycle: .finished, occurredAtMilliseconds: 1_000,
+            eventToken: "finish-1", sessionID: "conversation", reasonCode: "tool-complete"
+        )
+        #expect(!(try working(at: 2_000, event: "tool-2").renewsWorkingClaim(of: finished)))
+        #expect(!finished.renewsWorkingClaim(of: claim))
+    }
+
+    @Test func renewalsShareOneLifecycleFactAndEverythingElseKeepsItsOwn() throws {
+        let first = try working(at: 1_000, event: "tool-1")
+        let second = try working(at: 2_000, event: "tool-2")
+        #expect(first.eventIdentity != second.eventIdentity)
+        #expect(first.lifecycleFactIdentity == second.lifecycleFactIdentity)
+        #expect(first.lifecycleFactIdentity != (try working(at: 2_000, event: "tool-2", session: "other")).lifecycleFactIdentity)
+        #expect(first.lifecycleFactIdentity != (try working(at: 2_000, event: "tool-2", source: "codex")).lifecycleFactIdentity)
+
+        // Prompts and every non-working lifecycle are one fact per event.
+        let promptA = try working(at: 1_000, event: "prompt-1", reason: HolyAgentStateTransport.humanUseReasonCode)
+        let promptB = try working(at: 2_000, event: "prompt-2", reason: HolyAgentStateTransport.humanUseReasonCode)
+        #expect(promptA.lifecycleFactIdentity == promptA.eventIdentity)
+        #expect(promptA.lifecycleFactIdentity != promptB.lifecycleFactIdentity)
+        for lifecycle in HolyAgentLifecycleState.allCases where lifecycle != .working {
+            let envelope = try HolyAgentStateEnvelope(
+                source: HolyAgentStateSource.claude, lifecycle: lifecycle, occurredAtMilliseconds: 1_000,
+                eventToken: "event-\(lifecycle.rawValue)", sessionID: "conversation", reasonCode: "tool-complete"
+            )
+            #expect(envelope.lifecycleFactIdentity == envelope.eventIdentity)
+        }
+    }
+
+    // A session holds a renewal back for at most one tick of the lease
+    // clock. It defers; it never loses: the pane and its session must end up
+    // on the same event, because a later expiry alert is keyed on it.
+    @Test func aSessionDefersARenewalForAtMostOneLeaseClockTick() throws {
+        let tick = HolySessionIndicatorPolicy.leaseClockResolution
+        let tickMilliseconds = Int64(tick * 1_000)
+        let acceptedAt = Date(timeIntervalSince1970: 1_750_000_000)
+        let held = try working(at: 10_000_000, event: "tool-1")
+        func replaces(_ incoming: HolyAgentStateEnvelope, after seconds: TimeInterval) -> Bool {
+            HolyAgentStateIngestion.replaces(
+                incoming, held: held, heldSince: acceptedAt, at: acceptedAt.addingTimeInterval(seconds)
+            )
+        }
+        #expect(HolyAgentStateIngestion.replaces(held, held: nil, heldSince: nil, at: acceptedAt))
+
+        // Inside the tick on both clocks: nothing the roster could draw.
+        let close = try working(at: 10_000_000 + tickMilliseconds - 1, event: "tool-2")
+        #expect(!replaces(close, after: 1))
+        #expect(!replaces(close, after: tick - 1))
+        // The same renewal once the session has held its claim for a tick:
+        // taken, so a pane that has gone quiet and its session agree.
+        #expect(replaces(close, after: tick))
+        // A renewal the clock can resolve is taken at once, however lately
+        // the session accepted its claim. That includes a revival.
+        #expect(replaces(try working(at: 10_000_000 + tickMilliseconds, event: "tool-3"), after: 0))
+        let lease = Int64(HolySessionIndicatorPolicy.workingLease * 1_000)
+        #expect(replaces(try working(at: 10_000_000 + lease + 1, event: "tool-4"), after: 0))
+
+        // Transitions are never held back, however close.
+        let finished = try HolyAgentStateEnvelope(
+            source: HolyAgentStateSource.claude, lifecycle: .finished, occurredAtMilliseconds: 10_000_001,
+            eventToken: "finish-1", sessionID: "conversation", reasonCode: "turn-finished"
+        )
+        #expect(replaces(finished, after: 0))
+        #expect(replaces(
+            try working(at: 10_000_001, event: "prompt-1", reason: HolyAgentStateTransport.humanUseReasonCode),
+            after: 0
+        ))
+        #expect(HolyAgentStateIngestion.replaces(
+            try working(at: 10_000_002, event: "tool-5"), held: finished, heldSince: acceptedAt, at: acceptedAt
+        ))
+
+        // Replays and late deliveries never replace anything, tick or not.
+        #expect(!replaces(held, after: tick * 10))
+        #expect(!replaces(try working(at: 9_999_999, event: "tool-0"), after: tick * 10))
+        #expect(!HolyAgentStateIngestion.replaces(
+            held, held: finished, heldSince: acceptedAt, at: acceptedAt.addingTimeInterval(tick * 10)
+        ))
+    }
+
+    // A hook that commits out of order can leave the latest register behind
+    // the durable finish. The finish is then the newest fact.
+    @Test func theDurableFinishOutranksAnOlderLatestRegister() throws {
+        let finished = try HolyAgentStateEnvelope(
+            source: HolyAgentStateSource.claude, lifecycle: .finished, occurredAtMilliseconds: 5_000,
+            eventToken: "finish-1", sessionID: "conversation", reasonCode: "turn-finished"
+        )
+        let regressed = try working(at: 4_000, event: "late-tool")
+        #expect(HolyAgentStateIngestion.latest(current: regressed, lastFinished: finished) == finished)
+
+        let resumed = try working(at: 6_000, event: "next-tool")
+        #expect(HolyAgentStateIngestion.latest(current: resumed, lastFinished: finished) == resumed)
+        #expect(HolyAgentStateIngestion.latest(current: finished, lastFinished: finished) == finished)
+        #expect(HolyAgentStateIngestion.latest(current: resumed, lastFinished: nil) == resumed)
+        // No readable latest register: nothing to order, nothing elected.
+        #expect(HolyAgentStateIngestion.latest(current: nil, lastFinished: finished) == nil)
+    }
+
+    private func working(
+        at milliseconds: Int64,
+        event token: String,
+        source: String = HolyAgentStateSource.claude,
+        session: String = "conversation",
+        reason: String = "tool-complete"
+    ) throws -> HolyAgentStateEnvelope {
+        try HolyAgentStateEnvelope(
+            source: source, lifecycle: .working, occurredAtMilliseconds: milliseconds,
+            eventToken: token, sessionID: session, reasonCode: reason
+        )
+    }
+
     private func expectEnvelopeError<Result>(
         _ expected: HolyAgentStateEnvelopeError,
         operation: () throws -> Result

@@ -95,11 +95,18 @@ enum HolySessionAttention: String, CaseIterable {
 /// The complete, user-visible session indicator vocabulary.
 ///
 /// Rich runtime telemetry deliberately does not leak into this enum. Every
-/// case answers one question only: active work, human attention, unread work,
-/// or age. Adding another glyph requires changing this contract and its tests.
+/// case answers one question only: active work, work nobody has confirmed,
+/// human attention, unread work, or age. Adding another glyph requires
+/// changing this contract and its tests.
 enum HolySessionAttentionKind: String, Codable, Equatable, Hashable, CaseIterable {
     case conflict
     case working
+    /// A working claim whose lease ran out with no newer hook. Holy cannot
+    /// tell a long operation from a lost Stop or a wedged agent, so this is
+    /// neither the spinner nor a request for the human nor an idle dot.
+    case unverifiedWork
+    /// An unresolved demand on the human: a question or permission the agent
+    /// is waiting on, or a failed turn nobody has looked at yet.
     case needsUser
     case unread
     case usedToday
@@ -423,6 +430,30 @@ struct HolySessionAttentionPresentation: Equatable {
         guard let detail, !detail.isEmpty else { return title }
         return "\(title): \(detail)"
     }
+
+    /// The one face of a working claim nobody has renewed inside its lease.
+    /// It names what Holy does not know and shows the hook it last heard, so
+    /// the row can never be read as a question, a failure or a rest. Its age
+    /// counts from that last hook: the silence, not the moment Holy noticed.
+    static func unverifiedWork(
+        envelope: HolyAgentStateEnvelope?,
+        deliveryIssueDetail: String? = nil
+    ) -> Self {
+        .init(
+            kind: .unverifiedWork,
+            symbolName: HolySessionIndicatorPolicy.unverifiedWorkSymbolName,
+            title: HolySessionIndicatorPolicy.unverifiedWorkTitle,
+            detail: [
+                HolySessionIndicatorPolicy.unverifiedWorkExplanation,
+                envelope.map(HolyAgentNotificationPolicy.workingLeaseEvidenceDetail(for:)),
+                deliveryIssueDetail,
+            ]
+            .compactMap(\.self)
+            .joined(separator: " · "),
+            isProminent: true,
+            becameAvailableAt: envelope?.occurredAt
+        )
+    }
 }
 
 /// Pure evidence consumed by the roster indicator policy. There is
@@ -460,6 +491,20 @@ enum HolySessionIndicatorPolicy {
     static let needsUserLease: TimeInterval = 30 * 60
     static let usedTodayInterval: TimeInterval = 24 * 60 * 60
     static let sleepingInterval: TimeInterval = 48 * 60 * 60
+    /// How finely the roster reads a lease. The attention clock ticks at this
+    /// interval, so an expiry is drawn at most this late; a working claim
+    /// renewed inside it is already current and need not be republished.
+    static let leaseClockResolution: TimeInterval = 60
+
+    /// The label, in the roster and in the desktop alert, for a working claim
+    /// whose lease ran out. It states what Holy observed and nothing more.
+    static let unverifiedWorkTitle = "No recent progress report"
+    static let unverifiedWorkSymbolName = "circle.dashed"
+    static var unverifiedWorkExplanation: String {
+        "Working or stalled, Holy cannot tell: no hook has reported in "
+            + "\(Int(workingLease / 60)) minutes or more"
+    }
+
     static func kind(
         for evidence: HolySessionIndicatorEvidence,
         workingLease: TimeInterval = workingLease,
@@ -499,12 +544,14 @@ enum HolySessionIndicatorPolicy {
                     }
 
                     if age >= workingLease {
-                        let deadline = occurredAt.addingTimeInterval(workingLease)
-                        let acknowledgedAt = evidence.lastSeenAuthoritativeEventAt
-                            ?? evidence.lastSeenAt ?? .distantPast
-                        if acknowledgedAt < deadline {
-                            return .needsUser
-                        }
+                        // The claim outlived its lease with no newer hook. A
+                        // long operation, a lost Stop and a wedged agent all
+                        // look like this from here, so the row says only
+                        // that. It asks the human nothing, and reading it
+                        // settles the alert, never the state: looking at a
+                        // session proves nothing about whether its agent
+                        // stopped.
+                        return .unverifiedWork
                     }
                 }
             case .finished, .idle, .ended:

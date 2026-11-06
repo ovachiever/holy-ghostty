@@ -223,6 +223,33 @@ struct HolyAgentStateEnvelope: Equatable, Sendable {
         return false
     }
 
+    /// Whether this envelope restates the working claim `held` already
+    /// carries: the same harness and conversation reporting progress again,
+    /// with later evidence. A harness sends one such report for every tool it
+    /// completes, so a renewal moves the claim's clock and is not a
+    /// transition. A prompt is human use and never a renewal.
+    func renewsWorkingClaim(of held: Self) -> Bool {
+        lifecycle == .working
+            && held.lifecycle == .working
+            && source == held.source
+            && sessionID == held.sessionID
+            && reasonCode == held.reasonCode
+            && reasonCode != HolyAgentStateTransport.humanUseReasonCode
+            && occurredAtMilliseconds > held.occurredAtMilliseconds
+    }
+
+    /// Identity of the lifecycle fact rather than of one delivery of it.
+    /// Every renewal of a working claim shares it, so a consumer that records
+    /// transitions sees one fact however many tool completions restate it.
+    var lifecycleFactIdentity: String {
+        guard lifecycle == .working,
+              reasonCode != HolyAgentStateTransport.humanUseReasonCode else {
+            return eventIdentity
+        }
+        return [source, lifecycle.rawValue, sessionID ?? "", reasonCode ?? ""]
+            .joined(separator: "|")
+    }
+
     /// Advances a producer timestamp past the last pane value, protecting
     /// ordering when the wall clock stalls or moves backward.
     static func monotonicTimestamp(
@@ -296,6 +323,54 @@ struct HolyAgentStateEnvelope: Equatable, Sendable {
 
     private static func isUnsignedDecimal(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.allSatisfy { (48 ... 57).contains($0) }
+    }
+}
+
+/// How a viewer folds one observed register value into the claim it holds.
+/// Both delivery paths (the OSC notification and the durable register read)
+/// go through these two rules, so they cannot disagree about ordering.
+enum HolyAgentStateIngestion {
+    /// The newest lifecycle fact the pane's registers witness.
+    ///
+    /// A finish is written to the latest register first and copied to its own
+    /// durable register second, and every later event is stamped after the
+    /// value it replaces. A latest register older than the durable finish is
+    /// therefore a hook that committed out of order, and the finish stands.
+    /// With no readable latest register there is nothing to order: the
+    /// durable finish keeps informing unread on its own, as before.
+    static func latest(
+        current: HolyAgentStateEnvelope?,
+        lastFinished: HolyAgentStateEnvelope?
+    ) -> HolyAgentStateEnvelope? {
+        guard let current else { return nil }
+        guard let lastFinished, lastFinished.isNewer(than: current) else { return current }
+        return lastFinished
+    }
+
+    /// Whether `incoming` replaces the envelope a session holds. Replays and
+    /// out-of-order deliveries never do.
+    ///
+    /// A renewal is held back for at most one tick of the roster's lease
+    /// clock: a busy fleet's tool-completion traffic would otherwise
+    /// republish every working row each poll. It is deferred, never lost.
+    /// The register still carries it, and the session takes whatever is
+    /// newest as soon as either the renewal adds evidence the clock can
+    /// resolve (which includes one that revives a claim past its lease) or
+    /// the session has held its claim for a tick. So a session never lags
+    /// its pane by more than one tick, and once the pane goes quiet the two
+    /// hold the same event: the one a later expiry alert is keyed on.
+    static func replaces(
+        _ incoming: HolyAgentStateEnvelope,
+        held: HolyAgentStateEnvelope?,
+        heldSince: Date?,
+        at observedAt: Date
+    ) -> Bool {
+        guard let held else { return true }
+        guard !incoming.isDuplicate(of: held), incoming.isNewer(than: held) else { return false }
+        guard incoming.renewsWorkingClaim(of: held), let heldSince else { return true }
+        let tick = HolySessionIndicatorPolicy.leaseClockResolution
+        return incoming.occurredAt.timeIntervalSince(held.occurredAt) >= tick
+            || observedAt.timeIntervalSince(heldSince) >= tick
     }
 }
 

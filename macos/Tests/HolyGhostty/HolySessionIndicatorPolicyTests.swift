@@ -9,6 +9,7 @@ struct HolySessionIndicatorPolicyTests {
         #expect(Set(HolySessionAttentionKind.allCases) == Set([
             .conflict,
             .working,
+            .unverifiedWork,
             .needsUser,
             .unread,
             .usedToday,
@@ -28,9 +29,30 @@ struct HolySessionIndicatorPolicyTests {
         #expect(kind(lifecycle: .needsUser, occurredAgo: 1, processExited: true) == .usedToday)
     }
 
-    @Test func workingLeaseExpiresFailClosed() {
-        #expect(kind(lifecycle: .working, occurredAgo: 29 * 60) == .working)
-        #expect(kind(lifecycle: .working, occurredAgo: 30 * 60) == .needsUser)
+    // A working claim that outlives its lease stops asserting work, and says
+    // so in its own state: never the human-request kind, never an idle dot
+    // (mn-81584f; before, it became needsUser and then blue once read).
+    @Test func workingLeaseExpiresIntoItsOwnUnverifiedState() {
+        let lease = HolySessionIndicatorPolicy.workingLease
+        #expect(kind(lifecycle: .working, occurredAgo: lease - 60) == .working)
+        #expect(kind(lifecycle: .working, occurredAgo: lease) == .unverifiedWork)
+        #expect(kind(lifecycle: .working, occurredAgo: lease * 48) == .unverifiedWork)
+    }
+
+    // The question bubble's kind is reserved for a lifecycle that actually
+    // demands the human. No age of a working claim can produce it.
+    @Test func onlyAQuestionOrAFailureIsEverTheHumanRequestKind() {
+        let lease = HolySessionIndicatorPolicy.workingLease
+        for age in [0, lease - 1, lease, lease + 1, lease * 2, lease * 96] {
+            for alive in [Bool?.none, true, false] {
+                #expect(kind(lifecycle: .working, occurredAgo: age, producerProcessAlive: alive) != .needsUser)
+            }
+        }
+        for lifecycle in [HolyAgentLifecycleState.finished, .idle, .ended] {
+            #expect(kind(lifecycle: lifecycle, occurredAgo: 1) != .needsUser)
+        }
+        #expect(kind(lifecycle: .needsUser, occurredAgo: 1) == .needsUser)
+        #expect(kind(lifecycle: .failed, occurredAgo: 1) == .needsUser)
     }
 
     @Test func needsUserLeaseAlsoExpiresFailClosed() {
@@ -608,21 +630,21 @@ struct HolySessionIndicatorPolicyTests {
             producerProcessAlive: true,
             producerOutputAgo: 30,
             scrapePhase: .active
-        ) == .needsUser)
+        ) == .unverifiedWork)
         #expect(kind(
             lifecycle: .working,
             occurredAgo: 31 * 60,
             producerProcessAlive: true,
             producerOutputAgo: 10 * 60,
             scrapePhase: .active
-        ) == .needsUser)
-        #expect(kind(lifecycle: .working, occurredAgo: 31 * 60, producerProcessAlive: true) == .needsUser)
+        ) == .unverifiedWork)
+        #expect(kind(lifecycle: .working, occurredAgo: 31 * 60, producerProcessAlive: true) == .unverifiedWork)
         #expect(kind(
             lifecycle: .working,
             occurredAgo: 31 * 60,
             producerProcessAlive: nil,
             producerOutputAgo: 30
-        ) == .needsUser)
+        ) == .unverifiedWork)
         #expect(kind(lifecycle: .working, occurredAgo: 31 * 60, producerProcessAlive: false) == .usedToday)
     }
 
@@ -633,37 +655,84 @@ struct HolySessionIndicatorPolicyTests {
             producerProcessAlive: true,
             producerOutputAgo: 1,
             scrapePhase: .working
-        ) == .needsUser)
+        ) == .unverifiedWork)
         #expect(kind(
             lifecycle: .working,
             occurredAgo: 31 * 60,
             producerProcessAlive: true,
             producerOutputAgo: 1,
             scrapePhase: .waitingInput
-        ) == .needsUser)
+        ) == .unverifiedWork)
         #expect(kind(
             lifecycle: .working,
             occurredAgo: 31 * 60,
             producerProcessAlive: true,
             producerOutputAgo: 1,
             scrapePhase: .active
-        ) == .needsUser)
+        ) == .unverifiedWork)
     }
 
-    @Test func readingBeforeExpiryDoesNotAcknowledgeTheLaterStall() {
+    // Reading a session is evidence about the reader, not about the agent.
+    // Before the deadline, at it, or long after, a read leaves an expired
+    // working claim exactly where the hooks left it (mn-81584f: the read used
+    // to turn the row blue, as if looking had proved the work stopped).
+    @Test func readingAnExpiredWorkingClaimNeverChangesWhatItSays() {
+        let lease = HolySessionIndicatorPolicy.workingLease
         let deadline = now.addingTimeInterval(-60)
-        #expect(kind(
-            lifecycle: .working, occurredAgo: HolySessionIndicatorPolicy.workingLease + 60,
-            lastSeenAt: deadline.addingTimeInterval(-1)
-        ) == .needsUser)
-        #expect(kind(
-            lifecycle: .working, occurredAgo: HolySessionIndicatorPolicy.workingLease + 60,
-            lastSeenAuthoritativeEventAt: deadline
-        ) == .usedToday)
+        for seen in [deadline.addingTimeInterval(-1), deadline, deadline.addingTimeInterval(30), now] {
+            #expect(kind(lifecycle: .working, occurredAgo: lease + 60, lastSeenAt: seen) == .unverifiedWork)
+            #expect(kind(
+                lifecycle: .working, occurredAgo: lease + 60,
+                lastSeenAuthoritativeEventAt: seen
+            ) == .unverifiedWork)
+        }
         #expect(kind(
             lifecycle: .working, occurredAgo: 60,
             lastSeenAuthoritativeEventAt: deadline
         ) == .working)
+    }
+
+    // Lost-Stop and stall detection keep their two exits: a producer that
+    // is provably gone, or a newer hook. Neither is a timeout extension.
+    @Test func anUnverifiedClaimEndsOnlyOnProcessEvidenceOrANewerHook() {
+        let lease = HolySessionIndicatorPolicy.workingLease
+        #expect(kind(lifecycle: .working, occurredAgo: lease + 60, processExited: true) == .usedToday)
+        #expect(kind(lifecycle: .working, occurredAgo: lease + 60, producerProcessAlive: false) == .usedToday)
+        #expect(kind(lifecycle: .working, occurredAgo: 1) == .working)
+        #expect(kind(lifecycle: .finished, occurredAgo: 1, lastFinishedAt: now.addingTimeInterval(-1)) == .unread)
+        #expect(kind(lifecycle: .needsUser, occurredAgo: 1) == .needsUser)
+    }
+
+    // The face of the diagnostic: its own symbol and label, the plain
+    // statement of what Holy does not know, and the hook it last heard.
+    @Test func theUnverifiedFaceIsNeitherBubbleAndSaysWhatIsUnknown() throws {
+        let envelope = try HolyAgentStateEnvelope(
+            source: HolyAgentStateSource.codex,
+            lifecycle: .working,
+            occurredAt: now.addingTimeInterval(-HolySessionIndicatorPolicy.workingLease - 60),
+            eventToken: "tool-9",
+            sessionID: "01a1ac29-2252-7051-a36c-471a5b45b597",
+            reasonCode: "tool-complete"
+        )
+        let face = HolySessionAttentionPresentation.unverifiedWork(
+            envelope: envelope, deliveryIssueDetail: "Desktop notification pending: denied"
+        )
+        #expect(face.kind == .unverifiedWork)
+        #expect(face.symbolName != "questionmark.bubble.fill")
+        #expect(face.symbolName != "exclamationmark.bubble.fill")
+        #expect(face.symbolName != "exclamationmark.triangle.fill")
+        #expect(face.symbolName != "circle.dotted")
+        #expect(face.symbolName != "circle.fill")
+        #expect(face.title == "No recent progress report")
+        #expect(!face.title.localizedCaseInsensitiveContains("needs you"))
+        #expect(!face.title.contains("?"))
+        let detail = try #require(face.detail)
+        #expect(detail.contains("Working or stalled, Holy cannot tell"))
+        #expect(detail.contains("\(Int(HolySessionIndicatorPolicy.workingLease / 60)) minutes"))
+        #expect(detail.contains(envelope.eventIdentity))
+        #expect(detail.contains("Desktop notification pending: denied"))
+        // Its age is the silence since the last hook, not since Holy noticed.
+        #expect(face.becameAvailableAt == envelope.occurredAt)
     }
 
     @Test func processEvidenceNeverCreatesOrExtendsOtherStates() {

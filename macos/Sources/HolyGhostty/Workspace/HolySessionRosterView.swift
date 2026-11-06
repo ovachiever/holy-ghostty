@@ -597,6 +597,10 @@ enum HolyRosterLayout: String, CaseIterable, Identifiable {
 
 private enum HolyRosterTriageLane: String, CaseIterable {
     case needsYou
+    /// Working claims nobody has confirmed. Its own lane: filing them under
+    /// "Needs You" would pose as a request, under "Working" as a fact, and
+    /// under "Idle" as a rest.
+    case unverified
     case working
     case idle
 
@@ -604,6 +608,8 @@ private enum HolyRosterTriageLane: String, CaseIterable {
         switch kind {
         case .conflict, .needsUser, .unread:
             self = .needsYou
+        case .unverifiedWork:
+            self = .unverified
         case .working:
             self = .working
         case .usedToday, .inactive, .sleeping:
@@ -614,6 +620,7 @@ private enum HolyRosterTriageLane: String, CaseIterable {
     var title: String {
         switch self {
         case .needsYou: return "Needs You"
+        case .unverified: return "No Progress Report"
         case .working:  return "Working"
         case .idle:     return "Idle"
         }
@@ -622,6 +629,7 @@ private enum HolyRosterTriageLane: String, CaseIterable {
     var accent: Color {
         switch self {
         case .needsYou: return HolyAgentPalette.approvalNeeded
+        case .unverified: return HolyAgentPalette.unverifiedWork
         case .working:  return HolyAgentPalette.workingBlue
         case .idle:     return HolyGhosttyTheme.textTertiary
         }
@@ -1301,6 +1309,10 @@ enum HolyAgentPalette {
     static let swarmGold = Color(red: 1.0, green: 0.84, blue: 0.28)
     static let done = Color(red: 0.42, green: 0.47, blue: 0.52)
     static let stalled = Color(red: 1.0, green: 0.47, blue: 0.22)
+    // A working claim nobody has confirmed. Violet is the one hue no other
+    // roster state owns: not the gold and orange of a request, not the blue
+    // of live or recent work, not the green of a reply, not the grey of age.
+    static let unverifiedWork = Color(red: 0.74, green: 0.62, blue: 0.98)
     static let waitingReply = Color(red: 0.30, green: 0.76, blue: 1.0)
     // Unread must be a live hue, never achromatic: white/grey is the aging
     // family's vocabulary, and "new reply" is the freshest state on the board.
@@ -1325,6 +1337,8 @@ extension HolySessionAttentionKind {
             return HolyGhosttyTheme.danger
         case .working:
             return HolyAgentPalette.workingBlue
+        case .unverifiedWork:
+            return HolyAgentPalette.unverifiedWork
         case .needsUser:
             return HolyAgentPalette.approvalNeeded
         case .unread:
@@ -1648,6 +1662,9 @@ private struct HolyAgentStatusOrb: View {
             } else {
                 HolyAgentStaticOrb(color: HolyAgentPalette.workingBlue, symbol: nil, opacity: 0.85)
             }
+        case .unverifiedWork:
+            HolyAgentUnverifiedWorkOrb()
+                .frame(width: 13, height: 13)
         case .needsUser:
             HolyAgentPlanningQuestionOrb(symbolName: needsUserSymbolName)
                 .frame(width: 15, height: 15)
@@ -1683,6 +1700,33 @@ private struct HolyAgentSleepingOrb: View {
         }
         .frame(width: 16, height: 16)
         .accessibilityLabel("Sleeping")
+    }
+}
+
+/// A working claim nobody has confirmed: the spinner's ring, broken into
+/// dashes and still. Motion stays reserved for work Holy can vouch for, and
+/// the bubble for a real request, so this shape belongs to neither.
+private struct HolyAgentUnverifiedWorkOrb: View {
+    /// Eight even dashes around the ring: the stroke's centre line is a
+    /// circle of `diameter`, so each dash-and-gap pair is an eighth of its
+    /// circumference.
+    private static let diameter: CGFloat = 11
+    private static let lineWidth: CGFloat = 1.8
+    private static let dashCount: CGFloat = 8
+    private static var period: CGFloat { .pi * diameter / dashCount }
+
+    var body: some View {
+        Circle()
+            .stroke(
+                HolyAgentPalette.unverifiedWork,
+                style: StrokeStyle(
+                    lineWidth: Self.lineWidth,
+                    lineCap: .butt,
+                    dash: [Self.period * 0.56, Self.period * 0.44]
+                )
+            )
+            .frame(width: Self.diameter, height: Self.diameter)
+            .accessibilityLabel(HolySessionIndicatorPolicy.unverifiedWorkTitle)
     }
 }
 

@@ -255,6 +255,112 @@ struct HolyRemoteAgentStateBridgeServiceTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.openCodeURL.path))
     }
 
+    // mn-81584f: the generation 8 helper has to reach hosts that already
+    // run generation 7. The Codex notify block and adapter both carry the
+    // generation in their marker, and the transaction recognized only the
+    // current one, so every such host read "blocked" and could not upgrade.
+    @Test func aHostOnThePreviousGenerationUpgradesInPlaceAndKeepsItsOwnSettings() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.writeJSON([
+            "model": "opus",
+            "hooks": ["Stop": [["hooks": [["type": "command", "command": "keep-claude-hook"]]]]],
+        ], to: fixture.claudeURL)
+        try fixture.writeJSON([
+            "trust": ["external": true],
+            "hooks": ["Stop": [["hooks": [["type": "command", "command": "keep-codex-hook"]]]]],
+        ], to: fixture.codexURL)
+        let originalCodexConfig = "# keep this comment\nmodel = \"gpt-5.4\"\n\n[tui]\nnotifications = true\n"
+        try fixture.write(originalCodexConfig, to: fixture.codexConfigURL)
+
+        let current = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .install, home: fixture.home
+        )
+        #expect(current.result.state == .installed)
+        let currentClaude = try Data(contentsOf: fixture.claudeURL)
+        let currentCodex = try Data(contentsOf: fixture.codexURL)
+        let currentConfig = try String(contentsOf: fixture.codexConfigURL, encoding: .utf8)
+
+        try fixture.rewindToPreviousGeneration()
+        #expect(try String(contentsOf: fixture.helperURL, encoding: .utf8) != HolyAgentStateBridge.helperScript)
+
+        let inspected = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .inspect, home: fixture.home
+        )
+        #expect(inspected.result.state == .partial)
+
+        let upgraded = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .install, home: fixture.home
+        )
+        #expect(upgraded.result.state == .installed)
+        #expect(try String(contentsOf: fixture.helperURL, encoding: .utf8) == HolyAgentStateBridge.helperScript)
+        #expect(
+            try String(contentsOf: fixture.codexNotifyAdapterURL, encoding: .utf8)
+                == HolyAgentStateBridge.codexNotifyAdapter(helperURL: fixture.resolvedHelperURL)
+        )
+        #expect(
+            try String(contentsOf: fixture.openCodeURL, encoding: .utf8)
+                == HolyAgentStateBridge.openCodePlugin(helperURL: fixture.resolvedHelperURL)
+        )
+        // The upgrade changes no hook command and no byte of user content.
+        #expect(try Data(contentsOf: fixture.claudeURL) == currentClaude)
+        #expect(try Data(contentsOf: fixture.codexURL) == currentCodex)
+        #expect(try String(contentsOf: fixture.codexConfigURL, encoding: .utf8) == currentConfig)
+        #expect(currentConfig.hasSuffix(originalCodexConfig))
+
+        let settled = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .inspect, home: fixture.home
+        )
+        #expect(settled.result.state == .installed)
+    }
+
+    @Test func aHostOnThePreviousGenerationCanBeRemovedWithoutUpgradingFirst() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let originalCodexConfig = "model = \"gpt-5.4\"\n"
+        try fixture.write(originalCodexConfig, to: fixture.codexConfigURL)
+        _ = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(action: .install, home: fixture.home)
+        try fixture.rewindToPreviousGeneration()
+
+        let removed = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .remove, home: fixture.home
+        )
+        #expect(removed.result.state == .notInstalled)
+        #expect(try String(contentsOf: fixture.codexConfigURL, encoding: .utf8) == originalCodexConfig)
+        #expect(!FileManager.default.fileExists(atPath: fixture.helperURL.path))
+        #expect(!FileManager.default.fileExists(atPath: fixture.codexNotifyAdapterURL.path))
+        #expect(!FileManager.default.fileExists(atPath: fixture.openCodeURL.path))
+    }
+
+    // Recognizing an older Holy marker must not become a way to overwrite
+    // someone else's file: the adapter is executed, so its body has to match
+    // byte for byte, and the notify line has to be Holy's own.
+    @Test func anOlderMarkerOverForeignContentStillFailsClosed() async throws {
+        for tamper in [Fixture.Tamper.adapterBody, .notifyLine, .futureGeneration] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            _ = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+                action: .install, home: fixture.home
+            )
+            try fixture.rewindToPreviousGeneration()
+            try fixture.apply(tamper)
+            let helperBefore = try Data(contentsOf: fixture.helperURL)
+            let adapterBefore = try Data(contentsOf: fixture.codexNotifyAdapterURL)
+            let configBefore = try Data(contentsOf: fixture.codexConfigURL)
+
+            let result = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+                action: .install, home: fixture.home
+            )
+            guard case .blocked = result.result.state else {
+                Issue.record("\(tamper) must block the upgrade, got \(result.result.state)")
+                continue
+            }
+            #expect(try Data(contentsOf: fixture.helperURL) == helperBefore)
+            #expect(try Data(contentsOf: fixture.codexNotifyAdapterURL) == adapterBefore)
+            #expect(try Data(contentsOf: fixture.codexConfigURL) == configBefore)
+        }
+    }
+
     @Test func symlinkOutsideRemoteHomeFailsClosed() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -319,6 +425,80 @@ private final class Fixture {
         home.appendingPathComponent(
             ".local/share/holy-ghostty/\(HolyAgentStateBridge.codexNotifyAdapterFileName)"
         )
+    }
+
+    /// The helper path as the transaction resolves it: `realpath` of home,
+    /// which keeps the `/private` prefix Foundation's resolver drops.
+    var resolvedHelperURL: URL {
+        let resolved = realpath(home.path, nil).map { pointer -> String in
+            defer { free(pointer) }
+            return String(cString: pointer)
+        } ?? home.path
+        return URL(fileURLWithPath: resolved, isDirectory: true)
+            .appendingPathComponent(".local/share/holy-ghostty/agent-state-hook.sh")
+    }
+
+    enum Tamper {
+        case adapterBody
+        case notifyLine
+        case futureGeneration
+    }
+
+    /// Rewrites every Holy-owned artifact as the previous generation left
+    /// it: the same files under the older marker, and a helper whose body
+    /// differs (generation 7's did).
+    func rewindToPreviousGeneration() throws {
+        let previous = HolyAgentStateBridge.generationVersion - 1
+        try restamp(helperURL, prefix: HolyAgentStateBridge.helperOwnershipMarkerPrefix, generation: previous)
+        try write(
+            try String(contentsOf: helperURL, encoding: .utf8) + "# body as generation \(previous) wrote it\n",
+            to: helperURL
+        )
+        try restamp(openCodeURL, prefix: HolyAgentStateBridge.openCodePluginOwnershipMarkerPrefix, generation: previous)
+        try restamp(
+            codexNotifyAdapterURL,
+            prefix: HolyAgentStateBridge.codexNotifyAdapterOwnershipMarkerPrefix,
+            generation: previous
+        )
+        try restamp(
+            codexConfigURL,
+            prefix: HolyAgentStateBridge.codexNotifyConfigurationMarkerPrefix,
+            generation: previous
+        )
+    }
+
+    func apply(_ tamper: Tamper) throws {
+        switch tamper {
+        case .adapterBody:
+            try write(
+                try String(contentsOf: codexNotifyAdapterURL, encoding: .utf8) + "import os  # not Holy's line\n",
+                to: codexNotifyAdapterURL
+            )
+        case .notifyLine:
+            var lines = try String(contentsOf: codexConfigURL, encoding: .utf8)
+                .split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            lines[1] = "notify = [\"/usr/local/bin/someone-elses-notifier\"]"
+            try write(lines.joined(separator: "\n"), to: codexConfigURL)
+        case .futureGeneration:
+            try restamp(
+                helperURL,
+                prefix: HolyAgentStateBridge.helperOwnershipMarkerPrefix,
+                generation: HolyAgentStateBridge.generationVersion + 1,
+                from: HolyAgentStateBridge.generationVersion - 1
+            )
+        }
+    }
+
+    private func restamp(
+        _ url: URL,
+        prefix: String,
+        generation: Int,
+        from current: Int = HolyAgentStateBridge.generationVersion
+    ) throws {
+        let contents = try String(contentsOf: url, encoding: .utf8)
+        let marker = "\(prefix)\(current)\n"
+        try #require(contents.components(separatedBy: marker).count == 2, "\(url.lastPathComponent) has one marker line")
+        try write(contents.replacingOccurrences(of: marker, with: "\(prefix)\(generation)\n"), to: url)
     }
 
     func remove() {

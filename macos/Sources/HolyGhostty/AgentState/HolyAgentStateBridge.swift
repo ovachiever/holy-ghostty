@@ -26,7 +26,12 @@ enum HolyAgentStateBridge {
     /// Generation ownership is deliberately separate from the v1 wire
     /// protocol. Bumping it lets the installer replace an older Holy-owned
     /// helper/plugin without treating a modified current generation as ours.
-    static let generationVersion = 7
+    ///
+    /// Generation 8 changes only the helper's body: a working report that is
+    /// not a prompt is progress and renews the claim. Hook commands, the
+    /// Codex notify adapter and the wire format are byte-for-byte what
+    /// generation 7 installed, so no harness has anything new to trust.
+    static let generationVersion = 8
     static let openCodePluginFileName = "holy-agent-state.ts"
     static let codexNotifyAdapterFileName = "holy-codex-turn-complete.py"
     static let helperOwnershipMarkerPrefix =
@@ -275,6 +280,10 @@ enum HolyAgentStateBridge {
                     "relativePath": ".codex/config.toml",
                     "guardedTopLevelKey": "notify",
                     "ownershipMarker": codexNotifyConfigurationMarker,
+                    // The marker names the generation that wrote it. The
+                    // prefix lets the receiver recognize its own block from
+                    // an older generation and restamp it on upgrade.
+                    "ownershipMarkerPrefix": codexNotifyConfigurationMarkerPrefix,
                     "desiredLine": codexNotifyConfigurationLine(adapterURL: adapterURL),
                 ],
             ],
@@ -416,6 +425,15 @@ enum HolyAgentStateBridge {
     /// envelopes and committed user prompts are also copied to independent
     /// registers so neither unread nor human recency can be erased by a later
     /// lifecycle transition.
+    ///
+    /// Two kinds of report arrive. A transition (a prompt, a question, a
+    /// finish, a failure, an end) states a fact once: delivering it again
+    /// while it is still current mints nothing. Progress (a working report
+    /// that is not a prompt, one per completed tool) is evidence that the
+    /// work continues: every report is its own event and moves the claim's
+    /// timestamp, because a viewer's lease measures the newest evidence.
+    /// Progress never outranks a fact at least as new as itself, so a hook
+    /// delayed past a finish or a question cannot put the spinner back.
     static let helperScript = #"""
     #!/bin/sh
     \#(helperOwnershipMarker)
@@ -494,60 +512,109 @@ enum HolyAgentStateBridge {
       python3 -c \#(HolyHostStateMirror.quote(HolyHostStateMirror.script)) snapshot "" '["tmux"]' \#(HolyHostStateMirror.quote(HolyHostStateMirror.busyTimeoutSecondsArgument)) "$TMUX_PANE"
     }
 
+    # A working report that is not a prompt is progress: the harness sends
+    # one for each tool it completes. Each is its own event, even when
+    # source, lifecycle, session and reason all repeat, so the claim's
+    # timestamp follows the latest completion instead of freezing at the
+    # first.
+    progress=0
+    if [ "$lifecycle" = "working" ] && [ "$reason" != "user-prompt" ]; then
+      progress=1
+    fi
+
+    # Hooks run in parallel, and two can read the clock in one millisecond.
+    # The journal that mirrors these registers holds that two different
+    # values with one timestamp are a conflict nobody may settle, and every
+    # viewer of this host stops reading until one of them moves. So the two
+    # kinds of report never share a timestamp: progress takes the even
+    # millisecond and a transition the odd one above it. Inside one tick of
+    # the clock the transition is therefore the newer, and two progress
+    # reports that do collide are, by their token below, the same event.
+    if [ "$progress" -eq 1 ]; then
+      now_ms=$((now_ms - now_ms % 2))
+    else
+      now_ms=$((now_ms - now_ms % 2 + 1))
+    fi
+
     previous=""
     reuse_previous=0
+    renewal=0
     if [ -n "${TMUX_PANE:-}" ] && command -v tmux >/dev/null 2>&1; then
       previous=$(tmux show-options -pqv -t "$TMUX_PANE" @holy_agent_state_v1 2>/dev/null || true)
       previous_source=$(printf '%s' "$previous" | cut -d '|' -f 2)
       previous_lifecycle=$(printf '%s' "$previous" | cut -d '|' -f 3)
       previous_session=$(printf '%s' "$previous" | cut -d '|' -f 6)
       previous_reason=$(printf '%s' "$previous" | cut -d '|' -f 7)
+      previous_ms=$(printf '%s' "$previous" | cut -d '|' -f 4)
+      case "$previous_ms" in
+        ''|*[!0-9]*) previous_ms="" ;;
+      esac
+      same_fact=0
       if [ "$previous_source" = "$source" ] \
         && [ "$previous_lifecycle" = "$lifecycle" ] \
         && [ "$previous_session" = "$session" ] \
         && [ "$previous_reason" = "$reason" ]; then
-        # Repeated delivery of the same still-current lifecycle fact is not a
-        # new event. A real next turn first transitions through working, while
-        # Codex also supplies a different turn identity in the session field.
-        durable_copy_required=0
-        durable_copy_needs_repair=0
-        if [ "$lifecycle" = "finished" ]; then
-          durable_copy_required=1
-          previous_finish=$(tmux show-options -pqv -t "$TMUX_PANE" @holy_agent_last_finished_v1 2>/dev/null || true)
-          if [ "$previous_finish" != "$previous" ]; then
-            durable_copy_needs_repair=1
-          fi
-        fi
-        if [ "$reason" = "user-prompt" ]; then
-          durable_copy_required=1
-          previous_use=$(tmux show-options -pqv -t "$TMUX_PANE" @holy_agent_last_used_v1 2>/dev/null || true)
-          if [ "$previous_use" != "$previous" ]; then
-            durable_copy_needs_repair=1
-          fi
-        fi
-        if [ "$durable_copy_required" -eq 0 ] || [ "$durable_copy_needs_repair" -eq 0 ]; then
+        same_fact=1
+      fi
+      if [ "$progress" -eq 1 ]; then
+        # Evidence never outranks a fact at least as new as itself. A hook
+        # delayed past a finish, a question or a prompt finds that fact in
+        # the register and leaves it alone: stepping the clock forward to
+        # win, as a transition does below, would put a stale claim on top.
+        if [ -n "$previous_ms" ] && [ "$now_ms" -le "$previous_ms" ]; then
           mirror_state || exit 1
           exit 0
         fi
-        # The latest register committed but one of its independent registers
-        # did not. Repair the same event identity instead of minting a second.
-        reuse_previous=1
-      fi
-      previous_ms=$(printf '%s' "$previous" | cut -d '|' -f 4)
-      case "$previous_ms" in
-        ''|*[!0-9]*) ;;
-        *)
-          if [ "$now_ms" -le "$previous_ms" ]; then
-            now_ms=$((previous_ms + 1))
+        renewal=$same_fact
+      else
+        if [ "$same_fact" -eq 1 ]; then
+          # Repeated delivery of the same still-current lifecycle fact is not
+          # a new event. A real next turn first transitions through working,
+          # while Codex also supplies a different turn identity in the
+          # session field.
+          durable_copy_required=0
+          durable_copy_needs_repair=0
+          if [ "$lifecycle" = "finished" ]; then
+            durable_copy_required=1
+            previous_finish=$(tmux show-options -pqv -t "$TMUX_PANE" @holy_agent_last_finished_v1 2>/dev/null || true)
+            if [ "$previous_finish" != "$previous" ]; then
+              durable_copy_needs_repair=1
+            fi
           fi
-          ;;
-      esac
+          if [ "$reason" = "user-prompt" ]; then
+            durable_copy_required=1
+            previous_use=$(tmux show-options -pqv -t "$TMUX_PANE" @holy_agent_last_used_v1 2>/dev/null || true)
+            if [ "$previous_use" != "$previous" ]; then
+              durable_copy_needs_repair=1
+            fi
+          fi
+          if [ "$durable_copy_required" -eq 0 ] || [ "$durable_copy_needs_repair" -eq 0 ]; then
+            mirror_state || exit 1
+            exit 0
+          fi
+          # The latest register committed but one of its independent
+          # registers did not. Repair the same event identity instead of
+          # minting a second.
+          reuse_previous=1
+        fi
+        if [ -n "$previous_ms" ] && [ "$now_ms" -le "$previous_ms" ]; then
+          # The next odd millisecond after the value being replaced.
+          now_ms=$((previous_ms + 1 + previous_ms % 2))
+        fi
+      fi
     fi
 
     if [ "$reuse_previous" -eq 1 ]; then
       wire=$previous
     else
-      event_token="$now_ms-$$"
+      if [ "$progress" -eq 1 ]; then
+        # Progress is the same evidence whichever hook reports it, so its
+        # token comes from the timestamp alone, as the identity register's
+        # does: two reports in one millisecond write one identical value.
+        event_token="$now_ms-progress"
+      else
+        event_token="$now_ms-$$"
+      fi
       wire="v1|$source|$lifecycle|$now_ms|$event_token|$session|$reason"
     fi
 
@@ -555,6 +622,16 @@ enum HolyAgentStateBridge {
     finish_persisted=1
     use_persisted=1
     if [ -n "${TMUX_PANE:-}" ] && command -v tmux >/dev/null 2>&1; then
+      if [ "$progress" -eq 1 ]; then
+        # Another hook may have committed while this one ran. Progress only
+        # restates the fact it was measured against; when the register has
+        # moved on, the newer fact stands and this report is dropped.
+        current=$(tmux show-options -pqv -t "$TMUX_PANE" @holy_agent_state_v1 2>/dev/null || true)
+        if [ "$current" != "$previous" ]; then
+          mirror_state || exit 1
+          exit 0
+        fi
+      fi
       if tmux set-option -pq -t "$TMUX_PANE" @holy_agent_state_v1 "$wire" 2>/dev/null; then
         latest_persisted=1
       fi
@@ -578,10 +655,15 @@ enum HolyAgentStateBridge {
 
     # OSC is only an acceleration path for an event that is already durable.
     # Its failure cannot erase a committed event, and its success cannot make
-    # an unpersisted event look committed.
+    # an unpersisted event look committed. A renewal needs no acceleration:
+    # every viewer reads this register about once a second, and that read
+    # carries the new timestamp, including the one that revives a claim past
+    # its lease. Announcing one per tool call would put a notification in
+    # the terminal stream for nothing a viewer could draw sooner.
     if [ "$latest_persisted" -eq 1 ] \
       && [ "$finish_persisted" -eq 1 ] \
-      && [ "$use_persisted" -eq 1 ]; then
+      && [ "$use_persisted" -eq 1 ] \
+      && [ "$renewal" -eq 0 ]; then
       tty_path=${HOLY_AGENT_STATE_TTY:-/dev/tty}
       # `-w /dev/tty` is true even for a process with no controlling
       # terminal (a daemon-hosted background session), where the open

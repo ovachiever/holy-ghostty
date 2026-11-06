@@ -11,25 +11,35 @@ from test_agent import AgentProcess, agent, helper_source
 from test_operations import operation_result, operation_start
 
 
-def manifest(home):
+GUARDED_LINE = 'notify = ["fixture-adapter"]'
+
+
+def manifest(home, generation=1, guarded=False):
+    """The fixture adapter set. `generation` restamps every ownership marker,
+    as a Holy upgrade does; `guarded` adds the one text file Holy shares with
+    the user, whose marker also names the generation that wrote it."""
     helper = str(Path(home) / ".local/share/holy-ghostty/agent-state-hook.sh")
     quote = "'" + helper.replace("'", "'\"'\"'") + "'"
-    return {"protocolVersion": 1, "generationVersion": 1, "lifecycleValues": ["idle"],
+    guarded_documents = [{"relativePath": ".codex/config.toml", "guardedTopLevelKey": "notify",
+        "ownershipMarker": "# fixture-config v%d" % generation, "ownershipMarkerPrefix": "# fixture-config v",
+        "desiredLine": GUARDED_LINE}] if guarded else []
+    return {"protocolVersion": 1, "generationVersion": generation, "lifecycleValues": ["idle"],
         "helper": {"relativePath": ".local/share/holy-ghostty/agent-state-hook.sh", "mode": 0o700,
-                   "content": "#!/bin/sh\n# fixture v1\nexit 0\n", "ownershipMarkerPrefix": "# fixture v"},
+                   "content": "#!/bin/sh\n# fixture v%d\nexit 0\n" % generation, "ownershipMarkerPrefix": "# fixture v"},
         "hookDocuments": [{"source": "claude", "relativePath": ".claude/settings.json", "manualTrust": False,
             "desiredRoot": {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": quote + " claude idle fixture"}]}]}}}],
-        "guardedTextDocuments": [], "exactFiles": [{"relativePath": ".local/share/holy-ghostty/fixture-adapter.py",
-            "mode": 0o600, "content": "# fixture v1\n", "ownershipMarkerPrefix": "# fixture v", "ownershipMarkerLine": 0,
+        "guardedTextDocuments": guarded_documents, "exactFiles": [{"relativePath": ".local/share/holy-ghostty/fixture-adapter.py",
+            "mode": 0o600, "content": "# fixture v%d\n" % generation, "ownershipMarkerPrefix": "# fixture v", "ownershipMarkerLine": 0,
             "acceptPriorGeneration": False}]}
 
 
-def request(helper, home, action="install"):
-    identity = operation_result(helper, 1, "bridge.home", {})
+def request(helper, home, action="install", generation=1, guarded=False, number=1):
+    identity = operation_result(helper, number, "bridge.home", {})
     args = {"expected_home": identity["home"], "uid": identity["uid"], "host_boot_id": identity["host_boot_id"]}
     if action != "inspect":
         args["action_id"] = str(uuid.uuid4())
-    body = json.dumps({"action": action, "expectedHome": identity["home"], "manifest": manifest(identity["home"])}).encode()
+    body = json.dumps({"action": action, "expectedHome": identity["home"],
+                       "manifest": manifest(identity["home"], generation, guarded)}).encode()
     return args, body
 
 
@@ -74,6 +84,68 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(json.loads(reply["stdout"])["state"], "not-installed", reply)
                 self.assertEqual(json.loads(config.read_text()), original)
                 self.assertFalse((Path(home) / ".local/share/holy-ghostty/agent-state-hook.sh").exists())
+            finally:
+                helper.close()
+
+    def test_prior_generation_upgrades_in_place_and_foreign_content_still_blocks(self):
+        # A helper change ships as a new generation. A host that already runs
+        # the previous one must upgrade through this same transaction: its
+        # exact-content adapter and its guarded block both carry the older
+        # generation in their marker and used to read as someone else's.
+        with tempfile.TemporaryDirectory(prefix="holy-p4-bridge-upgrade-") as home:
+            config = Path(home) / ".codex/config.toml"
+            config.parent.mkdir()
+            original = 'model = "keep"\n'
+            config.write_text(original)
+            adapter = Path(home) / ".local/share/holy-ghostty/fixture-adapter.py"
+            installed = Path(home) / ".local/share/holy-ghostty/agent-state-hook.sh"
+            helper = AgentProcess(environment=dict(os.environ, HOME=home))
+            try:
+                args, body = request(helper, home, generation=1, guarded=True)
+                first = operation_result(helper, 2, "bridge.install", args, operation_id=str(uuid.uuid4()), order=1, body=body)
+                self.assertEqual(json.loads(first["stdout"])["state"], "installed", first)
+                self.assertEqual(config.read_text(), "# fixture-config v1\n" + GUARDED_LINE + "\n\n" + original)
+
+                args, body = request(helper, home, action="inspect", generation=2, guarded=True, number=3)
+                probed = operation_result(helper, 4, "bridge.probe", args, body=body)
+                self.assertEqual(json.loads(probed["stdout"])["state"], "partial", probed)
+
+                args, body = request(helper, home, generation=2, guarded=True, number=5)
+                upgraded = operation_result(helper, 6, "bridge.install", args, operation_id=str(uuid.uuid4()), order=2, body=body)
+                self.assertEqual(json.loads(upgraded["stdout"])["state"], "installed", upgraded)
+                self.assertEqual(installed.read_text(), "#!/bin/sh\n# fixture v2\nexit 0\n")
+                self.assertEqual(adapter.read_text(), "# fixture v2\n")
+                self.assertEqual(config.read_text(), "# fixture-config v2\n" + GUARDED_LINE + "\n\n" + original)
+
+                # The older marker is not a licence to overwrite: an adapter
+                # is executed, so its body must match byte for byte.
+                edited = "# fixture v1\nimport os  # not Holy's line\n"
+                adapter.write_text(edited)
+                args, body = request(helper, home, generation=3, guarded=True, number=7)
+                blocked = operation_result(helper, 8, "bridge.install", args, operation_id=str(uuid.uuid4()), order=3, body=body)
+                reply = json.loads(blocked["stdout"])
+                self.assertEqual((reply["ok"], reply["state"]), (False, "blocked"), blocked)
+                self.assertEqual(adapter.read_text(), edited)
+                self.assertEqual(installed.read_text(), "#!/bin/sh\n# fixture v2\nexit 0\n")
+
+                # Nor is an older marker over a line Holy did not write.
+                adapter.write_text("# fixture v2\n")
+                foreign = '# fixture-config v1\nnotify = ["someone-else"]\n\n' + original
+                config.write_text(foreign)
+                args, body = request(helper, home, generation=3, guarded=True, number=9)
+                blocked = operation_result(helper, 10, "bridge.install", args, operation_id=str(uuid.uuid4()), order=4, body=body)
+                reply = json.loads(blocked["stdout"])
+                self.assertEqual((reply["ok"], reply["state"]), (False, "blocked"), blocked)
+                self.assertEqual(config.read_text(), foreign)
+
+                # Removal by the newer manifest restores the user's file.
+                config.write_text("# fixture-config v2\n" + GUARDED_LINE + "\n\n" + original)
+                args, body = request(helper, home, action="remove", generation=3, guarded=True, number=11)
+                removed = operation_result(helper, 12, "bridge.remove", args, operation_id=str(uuid.uuid4()), order=5, body=body)
+                self.assertEqual(json.loads(removed["stdout"])["state"], "not-installed", removed)
+                self.assertEqual(config.read_text(), original)
+                self.assertFalse(adapter.exists())
+                self.assertFalse(installed.exists())
             finally:
                 helper.close()
 

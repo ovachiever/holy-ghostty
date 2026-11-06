@@ -301,37 +301,52 @@ def guarded_top_level_state(contents, key):
         )
     return result
 
-def merge_guarded_text(existing, declaration, remove):
+def owned_guarded_remainder(existing, block):
+    if existing in (block, block + "\n"):
+        return ""
+    if existing.startswith(block + "\n\n"):
+        return existing[len(block + "\n\n"):]
+    if existing.startswith(block + "\n"):
+        return existing[len(block + "\n"):]
+    return None
+
+def merge_guarded_text(existing, declaration, remove, generation):
     key = declaration.get("guardedTopLevelKey")
     marker = declaration.get("ownershipMarker")
+    marker_prefix = declaration.get("ownershipMarkerPrefix")
     desired_line = declaration.get("desiredLine")
     if not metadata(key, 64) or not isinstance(marker, str) or not isinstance(desired_line, str):
         fail("invalid-manifest", "A guarded text declaration is invalid")
     if "\n" in marker or "\r" in marker or "\n" in desired_line or "\r" in desired_line:
         fail("invalid-manifest", "A guarded text declaration is invalid")
+    if marker_prefix is not None and (not isinstance(marker_prefix, str) or not marker_prefix
+                                      or marker != marker_prefix + str(generation)):
+        fail("invalid-manifest", "A guarded text declaration is invalid")
     if "\ufeff" in existing:
         fail("ambiguous-guarded-setting", "A guarded user setting is multiline or ambiguous")
 
     block = marker + "\n" + desired_line
-    owned = False
-    remainder = None
-    if existing in (block, block + "\n"):
-        owned = True
-        remainder = ""
-    elif existing.startswith(block + "\n\n"):
-        owned = True
-        remainder = existing[len(block + "\n\n"):]
-    elif existing.startswith(block + "\n"):
-        owned = True
-        remainder = existing[len(block + "\n"):]
+    owned_block = block
+    remainder = owned_guarded_remainder(existing, block)
+    if remainder is None and marker_prefix is not None:
+        # The marker names the generation that wrote it. The same line under
+        # a strictly older Holy marker is Holy's own block from before an
+        # upgrade: install restamps it, remove strips it. Any other value
+        # stays foreign and fails closed below.
+        first_line = existing.split("\n", 1)[0]
+        if prior_generation_marker(first_line, marker_prefix, generation):
+            owned_block = first_line + "\n" + desired_line
+            remainder = owned_guarded_remainder(existing, owned_block)
 
-    if owned:
+    if remainder is not None:
         remainder_state = guarded_top_level_state(remainder, key)
         if remainder_state == "multiline":
             fail("ambiguous-guarded-setting", "A guarded user setting is multiline or ambiguous")
         if remainder_state == "single":
             fail("foreign-guarded-setting", "A guarded user setting already has a different value")
-        return (remainder if remove else existing), True
+        if remove:
+            return remainder, True
+        return block + existing[len(owned_block):], True
 
     state = guarded_top_level_state(existing, key)
     if state == "multiline":
@@ -342,19 +357,39 @@ def merge_guarded_text(existing, declaration, remove):
         return existing, False
     return (block + "\n" if not existing else block + "\n\n" + existing), False
 
-def owned_generated(contents, expected, marker_prefix, generation, line_index):
-    if contents == expected:
-        return True
-    lines = contents.splitlines()
-    if line_index >= len(lines) or not lines[line_index].startswith(marker_prefix):
+def prior_generation_marker(line, marker_prefix, generation):
+    if not line.startswith(marker_prefix):
         return False
-    suffix = lines[line_index][len(marker_prefix):]
+    suffix = line[len(marker_prefix):]
     # ASCII digits only, matching the Swift guard: str.isdigit() accepts
     # non-ASCII Unicode decimals, which would let a crafted foreign file
     # pass as a prior Holy generation and be overwritten.
     if not suffix or any(character not in "0123456789" for character in suffix):
         return False
     return 0 < int(suffix) < generation
+
+def owned_generated(contents, expected, marker_prefix, generation, line_index):
+    if contents == expected:
+        return True
+    lines = contents.splitlines()
+    if line_index >= len(lines):
+        return False
+    return prior_generation_marker(lines[line_index], marker_prefix, generation)
+
+def restamped_generated(contents, expected, marker_prefix, generation, line_index):
+    """An exact file that differs from the manifest only in the generation
+    number of Holy's own marker line. Unlike owned_generated, the body must
+    match byte for byte: this file is executed with no further review."""
+    if contents == expected:
+        return True
+    lines = contents.split("\n")
+    wanted = expected.split("\n")
+    if len(lines) != len(wanted) or line_index >= len(lines):
+        return False
+    if not prior_generation_marker(lines[line_index], marker_prefix, generation):
+        return False
+    lines[line_index] = wanted[line_index]
+    return lines == wanted
 
 def canonical_json(value):
     return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
@@ -668,7 +703,7 @@ try:
             existing = snapshot["data"].decode("utf-8") if snapshot["exists"] else ""
         except Exception:
             fail("invalid-text", "Remote guarded configuration is not valid UTF-8")
-        merged, owned = merge_guarded_text(existing, document, action == "remove")
+        merged, owned = merge_guarded_text(existing, document, action == "remove", generation)
         data = None if action == "remove" and not merged else merged.encode("utf-8")
         prepared_guarded.append((target, data, 0o600, existing == merged, owned))
 
@@ -695,7 +730,8 @@ try:
         targets[target] = snapshot
         if snapshot["exists"]:
             existing = snapshot["data"].decode("utf-8", errors="strict")
-            if existing != content and (not accept_prior or not owned_generated(existing, content, marker, generation, marker_line)):
+            recognized = owned_generated if accept_prior else restamped_generated
+            if not recognized(existing, content, marker, generation, marker_line):
                 fail("foreign-adapter", "A generated adapter path contains a different file")
         prepared_files.append((target, encoded, mode, snapshot["exists"] and snapshot["data"] == encoded))
 

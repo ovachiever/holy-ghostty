@@ -33,15 +33,18 @@ struct HolySessionLiveStatusTests {
         let observation = try HolyCapturedCodexStateFixture.observation(source: source)
         let envelope = try #require(observation.envelope)
         let expiredAt = envelope.occurredAt.addingTimeInterval(HolySessionIndicatorPolicy.workingLease)
-        #expect(try HolyCapturedCodexStateFixture.kind(
-            observation, at: expiredAt, scrapePhase: .active
-        ) == .usedToday)
-        #expect(try HolyCapturedCodexStateFixture.kind(
-            observation, at: expiredAt, scrapePhase: .working
-        ) == .working)
-        #expect(try HolyCapturedCodexStateFixture.kind(
-            observation, at: expiredAt, scrapePhase: .waitingInput
-        ) == .needsUser)
+        // Whatever the screen appears to show, an expired hook lease reads
+        // as unverified work: never the spinner, a question or an idle dot.
+        // (These three expectations still described the screen-phase
+        // fallback removed on 2026-10-06 and were failing before mn-81584f.)
+        for scrapePhase in [HolySessionPhase.active, .working, .waitingInput] {
+            #expect(try HolyCapturedCodexStateFixture.kind(
+                observation, at: expiredAt.addingTimeInterval(-1), scrapePhase: scrapePhase
+            ) == .working)
+            #expect(try HolyCapturedCodexStateFixture.kind(
+                observation, at: expiredAt, scrapePhase: scrapePhase
+            ) == .unverifiedWork)
+        }
         let dead = try HolyCapturedCodexStateFixture.observation(source: source, dead: true)
         #expect(try HolyCapturedCodexStateFixture.kind(dead, scrapePhase: .working) == .usedToday)
     }
