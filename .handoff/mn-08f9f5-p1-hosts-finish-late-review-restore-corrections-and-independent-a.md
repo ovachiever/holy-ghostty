@@ -7,7 +7,7 @@ base_commit: 44ecff52a5b38c80955cfa53d7bae9e714a2469c
 scope: '[P1][HOSTS] Finish late-review restore corrections and independent acceptance'
 inputs:
 - Coordinator review 2026-11-06; late secondary review of mn-bad108 after df61a8587 source acceptance
-binding: sha256:035dcd8e786099b50f7c22619acb3b4a6c9d8d2ddce47312476e6ac9f9ab59fd
+binding: sha256:d2faa818e030da7ebf8e05c597c73dcbefb82c16d9cd69679669b307ae59531e
 ---
 
 # Handoff: [P1][HOSTS] Finish late-review restore corrections and independent acceptance
@@ -57,8 +57,9 @@ Source on `main`, not pushed, no PR:
 
 - `333195644a81e6e91c9d926070d935946892b493`, the late-review corrections. It carries the trailer `Manna: mn-bad108` because it was committed before this item existed and before I knew `mn-bad108` had been closed.
 - `062c252d0`, the source-ownership pin, trailer `Manna: mn-08f9f5`.
+- `5139bc5b2c29165505ed9198cd9924ba734a647c`, the last two points of the secondary review: a pane already queued is moved ahead, and the remote proof is held to the row's incarnation. **This is the revision to review**, and the one the final receipts ran on.
 
-Swift sources and the app-hosted tests are byte for byte the same at both (`git diff 333195644 062c252d0 -- macos/Sources macos/Tests/HolyGhostty` is empty), so the executed Swift receipts below stand for `062c252d0`. It sits on `0c38ef2b3` and `44ecff52a` from the indicator lane, which touch none of these files.
+They sit on `0c38ef2b3` and `44ecff52a` from the indicator lane, which touch none of these files. This return was first sealed at `e292e0a1d` and is resealed here for `5139bc5b2`; the reader's own messages reached me only afterwards, and two of its points were still open.
 
 One correction to my own record: I resealed and committed the `mn-bad108` work order at 14:22 (`4912f274a`) without noticing the item had been closed at 20:10:58Z. That changed a closed item's seal. Its work order is now restored byte for byte to the accepted `d9834905a` text and its seal is again `sha256:e2ff829037965d837eb65d0f026b1457f93b64d14677e8c7a494f00022ce0570`. The later material lives here instead.
 
@@ -69,7 +70,7 @@ The reader inspected `077c0ee57`, read-only. I checked each finding against the 
 | # | Finding | Disposition | Evidence |
 | --- | --- | --- | --- |
 | M1 | A restore finishing after Hosts was dismissed pulled the selected terminal away. | **Fixed.** The terminal comes forward only while Hosts is still open; the restore completes either way. | `aRestoreThatFinishesAfterHostsWasClosedTakesNothingAway`, reverted |
-| M2 | A queued remote pane had no user priority and its queue wait was charged to the attach budget, reported as a started terminal that failed. | **Fixed.** Hosts adoptions take a user's turn in the pane queue. Queue wait and attach each get one request's budget, the attach's from the moment its process starts. A pane that has not had its turn says so (`stillQueued`). | `aRestoreWaitingItsTurnSaysSoAndGoesAheadOfBackgroundOpenings`, reverted |
+| M2 | A queued remote pane had no user priority and its queue wait was charged to the attach budget, reported as a started terminal that failed. | **Fixed.** Hosts adoptions take a user's turn in the pane queue, and a pane Holy had already queued in the background is given one when the user restores it (`5139bc5b2`). Queue wait and attach each get one request's budget, the attach's from the moment its process starts. A pane that has not had its turn says so (`stillQueued`). | `aRestoreWaitingItsTurnSaysSoAndGoesAheadOfBackgroundOpenings`, reverted; `aPaneAlreadyQueuedTakesAUsersTurnWhenRestored`, reverted on its own in run `red-03-promotion-reverted` (1 failed, 30 passed) |
 | M3 | A list that starts empty is ordered by census facts and not re-ordered when details land. | **Retained, by the work order.** Rows hold their place through initial discovery. The order is refreshed when Hosts opens, on Refresh and on a host switch. No first-fill sort was added. | `aRowKeepsItsPlaceWhileItsDetailsArrive` |
 | M4 | A thrown viewer check was read as "not attached", so `Open` on a working remote terminal could detach and restart it. | **Fixed.** Unanswered is its own result: nothing is touched, the row says the host did not answer. | `aViewerQuestionThatGoesUnansweredChangesNothing`, reverted |
 | L5 | An object-identity check after an await read a session replaced by another path as closed or exited. | **Fixed.** The record is found again by id; a proof about a replaced viewer returns to the loop. | no test of its own |
@@ -82,7 +83,7 @@ The reader inspected `077c0ee57`, read-only. I checked each finding against the 
 | L12 | Roster metadata applied from census rows whose inspection failed (older than this work). | **Fixed.** Roster metadata follows inspected rows only. | no test of its own |
 | L13 | Switching hosts cleared the selection, including a running bulk restore's failures. | **Fixed.** Each connection keeps its own selection. | `openingClosingSearchingAndSwitchingHostsDuringARefreshLeaveNothingBehind`, extended |
 | L14 | A proof could be written for a row that had left the list. | **Fixed.** Same guard as the failure path. | no test of its own |
-| L15 | A row matching a record Holy was still creating could reach remote creation. | **Fixed.** Refused with its own reason. | `aRecordStillBeingCreatedIsNotRestored`, reverted |
+| L15 | A row matching a record Holy was still creating could reach remote creation, and the confirmation proved the record's identity rather than the row's. | **Fixed.** Refused with its own reason. The remote proof is asked only for the incarnation the row carries (`5139bc5b2`). | `aRecordStillBeingCreatedIsNotRestored`, reverted; the identity check has no test of its own |
 | L16 | A remote session renamed on its host could be adopted twice from a stale row. | **Fixed.** The roster record is found by incarnation first. | `aRenamedRemoteSessionIsFoundByItsIncarnation`, reverted |
 | L17 | Boundedness depends on each Host Link call returning. | **Retained limitation.** The waits are bounded between calls, not inside one. I did not trace Host Link far enough to claim more. | none |
 | L18 | A bulk restore on an unreachable host spent a request's budget on every row. | **Fixed.** The first unanswered row answers for the rest; every row still gets an outcome. | `aBulkRestoreStopsAskingAConnectionThatDoesNotAnswer`, reverted |
@@ -110,7 +111,7 @@ Tests the reader called unable to fail:
 The old expectation named a call site; the contract is the conditional in front of it. `062c252d0` pins the contract where it now lives: the conditional `shouldDefer || queuePane ? nil :` in front of the environment's configuration, a queued pane rendering its command only inside its opening permit, the environment's production value as the one place the builder is asked, and production as the default for every session and supervisor.
 
 - Before, on `333195644`: `/usr/bin/python3 -B -m unittest discover -s macos/Tests/HostLink -p test_source_ownership.py` ran 9 tests, **1 failed**.
-- After, on `062c252d0`: 9 tests, **OK**.
+- After, on `062c252d0` and again on `5139bc5b2`: 9 tests, **OK**.
 - In scratch copies of the tree, never the lane itself, the updated test **fails** when the conditional is removed, when production stops asking the builder, and when production stops being the default.
 
 I ran only that file. The other Host Link Python suites start and stop tmux servers and were not run.
@@ -121,17 +122,33 @@ Same machine and command as the `mn-bad108` return: Mac Studio M3 Ultra, 256 GB,
 
 | Run | Tree | What | Result |
 | --- | --- | --- | --- |
-| `run-25-333195644` | `333195644` | `HolyHostsDiscoveryTests`, `HolyHostsPresentationTests`, `HolyHostsRestoreTests`, `HolyHostsSheetTests` | **64 of 64 passed**, 0 failed, 0 skipped |
-| `run-26-profile-333195644` | `333195644` | `HolyHostsProfileTests`, a measurement | completed, machine at load 41 to 51 |
+| `run-28-5139bc5b2` | `5139bc5b2` | `HolyHostsDiscoveryTests`, `HolyHostsPresentationTests`, `HolyHostsRestoreTests`, `HolyHostsSheetTests` | **65 of 65 passed**, 0 failed, 0 skipped |
+| `run-29-profile-5139bc5b2` | `5139bc5b2` | `HolyHostsProfileTests`, a measurement | completed, machine at load 11 to 13 |
+| `red-03-promotion-reverted` | `5139bc5b2` tests, the promotion removed from the store | `HolyHostsRestoreTests` | 30 passed, **1 failed** as intended |
+| static pin | `5139bc5b2` | `test_source_ownership.py` | 9 of 9 passed |
+| reviewer's `probe.py`, unmodified | `5139bc5b2` store file, sha256 `70e7f9a82df03905…` | the four row-label cases | exit 0, 4 of 4 |
+| `run-25-333195644` | `333195644` | the same four suites | 64 of 64 passed |
 | `red-02-eight-fixes-reverted` | `333195644` tests, eight fixes reverted in the store | `HolyHostsRestoreTests` | 22 passed, **8 failed** as intended |
-| static pin | `062c252d0` | `test_source_ownership.py` | 9 of 9 passed |
-| reviewer's `probe.py`, unmodified | `333195644` store file | the four row-label cases | exit 0, 4 of 4 |
 
 Around every run: no tmux socket file appeared, all nine files of the debug container kept their size and modification time, the test host's descendants were `login` and `sleep` (`ld` belongs to the build), and from run 25 no notification-permission request was made.
 
-Profile on `333195644`, one unchanged refresh while scrolling: 0.28 s and 126 ms of main-thread CPU at 60 sessions, 0.56 s and 221 ms at 200, no workspace-store publication, against 17.4 s and 134.4 s on `32ef4351f`. It was taken at three to four times the machine load of the baseline run. Tables for all three revisions: `.dev/mn-bad108/evidence/profile-before-after.md`.
+Profile on `5139bc5b2`, at the same machine load as the baseline run (11 to 13 against 11 to 14), one unchanged refresh while scrolling:
 
-Compiled only: the whole `GhosttyTests` target builds on `333195644`. No other suite was executed.
+| | Before `32ef4351f` | After `5139bc5b2` |
+| --- | --- | --- |
+| 60 sessions: wall, main-thread CPU | 17.4 s, 13,821 ms | 0.26 s, 109 ms |
+| 60 sessions: late probes, scroll steps | 1,875 of 1,911, 73 of 1,043 | 0 of 29, 15 of 15 |
+| 200 sessions: wall, main-thread CPU | 134.4 s, 107,204 ms | 0.58 s, 217 ms |
+| 200 sessions: late probes, scroll steps | 14,719 of 14,750, 218 of 8,065 | 2 of 64, 33 of 34 |
+| Workspace-store publications | 131 and 411 | 0 and 0 |
+
+Still measurable after: once per refresh the worst scroll gap is 29 to 43 ms, a search edit during a refresh at 200 sessions costs up to 41 ms of main-queue delay, and idle scrolling delivers every step with a p95 delay of 10 to 12 ms against 4 to 9 ms before. Tables for every revision: `.dev/mn-bad108/evidence/profile-before-after.md`.
+
+Compiled only: the whole `GhosttyTests` target builds on `5139bc5b2`. No other suite was executed.
+
+### Passed on, not mine
+
+An automated security review that ran in this session flagged `macos/Sources/HolyGhostty/AgentState/HolyAgentStateBridge.swift` line 684 (the indicator lane's `44ecff52a`): a tmux command string that embeds a wire value. I did not change that file and did not verify the finding. I sent it to that lane's worker and to the reviewer as Coord drop `drp-7f1428cd2f07`.
 
 ### Boundary
 
@@ -141,7 +158,7 @@ The debug-database incident is unchanged and its report stands: `.dev/mn-bad108/
 
 ### Remaining
 
-- Independent review of `333195644` and `062c252d0`.
+- Independent review of `333195644`, `062c252d0` and `5139bc5b2`.
 - Rebuild of the combined candidate from the accepted revision, by the coordinator.
 - Installed acceptance under `mn-b6f422` and the existing release gates, on Erik's separate authorization.
 - Open for a lane allowed to run tmux: a census that reports the live pane path, and a local incarnation identity.
