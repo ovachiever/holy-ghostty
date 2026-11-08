@@ -130,6 +130,45 @@ struct HolyHostsSheetTests {
 
     // MARK: Bulk
 
+    @Test func attachAllAfterClearReusesTheRosterAndIncludesSearchHiddenRows() async throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let store = fixture.store
+        let rows = (1...3).map { fixture.local("holy-attach-\($0)", title: "Attachment \($0)") }
+        for row in rows {
+            fixture.server.script(row.id, .present(attachedClientCount: 0), .present(attachedClientCount: 1))
+            #expect((await store.restoreDiscoveredSession(row, on: nil)).isSuccess)
+        }
+        let ids = Set(store.sessions.map(\.id))
+        let original = try #require(store.sessions.first)
+        store.setNote(original, to: "keep the conversation")
+        store.detachAllSessions() // Fixture viewers only, never a live session.
+        #expect(store.sessions.isEmpty)
+        #expect(store.archivedSessions.count == 3)
+        for row in rows {
+            fixture.server.script(row.id, .present(attachedClientCount: 0), .present(attachedClientCount: 1))
+        }
+        store.hosts.setSessions(rows, for: .local)
+        store.presentRemoteHosts()
+        let sheet = HolyHostsSheetHarness(store: store)
+        defer { sheet.close() }
+        await sheet.settle()
+        #expect(sheet.setSearch("Attachment 1"))
+        await sheet.settle()
+        #expect(store.hosts.selection.isEmpty, "Attach All needs no manual selection")
+        #expect(sheet.clickAttachAll())
+        #expect(await holyHostsWait { store.hosts.bulkRestore?.isFinished == true })
+        #expect(store.hosts.bulkRestore?.requestedCount == 3, "All on this connection, including hidden rows")
+        #expect(store.hosts.bulkRestore?.isCompleteSuccess == true)
+        #expect(Set(store.sessions.map(\.id)) == ids, "Clear followed by Attach All keeps the roster identities")
+        #expect(store.sessions.first { $0.id == original.id }?.note == "keep the conversation")
+        #expect(store.restorePresented == false, "Attachment does not enter crash recovery")
+        #expect(fixture.viewers.launches.allSatisfy { $0.mayCreateSession == false })
+        #expect(store.archivedSessions.isEmpty)
+        await sheet.settle()
+        try sheet.snapshot("hosts-attach-all-after-clear")
+    }
+
     @Test func aBulkRestoreShowsItsProgressAndEveryOutcome() async throws {
         let fixture = try HolyHostsStoreFixture()
         defer { fixture.close() }
@@ -163,7 +202,7 @@ struct HolyHostsSheetTests {
         #expect(report.requestedCount == 4)
         #expect(report.entries.allSatisfy { $0.outcome != nil })
         #expect(report.succeededCount == 2)
-        #expect(report.summary == "2 of 4 restored · 2 failed and stayed selected")
+        #expect(report.summary == "2 of 4 attached · 2 failed and stayed selected")
         #expect(store.hosts.selection == [ordered[2].id, ordered[3].id], "The two failures are still selected")
         #expect(store.remoteHostsPresented, "A bulk restore keeps Hosts open")
         #expect(try sheet.marks(inRow: 0, .action).open > 0)
@@ -595,6 +634,14 @@ final class HolyHostsSheetHarness {
         }) else { return false }
         let frame = menu.convert(menu.bounds, to: nil)
         click(NSPoint(x: frame.minX - 70, y: frame.midY))
+        return true
+    }
+
+    /// Attach All is immediately beside the search field, above selection.
+    func clickAttachAll() -> Bool {
+        guard let field = searchField else { return false }
+        let frame = field.convert(field.bounds, to: nil)
+        click(NSPoint(x: frame.maxX + 50, y: frame.midY))
         return true
     }
 

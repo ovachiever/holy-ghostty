@@ -161,6 +161,16 @@ final class HolyHostsServerScript: @unchecked Sendable {
     private var askedViewers: [UUID] = []
     private var remoteReconnects: [UUID] = []
     private var beforeViewerAnswer: (@MainActor @Sendable () async -> Void)?
+    private var viewerGates: [String: HolyHostsGate] = [:]
+    private var batchReads = 0
+
+    var batchReadCount: Int { lock.withLock { batchReads } }
+
+    func holdViewer(_ identity: HolyHostLinkSessionIdentity) -> HolyHostsGate {
+        let gate = HolyHostsGate()
+        lock.withLock { viewerGates[identity.sessionID] = gate }
+        return gate
+    }
 
     /// The answers for one row, in order, counted from this call. The last
     /// one repeats.
@@ -261,7 +271,14 @@ final class HolyHostsServerScript: @unchecked Sendable {
     ) -> HolyHostsRestoreDependencies {
         HolyHostsRestoreDependencies(
             observeTarget: { [self] in await observe($0) },
-            remoteViewerStatus: { [self] route, _, viewer in
+            observeRemoteTargets: { [self] targets, _ in
+                lock.withLock { batchReads += 1 }
+                var observations: [String: HolyHostsTargetObservation] = [:]
+                for target in targets { observations[target.rowID] = await observe(target) }
+                return observations
+            },
+            remoteViewerStatus: { [self] route, identity, viewer in
+                if let gate = lock.withLock({ viewerGates[identity.sessionID] }) { await gate.wait() }
                 if let action = lock.withLock({ beforeViewerAnswer }) { await action() }
                 return try viewerStatus(route: route, viewer: viewer)
             },

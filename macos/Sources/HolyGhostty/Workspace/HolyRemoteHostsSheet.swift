@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Find a session, restore or open it, and see what happened.
+/// Attach to running tmux sessions. Crash recovery remains in Session Restore.
 ///
 /// The sheet observes `HolyHostsPresentation`, not the workspace store: a
 /// roster or attention update elsewhere never repaints it, and a discovery
@@ -128,6 +128,14 @@ struct HolyRemoteHostsSheet: View {
                     .foregroundStyle(HolyGhosttyTheme.textTertiary)
 
                 Spacer()
+
+                Button("Restore Sessions…") {
+                    store.remoteHostsPresented = false
+                    store.presentRestore()
+                }
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+                .help("Recreate missing sessions and resume their conversations after a crash or reboot.")
+                .accessibilityIdentifier("hosts-crash-restore")
 
                 Button("Refresh All") { store.refreshConnectionOverview() }
                     .buttonStyle(HolyGhosttyActionButtonStyle())
@@ -272,6 +280,8 @@ struct HolyRemoteHostsSheet: View {
     private func toolbar(visible: [HolyHostsRow]) -> some View {
         let visibleIDs = Set(visible.map(\.id))
         let allSelected = !visibleIDs.isEmpty && visibleIDs.isSubset(of: hosts.selection)
+        let rows = hosts.rows(for: currentScope)
+        let isAttaching = hosts.bulkRestore.map { !$0.isFinished } ?? false
 
         return HStack(spacing: 8) {
             Text(connectionTitle)
@@ -282,6 +292,15 @@ struct HolyRemoteHostsSheet: View {
 
             HolyHostsSearchField(text: $searchText)
                 .frame(minWidth: 180, maxWidth: .infinity)
+
+            Button("Attach All") {
+                hosts.selection.formUnion(rows.map(\.id))
+                store.requestHostsBulkRestore(rows.map(\.session), on: selectedRemoteHost)
+            }
+            .buttonStyle(HolyGhosttyProminentButtonStyle())
+            .disabled(rows.isEmpty || isAttaching)
+            .help("Attach to all \(rows.count) running sessions on \(connectionTitle), including rows hidden by search. No sessions are created or resumed.")
+            .accessibilityIdentifier("hosts-attach-all")
 
             Button(allSelected ? "Clear Selection" : "Select All") {
                 if allSelected {
@@ -346,7 +365,7 @@ struct HolyRemoteHostsSheet: View {
 
         return HStack(spacing: 10) {
             Text(selected.isEmpty
-                ? "Select sessions to restore several at once"
+                ? "Attach to running sessions after Clear"
                 : (selected.count == 1 ? "1 selected" : "\(selected.count) selected"))
                 .font(.system(size: 11, weight: selected.isEmpty ? .regular : .semibold, design: .rounded))
                 .foregroundStyle(selected.isEmpty ? HolyGhosttyTheme.textTertiary : HolyGhosttyTheme.textPrimary)
@@ -375,18 +394,20 @@ struct HolyRemoteHostsSheet: View {
                         HolyGhosttyCloseButton(
                             action: { store.dismissHostsBulkRestore() },
                             size: .compact,
-                            label: "Dismiss the restore results"
+                            label: "Dismiss the attachment results"
                         )
                     }
                 }
             }
 
-            Button("Restore Selected") {
+            Button("Attach Selected") {
                 store.requestHostsBulkRestore(selected.map(\.session), on: selectedRemoteHost)
             }
             .buttonStyle(HolyGhosttyProminentButtonStyle())
             .disabled(selected.isEmpty || isRestoring)
             .opacity(selected.isEmpty || isRestoring ? 0.45 : 1)
+            .help("Attach to the selected running tmux sessions. Use Restore Sessions for crash recovery.")
+            .accessibilityIdentifier("hosts-attach-selected")
 
             Menu {
                 Button("Kill Selected on Server…", role: .destructive) {
@@ -1292,7 +1313,7 @@ private struct HolyHostsBulkResults: View {
         switch entry.outcome {
         case nil: return "Waiting or connecting."
         case .opened: return "Already open. Nothing new was started."
-        case .restored: return "Restored. The terminal is connected."
+        case .restored: return "Attached. The terminal is connected."
         case let .failed(failure): return failure.summary
         }
     }

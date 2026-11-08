@@ -92,11 +92,11 @@ enum HolyHostsRestoreFailure: Equatable, Sendable {
         case let .sessionEnded(host):
             return "This session is no longer running on \(host). Refresh to see what is there now."
         case let .sessionReplaced(host):
-            return "Another session now uses this name on \(host). Nothing was opened. Refresh, then restore the row you want."
+            return "Another session now uses this name on \(host). Nothing was opened. Refresh, then attach to the row you want."
         case let .hostUnavailable(host, detail):
             return "Could not verify this session on \(host), so nothing was started. \(detail)"
         case let .rosterConflict(title):
-            return "Holy already lists a different session under this name (\(title)). Archive that row, then restore this one."
+            return "Holy already lists a different session under this name (\(title)). Archive that row, then attach to this one."
         case .terminalUnavailable:
             return "Holy could not create a terminal for this session."
         case let .reconnectRefused(reason):
@@ -152,7 +152,7 @@ enum HolyHostsRestoreOutcome: Equatable, Sendable {
 
 /// What one Hosts row offers. The label follows what Holy can prove.
 enum HolyHostsRowStatus: Equatable, Sendable {
-    /// Discovered, and Holy holds no usable viewer on it: Restore.
+    /// Discovered, and Holy holds no usable viewer on it: Attach.
     case needsViewer
     /// A restore is in flight: Connecting.
     case connecting
@@ -163,7 +163,7 @@ enum HolyHostsRowStatus: Equatable, Sendable {
 
     var actionTitle: String {
         switch self {
-        case .needsViewer: return "Restore"
+        case .needsViewer: return "Attach"
         case .connecting: return "Connecting…"
         case .open: return "Open"
         case .failed: return "Retry"
@@ -200,11 +200,11 @@ struct HolyHostsBulkRestore: Equatable, Sendable {
     var isCompleteSuccess: Bool { isFinished && failed.isEmpty }
 
     var summary: String {
-        guard isFinished else { return "Restoring… \(finishedCount) of \(requestedCount) finished" }
+        guard isFinished else { return "Attaching… \(finishedCount) of \(requestedCount) finished" }
         if failed.isEmpty {
-            return requestedCount == 1 ? "1 session restored" : "All \(requestedCount) sessions restored"
+            return requestedCount == 1 ? "1 session attached" : "All \(requestedCount) sessions attached"
         }
-        return "\(succeededCount) of \(requestedCount) restored · \(failed.count) failed and stayed selected"
+        return "\(succeededCount) of \(requestedCount) attached · \(failed.count) failed and stayed selected"
     }
 }
 
@@ -286,6 +286,9 @@ struct HolyHostsRestoreDependencies {
     /// What the server says about the target now. Asked before a restore acts,
     /// and again as the evidence that a local viewer attached.
     var observeTarget: @Sendable (HolyHostsRestoreTarget) async -> HolyHostsTargetObservation
+    /// One current census for the entire remote batch. Each target is still
+    /// judged against its exact incarnation and its own socket's coverage.
+    var observeRemoteTargets: @Sendable ([HolyHostsRestoreTarget], HolyRemoteHostRecord) async -> [String: HolyHostsTargetObservation]
     /// Host Link's proof for one exact remote viewer: `attached` when its
     /// client is on the session.
     var remoteViewerStatus: @Sendable (_ route: String, HolyHostLinkSessionIdentity, _ viewer: UUID) async throws -> String
@@ -303,6 +306,7 @@ struct HolyHostsRestoreDependencies {
     static var production: HolyHostsRestoreDependencies {
         .init(
             observeTarget: { await observe($0) },
+            observeRemoteTargets: { await observeRemote($0, on: $1) },
             remoteViewerStatus: { route, identity, viewer in
                 try await HolyHostLinkHostsAdapter.routes
                     .inspectViewer(route: route, identity: identity, viewer: viewer)["status"] ?? ""
@@ -312,6 +316,38 @@ struct HolyHostsRestoreDependencies {
             confirmationPollInterval: .seconds(HolyHostLinkRegistry.observationReuseInterval),
             sleep: { try? await Task.sleep(for: $0) }
         )
+    }
+
+    private static func observeRemote(
+        _ targets: [HolyHostsRestoreTarget], on host: HolyRemoteHostRecord
+    ) async -> [String: HolyHostsTargetObservation] {
+        let host = host.normalized()
+        let scopes = Set(targets.compactMap { $0.identity?.socket }).sorted()
+        do {
+            let request = HolyHostLinkHostRequest(
+                id: host.id, route: host.sshDestination, scopes: scopes,
+                configurationRevision: host.updatedAt
+            )
+            let evidence = try await HolyHostLinkHostsAdapter.shared.evidence(
+                request, timeout: HolyWorkspaceStore.lifecycleIdentityBudget
+            )
+            return remoteObservations(of: targets, route: host.sshDestination, in: evidence)
+        } catch {
+            return Dictionary(uniqueKeysWithValues: targets.map {
+                ($0.rowID, .unavailable(error.localizedDescription))
+            })
+        }
+    }
+
+    static func remoteObservations(
+        of targets: [HolyHostsRestoreTarget], route: String, in evidence: HolyHostLinkEvidence
+    ) -> [String: HolyHostsTargetObservation] {
+        Dictionary(uniqueKeysWithValues: targets.map { target in
+            guard target.route == route, evidence.route == route, let identity = target.identity else {
+                return (target.rowID, .unavailable("This row carries no verified identity for this host. Refresh and try again."))
+            }
+            return (target.rowID, observation(of: target, identity: identity, in: evidence))
+        })
     }
 
     /// One cheap identity read of the server that owns the target. Local: one

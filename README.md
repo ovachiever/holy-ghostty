@@ -89,7 +89,12 @@ of this, is in the launch essay:
 
 `New` starts a tmux session from the default launch profile. `Hosts` manages SSH
 hosts and discovers existing sessions. `Clear` detaches the roster while tmux
-keeps running. `Sync` reconciles known sessions with the discovered inventory.
+keeps running. In `Hosts`, **Attach All** reconnects all discovered sessions on
+the selected connection, including rows hidden by search. **Attach Selected**
+reconnects only the selected visible rows. Neither starts a tmux session or
+resumes an agent. **Restore Sessions…** opens the separate crash/reboot recovery
+workflow, which recreates missing sessions and resumes their exact conversations.
+`Sync` reconciles known sessions with the discovered inventory.
 `Archive` and `Board` fill the terminal area; `‹ terminal` returns to live panes.
 `Command-P` opens the GitHub dock.
 

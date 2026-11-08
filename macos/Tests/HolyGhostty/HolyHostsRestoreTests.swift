@@ -547,7 +547,7 @@ struct HolyHostsRestoreTests {
         #expect(report.succeededCount == 2)
         #expect(report.failed.map(\.id).sorted() == [rows[2].id, rows[3].id].sorted())
         #expect(!report.isCompleteSuccess, "A partial failure is not overall success")
-        #expect(report.summary == "2 of 4 restored · 2 failed and stayed selected")
+        #expect(report.summary == "2 of 4 attached · 2 failed and stayed selected")
         #expect(store.hosts.selection == [rows[2].id, rows[3].id], "Failures stay selected for a deliberate retry")
         #expect(store.remoteHostsPresented, "A bulk restore keeps Hosts open")
         #expect(store.selectedSessionID == nil, "A bulk restore brings no terminal forward")
@@ -563,6 +563,113 @@ struct HolyHostsRestoreTests {
         #expect(reports.last == report)
         #expect(store.hosts.bulkRestore == report)
         #expect(store.hostsRestoresInFlightForTesting == 0)
+    }
+
+    @Test func fiftyRemoteAttachmentsDoNotWaitForTheFirstViewersFinalProof() async throws {
+        let fixture = try HolyHostsStoreFixture(budget: .seconds(30))
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let rows = (0..<50).map {
+            fixture.remote("studio-bulk-\($0)", on: host, identity: fixture.identity("$\($0)"))
+        }
+        store.hosts.setSessions(rows, for: .remote(host.id))
+        store.hosts.selection = Set(rows.map(\.id))
+        for row in rows { fixture.server.script(row.id, .present(attachedClientCount: 0)) }
+        fixture.server.scriptViewer(route: host.sshDestination, "attached")
+        let gate = fixture.server.holdViewer(try #require(rows[0].liveIdentity))
+        defer { gate.open() }
+        let opening = UUID()
+        await fixture.viewers.panePool.launches.enqueue(.init(
+            id: opening, route: host.sshDestination, userAction: true, start: {}, fail: { _ in }
+        ))
+
+        let batch = Task { await store.restoreDiscoveredSessions(rows + [rows[0]], on: host) }
+        // All targets reach the existing bounded pane queue before ANY final
+        // proof arrives. A queued viewer is never reported as Open.
+        try #require(await holyHostsWait { store.sessions.count == 50 })
+        #expect(store.hostsRestoresInFlightForTesting == 50)
+        #expect(fixture.server.batchReadCount == 1, "One census, not fifty serial census requests")
+        #expect(store.hosts.status(for: rows[0].id) == .connecting)
+        #expect(store.restorePresented == false, "Attach never opens crash recovery")
+        // Roster publication precedes the session's enqueue Task. Wait for
+        // that separate actor, while the fixture's opening holds admission.
+        let queueDeadline = ContinuousClock.now + .seconds(10)
+        while await fixture.viewers.panePool.launches.counts.waiting < 50,
+              ContinuousClock.now < queueDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let queued = await fixture.viewers.panePool.launches.counts
+        #expect(queued.opening == 1, "The existing per-route bound still holds")
+        #expect(queued.waiting == 50)
+        await fixture.viewers.panePool.launches.complete(opening)
+
+        // The fixture supplies the pool's transport-completion signal. It
+        // never runs tmux/SSH. Final app-level proof for row zero stays held.
+        var admitted = Set<UUID>()
+        for _ in rows {
+            #expect(await holyHostsWait {
+                store.sessions.contains { $0.viewerState == .running && !admitted.contains($0.viewerID) }
+            })
+            let viewer = try #require(store.sessions.first {
+                $0.viewerState == .running && !admitted.contains($0.viewerID)
+            })
+            admitted.insert(viewer.viewerID)
+            await fixture.viewers.panePool.launches.complete(viewer.viewerID)
+        }
+        #expect(await holyHostsWait { store.hosts.bulkRestore?.finishedCount == 49 })
+        #expect(store.hosts.status(for: rows[0].id) == .connecting)
+        #expect(store.hosts.selection == [rows[0].id])
+        gate.open()
+        let report = await batch.value
+        #expect(report.requestedCount == 50)
+        #expect(report.isCompleteSuccess)
+        #expect(fixture.viewers.launches.count == 50, "Duplicate row does not create another viewer")
+        #expect(fixture.viewers.launches.allSatisfy { $0.mayCreateSession == false })
+        #expect(store.sessions.allSatisfy { $0.record.launchSpec.tmux?.pendingCreateID == nil })
+    }
+
+    @Test func aSharedCensusStillChecksEveryIncarnationAndSocket() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let host = fixture.remoteHost()
+        let first = fixture.identity("$1")
+        let replacement = fixture.identity("$2")
+        let missing = fixture.identity("$3")
+        let other = HolyHostLinkSessionIdentity(socket: "unavailable", serverEpoch: first.serverEpoch,
+                                               sessionID: "$4", created: first.created)
+        let rows = [first, replacement, missing, other].enumerated().map {
+            fixture.remote("session-\($0.offset)", on: host, identity: $0.element)
+        }
+        let wireRow = try JSONSerialization.data(withJSONObject: [
+            "socket_id": first.socket, "server_epoch": first.serverEpoch, "session_id": first.sessionID,
+            "session_created": first.created, "pane_id": "%0", "window_id": "@0", "session_name": rows[0].sessionName,
+            "session_windows": "1", "session_attached": "2", "socket_owner": "501", "socket_path": "/fixture/socket",
+        ])
+        // The second target's old name is now held by a different session.
+        var changed = try #require(JSONSerialization.jsonObject(with: wireRow) as? [String: String])
+        changed["session_id"] = "$99"
+        changed["pane_id"] = "%99"
+        changed["session_name"] = rows[1].sessionName
+        let observation = HolyHostLinkObservation(state: .ready, snapshot: .init(
+            snapshotID: "1", identity: try .init(connectionID: "test", generation: "1"),
+            startedAtNanoseconds: "1", finishedAtNanoseconds: "2",
+            rows: [wireRow, try JSONSerialization.data(withJSONObject: changed)],
+            coverage: [first.socket: .init(serverEpoch: first.serverEpoch, status: "complete", reason: nil),
+                       other.socket: .init(serverEpoch: nil, status: "unavailable", reason: "unreadable")]
+        ), observedAt: .now, isFresh: true)
+        let evidence = try HolyHostLinkEvidence(route: host.sshDestination, observation: observation)
+        let targets = rows.map { HolyHostsRestoreTarget($0, on: host) }
+        let answers = HolyHostsRestoreDependencies.remoteObservations(of: targets, route: host.sshDestination, in: evidence)
+        #expect(answers[rows[0].id] == .present(attachedClientCount: 2))
+        #expect(answers[rows[1].id] == .replaced)
+        #expect(answers[rows[2].id] == .absent)
+        guard case .unavailable = answers[rows[3].id] else {
+            Issue.record("An unreadable sibling socket must not authorize attachment or recreation")
+            return
+        }
+        #expect(HolyHostsRowStatus.needsViewer.actionTitle == "Attach")
     }
 
     @Test func aSingleFailureLeavesHostsOpenAndOnlyTheNewestSuccessComesForward() async throws {
@@ -1201,7 +1308,7 @@ struct HolyHostsRestoreTests {
 
         #expect(report.isFinished)
         #expect(report.failed.count == 4, "Every requested session has its outcome")
-        #expect(rows.map { fixture.server.observeCount($0.id) } == [1, 0, 0, 0], "The connection was asked once")
+        #expect(fixture.server.batchReadCount == 1, "The connection was asked once for the whole batch")
         #expect(store.hosts.selection == Set(rows.map(\.id)), "The failures stay selected")
         let statuses = rows.map { store.hosts.status(for: $0.id) }
         let failures = statuses.filter { status in

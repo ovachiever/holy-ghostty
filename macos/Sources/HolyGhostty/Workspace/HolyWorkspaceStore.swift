@@ -2973,9 +2973,33 @@ final class HolyWorkspaceStore: ObservableObject {
         hosts.setBulkRestore(report)
         guard !requested.isEmpty else { return report }
 
-        // The pane pool's own admission rule: a few opens at once, one per
-        // SSH route. A remote connection is one route, so its rows go in turn.
-        let width = host == nil ? HolySSHPaneLaunchQueue.width : 1
+        if let host {
+            // Read this host once, check every exact identity, then enqueue
+            // all viewers. The pane pool bounds actual connection starts.
+            // Waiting for one viewer's final proof must not hold up the next
+            // session, nor require another full census per row after Clear.
+            let observations = await hostsRestore.observeRemoteTargets(
+                requested.map { HolyHostsRestoreTarget($0, on: host) }, host
+            )
+            await withTaskGroup(of: (String, HolyHostsRestoreOutcome).self) { group in
+                for next in requested {
+                    let observation = observations[next.id] ?? .unavailable("The host did not report this session.")
+                    group.addTask { @MainActor [weak self] in
+                        let outcome = await self?.restoreDiscoveredSession(next, on: host, observedTarget: observation)
+                        return (next.id, outcome ?? .failed(.closedBeforeConnecting))
+                    }
+                }
+                while let (rowID, outcome) = await group.next() {
+                    report.record(outcome, for: rowID)
+                    if outcome.isSuccess { hosts.selection.remove(rowID) }
+                    hosts.setBulkRestore(report)
+                }
+            }
+            return report
+        }
+
+        // Local viewers use client counts, so keep their bounded admission.
+        let width = HolySSHPaneLaunchQueue.width
         await withTaskGroup(of: (String, HolyHostsRestoreOutcome).self) { group in
             var pending = requested.makeIterator()
             func startNext() {
@@ -2989,18 +3013,7 @@ final class HolyWorkspaceStore: ObservableObject {
             while let (rowID, outcome) = await group.next() {
                 report.record(outcome, for: rowID)
                 if outcome.isSuccess { hosts.selection.remove(rowID) }
-                if host != nil, let failure = outcome.failure, case .hostUnavailable = failure {
-                    // The connection itself did not answer. Every remaining
-                    // row would wait out a request's budget for that same
-                    // answer, so each is given it now.
-                    while let skipped = pending.next() {
-                        report.record(.failed(failure), for: skipped.id)
-                        if hosts.containsRow(skipped.id) { hostsRestoreFailures[skipped.id] = failure.summary }
-                    }
-                    refreshHostsRowStatuses()
-                } else {
-                    startNext()
-                }
+                startNext()
                 hosts.setBulkRestore(report)
             }
         }
@@ -3018,6 +3031,16 @@ final class HolyWorkspaceStore: ObservableObject {
         _ session: HolyDiscoveredTmuxSession,
         on host: HolyRemoteHostRecord?
     ) async -> HolyHostsRestoreOutcome {
+        await restoreDiscoveredSession(session, on: host, observedTarget: nil)
+    }
+
+    /// Only the batch path can supply its shared current census. Other
+    /// callers must obtain fresh evidence through the public entry above.
+    private func restoreDiscoveredSession(
+        _ session: HolyDiscoveredTmuxSession,
+        on host: HolyRemoteHostRecord?,
+        observedTarget: HolyHostsTargetObservation?
+    ) async -> HolyHostsRestoreOutcome {
         let rowID = session.id
         if let running = hostsRestoreTasks[rowID] {
             return await running.value
@@ -3027,7 +3050,7 @@ final class HolyWorkspaceStore: ObservableObject {
         hostsRestoreAttemptsStarted += 1
         let attempt = Task { @MainActor [weak self] () -> HolyHostsRestoreOutcome in
             guard let self else { return .failed(.closedBeforeConnecting) }
-            return await self.performHostsRestore(of: session, on: host)
+            return await self.performHostsRestore(of: session, on: host, observedTarget: observedTarget)
         }
         hostsRestoreTasks[rowID] = attempt
         hosts.setStatus(.connecting, for: rowID)
@@ -3048,15 +3071,22 @@ final class HolyWorkspaceStore: ObservableObject {
 
     private func performHostsRestore(
         of discovered: HolyDiscoveredTmuxSession,
-        on host: HolyRemoteHostRecord?
+        on host: HolyRemoteHostRecord?,
+        observedTarget: HolyHostsTargetObservation? = nil
     ) async -> HolyHostsRestoreOutcome {
         let target = HolyHostsRestoreTarget(discovered, on: host)
 
-        // Ask the server before anything is created or reattached. A row is
+        // Ask the server (or use this batch's census) before attaching. A row is
         // what discovery saw a moment ago; only the server knows what is true
         // now, and a name alone never selects a session.
         let attachedClientCount: Int
-        switch await hostsRestore.observeTarget(target) {
+        let observation: HolyHostsTargetObservation
+        if let observedTarget {
+            observation = observedTarget
+        } else {
+            observation = await hostsRestore.observeTarget(target)
+        }
+        switch observation {
         case let .present(count):
             attachedClientCount = count
         case .absent:
