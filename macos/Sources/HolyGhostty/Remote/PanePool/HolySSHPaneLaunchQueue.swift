@@ -14,8 +14,9 @@ actor HolySSHPaneLaunchQueue {
     private var active: [UUID: Work] = [:]
     private var lastWasUser = false
     private var stopped: String?
-    // Matches the owner: at most four unresolved opens globally and one per
-    // route. This is a process-start bound, never an established-pane budget.
+    // Matches the owner's global process-start bound. Independent viewers
+    // on the same route can open together. The owner separately serializes
+    // new-master authentication and channel admission, not attachment proof.
     static let width = 4
 
     func enqueue(_ work: Work) async {
@@ -62,8 +63,7 @@ actor HolySSHPaneLaunchQueue {
 
     private func pump() {
         while active.count < Self.width {
-            let routes = Set(active.values.map(\.route))
-            let eligible = waiting.indices.filter { !routes.contains(waiting[$0].route) }
+            let eligible = waiting.indices
             guard let index = eligible.first(where: { waiting[$0].userAction != lastWasUser }) ?? eligible.first else { return }
             let work = waiting.remove(at: index)
             lastWasUser = work.userAction

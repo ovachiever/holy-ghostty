@@ -39,6 +39,14 @@ actor HolyHostLinkRegistry {
     }
     private let launch: Launch
     private let policy: HolyHostLinkPolicy
+    struct ViewerQuery {
+        let key = UUID().uuidString
+        let identity: HolyHostLinkSessionIdentity
+        let viewer: UUID
+        let continuation: CheckedContinuation<[String: String], any Error>
+    }
+    var viewerQueries: [String: [ViewerQuery]] = [:]
+    var viewerReaders: Set<String> = []
     private var entries: [String: Entry] = [:]
     private var retirements: [String: Task<HolyHostLinkProcessMetrics, Never>] = [:]
 
@@ -166,10 +174,10 @@ actor HolyHostLinkRegistry {
         while true {
             try Task.checkCancellation()
             guard let entry = entries[route], entry.token == token else { throw retired() }
-            if let flight = operation.kind == .viewerInspect ? entry.viewer : (operation.isMutation ? entry.mutation : entry.enrichment) {
+            if let flight = operation.isViewerRead ? entry.viewer : (operation.isMutation ? entry.mutation : entry.enrichment) {
                 if !operation.isMutation, flight.operation == operation { return try await flight.task.value }
                 _ = try? await flight.task.value
-                clearOperation(route: route, token: token, id: flight.id, mutation: operation.isMutation, viewer: operation.kind == .viewerInspect)
+                clearOperation(route: route, token: token, id: flight.id, mutation: operation.isMutation, viewer: operation.isViewerRead)
                 continue
             }
             let remaining = Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000)
@@ -179,7 +187,7 @@ actor HolyHostLinkRegistry {
             let id = UUID()
             let task = Task { try await entry.link.perform(dispatched) }
             let flight = OperationFlight(id: id, operation: operation, task: task)
-            if operation.kind == .viewerInspect {
+            if operation.isViewerRead {
                 entries[route]?.viewer = flight
             } else if operation.isMutation {
                 entries[route]?.mutation = flight
@@ -190,10 +198,10 @@ actor HolyHostLinkRegistry {
                 let result = try await withTaskCancellationHandler {
                     try await task.value
                 } onCancel: { task.cancel() }
-                clearOperation(route: route, token: token, id: id, mutation: operation.isMutation, viewer: operation.kind == .viewerInspect)
+                clearOperation(route: route, token: token, id: id, mutation: operation.isMutation, viewer: operation.isViewerRead)
                 return result
             } catch {
-                clearOperation(route: route, token: token, id: id, mutation: operation.isMutation, viewer: operation.kind == .viewerInspect)
+                clearOperation(route: route, token: token, id: id, mutation: operation.isMutation, viewer: operation.isViewerRead)
                 throw error
             }
         }

@@ -345,3 +345,83 @@ class OperationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ViewerBatchTests(unittest.TestCase):
+    """Exercise production batch decoding/fencing without a tmux server."""
+    def setUp(self):
+        import socket
+        import types
+        self.folder = tempfile.TemporaryDirectory(prefix='holy-viewer-batch-')
+        self.socket_path = str(Path(self.folder.name) / 'socket')
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.bind(self.socket_path)
+        self.boot = 'fixture-boot'
+        self.epoch = agent.host_server_epoch(self.boot, '12', '100', self.socket_path, str(os.getuid()), os.stat(self.socket_path))
+        self.queries = [dict(key=str(uuid.uuid4()), socket='owned-fixture', server_epoch=self.epoch,
+            session_id='$' + str(i), created=str(1000+i), uid=str(os.getuid()), viewer_id=str(uuid.uuid4())) for i in range(50)]
+        self.clients = []
+        self.replaced = set()
+        self.commands = []
+        self.operation = agent.Operation.__new__(agent.Operation)
+        self.operation.collector = types.SimpleNamespace(boot=self.boot, tmux='fixture-tmux')
+        self.operation.request = {'args': {'queries': json.dumps(self.queries)}}
+        def command(argv):
+            self.commands.append(argv)
+            if argv[3] == 'unavailable':
+                raise agent.LinkError('command_failed')
+            if 'list-clients' in argv:
+                return ''.join('\t'.join(row) + '\n' for row in self.clients)
+            self.assertIn('list-sessions', argv)
+            after = any('list-clients' in prior for prior in self.commands)
+            return ''.join('\t'.join(['12', '100', self.socket_path, str(os.getuid()), q['session_id'],
+                '9000' if after and q['session_id'] in self.replaced else q['created'], '3.8']) + '\n' for q in self.queries[:50])
+        self.operation.command = command
+
+    def tearDown(self):
+        self.socket.close()
+        self.folder.cleanup()
+
+    def execute(self):
+        self.operation.request = {'op': 'viewers.inspect', 'args': {'queries': json.dumps(self.queries)}, 'budget_ms': 5000}
+        agent.Operation.validate(self.operation.request)
+        return json.loads(self.operation.viewers_inspect()['viewers'])
+
+    def test_fifty_exact_viewers_need_three_commands_and_keep_individual_outcomes(self):
+        self.clients = [['/dev/ttys' + str(i), str(800+i), '1200', q['session_id'], q['viewer_id']] for i,q in enumerate(self.queries)]
+        answers = self.execute()
+        self.assertEqual(len(self.commands), 3)
+        self.assertEqual(len(answers), 50)
+        for i,q in enumerate(self.queries):
+            self.assertEqual(answers[q['key']]['status'], 'attached')
+            self.assertEqual(answers[q['key']]['client_pid'], str(800+i))
+
+    def test_replaced_target_does_not_poison_healthy_siblings_or_gain_old_proof(self):
+        self.replaced.add('$7')
+        answers = self.execute()
+        self.assertEqual(answers[self.queries[7]['key']]['error'], 'identity_changed')
+        self.assertEqual(sum(v.get('status') == 'prepared' for v in answers.values()), 49)
+
+    def test_another_client_a_moved_viewer_and_ambiguous_viewer_are_not_attachment_proof(self):
+        self.clients = [['/dev/ttys1', '800', '1200', '$0', str(uuid.uuid4())],
+            ['/dev/ttys2', '801', '1200', '$20', self.queries[1]['viewer_id']],
+            ['/dev/ttys3', '802', '1200', '$2', self.queries[2]['viewer_id']],
+            ['/dev/ttys4', '803', '1200', '$2', self.queries[2]['viewer_id']]]
+        answers = self.execute()
+        self.assertEqual(answers[self.queries[0]['key']]['status'], 'prepared')
+        self.assertEqual(answers[self.queries[1]['key']]['error'], 'viewer_moved')
+        self.assertEqual(answers[self.queries[2]['key']]['error'], 'ambiguous_viewer')
+
+    def test_unavailable_socket_has_its_own_error_and_does_not_mask_other_socket(self):
+        self.queries.append(dict(self.queries[0], key=str(uuid.uuid4()), socket='unavailable'))
+        answers = self.execute()
+        self.assertEqual(answers[self.queries[-1]['key']]['error'], 'command_failed')
+        self.assertEqual(answers[self.queries[0]['key']]['status'], 'prepared')
+
+    def test_bad_or_duplicated_request_identity_is_refused_before_reading(self):
+        self.queries.append(self.queries[0])
+        with self.assertRaises(agent.LinkError): self.execute()
+        self.assertEqual(self.commands, [])
+        self.queries.pop()
+        self.queries[0]['viewer_id'] = 'not-an-identity'
+        with self.assertRaises(agent.LinkError): self.execute()
+        self.assertEqual(self.commands, [])

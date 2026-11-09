@@ -13,6 +13,7 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         case sessionKill = "session.killVerified"
         case viewerDetach = "viewer.detach"
         case viewerInspect = "viewer.inspect"
+        case viewersInspect = "viewers.inspect"
         case metadata = "metadata.compareAndSet"
         case modelLabel = "modelLabel.update"
         case boardState = "board.state"
@@ -41,6 +42,8 @@ struct HolyHostLinkOperation: Sendable, Equatable {
     var body: Data?
 
     var isMutation: Bool { [.metadata, .modelLabel, .boardAction, .bridgeInstall, .bridgeRemove, .sessionKill, .viewerDetach, .sessionCreate, .sessionNotify].contains(kind) }
+
+    var isViewerRead: Bool { kind == .viewerInspect || kind == .viewersInspect }
 
     var maximumResultBytes: Int? {
         switch kind {

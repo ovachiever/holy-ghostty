@@ -473,10 +473,15 @@ seam receipt before the supported set expands.
 
 The owner distinguishes reservation, spawned passenger PID, accepted channel ID,
 prepared exact target, attached client (UUID/name/PID/creation time), passenger
-reap and channel closure. `viewer.inspect` is read-only and uses a reserved
+reap and channel closure. `viewer.inspect` and `viewers.inspect` are read-only and use a reserved
 control-link worker independent of enrichment, inventory and mutation. A stalled
 Archive/Board read cannot consume that worker. Pane demand retains the same
 route owner between checks; repeated checks do not open new control SSH sessions.
+Concurrent viewer questions are collected on the registry actor and split by the
+wire-frame budget. Each batch reads sessions, clients, then sessions again once
+per socket. Each result retains its own request key, exact target and viewer;
+a replaced target or an unavailable socket cannot borrow a healthy sibling's
+proof. No completed viewer answer is cached as attachment authority.
 
 An explicit pre-execution refusal fences the old master. After that passenger
 is reaped, only its attach-only command may try one fresh master. A fresh refusal
@@ -503,7 +508,7 @@ It cannot be dismissed merely because the visible terminal process exited.
 
 | P5 bound or contract | Reason and evidence |
 |---|---|
-| Four unresolved opens globally; one per route | Conservative process-start policy bounds authentication, PTY allocation and proof work before a large batch creates processes. The one-per-route window avoids competing unknown-capacity probes. Five-route real SSH fixture reaches four; 1,001 queued rows retain order. No lifetime pane, fleet or master-count cap. A larger window needs measurements, not a guessed remote limit. |
+| Four unresolved opens globally; one channel admission per route | Bound PTY/process starts without serializing remote exec and viewer proof. A route lock spans master selection/authentication, lease reservation and accepted-channel or pre-execution rejection feedback. It is released before waiting for the viewer. Capacity expansion is single-flight and channel census cannot race unaccounted admission. Independent viewers on the same route overlap within the existing global window; there is no lifetime pane, fleet or master-count cap. |
 | One fresh-master retry | Only unambiguous pre-execution rejection authorizes retry; a second rejection demonstrates that expansion is not a remedy. Real MaxSessions 0 on an isolated listener stops six queued requests after one new master, preserving the prior attached pane. |
 | 8 s connect, one connection attempt | Existing pane connect policy; owner reports an explicit connect failure. Key authentication and configured host-key verification are preserved, with no interactive credential prompt in the owner. |
 | 15 s keepalive interval, four missed replies, TCPKeepAlive=no | Existing pane transport tolerance, separate from faster control freshness. Tested directly against the production command builder. No tmux lifetime deadline. |

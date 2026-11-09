@@ -92,6 +92,10 @@ The workspace brings live terminals, project boards, and conversation archives o
 
 ### Fixed
 
+- Attach All batches roster and host-register persistence, overlaps independent
+  viewers on the same SSH host, and batches exact viewer proofs. Queue wait no
+  longer becomes a false connection failure. Channel admission and capacity
+  expansion stay serialized, and crash Restore remains a separate operation.
 - Clear detaches sessions without dereferencing freed terminal surfaces or
   closing the workspace through stale callbacks.
 - Codex identity survives later lifecycle events and remains available to

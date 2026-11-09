@@ -494,7 +494,7 @@ enum HolySessionIndicatorPolicy {
     /// How finely the roster reads a lease. The attention clock ticks at this
     /// interval, so an expiry is drawn at most this late; a working claim
     /// renewed inside it is already current and need not be republished.
-    static let leaseClockResolution: TimeInterval = 60
+    static let leaseClockResolution = HolyAgentStateIngestion.leaseClockResolution
 
     /// The label, in the roster and in the desktop alert, for a working claim
     /// whose lease ran out. It states what Holy observed and nothing more.

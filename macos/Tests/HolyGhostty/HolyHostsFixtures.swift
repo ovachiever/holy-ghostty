@@ -310,14 +310,15 @@ final class HolyHostsStoreFixture {
     /// Unique to this fixture. No tmux server answers on it, and nothing here
     /// would ask one.
     let socket = "holy-fixture-" + UUID().uuidString.prefix(8).lowercased()
-    private(set) var savedSnapshots = 0
+    var savedSnapshots: Int { saves.recorded.filter { $0 == "workspace" }.count }
 
     init(
         budget: Duration = .seconds(10),
         pollInterval: Duration = .milliseconds(25),
         localDiscovery: HolyWorkspaceStore.LocalDiscovery? = nil,
         remoteDiscovery: HolyWorkspaceStore.RemoteDiscovery? = nil,
-        reconnectRemoteSession: (@MainActor (UUID) async -> Bool)? = nil
+        reconnectRemoteSession: (@MainActor (UUID) async -> Bool)? = nil,
+        saveWorkspace: HolySessionSupervisor.SaveWorkspace? = nil
     ) throws {
         host = try HolyHostsTestHost.shared.get()
         directory = FileManager.default.temporaryDirectory
@@ -327,7 +328,10 @@ final class HolyHostsStoreFixture {
         let supervisor = HolySessionSupervisor(
             ghostty: host.ghostty,
             seedDefaultSession: false,
-            saveWorkspace: { _, _, _, _ in },
+            saveWorkspace: { [saves] snapshot, sessions, attention, events in
+                saves.record("workspace")
+                saveWorkspace?(snapshot, sessions, attention, events)
+            },
             sessionEnvironment: viewers.environment
         )
         store = HolyWorkspaceStore(

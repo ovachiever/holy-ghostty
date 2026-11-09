@@ -12,6 +12,7 @@ import subprocess
 import sys
 import termios
 import time
+import tempfile
 import unittest
 import uuid
 
@@ -82,7 +83,7 @@ class Lab:
         row = next(row for frame in frames if frame['kind'] == 'snapshot_chunk' for row in frame['rows'])
         self.target = dict(socket=row['socket_id'], server_epoch=row['server_epoch'], session_id=row['session_id'], created=row['session_created'])
         self.number = 1
-        self.folder = ROOT / '.dev' / ('p5-' + uuid.uuid4().hex[:10]); self.folder.mkdir(mode=0o700)
+        self.folder = Path(tempfile.mkdtemp(prefix='hlp-'))  # Short IPC path, independent of checkout depth.
         async def observe(request):
             self.number += 1
             return operation_result(self.helper, self.number, 'viewer.inspect', dict(request['target'], uid=str(os.getuid()), viewer_id=request['viewer']))
@@ -178,7 +179,7 @@ class PanePoolTests(unittest.IsolatedAsyncioTestCase):
                 attachment_seconds = time.monotonic() - start
                 self.assertEqual(lab.owner.counts['masters_started'], 3 if cap == 1 else 2)
                 self.assertEqual(lab.owner.counts['channel_rejections'], 2 if cap == 1 else 1)
-                self.assertEqual(lab.owner.max_opening, 1)  # Route-local serial probe window.
+                self.assertEqual(lab.owner.max_opening, min(count, pool.OPENINGS))
                 self.assertEqual(sum(len(master.leases) for master in lab.owner.masters), count)
                 self.assertEqual(lab.tmux('display-message', '-p', '-t', '$0:', '#{pane_pid}').strip(), lab.pane_pid)
                 for master in lab.owner.masters:
@@ -327,13 +328,15 @@ class PanePoolTests(unittest.IsolatedAsyncioTestCase):
             futures = [asyncio.create_task(owner.permit(r)) for r in requests]
             user = asyncio.create_task(owner.permit(dict(route='same',viewer='click',priority='user')))
             await until(lambda: user.done())
-            self.assertEqual(sum(f.done() for f in futures), 0)
+            self.assertEqual(sum(f.done() for f in futures), pool.OPENINGS - 1)
             owner.release_permit('same')
             for index in range(1001):
-                await until(lambda: futures[index].done())
-                self.assertFalse(any(f.done() for f in futures[index+1:]))
+                admitted = min(1001, index + pool.OPENINGS)
+                await until(lambda: sum(f.done() for f in futures) == admitted)
+                self.assertTrue(all(f.done() for f in futures[:admitted]))
+                self.assertLessEqual(owner.opening, pool.OPENINGS)
                 owner.release_permit('same')
-            self.assertEqual(owner.max_opening, 1)
+            self.assertEqual(owner.max_opening, pool.OPENINGS)
         finally:
             scheduler.cancel(); await asyncio.gather(scheduler,return_exceptions=True)
 

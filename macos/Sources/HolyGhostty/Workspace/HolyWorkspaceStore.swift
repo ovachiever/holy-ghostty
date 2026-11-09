@@ -2425,6 +2425,10 @@ final class HolyWorkspaceStore: ObservableObject {
         applySessionStoreState(state)
     }
 
+    func applyAgentStateSnapshotForTesting(_ snapshot: HolyTmuxAgentStateSnapshot) {
+        applyAgentStateSnapshot(snapshot)
+    }
+
     /// The banner speaks only for the freshest boot batch, parents only:
     /// older unrestored interruptions never inflate its count or summon it,
     /// and neither do the helper shells a sub-agent run left behind. A boot
@@ -2981,11 +2985,14 @@ final class HolyWorkspaceStore: ObservableObject {
             let observations = await hostsRestore.observeRemoteTargets(
                 requested.map { HolyHostsRestoreTarget($0, on: host) }, host
             )
+            let prepared = prepareHostsAttachments(requested, on: host, observations: observations)
             await withTaskGroup(of: (String, HolyHostsRestoreOutcome).self) { group in
                 for next in requested {
                     let observation = observations[next.id] ?? .unavailable("The host did not report this session.")
                     group.addTask { @MainActor [weak self] in
-                        let outcome = await self?.restoreDiscoveredSession(next, on: host, observedTarget: observation)
+                        let outcome = await self?.restoreDiscoveredSession(
+                            next, on: host, observedTarget: observation, prepared: prepared[next.id]
+                        )
                         return (next.id, outcome ?? .failed(.closedBeforeConnecting))
                     }
                 }
@@ -3039,7 +3046,8 @@ final class HolyWorkspaceStore: ObservableObject {
     private func restoreDiscoveredSession(
         _ session: HolyDiscoveredTmuxSession,
         on host: HolyRemoteHostRecord?,
-        observedTarget: HolyHostsTargetObservation?
+        observedTarget: HolyHostsTargetObservation?,
+        prepared: HostsPreparedAttachment? = nil
     ) async -> HolyHostsRestoreOutcome {
         let rowID = session.id
         if let running = hostsRestoreTasks[rowID] {
@@ -3050,7 +3058,7 @@ final class HolyWorkspaceStore: ObservableObject {
         hostsRestoreAttemptsStarted += 1
         let attempt = Task { @MainActor [weak self] () -> HolyHostsRestoreOutcome in
             guard let self else { return .failed(.closedBeforeConnecting) }
-            return await self.performHostsRestore(of: session, on: host, observedTarget: observedTarget)
+            return await self.performHostsRestore(of: session, on: host, observedTarget: observedTarget, prepared: prepared)
         }
         hostsRestoreTasks[rowID] = attempt
         hosts.setStatus(.connecting, for: rowID)
@@ -3072,7 +3080,8 @@ final class HolyWorkspaceStore: ObservableObject {
     private func performHostsRestore(
         of discovered: HolyDiscoveredTmuxSession,
         on host: HolyRemoteHostRecord?,
-        observedTarget: HolyHostsTargetObservation? = nil
+        observedTarget: HolyHostsTargetObservation? = nil,
+        prepared: HostsPreparedAttachment? = nil
     ) async -> HolyHostsRestoreOutcome {
         let target = HolyHostsRestoreTarget(discovered, on: host)
 
@@ -3108,7 +3117,17 @@ final class HolyWorkspaceStore: ObservableObject {
         // Whether this restore put the row in the roster. Only then may it
         // take the row back out.
         var openedHere = false
-        if let existing = hostsRosterSession(for: discovered, on: host, key: launchKey) {
+        if let prepared {
+            // Batch preparation is synchronous. If another action replaced
+            // its viewer since then, this attempt must not adopt that action.
+            guard let current = sessions.first(where: { $0.id == prepared.sessionID }),
+                  current.viewerID == prepared.viewerID,
+                  Self.identity(of: current.record.launchSpec, admits: discovered) else {
+                return .failed(.closedBeforeConnecting)
+            }
+            sessionID = prepared.sessionID
+            openedHere = true
+        } else if let existing = hostsRosterSession(for: discovered, on: host, key: launchKey) {
             // The roster may already name another incarnation of this session
             // name. It is never retargeted to the one the row describes.
             guard Self.identity(of: existing.record.launchSpec, admits: discovered) else {
@@ -3194,6 +3213,67 @@ final class HolyWorkspaceStore: ObservableObject {
             archive(opened)
         }
         return outcome
+    }
+
+    private struct HostsPreparedAttachment: Sendable {
+        let sessionID: UUID
+        let viewerID: UUID
+    }
+
+    /// Adopt a census as one workspace mutation. Creating a session queues
+    /// its viewer; the main actor cannot start it until this synchronous
+    /// transaction has installed and saved the complete roster. Existing
+    /// viewers still take the ordinary identity/turnover path below.
+    private func prepareHostsAttachments(
+        _ discovered: [HolyDiscoveredTmuxSession],
+        on host: HolyRemoteHostRecord,
+        observations: [String: HolyHostsTargetObservation]
+    ) -> [String: HostsPreparedAttachment] {
+        persistenceBatchDepth += 1
+        defer { finishPersistenceBatch() }
+        var state = currentSessionStoreState
+        var events: [HolySessionEventDraft] = []
+        var prepared: [String: HostsPreparedAttachment] = [:]
+        for row in discovered {
+            let spec = remoteTmuxLaunchSpec(for: row, on: host)
+            guard hostsRestoreTasks[row.id] == nil,
+                  case .some(.present) = observations[row.id],
+                  spec.tmux?.createIfMissing == false,
+                  let key = HolyTmuxSessionKey(launchSpec: spec),
+                  !state.sessions.contains(where: {
+                      HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == key
+                          || ($0.record.launchSpec.transport.normalized.sshDestination == host.normalized().sshDestination
+                              && $0.record.launchSpec.tmux?.observedIdentity == row.liveIdentity)
+                  }) else { continue }
+
+            let result: HolySessionCreationResult?
+            if let archived = state.archivedSessions.first(where: {
+                HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == key
+                    && Self.identity(of: $0.record.launchSpec, admits: row)
+            }) {
+                let reconciled = reconciledArchivedLaunchSpec(
+                    archived, discoveredLaunchSpec: spec, synchronizedMetadata: row.synchronizedMetadata
+                )
+                result = sessionSupervisor.readoptArchivedSession(archived, with: reconciled, in: state, userAction: true)
+                if let result {
+                    result.state.sessions.first(where: { $0.id == result.sessionID })?
+                        .applyDiscoveredLaunchMetadata(from: reconciled, synchronizedMetadata: row.synchronizedMetadata,
+                                                      refreshGitSnapshot: false)
+                }
+            } else {
+                result = sessionSupervisor.createSession(with: spec, in: state, origin: .directLaunch, userAction: true)
+            }
+            guard let result, let viewer = result.state.sessions.first(where: { $0.id == result.sessionID }) else { continue }
+            state = result.state
+            events.append(contentsOf: result.pendingEvents)
+            prepared[row.id] = .init(sessionID: result.sessionID, viewerID: viewer.viewerID)
+        }
+        if !prepared.isEmpty {
+            state.selectedSessionID = selectedSessionID
+            applySessionStoreState(state)
+            persist(pendingEvents: events)
+        }
+        return prepared
     }
 
     /// The roster record a row stands for. A remote row is its incarnation: a
@@ -3384,10 +3464,9 @@ final class HolyWorkspaceStore: ObservableObject {
     /// proven by its running process together with the server counting one
     /// client more than it did before the viewer started.
     ///
-    /// The wait is bounded twice over. A remote pane first waits its turn to
-    /// open a connection, then attaches. Each is a request of the host and
-    /// each gets the budget of one, the attach's from the moment its process
-    /// starts.
+    /// Queue time is not an attachment failure. The proof budget starts only
+    /// when the viewer process starts. Queue rejection, cancellation and
+    /// terminal exit are observed independently of that budget.
     private func confirmHostsViewer(
         of sessionID: UUID,
         target: HolyHostsRestoreTarget,
@@ -3395,9 +3474,10 @@ final class HolyWorkspaceStore: ObservableObject {
     ) async -> HolyHostsRestoreOutcome {
         let clock = ContinuousClock()
         var deadline = clock.now + hostsRestore.confirmationBudget
-        var hasStarted = false
+        var startedViewerID: UUID?
 
         while true {
+            guard !Task.isCancelled else { return .failed(.closedBeforeConnecting) }
             guard let session = sessions.first(where: { $0.id == sessionID }) else {
                 return .failed(.closedBeforeConnecting)
             }
@@ -3407,10 +3487,10 @@ final class HolyWorkspaceStore: ObservableObject {
             case .exited:
                 return .failed(.viewerExited(session.lastTerminalLine))
             case .starting:
-                break
+                startedViewerID = nil
             case .running:
-                if !hasStarted {
-                    hasStarted = true
+                if startedViewerID != session.viewerID {
+                    startedViewerID = session.viewerID
                     deadline = clock.now + hostsRestore.confirmationBudget
                 }
                 let viewerID = session.viewerID
@@ -3438,10 +3518,14 @@ final class HolyWorkspaceStore: ObservableObject {
                 }
             }
 
-            guard clock.now < deadline else {
-                // A pane that never got its turn has not failed to connect. It
-                // has not started, and says so.
-                guard hasStarted else { return .failed(.stillQueued(host: target.hostLabel)) }
+            // A proof await may replace the viewer. Its successor owns a
+            // new admission and budget, even if the old question took longer
+            // than the old viewer's budget.
+            if sessions.first(where: { $0.id == sessionID })?.viewerID != session.viewerID {
+                startedViewerID = nil
+                continue
+            }
+            guard startedViewerID == nil || clock.now < deadline else {
                 if target.route == nil, hosts.containsRow(target.rowID) {
                     hostsUnprovenViewers[target.rowID] = (session.viewerID, clientCountBefore)
                 }
@@ -3724,7 +3808,28 @@ final class HolyWorkspaceStore: ObservableObject {
         return .init(guardrail: guardrail, ownershipPreview: ownershipPreview)
     }
 
+    // Scoped to synchronous main-actor mutations only, never across an await.
+    // A host snapshot can update finish, use and seen registers for every row;
+    // write their final state and all event receipts in one durable save.
+    private var persistenceBatchDepth = 0
+    private var persistenceBatchRequested = false
+    private var persistenceBatchEvents: [HolySessionEventDraft] = []
+
+    private func finishPersistenceBatch() {
+        persistenceBatchDepth -= 1
+        guard persistenceBatchDepth == 0, persistenceBatchRequested else { return }
+        let events = persistenceBatchEvents
+        persistenceBatchEvents.removeAll()
+        persistenceBatchRequested = false
+        persist(pendingEvents: events)
+    }
+
     private func persist(pendingEvents: [HolySessionEventDraft] = []) {
+        if persistenceBatchDepth > 0 {
+            persistenceBatchRequested = true
+            persistenceBatchEvents.append(contentsOf: pendingEvents)
+            return
+        }
         sessionSupervisor.persist(
             state: currentSessionStoreState,
             attentionBySessionID: coordinationBySessionID.mapValues(\.attention),
@@ -4340,6 +4445,8 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func applyAgentStateSnapshot(_ snapshot: HolyTmuxAgentStateSnapshot) {
+        persistenceBatchDepth += 1
+        defer { finishPersistenceBatch() }
         if case .remote = snapshot.endpoint.location, let journal = snapshot.journal {
             hosts.updateActivity(for: .remote(snapshot.endpoint.hostID)) {
                 $0.progress?.journalIssue = journal.issue

@@ -633,7 +633,7 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect", "coord.wake", "session.notifyReceipt"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect", "viewers.inspect", "coord.wake", "session.notifyReceipt"}
     WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach", "session.create", "session.notify"}
     NOTIFY_KEYS = {"pane", "runtime", "expected_pid", "expected_pid_start", "expected_session", "instruction", "request_id", "mode", "expected_store"}
     # Everything agent-do, coord or manna would read as the caller's own harness
@@ -699,6 +699,27 @@ class Operation:
                     uuid.UUID(args["original_operation_id"])
             except (TypeError, ValueError, AttributeError):
                 raise LinkError("invalid_creation_identity", "admission")
+            return
+        if original == "viewers.inspect":
+            if set(args) != {"queries"} or has_body:
+                raise LinkError("invalid_viewer_arguments", "admission")
+            try:
+                queries = json.loads(args["queries"])
+                if not isinstance(queries, list) or not queries:
+                    raise ValueError()
+                keys = set()
+                for query in queries:
+                    if not isinstance(query, dict) or set(query) != Operation.TARGET_KEYS | {"viewer_id", "key"} \
+                            or any(not isinstance(v, str) or "\x00" in v for v in query.values()):
+                        raise ValueError()
+                    Operation.validate_target(query)
+                    uuid.UUID(query["viewer_id"])
+                    uuid.UUID(query["key"])
+                    if query["key"] in keys:
+                        raise ValueError()
+                    keys.add(query["key"])
+            except (ValueError, TypeError, AttributeError):
+                raise LinkError("invalid_viewer_arguments", "admission")
             return
         if original in ("viewer.detach", "viewer.inspect"):
             Operation.validate_target(args)
@@ -1100,6 +1121,82 @@ class Operation:
             conditions.append("#{==:#{" + key + "}," + row[key] + "}")
         return conditions
 
+    def viewers_inspect(self):
+        """One bracketed census per socket, with a separate verdict per viewer.
+
+        No cached client presence authorizes attachment. Before/after session
+        rows and socket incarnation must agree for each requested identity.
+        """
+        queries = json.loads(self.request["args"]["queries"])
+        by_socket, results = {}, {}
+        for query in queries:
+            by_socket.setdefault(query["socket"], []).append(query)
+        for socket, group in by_socket.items():
+            try:
+                prefix = [self.collector.tmux, "-N", "-L", socket]
+                fields = ("pid", "start_time", "socket_path", "uid", "session_id", "session_created", "version")
+                def rows():
+                    decoder = TmuxDecoder()
+                    fmt = "\t".join("#{q:" + key + "}" for key in fields)
+                    decoded = list(decoder.feed(self.command(prefix + ["list-sessions", "-F", fmt]).encode("utf-8")))
+                    decoder.finish()
+                    if any(len(row) != len(fields) for row in decoded):
+                        raise LinkError("invalid_target", "precondition")
+                    mapped = [dict(zip(fields, row)) for row in decoded]
+                    if len({row["session_id"] for row in mapped}) != len(mapped):
+                        raise LinkError("identity_changed", "precondition")
+                    return {row["session_id"]: row for row in mapped}
+                before = rows()
+                # Socket metadata is captured on both sides of the client read.
+                def epochs(values):
+                    found = {}
+                    for row in values.values():
+                        info = os.stat(row["socket_path"])
+                        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                            raise LinkError("identity_changed", "precondition")
+                        found[row["session_id"]] = host_server_epoch(self.collector.boot, row["pid"], row["start_time"],
+                            row["socket_path"], row["uid"], info)
+                    return found
+                first_epochs = epochs(before)
+                fmt = "\t".join("#{q:" + key + "}" for key in ("client_name", "client_pid", "client_created", "session_id")) + "\t#{q:#{I/e:HOLY_VIEWER_ID}}"
+                decoder = TmuxDecoder()
+                clients = list(decoder.feed(self.command(prefix + ["list-clients", "-F", fmt]).encode("utf-8")))
+                decoder.finish()
+                if any(len(client) != 5 for client in clients):
+                    raise LinkError("invalid_viewer_identity", "precondition")
+                after = rows()
+                last_epochs = epochs(after)
+                for query in group:
+                    try:
+                        row = before.get(query["session_id"])
+                        if not row or row != after.get(query["session_id"]) or row["uid"] != query["uid"] \
+                                or row["session_created"] != query["created"] \
+                                or first_epochs.get(query["session_id"]) != query["server_epoch"] \
+                                or last_epochs.get(query["session_id"]) != query["server_epoch"]:
+                            raise LinkError("identity_changed", "precondition")
+                        version = re.match(r"([0-9]+)\.([0-9]+)", row["version"])
+                        if not version or tuple(map(int, version.groups())) < (3, 8):
+                            raise LinkError("viewer_identity_unsupported", "precondition")
+                        matching = [client for client in clients if client[4] == query["viewer_id"]]
+                        if len(matching) > 1:
+                            raise LinkError("ambiguous_viewer", "precondition")
+                        result = {"status": "prepared"}
+                        if matching:
+                            name, pid, created, session_id, _ = matching[0]
+                            if session_id != query["session_id"]:
+                                raise LinkError("viewer_moved", "precondition")
+                            if not re.fullmatch(r"/dev/[A-Za-z0-9/_-]+", name) or not pid.isdecimal() or not created.isdecimal():
+                                raise LinkError("invalid_viewer_identity", "precondition")
+                            result = {"status": "attached", "client_name": name, "client_pid": pid, "client_created": created}
+                        results[query["key"]] = result
+                    except LinkError as error:
+                        results[query["key"]] = {"error": error.code, "stage": error.stage}
+            except (LinkError, OSError) as error:
+                for query in group:
+                    results[query["key"]] = {"error": error.code if isinstance(error, LinkError) else "identity_unavailable",
+                                             "stage": error.stage if isinstance(error, LinkError) else "precondition"}
+        return {"viewers": encode(results).decode("utf-8")}
+
     def viewer_inspect(self):
         """Read-only preparation/attachment proof for the pane pool."""
         args = self.request["args"]
@@ -1418,6 +1515,8 @@ class Operation:
             return self.coord_wake()
         if op == "session.notifyReceipt":
             return self.notify_receipt()
+        if op == "viewers.inspect":
+            return self.viewers_inspect()
         if op == "viewer.inspect":
             return self.viewer_inspect()
         if op in self.WRITES or op == "mutation.reconcile":
@@ -1739,7 +1838,7 @@ class Agent:
         try:
             Operation.validate(value, has_body=body is not None)
             mutation = value["op"] in Operation.WRITES
-            viewer = value["op"] == "viewer.inspect"
+            viewer = value["op"] in ("viewer.inspect", "viewers.inspect")
             if (self.viewer if viewer else (self.mutation if mutation else self.operation)) or (not viewer and any((item.request["op"] in Operation.WRITES) == mutation for item in self.uploads.values())):
                 raise LinkError("overloaded", "admission")
             history = self.mutations if mutation else None

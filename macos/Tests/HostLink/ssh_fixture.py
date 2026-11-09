@@ -64,6 +64,15 @@ def main():
     ]))
     env = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")}
     subprocess.run([tmux, "-L", namespace, "-f", "/dev/null", "new-session", "-d", "-s", "preserved", "sleep 600"], env=env, check=True)
+    count = int(os.environ.get("HOLY_TEST_SSH_SESSION_COUNT", "1"))
+    if not 1 <= count <= 1000:
+        raise ValueError("invalid fixture session count")
+    if count > 1:
+        commands = []
+        for index in range(1, count):
+            if commands: commands.append(";")
+            commands += ["new-session", "-d", "-s", "preserved-" + str(index), "sleep 600"]
+        subprocess.run([tmux, "-L", namespace] + commands, env=env, check=True)
     server = None
     with (folder / "sshd.log").open("wb") as log:
         try:

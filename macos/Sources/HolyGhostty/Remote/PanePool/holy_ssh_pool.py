@@ -149,7 +149,8 @@ class Pool:
         self.ssh, self.config = ssh, config
         self.masters = []
         self.queue = []
-        self.routes_opening = set()
+        self.routes_opening = {}
+        self.admissions = {}
         self.opening = 0
         self.max_opening = 0
         self.circuits = {}
@@ -173,7 +174,7 @@ class Pool:
             self.notify({"blocked_route": values["route"], "reason": values["reason"]})
         status = dict(pid=os.getpid(), accepting=self.accepting, opening=self.opening,
             max_opening=self.max_opening, queued=len(self.queue), counts=self.counts,
-            policy=dict(openings=OPENINGS, route_openings=1, connect_seconds=CONNECT_SECONDS,
+            policy=dict(openings=OPENINGS, route_openings=OPENINGS, route_admissions=1, connect_seconds=CONNECT_SECONDS,
                 observe_seconds=OBSERVE_SECONDS, diagnostic_seconds=DIAGNOSTIC_SECONDS,
                 alive_interval=ALIVE_INTERVAL, alive_count=ALIVE_COUNT, frame_bytes=FRAME_BYTES,
                 poll_seconds=POLL_SECONDS, history=HISTORY),
@@ -331,8 +332,10 @@ class Pool:
         if not self.accepting:
             raise PoolError(self.failure or "pool_draining")
         blocked = self.circuits.get(request["route"])
-        if blocked and time.monotonic() < blocked["retry_after"]:
-            raise PoolError(blocked["reason"])
+        if blocked:
+            if time.monotonic() < blocked["retry_after"]:
+                raise PoolError(blocked["reason"])
+            self.circuits.pop(request["route"], None)
         future = asyncio.get_running_loop().create_future()
         self.queue.append((request, future))
         self.changed.set()
@@ -351,7 +354,7 @@ class Pool:
     async def schedule(self):
         while True:
             self.queue = [(r, f) for r, f in self.queue if not f.done()]
-            eligible = [(i, r, f) for i, (r, f) in enumerate(self.queue) if r["route"] not in self.routes_opening]
+            eligible = [(i, r, f) for i, (r, f) in enumerate(self.queue)]
             if self.opening < OPENINGS and eligible:
                 # Alternating classes, FIFO within class: a batch ages by at
                 # most one user grant, so continuous clicks cannot starve it.
@@ -359,7 +362,7 @@ class Pool:
                 index, request, future = next((item for item in eligible if item[1]["priority"] == opposite), eligible[0])
                 self.queue.pop(index)
                 self.last_priority = request["priority"]
-                self.routes_opening.add(request["route"])
+                self.routes_opening[request["route"]] = self.routes_opening.get(request["route"], 0) + 1
                 self.opening += 1
                 self.max_opening = max(self.max_opening, self.opening)
                 future.set_result(None)
@@ -369,7 +372,9 @@ class Pool:
             await self.changed.wait()
 
     def release_permit(self, route):
-        self.routes_opening.discard(route)
+        self.routes_opening[route] -= 1
+        if self.routes_opening[route] == 0:
+            del self.routes_opening[route]
         self.opening -= 1
         self.changed.set()
 
@@ -410,35 +415,49 @@ class Pool:
             if evidence["status"] != "prepared":
                 raise PoolError("viewer_already_attached")
             self.record("attach_prepared", route=request["route"], viewer=request["viewer"])
-            masters = [m for m in self.masters if m.route == request["route"] and m.state == "accepting" and m.process.returncode is None]
-            master = masters[-1] if masters else await self.create_master(request["route"])
-            fresh = not masters
-            for attempt in range(2):
-                lease = dict(viewer=request["viewer"], stage="reserved", channel=None, pid=None, reaped=False, uncertain=False)
-                master.leases[request["viewer"]] = lease
-                target = dict(request["target"], viewer_id=request["viewer"])
-                remote = "exec " + " ".join(quote(v) for v in ["python3", "-c", ATTACH_PROGRAM, json.dumps(target)])
-                remote = " ".join(quote(v) for v in ["zsh", "-lc", remote])
-                argv = [self.ssh, "-vv", "-tt", *self.options(master.path), "-o", "ControlMaster=no", "-o", "SessionType=default", "-o", "StdinNull=no", "-o", "ProxyCommand=/usr/bin/false", "--", request["route"], remote]
-                await send(writer, dict(action="launch", argv=argv))
-                result = await self.open_passenger(reader, writer, request, master, lease)
-                if result == "attached":
-                    self.release_permit(request["route"]); permit = False
-                    result = await receive(reader)
-                    if result.get("event") != "exit":
-                        raise PoolError("unexpected_passenger_event")
-                    await self.finish(master, lease, result)
+            # Only authentication and mux admission are serialized per route.
+            # An accepted channel has its identity accounted before the next
+            # admission; independent remote exec / viewer proofs then overlap.
+            # This also makes capacity expansion single-flight: one rejected
+            # channel fences one master and creates at most one replacement.
+            admission = self.admissions.setdefault(request["route"], asyncio.Lock())
+            async with admission:
+                blocked = self.circuits.get(request["route"])
+                if blocked and time.monotonic() < blocked["retry_after"]:
+                    raise PoolError(blocked["reason"])
+                masters = [m for m in self.masters if m.route == request["route"] and m.state == "accepting" and m.process.returncode is None]
+                master = masters[-1] if masters else await self.create_master(request["route"])
+                fresh = not masters
+                for attempt in range(2):
+                    lease = dict(viewer=request["viewer"], stage="reserved", channel=None, pid=None, reaped=False, uncertain=False)
+                    master.leases[request["viewer"]] = lease
+                    target = dict(request["target"], viewer_id=request["viewer"])
+                    remote = "exec " + " ".join(quote(v) for v in ["python3", "-c", ATTACH_PROGRAM, json.dumps(target)])
+                    remote = " ".join(quote(v) for v in ["zsh", "-lc", remote])
+                    argv = [self.ssh, "-vv", "-tt", *self.options(master.path), "-o", "ControlMaster=no", "-o", "SessionType=default", "-o", "StdinNull=no", "-o", "ProxyCommand=/usr/bin/false", "--", request["route"], remote]
+                    await send(writer, dict(action="launch", argv=argv))
+                    result = await self.open_passenger(reader, writer, request, master, lease)
+                    if result == "accepted":
+                        break
+                    if result == "rejected" and not fresh and attempt == 0:
+                        master.state = "draining"
+                        master = await self.create_master(request["route"])
+                        fresh = True
+                        continue
+                    if result == "rejected":
+                        self.circuit(request["route"], "fresh_master_channel_rejected")
                     await send(writer, dict(action="done"))
                     return
-                if result == "rejected" and not fresh and attempt == 0:
-                    master.state = "draining"
-                    master = await self.create_master(request["route"])
-                    fresh = True
-                    continue
-                if result == "rejected":
-                    self.circuit(request["route"], "fresh_master_channel_rejected")
-                await send(writer, dict(action="done"))
-                return
+            result = await self.confirm_passenger(reader, request, master, lease, admission)
+            if result == "attached":
+                self.release_permit(request["route"]); permit = False
+                result = await receive(reader)
+                if result.get("event") != "exit":
+                    raise PoolError("unexpected_passenger_event")
+                async with admission:
+                    await self.finish(master, lease, result)
+            await send(writer, dict(action="done"))
+            return
         except (Exception, asyncio.CancelledError) as error:
             if master and lease and lease.get("stage") != "released":
                 lease["uncertain"] = True
@@ -472,32 +491,7 @@ class Pool:
             lease["channel"] = event["channel"]
             self.counts["accepted"] += 1
             self.record("channel_accepted", viewer=request["viewer"], channel=event["channel"])
-            deadline = time.monotonic() + OBSERVE_SECONDS
-            ended = asyncio.create_task(receive(reader))
-            try:
-                while time.monotonic() < deadline:
-                    if ended.done():
-                        await self.finish(master, lease, ended.result())
-                        return "ended"
-                    evidence = await self.viewer(request)
-                    if ended.done():
-                        await self.finish(master, lease, ended.result())
-                        return "ended"
-                    if evidence["status"] == "attached":
-                        lease.update(stage="attached", client=evidence)
-                        master.successes += 1
-                        self.counts["attached"] += 1
-                        self.circuits.pop(request["route"], None)
-                        self.record("viewer_attached", viewer=request["viewer"], client=evidence)
-                        return "attached"
-                    await asyncio.sleep(POLL_SECONDS)
-                raise PoolError("attachment_outcome_unknown")
-            finally:
-                ended.cancel()
-                try:
-                    await ended
-                except asyncio.CancelledError:
-                    pass
+            return "accepted"
         if event.get("event") != "exit":
             raise PoolError("channel_feedback_unknown")
         await self.finish(master, lease, event)
@@ -508,6 +502,35 @@ class Pool:
             self.record("channel_rejected", viewer=request["viewer"], pid=master.process.pid)
             return "rejected"
         raise PoolError("passenger_failed_without_pre_execution_proof:" + str(event.get("evidence", "")))
+
+    async def confirm_passenger(self, reader, request, master, lease, admission):
+        deadline = time.monotonic() + OBSERVE_SECONDS
+        ended = asyncio.create_task(receive(reader))
+        try:
+            while time.monotonic() < deadline:
+                if ended.done():
+                    async with admission:
+                        await self.finish(master, lease, ended.result())
+                    return "ended"
+                evidence = await self.viewer(request)
+                if ended.done():
+                    async with admission:
+                        await self.finish(master, lease, ended.result())
+                    return "ended"
+                if evidence["status"] == "attached":
+                    lease.update(stage="attached", client=evidence)
+                    master.successes += 1
+                    self.counts["attached"] += 1
+                    self.record("viewer_attached", viewer=request["viewer"], client=evidence)
+                    return "attached"
+                await asyncio.sleep(POLL_SECONDS)
+            raise PoolError("attachment_outcome_unknown")
+        finally:
+            ended.cancel()
+            try:
+                await ended
+            except asyncio.CancelledError:
+                pass
 
     async def finish(self, master, lease, event):
         if event.get("event") != "exit" or type(event.get("status")) is not int or event.get("pid") != lease["pid"]:

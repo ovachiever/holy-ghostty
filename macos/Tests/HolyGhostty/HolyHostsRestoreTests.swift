@@ -580,15 +580,18 @@ struct HolyHostsRestoreTests {
         fixture.server.scriptViewer(route: host.sshDestination, "attached")
         let gate = fixture.server.holdViewer(try #require(rows[0].liveIdentity))
         defer { gate.open() }
-        let opening = UUID()
-        await fixture.viewers.panePool.launches.enqueue(.init(
-            id: opening, route: host.sshDestination, userAction: true, start: {}, fail: { _ in }
-        ))
+        let openings = (0..<HolySSHPaneLaunchQueue.width).map { _ in UUID() }
+        for opening in openings {
+            await fixture.viewers.panePool.launches.enqueue(.init(
+                id: opening, route: host.sshDestination, userAction: true, start: {}, fail: { _ in }
+            ))
+        }
+        let savedBefore = fixture.savedSnapshots
 
         let batch = Task { await store.restoreDiscoveredSessions(rows + [rows[0]], on: host) }
         // All targets reach the existing bounded pane queue before ANY final
         // proof arrives. A queued viewer is never reported as Open.
-        try #require(await holyHostsWait { store.sessions.count == 50 })
+        try #require(await holyHostsWait { store.sessions.count == 50 && store.hostsRestoresInFlightForTesting == 50 })
         #expect(store.hostsRestoresInFlightForTesting == 50)
         #expect(fixture.server.batchReadCount == 1, "One census, not fifty serial census requests")
         #expect(store.hosts.status(for: rows[0].id) == .connecting)
@@ -601,9 +604,10 @@ struct HolyHostsRestoreTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         let queued = await fixture.viewers.panePool.launches.counts
-        #expect(queued.opening == 1, "The existing per-route bound still holds")
+        #expect(queued.opening == HolySSHPaneLaunchQueue.width)
+        #expect(fixture.savedSnapshots - savedBefore == 1, "One durable roster transaction, not a full workspace rewrite per viewer")
         #expect(queued.waiting == 50)
-        await fixture.viewers.panePool.launches.complete(opening)
+        for opening in openings { await fixture.viewers.panePool.launches.complete(opening) }
 
         // The fixture supplies the pool's transport-completion signal. It
         // never runs tmux/SSH. Final app-level proof for row zero stays held.
@@ -628,6 +632,100 @@ struct HolyHostsRestoreTests {
         #expect(fixture.viewers.launches.count == 50, "Duplicate row does not create another viewer")
         #expect(fixture.viewers.launches.allSatisfy { $0.mayCreateSession == false })
         #expect(store.sessions.allSatisfy { $0.record.launchSpec.tmux?.pendingCreateID == nil })
+    }
+
+    @Test func fiftyAttachmentsWithLargeHistorySaveOnceAndSnapshotRegistersSaveOnce() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("holy-bulk-durability-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let jsonURL = folder.appendingPathComponent("workspace-state.json")
+        let writer = HolyWorkspaceDatabaseWriter(databaseURL: folder.appendingPathComponent("workspace.sqlite3"))
+        try HolyDatabaseMigrator.migrate(try writer.openConnection())
+        var savedEvents: [HolySessionEventDraft] = []
+        var writeErrors: [String] = []
+        let fixture = try HolyHostsStoreFixture(saveWorkspace: { snapshot, sessions, attention, events in
+            do {
+                _ = try writer.save(.init(snapshot: snapshot,
+                    liveSessionStates: sessions.map(HolyWorkspaceLiveSessionState.init(session:)),
+                    attentionBySessionID: attention, pendingEvents: events))
+                if HolyWorkspacePersistence.save(snapshot, to: jsonURL) == .failed { writeErrors.append("JSON save failed") }
+                savedEvents.append(contentsOf: events)
+            } catch { writeErrors.append(String(describing: error)) }
+        })
+        defer { fixture.close() }
+        let store = fixture.store, host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let history = (0..<256).map { index -> HolyArchivedSession in
+            let record = HolySessionRecord(launchSpec: .interactiveShell(title: "History \(index)"))
+            return .init(sourceSessionID: record.id, record: record, phase: .completed,
+                preview: String(repeating: "history ", count: 16_384), signals: [], commandTelemetry: .empty,
+                budgetTelemetry: .empty, runtimeTelemetry: .empty, gitSnapshot: nil,
+                lastKnownWorkingDirectory: nil, lastActivityAt: .distantPast)
+        }
+        store.applySessionStoreStateForTesting(.init(sessions: [], savedTemplates: [], archivedSessions: history,
+            selectedSessionID: nil, selectedArchivedSessionID: nil))
+        let queue = fixture.viewers.panePool.launches
+        let holders = (0..<HolySSHPaneLaunchQueue.width).map { _ in UUID() }
+        for id in holders { await queue.enqueue(.init(id: id, route: host.sshDestination, userAction: true, start: {}, fail: { _ in })) }
+        let rows = (0..<50).map { fixture.remote("large-history-\($0)", on: host, identity: fixture.identity("$\($0)")) }
+        store.hosts.setSessions(rows, for: .remote(host.id))
+        let returning = rows.enumerated().map { index, row -> HolyArchivedSession in
+            var spec = HolySessionLaunchSpec.interactiveTmuxShell()
+            spec.title = "My worker \(index)"
+            spec.note = "mn-fixture-\(index)"
+            spec.transport = .init(kind: .ssh, hostLabel: host.displayTitle, sshDestination: host.sshDestination)
+            spec.tmux = .init(socketName: fixture.socket, sessionName: row.sessionName, createIfMissing: false,
+                              observedIdentity: row.liveIdentity)
+            let record = HolySessionRecord(launchSpec: spec)
+            return .init(sourceSessionID: record.id, record: record, phase: .completed, preview: "", signals: [],
+                commandTelemetry: .empty, budgetTelemetry: .empty, runtimeTelemetry: .empty, gitSnapshot: nil,
+                lastKnownWorkingDirectory: nil, lastActivityAt: .distantPast)
+        }
+        store.applySessionStoreStateForTesting(.init(sessions: [], savedTemplates: [], archivedSessions: history + returning,
+            selectedSessionID: nil, selectedArchivedSessionID: nil))
+        for row in rows { fixture.server.script(row.id, .present(attachedClientCount: 0)) }
+        let before = fixture.savedSnapshots
+        let began = ContinuousClock.now
+        let attempt = Task { await store.restoreDiscoveredSessions(rows, on: host) }
+        try #require(await holyHostsWait { store.sessions.count == 50 })
+        let rosterElapsed = began.duration(to: .now)
+        #expect(fixture.savedSnapshots - before == 1)
+        #expect(try Data(contentsOf: jsonURL).count >= 32 * 1_024 * 1_024)
+        #expect(store.archivedSessions == history)
+        #expect(Set(store.sessions.map(\.id)) == Set(returning.map(\.sourceSessionID)))
+        #expect(Set(store.sessions.compactMap { $0.record.launchSpec.note }) == Set(returning.compactMap { $0.record.launchSpec.note }))
+        #expect(HolyWorkspacePersistence.load(from: jsonURL).sessions.count == 50, "Durable before any viewer starts")
+        #expect(fixture.viewers.launches.isEmpty)
+
+        let endpoint = HolyTmuxAgentStateEndpoint(hostID: host.id, hostLabel: host.displayTitle,
+            location: .remote(sshDestination: host.sshDestination), socketName: fixture.socket)
+        let date = Date.now.addingTimeInterval(-60)
+        var observations: [HolyTmuxAgentStateObservationKey: HolyTmuxAgentStateObservation] = [:]
+        for (index, row) in rows.enumerated() {
+            let key = HolyTmuxAgentStateObservationKey(hostID: host.id, socketName: fixture.socket, sessionName: row.sessionName)
+            let finished = try HolyAgentStateEnvelope(source: "claude", lifecycle: .finished,
+                occurredAtMilliseconds: Int64(date.timeIntervalSince1970 * 1_000), eventToken: "finish-\(index)", sessionID: UUID().uuidString)
+            let used = try HolyAgentStateEnvelope(source: "claude", lifecycle: .working,
+                occurredAtMilliseconds: finished.occurredAtMilliseconds - 1_000, eventToken: "use-\(index)", sessionID: finished.sessionID)
+            observations[key] = .init(key: key, observedAt: date, paneIDs: ["%\(index)"], integrity: .valid,
+                envelope: nil, lastFinishedEnvelope: finished, lastUsedEnvelope: used, seenState: nil,
+                rawWireValue: nil, rawLastFinishedWireValue: nil, rawLastUsedWireValue: nil,
+                producerHasLiveProcess: nil, producerLastOutputAt: nil, watcherFireAt: nil)
+        }
+        let snapshot = HolyTmuxAgentStateSnapshot(endpoint: endpoint, observedAt: date, observations: observations, failure: nil)
+        let beforeSnapshot = fixture.savedSnapshots, beforeEvents = savedEvents.count
+        let snapshotStart = ContinuousClock.now
+        store.applyAgentStateSnapshotForTesting(snapshot)
+        #expect(fixture.savedSnapshots - beforeSnapshot == 1, "100 register changes in one host snapshot save once")
+        #expect(savedEvents.count - beforeEvents == 50, "Every finish receipt survives batching")
+        #expect(HolyWorkspacePersistence.load(from: jsonURL).attentionMetadata.count == 50)
+        store.applyAgentStateSnapshotForTesting(snapshot)
+        #expect(fixture.savedSnapshots - beforeSnapshot == 1, "Replay causes no save")
+        #expect(writeErrors.isEmpty)
+        print("ATTACH DURABILITY: 50 rows + 32 MiB history, roster \(rosterElapsed), snapshot \(snapshotStart.duration(to: .now)); one save each")
+        await queue.stop("fixture finished")
+        _ = await attempt.value
+        for id in holders { await queue.complete(id) }
     }
 
     @Test func aSharedCensusStillChecksEveryIncarnationAndSocket() throws {
@@ -967,6 +1065,10 @@ struct HolyHostsRestoreTests {
         let queue = fixture.viewers.panePool.launches
         // The route is busy: one opening under way, one background opening waiting.
         let opening = UUID(), background = UUID()
+        let otherOpenings = (1..<HolySSHPaneLaunchQueue.width).map { _ in UUID() }
+        for id in otherOpenings {
+            await queue.enqueue(.init(id: id, route: host.sshDestination, userAction: false, start: {}, fail: { _ in }))
+        }
         let started = HolyHostsDeliveryLog()
         await queue.enqueue(.init(id: opening, route: host.sshDestination, userAction: false,
                                   start: { started.record("opening") }, fail: { _ in }))
@@ -979,8 +1081,11 @@ struct HolyHostsRestoreTests {
         fixture.server.script(row.id, .present(attachedClientCount: 0))
         fixture.server.scriptViewer(route: route, "attached")
 
-        let waiting = await store.restoreDiscoveredSession(row, on: host)
-        #expect(waiting == .failed(.stillQueued(host: host.displayTitle)), "Nothing started, and it says so")
+        let waiting = Task { await store.restoreDiscoveredSession(row, on: host) }
+        try #require(await holyHostsWait { fixture.session(named: row.sessionName) != nil })
+        try await Task.sleep(for: .milliseconds(600)) // longer than the proof budget
+        #expect(store.hosts.status(for: row.id) == .connecting, "Queue time cannot turn a live attempt into a failure")
+        #expect(store.hostsRestoresInFlightForTesting == 1)
         let session = try #require(fixture.session(named: row.sessionName))
         #expect(session.viewerState == .starting)
         #expect(fixture.viewers.launches(of: row.sessionName).isEmpty)
@@ -992,11 +1097,12 @@ struct HolyHostsRestoreTests {
         #expect(started.recorded == ["opening"], "The background opening is still waiting")
 
         fixture.server.script(row.id, .present(attachedClientCount: 1))
-        let retried = await store.restoreDiscoveredSession(row, on: host)
-        #expect(retried == .opened(sessionID: session.id))
+        let result = await waiting.value
+        #expect(result == .restored(sessionID: session.id))
         #expect(store.hosts.status(for: row.id) == .open)
         await queue.complete(session.viewerID)
         await queue.complete(background)
+        for id in otherOpenings { await queue.complete(id) }
     }
 
     /// Second review, 2026-11-06: a terminal Holy had already queued in the
@@ -1012,6 +1118,10 @@ struct HolyHostsRestoreTests {
         let app = try #require(fixture.host.ghostty.app)
         // The route is busy with one opening, and a background opening waits.
         let opening = UUID(), background = UUID()
+        let otherOpenings = (1..<HolySSHPaneLaunchQueue.width).map { _ in UUID() }
+        for id in otherOpenings {
+            await queue.enqueue(.init(id: id, route: host.sshDestination, userAction: false, start: {}, fail: { _ in }))
+        }
         let started = HolyHostsDeliveryLog()
         await queue.enqueue(.init(id: opening, route: host.sshDestination, userAction: false,
                                   start: { started.record("opening") }, fail: { _ in }))
@@ -1055,6 +1165,45 @@ struct HolyHostsRestoreTests {
         #expect(store.sessions.count == 1)
         await queue.complete(queued.viewerID)
         await queue.complete(background)
+        for id in otherOpenings { await queue.complete(id) }
+    }
+
+    @Test func aReplacementQueuedDuringConfirmationDoesNotInheritTheOldViewersDeadline() async throws {
+        let fixture = try HolyHostsStoreFixture(budget: .milliseconds(200))
+        defer { fixture.close() }
+        let store = fixture.store, host = fixture.remoteHost(), queue = fixture.viewers.panePool.launches
+        store.setRemoteHostsForTesting([host])
+        let row = fixture.remote("queue-turnover", on: host, identity: fixture.identity("$82"))
+        store.hosts.setSessions([row], for: .remote(host.id))
+        fixture.server.script(row.id, .present(attachedClientCount: 0))
+        fixture.server.scriptViewer(route: host.sshDestination, "attached")
+        let holders = (0..<HolySSHPaneLaunchQueue.width).map { _ in UUID() }
+        var replacement: HolySession?
+        fixture.server.whileAnsweringViewer {
+            guard replacement == nil, let old = store.sessions.first else { return }
+            for id in holders {
+                await queue.enqueue(.init(id: id, route: host.sshDestination, userAction: true, start: {}, fail: { _ in }))
+            }
+            guard let app = fixture.host.ghostty.app else { return }
+            let new = HolySession(record: old.record, app: app, environment: fixture.viewers.environment)
+            replacement = new
+            store.applySessionStoreStateForTesting(.init(sessions: [new], savedTemplates: [], archivedSessions: [],
+                selectedSessionID: nil, selectedArchivedSessionID: nil))
+            await queue.complete(old.viewerID)
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        let attempt = Task { await store.restoreDiscoveredSession(row, on: host) }
+        try #require(await holyHostsWait { replacement != nil })
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(store.hosts.status(for: row.id) == .connecting)
+        #expect(replacement?.viewerState == .starting)
+        #expect(store.hostsRestoresInFlightForTesting == 1)
+        await queue.complete(holders[0])
+        let result = await attempt.value
+        #expect(result == .restored(sessionID: try #require(replacement?.id)))
+        if let replacement { await queue.complete(replacement.viewerID) }
+        for id in holders { await queue.complete(id) }
+        fixture.server.whileAnsweringViewer(nil)
     }
 
     // MARK: Viewer turnover during a question

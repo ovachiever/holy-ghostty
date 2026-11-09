@@ -15,7 +15,7 @@ private actor PaneStarts {
 }
 
 struct HolySSHPanePoolTests {
-    @Test func queuedRowsDoNotStartProcessesUntilPriorOpenFinishes() async throws {
+    @Test func sameRouteUsesTheWholeOpeningWindowWithoutUnboundedProcessStarts() async throws {
         let queue = HolySSHPaneLaunchQueue(), starts = PaneStarts()
         let ids = (0..<1001).map { _ in UUID() }
         for id in ids {
@@ -23,9 +23,10 @@ struct HolySSHPanePoolTests {
                 start: { await starts.started(id) }, fail: { _ in await starts.failed(id) }))
         }
         for index in ids.indices {
-            try await eventually { await starts.ids.count == index + 1 }
-            #expect(await starts.ids == Array(ids.prefix(index + 1)))
-            #expect(await queue.counts.opening == 1)
+            let admitted = min(ids.count, index + HolySSHPaneLaunchQueue.width)
+            try await eventually { await starts.ids.count == admitted }
+            #expect(Set(await starts.ids) == Set(ids.prefix(admitted)))
+            #expect(await queue.counts.opening == min(HolySSHPaneLaunchQueue.width, ids.count - index))
             await queue.complete(ids[index])
         }
         #expect(await queue.counts == (0, 0))
@@ -79,8 +80,8 @@ struct HolySSHPanePoolTests {
         let observation = try await registry.read(route: "holy-p1-lab", owner: "test", scopes: [scope], budgetMilliseconds: 10_000)
         let evidence = try HolyHostLinkEvidence(route: "holy-p1-lab", observation: observation)
         let identity = try #require(evidence.completePanes.first?.identity)
-        let directory = root.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".dev/p5-" + UUID().uuidString.prefix(10).lowercased())
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hlp-" + UUID().uuidString.prefix(8).lowercased())
         let pool = HolySSHPanePool(directory: directory, sshConfig: config) { route, identity, viewer in
             try await registry.inspectViewer(route: route, identity: identity, viewer: viewer)
         }

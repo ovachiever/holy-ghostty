@@ -330,6 +330,9 @@ struct HolyAgentStateEnvelope: Equatable, Sendable {
 /// Both delivery paths (the OSC notification and the durable register read)
 /// go through these two rules, so they cannot disagree about ordering.
 enum HolyAgentStateIngestion {
+    /// Shared by ingestion and the app's lease clock. Keep the wire/ingestion
+    /// module independent of the app-only roster model.
+    static let leaseClockResolution: TimeInterval = 60
     /// The newest lifecycle fact the pane's registers witness.
     ///
     /// A finish is written to the latest register first and copied to its own
@@ -368,7 +371,7 @@ enum HolyAgentStateIngestion {
         guard let held else { return true }
         guard !incoming.isDuplicate(of: held), incoming.isNewer(than: held) else { return false }
         guard incoming.renewsWorkingClaim(of: held), let heldSince else { return true }
-        let tick = HolySessionIndicatorPolicy.leaseClockResolution
+        let tick = leaseClockResolution
         return incoming.occurredAt.timeIntervalSince(held.occurredAt) >= tick
             || observedAt.timeIntervalSince(heldSince) >= tick
     }
