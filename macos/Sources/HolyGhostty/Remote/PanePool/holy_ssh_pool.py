@@ -21,7 +21,9 @@ import uuid
 # Filled from the same immutable bundle as this module by the Swift launcher.
 ATTACH_PROGRAM = ""
 FRAME_BYTES = 65536
-OPENINGS = 4
+# Same bound as HolySSHPaneLaunchQueue, measured through the real renderer,
+# private SSH listener and 50 tmux sessions. Authentication stays single-flight.
+OPENINGS = 16
 CONNECT_SECONDS = 8
 OBSERVE_SECONDS = 8
 DIAGNOSTIC_SECONDS = 5

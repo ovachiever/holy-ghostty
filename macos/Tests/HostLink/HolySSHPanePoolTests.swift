@@ -35,23 +35,24 @@ struct HolySSHPanePoolTests {
 
     @Test func openingBudgetFairnessCancellationAndRouteFailureAreIndependent() async throws {
         let queue = HolySSHPaneLaunchQueue(), starts = PaneStarts()
-        let ids = (0..<9).map { _ in UUID() }
+        let width = HolySSHPaneLaunchQueue.width
+        let ids = (0..<(width + 5)).map { _ in UUID() }
         for index in ids.indices {
             await queue.enqueue(.init(id: ids[index], route: "route-\(index % 5)", userAction: index % 2 == 0,
                 start: { await starts.started(ids[index]) }, fail: { _ in await starts.failed(ids[index]) }))
         }
-        try await eventually { await starts.ids.count == 4 }
-        #expect(await queue.counts.opening == 4)
-        await queue.complete(ids[5]) // Cancel a retained row before any process.
-        #expect(!(await starts.ids).contains(ids[5]))
-        await queue.rejectQueued(route: "route-1", reason: "fresh_rejected")
-        #expect(await starts.failures == [ids[6]])
+        try await eventually { await starts.ids.count == width }
+        #expect(await queue.counts.opening == width)
+        await queue.complete(ids[width + 1]) // Cancel a retained row before any process.
+        #expect(!(await starts.ids).contains(ids[width + 1]))
+        await queue.rejectQueued(route: "route-\((width + 2) % 5)", reason: "fresh_rejected")
+        #expect(await starts.failures == [ids[width + 2]])
         await queue.complete(ids[0])
-        try await eventually { await starts.ids.count == 5 }
-        #expect(await queue.counts.opening == 4)
+        try await eventually { await starts.ids.count == width + 1 }
+        #expect(await queue.counts.opening == width)
         await queue.stop("owner_lost")
         #expect(await queue.counts.waiting == 0)
-        #expect(await queue.counts.opening == 4) // Never terminates established work.
+        #expect(await queue.counts.opening == width) // Never terminates established work.
     }
 
     @Test(arguments: [false, true])

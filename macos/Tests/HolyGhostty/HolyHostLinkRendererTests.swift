@@ -11,13 +11,13 @@ import Testing
 @Suite(.serialized)
 struct HolyHostLinkRendererTests {
     @Test func workspaceConsumesAFleetNotificationBurstOnOneMainQueueTurn() async throws {
-        let configuration = try TemporaryConfig("shell-integration = none\nwindow-vsync = false\n")
-        let ghostty = Ghostty.App(configPath: configuration.temporaryFile.path)
-        let app = try #require(ghostty.app)
-        let supervisor = HolySessionSupervisor(ghostty: ghostty, seedDefaultSession: false, saveWorkspace: { _, _, _, _ in })
-        let store = HolyWorkspaceStore(sessionSupervisor: supervisor)
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let app = try #require(fixture.host.ghostty.app)
+        let store = fixture.store
         let sessions = (0..<168).map { index in
-            HolySession(record: .init(launchSpec: .interactiveShell(title: "Fixture \(index)")), app: app, deferRemoteAttachment: true)
+            HolySession(record: .init(launchSpec: .interactiveShell(title: "Fixture \(index)")), app: app,
+                deferRemoteAttachment: true, environment: fixture.viewers.environment)
         }
         store.applySessionStoreStateForTesting(.init(sessions: sessions, savedTemplates: [], archivedSessions: [],
                                                      selectedSessionID: nil, selectedArchivedSessionID: nil))
@@ -26,9 +26,13 @@ struct HolyHostLinkRendererTests {
         let start = ContinuousClock.now
         let now = Int64(Date.now.timeIntervalSince1970 * 1000)
         for index in 0..<12 {
-            let envelope = try HolyAgentStateEnvelope(source: "codex", lifecycle: .working,
+            // Genuine transitions must coalesce into one publication. Working
+            // renewals within a lease-clock tick are deliberately deferred by
+            // ingestion, so they cannot stand in for 12 accepted changes.
+            let lifecycle: HolyAgentLifecycleState = index.isMultiple(of: 2) ? .idle : .working
+            let envelope = try HolyAgentStateEnvelope(source: "codex", lifecycle: lifecycle,
                 occurredAtMilliseconds: now + Int64(index), eventToken: "burst-\(index)")
-            for session in sessions { _ = session.applyAgentStateEnvelope(envelope) }
+            for session in sessions { #expect(session.applyAgentStateEnvelope(envelope)) }
         }
         #expect(publications == 0) // Published setters must finish before delivery.
         await withCheckedContinuation { continuation in
@@ -37,11 +41,11 @@ struct HolyHostLinkRendererTests {
         #expect(publications == 1)
         #expect(store.attentionMetadataBySessionID.count == 168)
         #expect(store.attentionMetadataBySessionID.values.allSatisfy { $0.latestAuthoritativeEventAtMilliseconds == now + 11 })
+        #expect(sessions.allSatisfy { $0.agentStateEnvelope?.eventToken == "burst-11" })
         #expect(sessions.allSatisfy { $0.surfaceView.surface == nil })
         print("Host Link workspace: 2016 events across 168 rows delivered in \(start.duration(to: .now)), one publication")
         observation.cancel()
         store.applySessionStoreStateForTesting(.empty)
-        withExtendedLifetime(ghostty) {}
     }
 
     @Test(arguments: [false, true])

@@ -156,16 +156,18 @@ class PanePoolTests(unittest.IsolatedAsyncioTestCase):
         owner = pool.Pool(folder, unused, notify=events.append)
         scheduler = asyncio.create_task(owner.schedule())
         owner.supervise(scheduler, 'scheduler')
-        await owner.permit(dict(route='same', viewer='first', priority='user'))
+        for index in range(pool.OPENINGS):
+            await owner.permit(dict(route='same', viewer='held-'+str(index), priority='user'))
         waiting = asyncio.create_task(owner.permit(dict(route='same', viewer='second', priority='user')))
         await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
         scheduler.cancel()
         with self.assertRaisesRegex(pool.PoolError, 'scheduler_stopped'):
             await asyncio.wait_for(waiting, 2)
         self.assertFalse(owner.accepting)
         self.assertIn({'owner_failed': 'scheduler_stopped'}, events)
         self.assertEqual(owner.queue, [])
-        owner.release_permit('same')
+        for _ in range(pool.OPENINGS): owner.release_permit('same')
         await asyncio.gather(scheduler, return_exceptions=True)
 
     async def test_real_limits_one_and_ten_allocate_release_and_preserve_io(self):
@@ -302,7 +304,7 @@ class PanePoolTests(unittest.IsolatedAsyncioTestCase):
                 return terminal
             terminals = await asyncio.gather(*(open_route(i) for i in range(5)))
             await until(lambda: lab.owner.counts['attached'] == 5)
-            self.assertEqual(lab.owner.max_opening, pool.OPENINGS)
+            self.assertEqual(lab.owner.max_opening, min(5, pool.OPENINGS))
             self.assertEqual(lab.owner.counts['masters_started'], 5)
             for terminal in terminals: self.assertEqual(await terminal.detach(), 0)
             await until(lambda: not lab.owner.masters)

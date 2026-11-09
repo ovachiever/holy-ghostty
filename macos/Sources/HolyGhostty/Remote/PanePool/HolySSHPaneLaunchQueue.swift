@@ -17,7 +17,10 @@ actor HolySSHPaneLaunchQueue {
     // Matches the owner's global process-start bound. Independent viewers
     // on the same route can open together. The owner separately serializes
     // new-master authentication and channel admission, not attachment proof.
-    static let width = 4
+    // A real 50-pane/32-MiB-history test measured 8.1-9.7 s at four, 5.1 s
+    // at eight and 3.1 s at sixteen, with the same five masters and no unknown
+    // attachments. This bounds starts; it is not a limit on retained panes.
+    static let width = 16
 
     func enqueue(_ work: Work) async {
         if let stopped { await work.fail(stopped); return }
