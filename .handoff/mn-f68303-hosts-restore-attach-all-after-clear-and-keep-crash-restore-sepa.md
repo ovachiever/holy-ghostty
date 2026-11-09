@@ -6,7 +6,7 @@ source: null
 base_commit: 49c624dd6dfec9822a4884b5018ec6122835787a
 scope: 'Hosts: restore Attach All after Clear and keep crash Restore separate'
 inputs: []
-binding: sha256:0a98d118116730b967304a58b043c53cdfb3e10d6d1b015a661e85cdf9804bde
+binding: sha256:201a51609089829ca3df58c387c6ca230fc8d3f8c90ff0fd4777ec872d4effac
 ---
 
 # Handoff: Hosts: restore Attach All after Clear and keep crash Restore separate
@@ -67,3 +67,17 @@ Implemented: one roster mutation/save for a verified batch; one save for each ho
 Executed: 101/101 app tests; 2/2 standalone queue tests; 5/5 batched-proof boundary tests; 4/4 queue/feedback/diagnostic Python checks; 9/9 source-ownership checks; final SwiftLint and diff checks passed. Two store regressions fail on the old store and the same-route queue regression fails on the old queue. Universal ReleaseLocal build, signature and ReleaseFast core verification passed. Exact receipts and command logs are in the candidate's `.dev/attach-performance/`; consolidated primary receipt: `.dev/attach-all-latency-20261109/correction-review.md`.
 
 Not executed: the newly prepared real 50-session production-path SSH/tmux benchmark, existing real transport/capacity/failure suites on this correction, installation and normal-use acceptance. The private lab's fixture cleanup stops only its own UUID-named servers. A pending question asks Erik to authorize that exception to his standing “never kill tmux server” instruction; no answer is assumed. No live Clear, attach, detach, restore, bulk restore, wake, tmux changes, app installation, push or PR occurred. The item remains in progress, not accepted or self-closed. Foreign primary edits were preserved.
+
+## Authorized private transport verification and installation, 2026-11-09
+
+This supersedes the preceding pending-test/install gate. Erik explicitly allowed the private SSH/tmux lab and teardown of only its own servers, preserving every pre-existing server/session.
+
+The real 50-session/32-MiB-history benchmark exercised the production workspace, persistence, renderer, SSH pool, Host Link and exact viewer proofs. Four openings took 8.142/9.665 s; eight took 5.141 s; sixteen took 3.118/3.932 s. Each used five shared masters, one workspace save and zero uncertain attachments. The final bound of sixteen is committed at `ef3018fd20c677d41e08726d428bfaded4083e30`, with channel admission/authentication still single-flight. These are loopback Debug measurements, not a promise for every network. All fixture session and pane-process identities survived attachment.
+
+Final checks: 104/104 app tests (zero skipped), 11/11 real Python pool tests, 15/15 Host Link operation/boundary tests, 9/9 ownership checks, and three standalone Swift tests including both real-owner cases. SwiftLint and diff checks passed. The first real run's adjacent fleet-publication fixture expected immediate working-renewal updates contrary to the existing ingestion policy; it now sends genuine transitions and checks all are accepted with one final publication. No runtime indicator rule was changed. Full root/all-app suite not run.
+
+Main fast-forwarded to the tested source; fifteen unrelated dirty/untracked files were hash-identical. The canonical ReleaseLocal install completed 2026-11-09T23:29:52.970432+00:00, immediately followed by launch. Installed PID 88723 and both binary UUIDs match the verified build. Existing seven tmux servers, 51 sessions and 51 pane processes remained exactly unchanged across tests and installation. Only new fixture-owned servers were stopped. No live Clear/attach/restore/wake test, push or PR.
+
+Signed MacBook artifact: `Transfer/Holy-Attach-All-Performance-20261109/Holy-Ghostty-Attach-All-ef3018fd2.zip`; SHA-256 `2ea910484ae0bd3a0e682217b73d7a8d7f1eb00a4e0e8c50b90ded3a26a14422`. It was not installed remotely. Full receipts: `.dev/attach-all-latency-20261109/correction-review.md` and the candidate's `.dev/attach-performance/transport-verification.json`, install and preservation receipts. Copies in Transfer and Obsidian `+/Holy Artifacts/Manna`.
+
+Implementation and Studio installation complete. Normal MacBook use after installing the new artifact is the remaining acceptance. Item remains in progress, not self-closed; shared board changes remain for the operator's scoped commit.
