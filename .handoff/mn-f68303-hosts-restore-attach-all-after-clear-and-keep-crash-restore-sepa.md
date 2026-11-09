@@ -6,7 +6,7 @@ source: null
 base_commit: 49c624dd6dfec9822a4884b5018ec6122835787a
 scope: 'Hosts: restore Attach All after Clear and keep crash Restore separate'
 inputs: []
-binding: sha256:3bfc31cb18ebb4dbfacce7ebad051999e969f904220f754f50185d4ee8860bb3
+binding: sha256:0a98d118116730b967304a58b043c53cdfb3e10d6d1b015a661e85cdf9804bde
 ---
 
 # Handoff: Hosts: restore Attach All after Clear and keep crash Restore separate
@@ -57,3 +57,13 @@ Installed executable SHA-256: `dfc6822b21f4a7814d34995cd083bcadc9b575667a46a1eb7
 MacBook distribution: `Transfer/Holy-Attach-All-20261108/Holy-Ghostty-Attach-All-7b87ab731.zip` (signed universal app, 55,773,010 bytes). Archive SHA-256: `7d228249bb3f7ce483191cdef2df2f53bbc8204e3c2270b0daa45103b73a836c`. This turn did not install or restart Holy on the MacBook. Unzip the archive, replace Holy Ghostty in Applications, and launch the replacement there. After Clear, use Hosts > Attach All for the selected connection. Use Restore Sessions only for missing sessions/crash recovery.
 
 Implementation and local installation are complete. MacBook normal-use acceptance remains pending, so mn-f68303 remains in progress. Source commit `7b87ab731` is local, not pushed.
+
+## Performance correction return, 2026-11-09
+
+The preceding installed result did not satisfy the user's bulk-attachment performance requirement. Read-only MacBook evidence found repeated full-workspace persistence and one-at-a-time same-host attachment, plus false queued failures. The follow-up correction is committed at `57ad55f8badd45ceb9e92a0ce99b3af82884b980` on `build/holy-hosts-indicators-20261106`, not integrated into main or installed.
+
+Implemented: one roster mutation/save for a verified batch; one save for each host-register snapshot; same-route overlap within the existing four-opening global window; serialized channel admission/capacity expansion; batched exact viewer proofs; queue wait is pending and a replacement viewer owns a fresh proof budget. Attach does not create tmux sessions or resume agents. A 50-row, 32 MiB-history fixture preserves returning IDs and notes, all 50 completion events, and saves once per operation (0.235 s roster, 0.179 s register snapshot). These are persistence timings, not remote throughput claims.
+
+Executed: 101/101 app tests; 2/2 standalone queue tests; 5/5 batched-proof boundary tests; 4/4 queue/feedback/diagnostic Python checks; 9/9 source-ownership checks; final SwiftLint and diff checks passed. Two store regressions fail on the old store and the same-route queue regression fails on the old queue. Universal ReleaseLocal build, signature and ReleaseFast core verification passed. Exact receipts and command logs are in the candidate's `.dev/attach-performance/`; consolidated primary receipt: `.dev/attach-all-latency-20261109/correction-review.md`.
+
+Not executed: the newly prepared real 50-session production-path SSH/tmux benchmark, existing real transport/capacity/failure suites on this correction, installation and normal-use acceptance. The private lab's fixture cleanup stops only its own UUID-named servers. A pending question asks Erik to authorize that exception to his standing “never kill tmux server” instruction; no answer is assumed. No live Clear, attach, detach, restore, bulk restore, wake, tmux changes, app installation, push or PR occurred. The item remains in progress, not accepted or self-closed. Foreign primary edits were preserved.
