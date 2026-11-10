@@ -389,62 +389,32 @@ struct HolySessionRosterView: View {
 
 @MainActor
 enum HolySessionRosterOrdering {
+    private static let cache = HolyRosterOrderingCache()
     static func orderedSessions(_ sessions: [HolySession]) -> [HolySession] {
-        HolySessionRuntime.rosterOrder.flatMap { runtime in
-            orderedSessions(sessions, matching: runtime)
-        }
+        cache.orderedSessions(sessions)
     }
 
     static func orderedSessions(
         _ sessions: [HolySession],
         matching runtime: HolySessionRuntime
     ) -> [HolySession] {
-        sortedSessions(sessions.filter { $0.displayRuntime == runtime })
-    }
-
-    private static func sortedSessions(_ sessions: [HolySession]) -> [HolySession] {
-        sessions.sorted { lhs, rhs in
-            let lhsKey = sortKey(for: lhs)
-            let rhsKey = sortKey(for: rhs)
-
-            for pair in [
-                (lhsKey.primary, rhsKey.primary),
-                (lhsKey.parent, rhsKey.parent),
-                (lhsKey.identity, rhsKey.identity),
-                (lhs.displayTitle, rhs.displayTitle)
-            ] {
-                let comparison = pair.0.localizedStandardCompare(pair.1)
-                if comparison != .orderedSame {
-                    return comparison == .orderedAscending
-                }
-            }
-
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
+        orderedSessions(sessions).filter { $0.displayRuntime == runtime }
     }
 
     static func primaryTitle(for session: HolySession) -> String {
-        if let title = session.rosterTitleOverride?.holyRosterTrimmed.nilIfEmpty {
-            return title
-        }
-
-        if let project = session.displayProjectName?.holyRosterTrimmed.nilIfEmpty {
-            return project
-        }
-
-        if let folderName = folderName(from: session.workingDirectory) {
-            return folderName
-        }
-
-        return session.displayTitle
+        cache.key(for: session).primary
     }
 
-    private static func sortKey(for session: HolySession) -> HolyRosterSortKey {
-        let primary = primaryTitle(for: session)
+    fileprivate static func makeSortKey(for session: HolySession) -> HolyRosterSortKey {
+        let primary = session.rosterTitleOverride?.holyRosterTrimmed.nilIfEmpty
+            ?? session.displayProjectName?.holyRosterTrimmed.nilIfEmpty
+            ?? folderName(from: session.workingDirectory)
+            ?? session.displayTitle
         return HolyRosterSortKey(
             primary: primary,
             parent: parentFolderName(from: session.workingDirectory) ?? "",
-            identity: launchIdentity(for: session)
+            identity: launchIdentity(for: session),
+            displayTitle: session.displayTitle
         )
     }
 
@@ -503,28 +473,29 @@ struct HolyRosterSections {
     let layout: HolyRosterLayout
 
     var sections: [HolyRosterSection] {
+        let ordered = HolySessionRosterOrdering.orderedSessions(store.sessions)
         switch layout {
         case .classic:
-            return runtimeSections
+            return runtimeSections(ordered)
         case .triage:
-            return triageSections
+            return triageSections(ordered)
         case .focus:
-            return focusSections
+            return focusSections(ordered)
         }
     }
 
     // Classic / Calm — sessions grouped by runtime (Codex, Claude, …).
-    private var runtimeSections: [HolyRosterSection] {
+    private func runtimeSections(_ ordered: [HolySession]) -> [HolyRosterSection] {
         HolySessionRuntime.rosterOrder.compactMap { runtime in
-            let sessions = HolySessionRosterOrdering.orderedSessions(store.sessions, matching: runtime)
+            let sessions = ordered.filter { $0.displayRuntime == runtime }
             guard !sessions.isEmpty else { return nil }
             return HolyRosterSection(id: "runtime.\(runtime.rawValue)", title: runtime.displayName, sessions: sessions)
         }
     }
 
     // Triage — sessions regrouped into status lanes so what needs you floats up.
-    private var triageSections: [HolyRosterSection] {
-        let lanes = Dictionary(grouping: store.sessions) { session in
+    private func triageSections(_ ordered: [HolySession]) -> [HolyRosterSection] {
+        let lanes = Dictionary(grouping: ordered) { session in
             HolyRosterTriageLane(kind: store.attentionPresentation(for: session).kind)
         }
         return HolyRosterTriageLane.allCases.compactMap { lane in
@@ -532,28 +503,27 @@ struct HolyRosterSections {
             return HolyRosterSection(
                 id: "lane.\(lane.rawValue)",
                 title: lane.title,
-                sessions: HolySessionRosterOrdering.orderedSessions(sessions),
+                sessions: sessions,
                 accent: lane.accent
             )
         }
     }
 
     // Focus — pinned "Today" sessions float to a zone on top; the rest dim back.
-    private var focusSections: [HolyRosterSection] {
-        let pinned = store.sessions.filter(\.isFocused)
-        guard !pinned.isEmpty else { return runtimeSections }
+    private func focusSections(_ ordered: [HolySession]) -> [HolyRosterSection] {
+        let pinned = ordered.filter(\.isFocused)
+        guard !pinned.isEmpty else { return runtimeSections(ordered) }
 
         var result: [HolyRosterSection] = [
             HolyRosterSection(
                 id: "focus.today",
                 title: "Today",
-                sessions: HolySessionRosterOrdering.orderedSessions(pinned),
+                sessions: pinned,
                 accent: HolyGhosttyTheme.halo
             )
         ]
         for runtime in HolySessionRuntime.rosterOrder {
-            let rest = HolySessionRosterOrdering.orderedSessions(store.sessions, matching: runtime)
-                .filter { !$0.isFocused }
+            let rest = ordered.filter { !$0.isFocused && $0.displayRuntime == runtime }
             guard !rest.isEmpty else { continue }
             result.append(HolyRosterSection(id: "focus.\(runtime.rawValue)", title: runtime.displayName, sessions: rest, dimmed: true))
         }
@@ -636,10 +606,85 @@ private enum HolyRosterTriageLane: String, CaseIterable {
     }
 }
 
-private struct HolyRosterSortKey {
+struct HolyRosterSortKey: Equatable {
     let primary: String
     let parent: String
     let identity: String
+    let displayTitle: String
+}
+
+/// Cache only roster identity inputs, never live telemetry or attention.
+/// Weak ownership prevents cleared/archived sessions accumulating here.
+@MainActor
+final class HolyRosterOrderingCache {
+    private struct Identity: Equatable {
+        let title: String?
+        let runtime: HolySessionRuntime
+        let displayRuntime: HolySessionRuntime
+        let directory: String?
+        let repositoryRoot: String?
+        let transport: HolySessionTransportSpec
+        let tmuxSession: String?
+        let tmuxSocket: String?
+    }
+    private struct Entry {
+        weak var session: HolySession?
+        let identity: Identity
+        let key: HolyRosterSortKey
+    }
+    private var entries: [UUID: Entry] = [:]
+    private(set) var computationCount = 0
+    private(set) var orderComputationCount = 0
+    private struct OrderInput: Equatable {
+        let id: UUID
+        let runtime: HolySessionRuntime
+        let key: HolyRosterSortKey
+    }
+    private var lastOrderInput: [OrderInput] = []
+    private var orderedIndices: [Int] = []
+
+    func orderedSessions(_ sessions: [HolySession]) -> [HolySession] {
+        let input = sessions.map { OrderInput(id: $0.id, runtime: $0.displayRuntime, key: key(for: $0)) }
+        if input != lastOrderInput {
+            let runtimes = HolySessionRuntime.rosterOrder
+            orderedIndices = input.indices.sorted { lhs, rhs in
+                let left = input[lhs], right = input[rhs]
+                let leftRuntime = runtimes.firstIndex(of: left.runtime) ?? runtimes.count
+                let rightRuntime = runtimes.firstIndex(of: right.runtime) ?? runtimes.count
+                if leftRuntime != rightRuntime { return leftRuntime < rightRuntime }
+                for pair in [(left.key.primary, right.key.primary), (left.key.parent, right.key.parent),
+                             (left.key.identity, right.key.identity), (left.key.displayTitle, right.key.displayTitle)] {
+                    let comparison = pair.0.localizedStandardCompare(pair.1)
+                    if comparison != .orderedSame { return comparison == .orderedAscending }
+                }
+                return left.id.uuidString < right.id.uuidString
+            }
+            lastOrderInput = input
+            orderComputationCount += 1
+        }
+        pruneReleasedSessions()
+        // Return current objects, even when a viewer was replaced under an ID.
+        return orderedIndices.map { sessions[$0] }
+    }
+
+    func key(for session: HolySession) -> HolyRosterSortKey {
+        let spec = session.record.launchSpec
+        let identity = Identity(title: spec.title, runtime: session.runtime,
+            displayRuntime: session.displayRuntime, directory: session.workingDirectory,
+            repositoryRoot: session.gitSnapshot?.repositoryRoot, transport: spec.transport,
+            tmuxSession: spec.tmux?.sessionName, tmuxSocket: spec.tmux?.socketName)
+        if let entry = entries[session.id], entry.session === session, entry.identity == identity {
+            return entry.key
+        }
+        let key = HolySessionRosterOrdering.makeSortKey(for: session)
+        entries[session.id] = Entry(session: session, identity: identity, key: key)
+        computationCount += 1
+        return key
+    }
+
+    func pruneReleasedSessions() {
+        entries = entries.filter { $0.value.session != nil }
+    }
 }
 
 private struct HolyRosterActionButtonStyle: ButtonStyle {

@@ -132,6 +132,7 @@ final class HolySessionSupervisor {
         HolyWorkspaceSnapshot, [HolySession], [UUID: HolySessionAttention], [HolySessionEventDraft]
     ) -> Void
     private let saveWorkspace: SaveWorkspace
+    private let scheduleWorkspaceSave: SaveWorkspace
     /// What this supervisor and every session it creates reach outside the app.
     private let sessionEnvironment: HolySessionEnvironment
     private let alertCoordinator: HolySessionAlertCoordinator
@@ -147,12 +148,14 @@ final class HolySessionSupervisor {
     init(
         ghostty: Ghostty.App,
         seedDefaultSession: Bool,
-        saveWorkspace: @escaping SaveWorkspace = HolyWorkspaceRepository.save,
+        saveWorkspace: SaveWorkspace? = nil,
         sessionEnvironment: HolySessionEnvironment = .production
     ) {
         self.ghostty = ghostty
         self.seedDefaultSession = seedDefaultSession
-        self.saveWorkspace = saveWorkspace
+        self.saveWorkspace = saveWorkspace ?? HolyWorkspaceRepository.save
+        // Injected test/embedding stores stay wholly isolated from production.
+        self.scheduleWorkspaceSave = saveWorkspace ?? HolyWorkspaceRepository.scheduleSave
         self.sessionEnvironment = sessionEnvironment
         self.alertCoordinator = HolySessionAlertCoordinator(
             inboxAlertStore: sessionEnvironment.alertHistory,
@@ -998,7 +1001,8 @@ final class HolySessionSupervisor {
             await MainActor.run {
                 self?.flushScheduledPersistence(
                     state: state,
-                    attentionBySessionID: attentionBySessionID
+                    attentionBySessionID: attentionBySessionID,
+                    routine: true
                 )
             }
         }
@@ -1042,7 +1046,8 @@ final class HolySessionSupervisor {
     private func flushScheduledPersistence(
         state: HolySessionStoreState,
         attentionBySessionID: [UUID: HolySessionAttention],
-        additionalEvents: [HolySessionEventDraft] = []
+        additionalEvents: [HolySessionEventDraft] = [],
+        routine: Bool = false
     ) {
         scheduledPersistTask?.cancel()
         scheduledPersistTask = nil
@@ -1050,7 +1055,7 @@ final class HolySessionSupervisor {
         let combinedEvents = bufferedMutationEvents + additionalEvents
         bufferedMutationEvents.removeAll()
         lastRoutineMutationPersistenceAt = .now
-        saveWorkspace(
+        (routine ? scheduleWorkspaceSave : saveWorkspace)(
             state.snapshot,
             state.sessions,
             attentionBySessionID,

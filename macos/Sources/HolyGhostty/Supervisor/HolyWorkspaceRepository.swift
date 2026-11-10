@@ -24,6 +24,21 @@ enum HolyWorkspaceRepository {
             attentionBySessionID: attentionBySessionID,
             pendingEvents: pendingEvents
         )
-        HolyWorkspacePersistence.save(snapshot)
+    }
+
+    static func scheduleSave(
+        snapshot: HolyWorkspaceSnapshot,
+        activeSessions: [HolySession],
+        attentionBySessionID: [UUID: HolySessionAttention],
+        pendingEvents: [HolySessionEventDraft]
+    ) {
+        HolyWorkspaceDatabasePersistence.startRetentionMaintenance()
+        HolyWorkspaceSaveQueue.shared.schedule(.init(
+            snapshot: snapshot,
+            liveSessionStates: activeSessions.map(HolyWorkspaceLiveSessionState.init(session:)),
+            budgetSamples: activeSessions.map(HolyBudgetSampleDraft.init(session:)),
+            attentionBySessionID: attentionBySessionID,
+            pendingEvents: pendingEvents
+        ))
     }
 }

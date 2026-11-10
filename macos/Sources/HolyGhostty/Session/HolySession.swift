@@ -1391,22 +1391,10 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     private func bind() {
-        // Subscribe only to the surface signals that feed derived session state.
-        // SurfaceView.objectWillChange fires for every published property, including
-        // per-frame churn (cursor blink, mouse movement, focus, bell). Forwarding that
-        // firehose to every roster row caused a main-thread invalidation storm with many
-        // sessions. Terminal output is polled by the timer below via cachedVisibleContents;
-        // only title and pwd change derived state between ticks.
-        surfaceView.$title
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                guard let self else { return }
-                self.objectWillChange.send()
-                self.refreshDerivedStateIfNeeded(force: true)
-            }
-            .store(in: &cancellables)
-
+        // OSC title animation is presentation, not a session mutation. The
+        // existing refresh coordinator reads the latest title with terminal
+        // contents for runtime inference. Structured lifecycle events below
+        // still arrive immediately, as do actual working-directory changes.
         surfaceView.$pwd
             .dropFirst()
             .removeDuplicates()

@@ -41,7 +41,7 @@ struct HolyBudgetSessionIntelligence: Equatable {
     }
 }
 
-private struct HolyBudgetSampleDraft {
+struct HolyBudgetSampleDraft: Equatable {
     let sessionID: UUID
     let runtime: HolySessionRuntime
     let taskID: UUID?
@@ -49,6 +49,27 @@ private struct HolyBudgetSampleDraft {
     let budget: HolySessionBudget
     let budgetStatus: HolySessionBudgetStatus
     let capturedAt: Date
+
+    @MainActor
+    init(session: HolySession) {
+        sessionID = session.id
+        runtime = session.runtime
+        taskID = session.record.launchSpec.task?.id
+        telemetry = session.budgetTelemetry
+        budget = session.budget
+        budgetStatus = session.budgetStatus
+        capturedAt = session.activityAt
+    }
+
+    init(archivedSession: HolyArchivedSession) {
+        sessionID = archivedSession.sourceSessionID
+        runtime = archivedSession.runtime
+        taskID = archivedSession.record.launchSpec.task?.id
+        telemetry = archivedSession.budgetTelemetry
+        budget = archivedSession.record.launchSpec.budget ?? .none
+        budgetStatus = HolyBudgetIntelligenceRepository.budgetStatus(for: archivedSession)
+        capturedAt = archivedSession.lastActivityAt
+    }
 }
 
 enum HolyBudgetIntelligenceRepository {
@@ -58,34 +79,16 @@ enum HolyBudgetIntelligenceRepository {
         archivedSessions: [HolyArchivedSession],
         in database: HolyDatabase
     ) throws {
-        for session in activeSessions {
-            try appendSampleIfNeeded(
-                .init(
-                    sessionID: session.id,
-                    runtime: session.runtime,
-                    taskID: session.record.launchSpec.task?.id,
-                    telemetry: session.budgetTelemetry,
-                    budget: session.budget,
-                    budgetStatus: session.budgetStatus,
-                    capturedAt: session.activityAt
-                ),
-                in: database
-            )
-        }
+        try appendSamples(
+            drafts: activeSessions.map(HolyBudgetSampleDraft.init(session:))
+                + archivedSessions.map(HolyBudgetSampleDraft.init(archivedSession:)),
+            in: database
+        )
+    }
 
-        for archivedSession in archivedSessions {
-            try appendSampleIfNeeded(
-                .init(
-                    sessionID: archivedSession.sourceSessionID,
-                    runtime: archivedSession.runtime,
-                    taskID: archivedSession.record.launchSpec.task?.id,
-                    telemetry: archivedSession.budgetTelemetry,
-                    budget: archivedSession.record.launchSpec.budget ?? .none,
-                    budgetStatus: budgetStatus(for: archivedSession),
-                    capturedAt: archivedSession.lastActivityAt
-                ),
-                in: database
-            )
+    static func appendSamples(drafts: [HolyBudgetSampleDraft], in database: HolyDatabase) throws {
+        for draft in drafts {
+            try appendSampleIfNeeded(draft, in: database)
         }
     }
 
@@ -292,7 +295,7 @@ enum HolyBudgetIntelligenceRepository {
         return earliest
     }
 
-    private static func budgetStatus(for archivedSession: HolyArchivedSession) -> HolySessionBudgetStatus {
+    fileprivate static func budgetStatus(for archivedSession: HolyArchivedSession) -> HolySessionBudgetStatus {
         let budget = archivedSession.record.launchSpec.budget ?? .none
         guard budget.isConfigured else { return .none }
 

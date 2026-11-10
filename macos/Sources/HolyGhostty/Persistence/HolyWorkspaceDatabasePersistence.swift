@@ -13,6 +13,8 @@ struct HolyWorkspaceSaveReceipt: Equatable {
     var rowsChanged: Int64 = 0
     var sessionRowsWritten = 0
     var gitSnapshotsInserted = 0
+    var gitSnapshotsCompared = 0
+    var sessionRowsInspected = 0
     var templatesRewritten = false
     var appStateRowsWritten = 0
     var eventsAppended = 0
@@ -92,12 +94,17 @@ struct HolyWorkspaceLiveSessionState: Equatable {
 struct HolyWorkspaceSaveInput {
     var snapshot: HolyWorkspaceSnapshot
     var liveSessionStates: [HolyWorkspaceLiveSessionState] = []
-    /// Live sessions for the budget ledger, which reads the budget and its
-    /// status straight off the session. Empty in tests that feed live state
-    /// as values.
-    var budgetSampleSessions: [HolySession] = []
+    /// Captured on the main actor; no terminal/session objects cross the queue.
+    var budgetSamples: [HolyBudgetSampleDraft] = []
     var attentionBySessionID: [UUID: HolySessionAttention] = [:]
     var pendingEvents: [HolySessionEventDraft] = []
+}
+
+/// Queue-confined, committed inputs. No schema or historical records change.
+final class HolyWorkspaceSaveCache {
+    var input: HolyWorkspaceSaveInput?
+    var dataVersion: Int64 = -1
+    var databaseChanges: Int64 = -1
 }
 
 /// The one connection the workspace save loop writes through, kept open
@@ -115,12 +122,12 @@ struct HolyWorkspaceSaveInput {
 ///
 /// A failed flush drops the connection so the next flush reopens it: the
 /// recovery the per-flush open used to give for free.
-@MainActor
 final class HolyWorkspaceDatabaseWriter {
     static let shared = HolyWorkspaceDatabaseWriter(databaseURL: HolyDatabasePaths.databaseURL)
 
     let databaseURL: URL
     private var connection: HolyDatabase?
+    private let cache = HolyWorkspaceSaveCache()
     private(set) var connectionOpenCount = 0
     private(set) var flushCount = 0
     private(set) var lastReceipt: HolyWorkspaceSaveReceipt?
@@ -153,7 +160,7 @@ final class HolyWorkspaceDatabaseWriter {
     func save(_ input: HolyWorkspaceSaveInput) throws -> HolyWorkspaceSaveReceipt {
         let database = try openConnection()
         do {
-            let receipt = try HolyWorkspaceDatabasePersistence.save(input, in: database)
+            let receipt = try HolyWorkspaceDatabasePersistence.save(input, in: database, cache: cache)
             flushCount += 1
             lastReceipt = receipt
             return receipt
@@ -169,6 +176,7 @@ final class HolyWorkspaceDatabaseWriter {
     func closeConnection() {
         connection?.close()
         connection = nil
+        cache.input = nil
     }
 
     /// Folds the WAL into the main file as far as readers allow and closes.
@@ -246,20 +254,20 @@ enum HolyWorkspaceDatabasePersistence {
     ) {
         startRetentionMaintenance()
 
-        do {
-            let receipt = try HolyWorkspaceDatabaseWriter.shared.save(
-                .init(
-                    snapshot: snapshot,
-                    liveSessionStates: activeSessions.map(HolyWorkspaceLiveSessionState.init(session:)),
-                    budgetSampleSessions: activeSessions,
-                    attentionBySessionID: attentionBySessionID,
-                    pendingEvents: pendingEvents
-                )
-            )
+        HolyWorkspaceSaveQueue.shared.save(.init(
+            snapshot: snapshot,
+            liveSessionStates: activeSessions.map(HolyWorkspaceLiveSessionState.init(session:)),
+            budgetSamples: activeSessions.map(HolyBudgetSampleDraft.init(session:)),
+            attentionBySessionID: attentionBySessionID,
+            pendingEvents: pendingEvents
+        ))
+    }
 
-            if receipt.wroteAnything {
-                retentionWorker.requestPass()
-            }
+    /// The shared serial save queue is the only owner of the production writer.
+    static func saveCapturedInput(_ input: HolyWorkspaceSaveInput) {
+        do {
+            let receipt = try HolyWorkspaceDatabaseWriter.shared.save(input)
+            if receipt.wroteAnything { retentionWorker.requestPass() }
         } catch {
             logger.error("Failed to save Holy workspace state to database: \(error.localizedDescription, privacy: .public)")
         }
@@ -283,9 +291,11 @@ enum HolyWorkspaceDatabasePersistence {
         terminationObserver = NotificationCenter.default
             .publisher(for: NSApplication.willTerminateNotification)
             .sink { _ in
-                HolyWorkspacePersistence.flushForTermination()
                 retentionWorker.stop()
-                HolyWorkspaceDatabaseWriter.shared.checkpointAndClose()
+                HolyWorkspaceSaveQueue.shared.finish {
+                    HolyWorkspacePersistence.flushForTermination()
+                    HolyWorkspaceDatabaseWriter.shared.checkpointAndClose()
+                }
             }
     }
 
@@ -348,7 +358,7 @@ enum HolyWorkspaceDatabasePersistence {
             .init(
                 snapshot: snapshot,
                 liveSessionStates: activeSessions.map(HolyWorkspaceLiveSessionState.init(session:)),
-                budgetSampleSessions: activeSessions,
+                budgetSamples: activeSessions.map(HolyBudgetSampleDraft.init(session:)),
                 attentionBySessionID: attentionBySessionID,
                 pendingEvents: pendingEvents
             ),
@@ -362,11 +372,11 @@ enum HolyWorkspaceDatabasePersistence {
     /// value it would set, a template rewrite only when the set differs), so
     /// an unchanged row is never written and an unchanged workspace commits
     /// nothing: no dirty page, no WAL frame, no sync.
-    @MainActor
     @discardableResult
     static func save(
         _ input: HolyWorkspaceSaveInput,
-        in database: HolyDatabase
+        in database: HolyDatabase,
+        cache: HolyWorkspaceSaveCache? = nil
     ) throws -> HolyWorkspaceSaveReceipt {
         let snapshot = input.snapshot
         let liveStateIndex = Dictionary(
@@ -384,19 +394,47 @@ enum HolyWorkspaceDatabasePersistence {
         var receipt = HolyWorkspaceSaveReceipt()
         let changesBefore = database.totalChangedRowCount
 
+        var dataVersion: Int64 = 0
         try database.withTransaction {
+            // Read under BEGIN IMMEDIATE: an external writer cannot change the
+            // database between validating our cache and applying this flush.
+            try database.query("PRAGMA data_version;") { dataVersion = sqlite3_column_int64($0, 0) }
+            let previous = cache?.dataVersion == dataVersion && cache?.databaseChanges == changesBefore
+                ? cache?.input : nil
+            let previousRecords = Dictionary((previous?.snapshot.sessions ?? []).map { ($0.id, $0) },
+                                             uniquingKeysWith: { first, _ in first })
+            let previousLive = Dictionary((previous?.liveSessionStates ?? []).map { ($0.sessionID, $0) },
+                                          uniquingKeysWith: { first, _ in first })
+            let previousArchives = Dictionary((previous?.snapshot.archivedSessions ?? []).map { ($0.sourceSessionID, $0) },
+                                              uniquingKeysWith: { first, _ in first })
             for record in snapshot.sessions {
+                let wasActive = previousRecords[record.id] != nil
+                if wasActive, previousRecords[record.id] == record,
+                   previousLive[record.id] == liveStateIndex[record.id],
+                   previous?.attentionBySessionID[record.id] == input.attentionBySessionID[record.id] {
+                    continue
+                }
+                receipt.sessionRowsInspected += 1
                 try upsertActiveSession(
                     record: record,
                     liveState: liveStateIndex[record.id],
                     attention: input.attentionBySessionID[record.id],
+                    compareGit: !wasActive || previousLive[record.id]?.gitSnapshot != liveStateIndex[record.id]?.gitSnapshot,
                     in: database,
                     receipt: &receipt
                 )
             }
 
-            for archivedSession in archivedSessions {
-                try upsertArchivedSession(archivedSession, in: database, receipt: &receipt)
+            let changedArchives = archivedSessions.filter { archive in
+                previousRecords[archive.sourceSessionID] != nil || previousArchives[archive.sourceSessionID] != archive
+            }
+            for archivedSession in changedArchives {
+                receipt.sessionRowsInspected += 1
+                let old = previousArchives[archivedSession.sourceSessionID]
+                try upsertArchivedSession(archivedSession,
+                    compareGit: old == nil || previousRecords[archivedSession.sourceSessionID] != nil
+                        || old?.gitSnapshot != archivedSession.gitSnapshot,
+                    in: database, receipt: &receipt)
             }
 
             try markMissingSessionsForPruning(keeping: desiredSessionIDs, in: database)
@@ -435,9 +473,11 @@ enum HolyWorkspaceDatabasePersistence {
                 in: database,
                 receipt: &receipt
             )
+            let oldSamples = Dictionary((previous?.budgetSamples ?? []).map { ($0.sessionID, $0) },
+                                        uniquingKeysWith: { first, _ in first })
             try HolyBudgetIntelligenceRepository.appendSamples(
-                activeSessions: input.budgetSampleSessions,
-                archivedSessions: archivedSessions,
+                drafts: input.budgetSamples.filter { oldSamples[$0.sessionID] != $0 }
+                    + changedArchives.map(HolyBudgetSampleDraft.init(archivedSession:)),
                 in: database
             )
             try HolySessionEventRepository.append(input.pendingEvents, in: database)
@@ -445,6 +485,11 @@ enum HolyWorkspaceDatabasePersistence {
         }
 
         receipt.rowsChanged = database.totalChangedRowCount - changesBefore
+        // Only committed state is reusable. A rollback/reopen invalidates it.
+        cache?.input = input
+        cache?.input?.pendingEvents = []
+        cache?.dataVersion = dataVersion
+        cache?.databaseChanges = database.totalChangedRowCount
         return receipt
     }
 
@@ -617,6 +662,7 @@ enum HolyWorkspaceDatabasePersistence {
         record: HolySessionRecord,
         liveState: HolyWorkspaceLiveSessionState?,
         attention: HolySessionAttention?,
+        compareGit: Bool = true,
         in database: HolyDatabase,
         receipt: inout HolyWorkspaceSaveReceipt
     ) throws {
@@ -664,6 +710,7 @@ enum HolyWorkspaceDatabasePersistence {
         )
         receipt.sessionRowsWritten += Int(database.changedRowCount)
 
+        guard compareGit else { return }
         try storeGitSnapshotReference(
             liveState?.gitSnapshot,
             sessionID: record.id,
@@ -674,6 +721,7 @@ enum HolyWorkspaceDatabasePersistence {
 
     private static func upsertArchivedSession(
         _ archivedSession: HolyArchivedSession,
+        compareGit: Bool = true,
         in database: HolyDatabase,
         receipt: inout HolyWorkspaceSaveReceipt
     ) throws {
@@ -715,6 +763,7 @@ enum HolyWorkspaceDatabasePersistence {
         )
         receipt.sessionRowsWritten += Int(database.changedRowCount)
 
+        guard compareGit else { return }
         try storeGitSnapshotReference(
             archivedSession.gitSnapshot,
             sessionID: archivedSession.sourceSessionID,
@@ -734,6 +783,7 @@ enum HolyWorkspaceDatabasePersistence {
     ) throws {
         var gitSnapshotID: Int64?
         if let gitSnapshot {
+            receipt.gitSnapshotsCompared += 1
             let stored = try storeLatestGitSnapshot(gitSnapshot, sessionID: sessionID, in: database)
             gitSnapshotID = stored.id
             if stored.inserted {

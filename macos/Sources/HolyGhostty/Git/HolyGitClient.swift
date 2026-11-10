@@ -16,20 +16,20 @@ actor HolyGitClient {
 
         switch transport.normalized.kind {
         case .local:
-            return localSnapshot(for: directory)
+            return await localSnapshot(for: directory)
         case .ssh:
             return await remoteSnapshot(for: directory, transport: transport.normalized)
         }
     }
 
-    private func localSnapshot(for directory: String) -> HolyGitSnapshot? {
-        guard let worktreeResult = runGit(arguments: ["-C", directory, "rev-parse", "--show-toplevel"]),
+    private func localSnapshot(for directory: String) async -> HolyGitSnapshot? {
+        guard let worktreeResult = await runGit(arguments: ["-C", directory, "rev-parse", "--show-toplevel"]),
               worktreeResult.exitCode == 0,
               let worktreePath = worktreeResult.stdout.holyTrimmed.nilIfEmpty,
-              let commonDirResult = runGit(arguments: ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"]),
+              let commonDirResult = await runGit(arguments: ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"]),
               commonDirResult.exitCode == 0,
               let commonGitDirectory = commonDirResult.stdout.holyTrimmed.nilIfEmpty,
-              let statusResult = runGit(arguments: ["-C", directory, "status", "--porcelain=v1", "--branch", "--untracked-files=all"]),
+              let statusResult = await runGit(arguments: ["-C", directory, "status", "--porcelain=v1", "--branch", "--untracked-files=all"]),
               statusResult.exitCode == 0 else {
             return nil
         }
@@ -58,36 +58,14 @@ actor HolyGitClient {
         }
     }
 
-    private func runGit(arguments: [String]) -> HolyGitCommandResult? {
-        runProcess(executablePath: "/usr/bin/git", arguments: arguments)
-    }
-
-    private func runProcess(executablePath: String, arguments: [String]) -> HolyGitCommandResult? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = arguments
-
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
-
+    private func runGit(arguments: [String]) async -> HolyGitCommandResult? {
+        guard !Task.isCancelled else { return nil }
         do {
-            try process.run()
-            process.waitUntilExit()
+            return try await HolyGitProcess.run(arguments: arguments)
         } catch {
-            logger.error("Failed to run git command: \(arguments.joined(separator: " "), privacy: .public) - \(error.localizedDescription, privacy: .public)")
+            logger.error("Local git read failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
-
-        let stdoutData = stdout.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderr.fileHandleForReading.readDataToEndOfFile()
-
-        return HolyGitCommandResult(
-            stdout: String(bytes: stdoutData, encoding: .utf8) ?? "",
-            stderr: String(bytes: stderrData, encoding: .utf8) ?? "",
-            exitCode: process.terminationStatus
-        )
     }
 
     private func parseStatusOutput(
@@ -308,7 +286,7 @@ actor HolyGitClient {
     }
 }
 
-private struct HolyGitCommandResult {
+struct HolyGitCommandResult {
     let stdout: String
     let stderr: String
     let exitCode: Int32

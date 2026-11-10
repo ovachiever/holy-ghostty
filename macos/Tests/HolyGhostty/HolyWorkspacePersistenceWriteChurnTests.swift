@@ -144,6 +144,50 @@ struct HolyWorkspacePersistenceWriteChurnTests {
         }
     }
 
+    @MainActor
+    @Test func previewChangesDoNotReadUnchangedGitOrArchiveRows() throws {
+        try withTemporaryDirectory { directory in
+            let writer = try makeWriter(in: directory)
+            let snapshot = fixtureSnapshot()
+            var live = snapshot.sessions.map { liveState(for: $0.id, round: 0) }
+            live[0].gitSnapshot = gitSnapshot(branch: "live-main")
+            let input = HolyWorkspaceSaveInput(snapshot: snapshot, liveSessionStates: live)
+            try writer.save(input)
+            let reads = SQLReadObservation(database: try writer.openConnection())
+            defer { reads.stop() }
+            live[0].preview = "a new tool result"
+            let receipt = try writer.save(.init(snapshot: snapshot, liveSessionStates: live))
+            #expect(receipt.sessionRowsInspected == 1)
+            #expect(receipt.gitSnapshotsCompared == 0)
+            #expect(reads.gitSnapshotReads == 0)
+            #expect(receipt.sessionRowsWritten == 1)
+            live[0].gitSnapshot = gitSnapshot(branch: "new-branch")
+            let changed = try writer.save(.init(snapshot: snapshot, liveSessionStates: live))
+            #expect(changed.gitSnapshotsCompared == 1)
+            #expect(changed.gitSnapshotsInserted == 1)
+            #expect(reads.gitSnapshotReads == 1)
+        }
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func cacheNotTrustedAfterAnotherWriterChangesGit(externalConnection: Bool) throws {
+        try withTemporaryDirectory { directory in
+            let writer = try makeWriter(in: directory)
+            let snapshot = fixtureSnapshot()
+            let input = HolyWorkspaceSaveInput(snapshot: snapshot)
+            try writer.save(input)
+            let writerConnection = try writer.openConnection()
+            let other = externalConnection ? try HolyDatabase.open(at: writer.databaseURL) : writerConnection
+            try other.execute("UPDATE git_snapshots SET branch = 'external-change';")
+            let receipt = try writer.save(input)
+            #expect(receipt.gitSnapshotsCompared > 0)
+            #expect(receipt.gitSnapshotsInserted > 0)
+            let loaded = try #require(try HolyWorkspaceDatabasePersistence.load(from: writerConnection))
+            #expect(loaded.archivedSessions.first?.gitSnapshot == snapshot.archivedSessions.first?.gitSnapshot)
+        }
+    }
+
     // MARK: - Deliverable 3: crash restore inputs stay durable
 
     @MainActor
@@ -683,4 +727,23 @@ private final class CheckpointObservation {
         defer { lock.unlock() }
         return receipt
     }
+}
+
+/// Counts the real SELECTs, including unchanged reads that a write hook misses.
+private final class SQLReadObservation {
+    private let database: HolyDatabase
+    private(set) var gitSnapshotReads = 0
+    init(database: HolyDatabase) {
+        self.database = database
+        sqlite3_trace_v2(database.rawHandleForTesting, UInt32(SQLITE_TRACE_STMT), { _, context, _, sql in
+            guard let context, let sql else { return 0 }
+            let observer = Unmanaged<SQLReadObservation>.fromOpaque(context).takeUnretainedValue()
+            let statement = String(cString: sql.assumingMemoryBound(to: CChar.self)).lowercased()
+            if statement.contains("select"), statement.contains("git_snapshots.changed_files_json") {
+                observer.gitSnapshotReads += 1
+            }
+            return 0
+        }, Unmanaged.passUnretained(self).toOpaque())
+    }
+    func stop() { sqlite3_trace_v2(database.rawHandleForTesting, 0, nil, nil) }
 }

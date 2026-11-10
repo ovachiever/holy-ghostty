@@ -92,6 +92,14 @@ The workspace brings live terminals, project boards, and conversation archives o
 
 ### Fixed
 
+- Routine workspace saves run on one background queue and skip unchanged
+  session and Git snapshots. Explicit saves and quit remain ordered durability
+  boundaries; archived Git history is preserved without a schema migration.
+- Animated terminal titles no longer trigger whole-session refreshes. The roster
+  reuses stable sort keys and ordering while still regrouping current attention
+  and pins. Local Git reads drain both output pipes and honor cancellation and
+  a 30-second deadline, preventing large status output from wedging later reads.
+
 - Attach All batches roster and host-register persistence, overlaps independent
   viewers on the same SSH host, and batches exact viewer proofs. Queue wait no
   longer becomes a false connection failure. Channel admission and capacity

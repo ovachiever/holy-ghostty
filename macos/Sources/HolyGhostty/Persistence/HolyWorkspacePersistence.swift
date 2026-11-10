@@ -42,7 +42,8 @@ enum HolyWorkspacePersistence {
         var onDiskDigest: SHA256Digest?
     }
 
-    @MainActor private static var journals: [URL: Journal] = [:]
+    private static let journalLock = NSRecursiveLock()
+    private static var journals: [URL: Journal] = [:]
 
     static func load() -> HolyWorkspaceSnapshot {
         load(from: stateURL)
@@ -63,12 +64,13 @@ enum HolyWorkspacePersistence {
         }
     }
 
-    @MainActor
     @discardableResult
     static func save(
         _ snapshot: HolyWorkspaceSnapshot,
         to url: URL = stateURL
     ) -> HolyWorkspaceLegacySnapshotWriteReceipt {
+        journalLock.lock()
+        defer { journalLock.unlock() }
         var journal = journals[url] ?? Journal()
         journal.lastHandedSnapshot = snapshot
         defer { journals[url] = journal }
@@ -83,9 +85,10 @@ enum HolyWorkspacePersistence {
 
     /// Writes the last handed snapshot exactly (activity clocks included)
     /// when its bytes differ from the file. Called at an orderly quit.
-    @MainActor
     @discardableResult
     static func flushForTermination(to url: URL = stateURL) -> HolyWorkspaceLegacySnapshotWriteReceipt {
+        journalLock.lock()
+        defer { journalLock.unlock() }
         var journal = journals[url] ?? Journal()
         defer { journals[url] = journal }
 
@@ -96,13 +99,13 @@ enum HolyWorkspacePersistence {
     }
 
     #if DEBUG
-    @MainActor
     static func forgetJournalForTesting(at url: URL) {
+        journalLock.lock()
+        defer { journalLock.unlock() }
         journals[url] = nil
     }
     #endif
 
-    @MainActor
     private static func write(
         _ snapshot: HolyWorkspaceSnapshot,
         to url: URL,
