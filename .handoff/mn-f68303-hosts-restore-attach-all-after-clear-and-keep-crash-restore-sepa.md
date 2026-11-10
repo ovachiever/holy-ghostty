@@ -6,7 +6,7 @@ source: null
 base_commit: 49c624dd6dfec9822a4884b5018ec6122835787a
 scope: 'Hosts: restore Attach All after Clear and keep crash Restore separate'
 inputs: []
-binding: sha256:201a51609089829ca3df58c387c6ca230fc8d3f8c90ff0fd4777ec872d4effac
+binding: sha256:cb473082fb8a8cb709235db815876d9c8078faefa4520700cc34642cf1637cae
 ---
 
 # Handoff: Hosts: restore Attach All after Clear and keep crash Restore separate
@@ -81,3 +81,17 @@ Main fast-forwarded to the tested source; fifteen unrelated dirty/untracked file
 Signed MacBook artifact: `Transfer/Holy-Attach-All-Performance-20261109/Holy-Ghostty-Attach-All-ef3018fd2.zip`; SHA-256 `2ea910484ae0bd3a0e682217b73d7a8d7f1eb00a4e0e8c50b90ded3a26a14422`. It was not installed remotely. Full receipts: `.dev/attach-all-latency-20261109/correction-review.md` and the candidate's `.dev/attach-performance/transport-verification.json`, install and preservation receipts. Copies in Transfer and Obsidian `+/Holy Artifacts/Manna`.
 
 Implementation and Studio installation complete. Normal MacBook use after installing the new artifact is the remaining acceptance. Item remains in progress, not self-closed; shared board changes remain for the operator's scoped commit.
+
+## Local Attach All and creation-boundary correction, 2026-11-10
+
+The earlier performance return omitted the local path. Source `565115561f4b1360aa3f89e0716b23d628ae5cbb` fixes that omission and the separate worker-recreation defect. Hosts retains Attach, Attach Selected and Attach All for each selected host. Restore Sessions stays separate. Local attachment now reads one identity census per socket, starts the whole verified batch, saves the roster once and confirms each viewer independently. Socket failure cannot borrow another socket's same-named session.
+
+Studio's three supposedly closed workers were recreated at 08:12:23 Central by workspace startup, not by the later 08:32 Attach All. Saved local creation specs still allowed `new-session` and replayed the old launch command. Loading a local workspace, reconnecting and readopting an archived live session now remove creation authority and initial input. Explicit crash Restore still creates deliberately, then adopts using an attach-only spec. New/unknown remote creation requests are not replayed or silently converted into attachments.
+
+Executed: all three regressions fail on the old source; 121/121 corrected Swift tests pass (zero skipped) across seven focused attachment, lifecycle, presentation, cold-boot, crash-Restore and persistence suites; 9/9 source ownership checks pass; diff checks pass. The isolated 24-viewer local test starts all viewers in 0.415 s with one save while confirmation is held, versus the old path stalling at 16 viewers and 16 saves. This is not a live fleet measurement. Strict lint reports the same two existing violations on the correction and baseline, with no new violations. An intermediate compile failure from a renamed benchmark injection was corrected before the green run. The real SSH/tmux workload benchmark was compiled but not run this turn.
+
+Built universal ReleaseLocal from the clean source commit, verified the ReleaseFast core and stable signature, then used the canonical installer and immediately launched the replacement on Studio at approximately 09:19:23 Central. Old PID 42323 exited; PID 27492 runs the verified app. All seven responsive tmux servers and all fifty session/pane identities stayed unchanged. Previous app retained in `.dev/attach-all-regression-20261110/previous-installed/`. No real Clear/Attach All/Restore/wake test or worker cleanup was performed. The three already-recreated workers and the MacBook's unresolved Holy 1.0 launch placeholder were left as found.
+
+Signed MacBook ZIP: `Transfer/Holy-Attach-565115561/Holy-Ghostty-Attach-565115561.zip`, SHA-256 `dea4c9d1b0534fe70653b35b668073d721a918cd3defbec3cd101cfac0370fbd`. No MacBook install/restart occurred. Receipt: `.dev/attach-all-regression-20261110/correction.md`; detailed test/build/install/identity evidence beside it and in `.dev/mn-81584f/attach-boundary-*.xcresult`. Copies in Transfer and Obsidian `+/Holy Artifacts/Manna`.
+
+Implementation and Studio installation complete; normal-use performance acceptance remains pending. Item remains in progress. No push, PR, tmux kill or foreign source staging.
