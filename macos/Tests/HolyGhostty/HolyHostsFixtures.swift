@@ -318,7 +318,8 @@ final class HolyHostsStoreFixture {
         localDiscovery: HolyWorkspaceStore.LocalDiscovery? = nil,
         remoteDiscovery: HolyWorkspaceStore.RemoteDiscovery? = nil,
         reconnectRemoteSession: (@MainActor (UUID) async -> Bool)? = nil,
-        saveWorkspace: HolySessionSupervisor.SaveWorkspace? = nil
+        saveWorkspace: HolySessionSupervisor.SaveWorkspace? = nil,
+        scheduleWorkspaceSave: HolySessionSupervisor.SaveWorkspace? = nil
     ) throws {
         host = try HolyHostsTestHost.shared.get()
         directory = FileManager.default.temporaryDirectory
@@ -332,6 +333,7 @@ final class HolyHostsStoreFixture {
                 saves.record("workspace")
                 saveWorkspace?(snapshot, sessions, attention, events)
             },
+            scheduleWorkspaceSave: scheduleWorkspaceSave,
             sessionEnvironment: viewers.environment
         )
         store = HolyWorkspaceStore(

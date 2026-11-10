@@ -149,13 +149,14 @@ final class HolySessionSupervisor {
         ghostty: Ghostty.App,
         seedDefaultSession: Bool,
         saveWorkspace: SaveWorkspace? = nil,
+        scheduleWorkspaceSave: SaveWorkspace? = nil,
         sessionEnvironment: HolySessionEnvironment = .production
     ) {
         self.ghostty = ghostty
         self.seedDefaultSession = seedDefaultSession
         self.saveWorkspace = saveWorkspace ?? HolyWorkspaceRepository.save
         // Injected test/embedding stores stay wholly isolated from production.
-        self.scheduleWorkspaceSave = saveWorkspace ?? HolyWorkspaceRepository.scheduleSave
+        self.scheduleWorkspaceSave = scheduleWorkspaceSave ?? saveWorkspace ?? HolyWorkspaceRepository.scheduleSave
         self.sessionEnvironment = sessionEnvironment
         self.alertCoordinator = HolySessionAlertCoordinator(
             inboxAlertStore: sessionEnvironment.alertHistory,
@@ -963,12 +964,14 @@ final class HolySessionSupervisor {
     func persist(
         state: HolySessionStoreState,
         attentionBySessionID: [UUID: HolySessionAttention],
-        pendingEvents: [HolySessionEventDraft] = []
+        pendingEvents: [HolySessionEventDraft] = [],
+        waitForDisk: Bool = true
     ) {
         flushScheduledPersistence(
             state: state,
             attentionBySessionID: attentionBySessionID,
-            additionalEvents: pendingEvents
+            additionalEvents: pendingEvents,
+            routine: !waitForDisk
         )
     }
 

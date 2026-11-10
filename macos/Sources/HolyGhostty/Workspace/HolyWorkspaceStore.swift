@@ -126,7 +126,7 @@ final class HolyWorkspaceStore: ObservableObject {
             refreshSessionPresentationState()
             guard !suppressAutomaticSelectionPersistence,
                   oldValue != paneLayout else { return }
-            persist()
+            persist(waitForDisk: false)
         }
     }
     @Published var selectedSessionID: UUID? {
@@ -135,7 +135,7 @@ final class HolyWorkspaceStore: ObservableObject {
                   oldValue != selectedSessionID else { return }
             refreshSessionPresentationState()
             scheduleSelectedSessionSeenMark()
-            persist(pendingEvents: selectionEvents(from: oldValue, to: selectedSessionID))
+            persist(pendingEvents: selectionEvents(from: oldValue, to: selectedSessionID), waitForDisk: false)
         }
     }
     @Published var soloSessionID: UUID? {
@@ -3814,26 +3814,31 @@ final class HolyWorkspaceStore: ObservableObject {
     private var persistenceBatchDepth = 0
     private var persistenceBatchRequested = false
     private var persistenceBatchEvents: [HolySessionEventDraft] = []
+    private var persistenceBatchWaitsForDisk = false
 
     private func finishPersistenceBatch() {
         persistenceBatchDepth -= 1
         guard persistenceBatchDepth == 0, persistenceBatchRequested else { return }
         let events = persistenceBatchEvents
+        let waitForDisk = persistenceBatchWaitsForDisk
         persistenceBatchEvents.removeAll()
         persistenceBatchRequested = false
-        persist(pendingEvents: events)
+        persistenceBatchWaitsForDisk = false
+        persist(pendingEvents: events, waitForDisk: waitForDisk)
     }
 
-    private func persist(pendingEvents: [HolySessionEventDraft] = []) {
+    private func persist(pendingEvents: [HolySessionEventDraft] = [], waitForDisk: Bool = true) {
         if persistenceBatchDepth > 0 {
             persistenceBatchRequested = true
             persistenceBatchEvents.append(contentsOf: pendingEvents)
+            persistenceBatchWaitsForDisk = persistenceBatchWaitsForDisk || waitForDisk
             return
         }
         sessionSupervisor.persist(
             state: currentSessionStoreState,
             attentionBySessionID: coordinationBySessionID.mapValues(\.attention),
-            pendingEvents: pendingEvents
+            pendingEvents: pendingEvents,
+            waitForDisk: waitForDisk
         )
     }
 
@@ -3875,7 +3880,7 @@ final class HolyWorkspaceStore: ObservableObject {
         session.publishTmuxSeenState(unreadState)
         // A pending selected-seen mark would immediately re-read the session.
         cancelSelectedSessionSeenMark()
-        persist()
+        persist(waitForDisk: false)
     }
 
     private func clearUnreadAttentionIfNeeded(for sessionID: UUID) {
@@ -3981,7 +3986,7 @@ final class HolyWorkspaceStore: ObservableObject {
         }
         let now = ProcessInfo.processInfo.systemUptime
         if selectedSessionAttentionDwell.observe(sessionID: session.id, eligible: true, now: now) {
-            if markSessionSeenIfNeeded(session.id) { persist() }
+            if markSessionSeenIfNeeded(session.id) { persist(waitForDisk: false) }
             return
         }
         guard selectedSessionReadTask == nil else { return }
@@ -4632,7 +4637,7 @@ final class HolyWorkspaceStore: ObservableObject {
         } else {
             events = []
         }
-        persist(pendingEvents: events)
+        persist(pendingEvents: events, waitForDisk: false)
     }
 
     @discardableResult
@@ -4651,7 +4656,7 @@ final class HolyWorkspaceStore: ObservableObject {
             return false
         }
         attentionMetadataBySessionID[session.id] = metadata
-        persist()
+        persist(waitForDisk: false)
         return true
     }
 
@@ -4680,7 +4685,7 @@ final class HolyWorkspaceStore: ObservableObject {
             return false
         }
         attentionMetadataBySessionID[session.id] = metadata
-        persist()
+        persist(waitForDisk: false)
         return true
     }
 
@@ -5641,7 +5646,7 @@ final class HolyWorkspaceStore: ObservableObject {
             )
             agentNotificationLedger.retract([identifier])
             if didAcknowledge {
-                persist()
+                persist(waitForDisk: false)
             }
             return
         }
@@ -5695,7 +5700,7 @@ final class HolyWorkspaceStore: ObservableObject {
             attentionMetadataBySessionID[session.id] = metadata
             notificationIssuesBySessionID.removeValue(forKey: sessionID)
             clearAgentNotificationRetryState(for: session.id)
-            persist()
+            persist(waitForDisk: false)
             return
         }
 
@@ -5800,7 +5805,7 @@ final class HolyWorkspaceStore: ObservableObject {
             attentionMetadataBySessionID[sessionID] = metadata
             notificationIssuesBySessionID.removeValue(forKey: sessionID)
             clearAgentNotificationRetryState(for: sessionID)
-            persist()
+            persist(waitForDisk: false)
 
             // A newer actionable event may have arrived while this session's
             // earlier request was in flight. Serialize delivery per session so
