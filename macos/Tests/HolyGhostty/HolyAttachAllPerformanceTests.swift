@@ -63,7 +63,8 @@ struct HolyAttachAllPerformanceTests {
         }, sessionEnvironment: environment)
         let adapter = HolyHostLinkHostsAdapter(registry: registry)
         var dependencies = HolyHostsRestoreDependencies.production
-        dependencies.observeRemoteTargets = { targets, host in
+        dependencies.observeTargets = { targets, host in
+            guard let host else { return [:] }
             do {
                 let fresh = try await adapter.evidence(HolyHostLinkHostRequest(host), timeout: 10)
                 return HolyHostsRestoreDependencies.remoteObservations(of: targets, route: host.sshDestination, in: fresh)

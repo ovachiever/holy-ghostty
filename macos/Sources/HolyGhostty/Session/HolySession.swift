@@ -266,8 +266,8 @@ final class HolySession: ObservableObject, Identifiable {
         // record keeps its own launch spec; only this viewer's command is told
         // not to create a session that is no longer there. A remote viewer is
         // already an identity-guarded attach.
-        var viewerLaunchSpec = record.launchSpec
-        if attachOnly { viewerLaunchSpec.tmux?.createIfMissing = false }
+        let viewerLaunchSpec = attachOnly
+            ? HolyTmuxCommandBuilder.attachmentLaunchSpec(record.launchSpec) : record.launchSpec
         self.id = record.id
         self.record = record
         self.panePool = panePool

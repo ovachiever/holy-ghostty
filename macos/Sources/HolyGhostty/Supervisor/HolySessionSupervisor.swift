@@ -259,6 +259,7 @@ final class HolySessionSupervisor {
         let restoredSessions = Self.inRosterOrder(presentRecords).map { record in
             HolySession(record: record, app: app,
                 deferRemoteAttachment: record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil,
+                attachOnly: true,
                 environment: sessionEnvironment)
         }
         let retainedArchivedSessions = snapshot.archivedSessions
@@ -515,7 +516,8 @@ final class HolySessionSupervisor {
             }
 
             seenSessionNames.insert(sessionName)
-            let record = record(archivedSession.record, applyingLiveLocalTmuxMetadata: metadata)
+            var record = record(archivedSession.record, applyingLiveLocalTmuxMetadata: metadata)
+            record.launchSpec = HolyTmuxCommandBuilder.attachmentLaunchSpec(record.launchSpec)
             AppDelegate.logger.notice(
                 "Holy Ghostty restore revived archived local tmux session \(sessionName, privacy: .public): session is live"
             )
@@ -598,6 +600,12 @@ final class HolySessionSupervisor {
         // asynchronous shared evidence can resolve their exact identity.
         if launchSpec.transport.isRemote { return .restore(record) }
 
+        // A local worker may have been closed from another client while this
+        // app retained its old launch record. Consume creation authority
+        // before recovery validation, including records with complete names.
+        var record = record
+        record.launchSpec = HolyTmuxCommandBuilder.attachmentLaunchSpec(launchSpec)
+
         let missingSessionName = tmux.sessionName?.holyTrimmed.nilIfEmpty == nil
         let missingSocketName = tmux.socketName?.holyTrimmed.nilIfEmpty == nil
         let missingRemoteDestination = launchSpec.transport.isRemote
@@ -630,7 +638,7 @@ final class HolySessionSupervisor {
         }
 
         var repairedRecord = record
-        var repairedLaunchSpec = launchSpec
+        var repairedLaunchSpec = record.launchSpec
         repairedLaunchSpec.transport = repairedLaunchSpec.transport.normalized
         repairedLaunchSpec.tmux = HolySessionTmuxSpec(
             socketName: discovered.tmuxSocketName,
@@ -802,7 +810,9 @@ final class HolySessionSupervisor {
         in state: HolySessionStoreState,
         userAction: Bool = false
     ) -> HolySessionCreationResult? {
-        guard let app = ghostty.app,
+        guard launchSpec.tmux?.createIfMissing == false,
+              launchSpec.tmux?.pendingCreateID == nil,
+              let app = ghostty.app,
               !state.sessions.contains(where: {
                   $0.id == archivedSession.sourceSessionID || (
                       HolyTmuxSessionKey(launchSpec: launchSpec) != nil
@@ -842,7 +852,7 @@ final class HolySessionSupervisor {
         launchSpec: HolySessionLaunchSpec,
         updatedAt: Date
     ) -> HolySessionRecord {
-        var restoredLaunchSpec = launchSpec
+        var restoredLaunchSpec = HolyTmuxCommandBuilder.attachmentLaunchSpec(launchSpec)
         let metadata = HolyTmuxSessionMetadataMerge.resolve(
             archivedSession.record.launchSpec,
             from: .stored(in: launchSpec)
@@ -881,8 +891,7 @@ final class HolySessionSupervisor {
     func reattach(
         _ session: HolySession,
         in state: HolySessionStoreState,
-        userAction: Bool = false,
-        attachOnly: Bool = false
+        userAction: Bool = false
     ) -> HolySessionStoreMutationResult? {
         guard let app = ghostty.app,
               let index = state.sessions.firstIndex(where: { $0.id == session.id }) else {
@@ -895,7 +904,7 @@ final class HolySessionSupervisor {
 
         var nextState = state
         nextState.sessions[index] = HolySession(
-            record: record, app: app, paneLaunchIsUserAction: userAction, attachOnly: attachOnly,
+            record: record, app: app, paneLaunchIsUserAction: userAction, attachOnly: true,
             environment: sessionEnvironment
         )
 

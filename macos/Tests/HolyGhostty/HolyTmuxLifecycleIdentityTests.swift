@@ -210,6 +210,27 @@ struct HolyTmuxLifecycleIdentityTests {
         #expect(HolyTmuxIdentityResolver.resolve(launchSpec: spec, among: [live]) == .notFound)
     }
 
+    @Test func workspaceLoadConsumesCreationAndInputAuthorityEvenWithACompleteName() throws {
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Closed worker")
+        spec.command = "claude 'Claim and build mn-fixture'"
+        spec.initialInput = "Do the assignment again\n"
+        spec.tmux = .init(socketName: "holy", sessionName: "closed-worker", createIfMissing: true)
+        let record = HolySessionRecord(launchSpec: spec)
+
+        // The server is still running, but the worker was closed on another
+        // client. The saved name is not permission to create it again.
+        let restored = try #require(HolySessionSupervisor.preflightRestoredRecordForTesting(
+            record, discoveredLocalSessions: []
+        ))
+        #expect(restored.launchSpec.tmux?.createIfMissing == false)
+        #expect(restored.launchSpec.initialInput == nil)
+        #expect(HolyTmuxCommandBuilder.command(for: restored.launchSpec)?.contains("new-session") == false)
+        #expect(HolyTmuxCommandBuilder.detachedCreateCommand(for: restored.launchSpec) == nil)
+        // Explicit creation/Restore keeps its separate command and authority.
+        #expect(record.launchSpec == spec)
+        #expect(HolyTmuxCommandBuilder.detachedCreateCommand(for: spec) != nil)
+    }
+
     @Test func restoreRepairsDiscoverableMissingNameBeforeSurfaceCreation() throws {
         let sessionID = UUID()
         var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")

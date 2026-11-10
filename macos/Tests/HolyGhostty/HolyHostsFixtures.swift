@@ -72,6 +72,7 @@ final class HolyHostsViewerScript {
         let behavior: Behavior
         /// Whether the viewer's command was allowed to create its session.
         let mayCreateSession: Bool?
+        let initialInput: String?
     }
 
     private(set) var launches: [Launch] = []
@@ -97,7 +98,8 @@ final class HolyHostsViewerScript {
                 let behavior = name.flatMap { behaviorBySessionName[$0] } ?? .stays
                 launches.append(.init(
                     sessionName: name, viewerID: viewerID, behavior: behavior,
-                    mayCreateSession: launchSpec.tmux?.createIfMissing
+                    mayCreateSession: launchSpec.tmux?.createIfMissing,
+                    initialInput: launchSpec.initialInput
                 ))
                 var config = Ghostty.SurfaceConfiguration()
                 config.command = behavior == .stays ? "/bin/sleep 600" : "/usr/bin/false"
@@ -271,7 +273,7 @@ final class HolyHostsServerScript: @unchecked Sendable {
     ) -> HolyHostsRestoreDependencies {
         HolyHostsRestoreDependencies(
             observeTarget: { [self] in await observe($0) },
-            observeRemoteTargets: { [self] targets, _ in
+            observeTargets: { [self] targets, _ in
                 lock.withLock { batchReads += 1 }
                 var observations: [String: HolyHostsTargetObservation] = [:]
                 for target in targets { observations[target.rowID] = await observe(target) }

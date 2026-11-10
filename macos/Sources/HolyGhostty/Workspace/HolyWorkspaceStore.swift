@@ -939,8 +939,7 @@ final class HolyWorkspaceStore: ObservableObject {
     private func repairAttachment(
         sessionID: UUID,
         remoteEvidence: HolyHostLinkEvidence? = nil,
-        userAction: Bool = false,
-        attachOnly: Bool = false
+        userAction: Bool = false
     ) async -> Bool {
         guard let session = sessions.first(where: { $0.id == sessionID }),
               canReattachSession(session) else { return false }
@@ -992,7 +991,7 @@ final class HolyWorkspaceStore: ObservableObject {
               currentSession.record.launchSpec.transport == intendedSpec.transport,
               currentSession.record.launchSpec.tmux == intendedSpec.tmux,
               let result = sessionSupervisor.reattach(
-                currentSession, in: currentSessionStoreState, userAction: userAction, attachOnly: attachOnly
+                currentSession, in: currentSessionStoreState, userAction: userAction
               ),
               let replacement = result.state.sessions.first(where: { $0.id == sessionID }),
               replacement.paneAttachmentQueued || replacement.surfaceView.surface != nil else {
@@ -2977,50 +2976,26 @@ final class HolyWorkspaceStore: ObservableObject {
         hosts.setBulkRestore(report)
         guard !requested.isEmpty else { return report }
 
-        if let host {
-            // Read this host once, check every exact identity, then enqueue
-            // all viewers. The pane pool bounds actual connection starts.
-            // Waiting for one viewer's final proof must not hold up the next
-            // session, nor require another full census per row after Clear.
-            let observations = await hostsRestore.observeRemoteTargets(
-                requested.map { HolyHostsRestoreTarget($0, on: host) }, host
-            )
-            let prepared = prepareHostsAttachments(requested, on: host, observations: observations)
-            await withTaskGroup(of: (String, HolyHostsRestoreOutcome).self) { group in
-                for next in requested {
-                    let observation = observations[next.id] ?? .unavailable("The host did not report this session.")
-                    group.addTask { @MainActor [weak self] in
-                        let outcome = await self?.restoreDiscoveredSession(
-                            next, on: host, observedTarget: observation, prepared: prepared[next.id]
-                        )
-                        return (next.id, outcome ?? .failed(.closedBeforeConnecting))
-                    }
-                }
-                while let (rowID, outcome) = await group.next() {
-                    report.record(outcome, for: rowID)
-                    if outcome.isSuccess { hosts.selection.remove(rowID) }
-                    hosts.setBulkRestore(report)
-                }
-            }
-            return report
-        }
-
-        // Local viewers use client counts, so keep their bounded admission.
-        let width = HolySSHPaneLaunchQueue.width
+        // One census per selected host/socket, one roster mutation and save.
+        // Final proof belongs to each viewer and never blocks another viewer
+        // from starting. The remote pane pool still bounds SSH admission.
+        let observations = await hostsRestore.observeTargets(
+            requested.map { HolyHostsRestoreTarget($0, on: host) }, host
+        )
+        let prepared = prepareHostsAttachments(requested, on: host, observations: observations)
         await withTaskGroup(of: (String, HolyHostsRestoreOutcome).self) { group in
-            var pending = requested.makeIterator()
-            func startNext() {
-                guard let next = pending.next() else { return }
+            for next in requested {
+                let observation = observations[next.id] ?? .unavailable("The host did not report this session.")
                 group.addTask { @MainActor [weak self] in
-                    let outcome = await self?.restoreDiscoveredSession(next, on: host)
+                    let outcome = await self?.restoreDiscoveredSession(
+                        next, on: host, observedTarget: observation, prepared: prepared[next.id]
+                    )
                     return (next.id, outcome ?? .failed(.closedBeforeConnecting))
                 }
             }
-            for _ in 0..<width { startNext() }
             while let (rowID, outcome) = await group.next() {
                 report.record(outcome, for: rowID)
                 if outcome.isSuccess { hosts.selection.remove(rowID) }
-                startNext()
                 hosts.setBulkRestore(report)
             }
         }
@@ -3220,13 +3195,13 @@ final class HolyWorkspaceStore: ObservableObject {
         let viewerID: UUID
     }
 
-    /// Adopt a census as one workspace mutation. Creating a session queues
-    /// its viewer; the main actor cannot start it until this synchronous
-    /// transaction has installed and saved the complete roster. Existing
-    /// viewers still take the ordinary identity/turnover path below.
+    /// Adopt a census as one workspace mutation. These specs attach only:
+    /// they cannot create a tmux session. Remote viewers enter the pane queue;
+    /// local viewers start directly. Publish and save the complete roster once.
+    /// Existing viewers still take the ordinary identity/turnover path below.
     private func prepareHostsAttachments(
         _ discovered: [HolyDiscoveredTmuxSession],
-        on host: HolyRemoteHostRecord,
+        on host: HolyRemoteHostRecord?,
         observations: [String: HolyHostsTargetObservation]
     ) -> [String: HostsPreparedAttachment] {
         persistenceBatchDepth += 1
@@ -3235,14 +3210,15 @@ final class HolyWorkspaceStore: ObservableObject {
         var events: [HolySessionEventDraft] = []
         var prepared: [String: HostsPreparedAttachment] = [:]
         for row in discovered {
-            let spec = remoteTmuxLaunchSpec(for: row, on: host)
+            let spec = host.map { remoteTmuxLaunchSpec(for: row, on: $0) } ?? localTmuxLaunchSpec(for: row)
             guard hostsRestoreTasks[row.id] == nil,
                   case .some(.present) = observations[row.id],
                   spec.tmux?.createIfMissing == false,
                   let key = HolyTmuxSessionKey(launchSpec: spec),
                   !state.sessions.contains(where: {
                       HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == key
-                          || ($0.record.launchSpec.transport.normalized.sshDestination == host.normalized().sshDestination
+                          || (host != nil && row.liveIdentity != nil
+                              && $0.record.launchSpec.transport.normalized.sshDestination == host?.normalized().sshDestination
                               && $0.record.launchSpec.tmux?.observedIdentity == row.liveIdentity)
                   }) else { continue }
 
@@ -3367,7 +3343,7 @@ final class HolyWorkspaceStore: ObservableObject {
         } else {
             // The server said the session is there. If it has gone by the time
             // the viewer runs, the viewer fails; it never makes a new session.
-            reconnected = await repairAttachment(sessionID: sessionID, userAction: true, attachOnly: true)
+            reconnected = await repairAttachment(sessionID: sessionID, userAction: true)
         }
         guard !reconnected else { return nil }
         // Only a reason this attempt produced. An older note on the row is

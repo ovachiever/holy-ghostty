@@ -565,6 +565,100 @@ struct HolyHostsRestoreTests {
         #expect(store.hostsRestoresInFlightForTesting == 0)
     }
 
+    @Test func reconnectCannotRecreateAWorkerOrReplayItsInitialInput() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let supervisor = HolySessionSupervisor(ghostty: fixture.host.ghostty, seedDefaultSession: false,
+            saveWorkspace: { _, _, _, _ in }, sessionEnvironment: fixture.viewers.environment)
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Previously created worker")
+        spec.tmux = .init(socketName: fixture.socket, sessionName: "closed-elsewhere", createIfMissing: true)
+        spec.initialInput = "Claim and build mn-fixture\n"
+        let original = HolySession(record: .init(launchSpec: spec),
+            app: try #require(fixture.host.ghostty.app), environment: fixture.viewers.environment)
+        #expect(fixture.viewers.launches.last?.mayCreateSession == true, "A fresh launch can still create")
+        let state = HolySessionStoreState(sessions: [original], savedTemplates: [], archivedSessions: [],
+            selectedSessionID: original.id, selectedArchivedSessionID: nil)
+        let result = try #require(supervisor.reattach(original, in: state))
+        #expect(result.state.sessions.first?.id == original.id)
+        #expect(fixture.viewers.launches.last?.mayCreateSession == false, "Every reconnect is attach-only")
+        #expect(fixture.viewers.launches.last?.initialInput == nil, "Reconnecting must not submit the assignment again")
+    }
+
+    @Test func localAttachAllStartsEveryViewerAndSavesOnceBeforeConfirmation() async throws {
+        let fixture = try HolyHostsStoreFixture(budget: .seconds(30))
+        defer { fixture.close() }
+        let store = fixture.store
+        let rows = (0..<24).map { fixture.local("local-batch-\($0)") }
+        let returning = rows.map { row -> HolyArchivedSession in
+            var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: row.sessionName)
+            spec.note = "Keep my note"
+            spec.initialInput = "Old launch input must not be replayed\n"
+            spec.tmux = .init(socketName: fixture.socket, sessionName: row.sessionName, createIfMissing: true)
+            let record = HolySessionRecord(launchSpec: spec)
+            return .init(sourceSessionID: record.id, record: record, phase: .completed, preview: "", signals: [],
+                commandTelemetry: .empty, budgetTelemetry: .empty, runtimeTelemetry: .empty, gitSnapshot: nil,
+                lastKnownWorkingDirectory: nil, lastActivityAt: .distantPast)
+        }
+        store.applySessionStoreStateForTesting(.init(sessions: [], savedTemplates: [], archivedSessions: returning,
+            selectedSessionID: nil, selectedArchivedSessionID: nil))
+        store.hosts.setSessions(rows, for: .local)
+        for row in rows { fixture.server.script(row.id, .present(attachedClientCount: 0), .present(attachedClientCount: 1)) }
+        let gates = rows.map { fixture.server.hold($0.id, fromAnswer: 1) }
+        defer { gates.forEach { $0.open() } }
+        let before = fixture.savedSnapshots
+        let began = ContinuousClock.now
+        let task = Task { await store.restoreDiscoveredSessions(rows + [rows[0]], on: nil) }
+        #expect(await holyHostsWait { fixture.viewers.launches.count == rows.count },
+            "An unconfirmed first wave must not delay the remaining local attachments")
+        print("LOCAL ATTACH before confirmation: \(fixture.viewers.launches.count) viewers in \(began.duration(to: .now))")
+        #expect(fixture.savedSnapshots - before == 1, "One roster write, including archived history")
+        #expect(fixture.server.batchReadCount == 1)
+        #expect(Set(store.sessions.map(\.id)) == Set(returning.map(\.sourceSessionID)))
+        #expect(store.sessions.allSatisfy { $0.record.launchSpec.note == "Keep my note" })
+        #expect(fixture.viewers.launches.allSatisfy { $0.mayCreateSession == false && $0.initialInput == nil })
+        #expect(store.hosts.bulkRestore?.finishedCount == 0, "Starting a viewer is not attachment proof")
+        #expect(!store.restorePresented, "Attach must not invoke crash restoration")
+        gates.forEach { $0.open() }
+        let report = await task.value
+        #expect(report.isCompleteSuccess)
+        #expect(report.requestedCount == rows.count)
+        #expect(fixture.viewers.launches.count == rows.count)
+    }
+
+    @Test func localCensusReadsEachSocketOnceAndKeepsTheirFailuresSeparate() async throws {
+        let hostID = UUID()
+        func row(_ name: String, socket: String?) -> HolyDiscoveredTmuxSession {
+            .init(hostID: hostID, hostLabel: "This Mac", hostDestination: "localhost",
+                tmuxSocketName: socket, sessionName: name, title: nil, runtimeRawValue: nil, objective: nil,
+                workingDirectory: nil, bootstrapCommand: nil, taskTitle: nil, taskSource: nil, gitSummary: nil,
+                attachedClientCount: socket == nil ? 1 : 2, windowCount: 1, discoveredAt: .now)
+        }
+        // Names overlap on purpose. A row on one server must never be
+        // satisfied by the same name on another server.
+        let rows = [row("same-name", socket: nil), row("second", socket: nil),
+                    row("same-name", socket: "holy"), row("second", socket: "holy")]
+        let targets = rows.map { HolyHostsRestoreTarget($0, on: nil) }
+        let reads = HolyHostsDeliveryLog()
+        let result = await HolyHostsRestoreDependencies.observeLocalTargets(targets) { target in
+            reads.record(target.socketName ?? "default")
+            return rows
+        }
+        #expect(reads.recorded.sorted() == ["default", "holy"])
+        for row in rows { #expect(result[row.id] == .present(attachedClientCount: row.attachedClientCount)) }
+
+        let partial = await HolyHostsRestoreDependencies.observeLocalTargets(targets) { target in
+            if target.socketName == nil { throw NSError(domain: "fixture-unavailable", code: 1) }
+            return rows
+        }
+        for row in rows where row.tmuxSocketName == "holy" { #expect(partial[row.id] == .present(attachedClientCount: 2)) }
+        for row in rows where row.tmuxSocketName == nil {
+            guard case .some(.unavailable) = partial[row.id] else {
+                Issue.record("An unavailable default socket must not borrow the holy socket's rows")
+                continue
+            }
+        }
+    }
+
     @Test func fiftyRemoteAttachmentsDoNotWaitForTheFirstViewersFinalProof() async throws {
         let fixture = try HolyHostsStoreFixture(budget: .seconds(30))
         defer { fixture.close() }

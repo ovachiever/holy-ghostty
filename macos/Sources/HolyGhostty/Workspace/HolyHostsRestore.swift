@@ -286,9 +286,9 @@ struct HolyHostsRestoreDependencies {
     /// What the server says about the target now. Asked before a restore acts,
     /// and again as the evidence that a local viewer attached.
     var observeTarget: @Sendable (HolyHostsRestoreTarget) async -> HolyHostsTargetObservation
-    /// One current census for the entire remote batch. Each target is still
-    /// judged against its exact incarnation and its own socket's coverage.
-    var observeRemoteTargets: @Sendable ([HolyHostsRestoreTarget], HolyRemoteHostRecord) async -> [String: HolyHostsTargetObservation]
+    /// One current census per host/socket for the batch. Each target is still
+    /// judged against its identity and its own socket's coverage.
+    var observeTargets: @Sendable ([HolyHostsRestoreTarget], HolyRemoteHostRecord?) async -> [String: HolyHostsTargetObservation]
     /// Host Link's proof for one exact remote viewer: `attached` when its
     /// client is on the session.
     var remoteViewerStatus: @Sendable (_ route: String, HolyHostLinkSessionIdentity, _ viewer: UUID) async throws -> String
@@ -306,7 +306,10 @@ struct HolyHostsRestoreDependencies {
     static var production: HolyHostsRestoreDependencies {
         .init(
             observeTarget: { await observe($0) },
-            observeRemoteTargets: { await observeRemote($0, on: $1) },
+            observeTargets: { targets, host in
+                if let host { return await observeRemote(targets, on: host) }
+                return await observeLocalTargets(targets)
+            },
             remoteViewerStatus: { route, identity, viewer in
                 try await HolyHostLinkHostsAdapter.routes
                     .inspectViewer(route: route, identity: identity, viewer: viewer)["status"] ?? ""
@@ -316,6 +319,45 @@ struct HolyHostsRestoreDependencies {
             confirmationPollInterval: .seconds(HolyHostLinkRegistry.observationReuseInterval),
             sleep: { try? await Task.sleep(for: $0) }
         )
+    }
+
+    private struct LocalSocket: Hashable {
+        let hostID: UUID
+        let name: String
+    }
+
+    /// Local Attach All needs no per-session shell, metadata inspection or
+    /// Git read before opening viewers. A failed socket affects only its rows.
+    static func observeLocalTargets(
+        _ targets: [HolyHostsRestoreTarget],
+        read: @escaping @Sendable (HolyHostsRestoreTarget) async throws -> [HolyDiscoveredTmuxSession] = { target in
+            try await HolyRemoteTmuxDiscoveryService.shared.discoverLocalIdentitySessionsThrowing(
+                hostID: target.hostID, hostLabel: target.hostLabel,
+                tmuxSocketName: target.socketName ?? "default",
+                timeout: HolyWorkspaceStore.lifecycleIdentityBudget, includeHiddenSessions: true
+            )
+        }
+    ) async -> [String: HolyHostsTargetObservation] {
+        let local = targets.filter { $0.route == nil }
+        let sockets = Dictionary(grouping: local) { LocalSocket(hostID: $0.hostID, name: $0.socketName ?? "default") }
+        var observations = Dictionary(uniqueKeysWithValues: targets.filter { $0.route != nil }.map {
+            ($0.rowID, HolyHostsTargetObservation.unavailable("This row belongs to a remote host."))
+        })
+        await withTaskGroup(of: [String: HolyHostsTargetObservation].self) { group in
+            for rows in sockets.values {
+                guard let first = rows.first else { continue }
+                group.addTask {
+                    do {
+                        let sessions = try await read(first)
+                        return Dictionary(uniqueKeysWithValues: rows.map { ($0.rowID, observation(of: $0, among: sessions)) })
+                    } catch {
+                        return Dictionary(uniqueKeysWithValues: rows.map { ($0.rowID, .unavailable(error.localizedDescription)) })
+                    }
+                }
+            }
+            for await result in group { observations.merge(result) { _, newer in newer } }
+        }
+        return observations
     }
 
     private static func observeRemote(
@@ -416,7 +458,10 @@ struct HolyHostsRestoreDependencies {
         of target: HolyHostsRestoreTarget,
         among sessions: [HolyDiscoveredTmuxSession]
     ) -> HolyHostsTargetObservation {
-        let matches = sessions.filter { $0.sessionName == target.sessionName }
+        let matches = sessions.filter {
+            $0.hostID == target.hostID && ($0.tmuxSocketName ?? "default") == (target.socketName ?? "default")
+                && $0.sessionName == target.sessionName
+        }
         guard let match = matches.first else { return .absent }
         guard matches.count == 1 else {
             return .unavailable("More than one session answered to this name.")

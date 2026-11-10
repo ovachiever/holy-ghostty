@@ -3,6 +3,17 @@ import Darwin
 import GhosttyKit
 
 enum HolyTmuxCommandBuilder {
+    /// A saved launch describes the worker, but does not authorize recreating
+    /// it or resubmitting its prompt. Only explicit creation/Restore uses the
+    /// original creation spec. Reconnect and workspace loading use this copy.
+    static func attachmentLaunchSpec(_ launchSpec: HolySessionLaunchSpec) -> HolySessionLaunchSpec {
+        guard launchSpec.tmux != nil else { return launchSpec }
+        var copy = launchSpec
+        copy.tmux?.createIfMissing = false
+        copy.initialInput = nil
+        return copy
+    }
+
     static func realizedLaunchSpec(_ launchSpec: HolySessionLaunchSpec) -> HolySessionLaunchSpec {
         var copy = launchSpec
         copy.transport = copy.transport.normalized
