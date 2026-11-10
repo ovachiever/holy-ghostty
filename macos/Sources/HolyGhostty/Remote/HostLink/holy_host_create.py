@@ -163,7 +163,7 @@ def host_session_create(operation, reconcile=False):
 
 def creation_dispatch(operation, prefix, payload, operation_id, digest, directory):
     args = operation.request["args"]
-    argv = prefix + ["new-session", "-d", "-P", "-F", "#{session_id}", "-s", args["name"], "-c", directory]
+    argv = ["new-session", "-d", "-P", "-F", "#{session_id}", "-s", args["name"], "-c", directory]
     environment = dict(payload["environment"])
     environment.update(HOLY_CREATE_OPERATION_ID=operation_id, HOLY_CREATE_DIGEST=digest,
                        HOLY_CREATE_ID=args["creation_id"], HOLY_SESSION_RECORD_ID=args["holy_session_id"])
@@ -172,4 +172,11 @@ def creation_dispatch(operation, prefix, payload, operation_id, digest, director
     for key, value in sorted(environment.items()):
         argv += ["-e", key + "=" + value]
     argv.append(creation_script(operation, payload, operation_id, digest))
-    operation.command(argv, mutation=True)  # No -A, has-session-or-create, or attach.
+    # tmux's command message is only ~16 KiB, including all arguments. The
+    # journal plus an ordinary Board brief can exceed it. Stream the same
+    # literal new-session command through tmux's native stdin source reader;
+    # it is not a shell command, a truncation, or a second creation attempt.
+    # start-server allows this one admitted creation on an absent socket.
+    # On an existing server it is a no-op, preserving every hosted session.
+    operation.command(prefix + ["start-server", ";", "source-file", "-"], mutation=True,
+                      input_data=(shlex.join(argv) + "\n").encode("utf-8"))

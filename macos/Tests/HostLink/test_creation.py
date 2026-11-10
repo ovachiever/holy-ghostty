@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import uuid
 
@@ -38,7 +39,7 @@ class CreationTests(unittest.TestCase):
             # Inject only the failed cleanup-verification report, after the
             # real owned CLI is reaped. No fixture orphan is left behind.
             source = helper_source().replace(b'                        self.reaped += 1', b'''                        self.reaped += 1
-                if "new-session" in argv:
+                if "source-file" in argv:
                     self.block_mutations(process.pid)
                     raise LinkError("child_cleanup_failed", "cleanup")''')
             helper = AgentProcess(environment=env, source=source)
@@ -99,7 +100,7 @@ class CreationTests(unittest.TestCase):
             # after tmux emits the newly created session ID. Real cleanup runs.
             fixture.run("kill-server")
             source = helper_source().replace(b'args["socket"] == "holy"', ('args["socket"] == ' + repr(fixture.name)).encode())
-            source = source.replace(b'                        on_bytes(block)', b'''                        if "new-session" in argv:
+            source = source.replace(b'                        on_bytes(block)', b'''                        if "source-file" in argv:
                             raise LinkError("fixture_reply_lost", "child")
                         on_bytes(block)''')
             helper = AgentProcess(environment=env, source=source)
@@ -260,6 +261,142 @@ class CreationTests(unittest.TestCase):
                 if master is not None:
                     os.close(master)
                 helper.close(); fixture.close()
+
+
+class CreationPayloadTests(unittest.TestCase):
+    """Real typed creation with Board-sized payloads; no server/session kills."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(prefix="holy-create-payload-")
+        self.addCleanup(self.folder.cleanup)
+        self.home = Path(self.folder.name)
+        self.finished = self.home / "finished"
+        self.socket = "holy-create-payload-" + uuid.uuid4().hex[:12]
+        self.tmux = shutil.which("tmux")
+        self.assertIsNotNone(self.tmux)
+        self.env = dict(agent.clean_environment(), HOME=str(self.home),
+            HOLY_HOST_STATE_DATABASE=str(self.home / "journal.sqlite"), LC_ALL="en_US.UTF-8")
+        self.prefix = [self.tmux, "-N", "-L", self.socket]
+        program = ("import pathlib,time; end=time.monotonic()+30\n"
+            f"while not pathlib.Path({str(self.finished)!r}).exists() and time.monotonic()<end: time.sleep(.02)")
+        self.hold = "exec " + shlex.join([sys.executable, "-c", program])
+        self.addCleanup(self.finish_fixture)
+        # Exercise the managed-server config on this UUID-owned socket only.
+        self.source = helper_source().replace(b'args["socket"] == "holy"',
+            ('args["socket"] == ' + repr(self.socket)).encode())
+        self.helper = AgentProcess(environment=self.env, source=self.source)
+        self.addCleanup(lambda: self.helper.close())
+
+    def finish_fixture(self):
+        self.finished.touch()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = subprocess.run(self.prefix + ["list-sessions"], env=self.env, capture_output=True, timeout=2)
+            if result.returncode != 0:
+                return
+            time.sleep(.02)
+        self.fail("private fixture did not exit naturally")
+
+    def payload(self):
+        context = operation_result(self.helper, 1, "session.createContext", {})
+        args = dict(socket=self.socket, name="board-worker", uid=context["uid"],
+            host_boot_id=context["host_boot_id"], creation_id=str(uuid.uuid4()), holy_session_id=str(uuid.uuid4()))
+        # A real Board brief plus the bundled journal crossed tmux's 16 KiB
+        # command frame. Include tmux/shell syntax to prove literal transport.
+        self.brief = ("Claim this track's children in order. $HOME ; #{pid} ") * 60 + '\n%if 1\n"quoted" \\ Ω'
+        self.command = "printf '%s' " + shlex.quote(self.brief) + " > received; printf 'started\\n' >> launches; " + self.hold
+        payload = dict(runtime="shell", command=self.command, initial_input="", directory=str(self.home),
+            title="Board 'track' ; $HOME #{pid}", objective="Claim and build mn-5db142", task_title="", task_source="",
+            transport_target="fixture", note=base64.b64encode(b"mn-5db142").decode(), note_stamp="100",
+            journal_timeout_ms="5000", environment={"HOME": str(self.home), "HOLY_FIXTURE_TEXT": self.brief})
+        operation = types.SimpleNamespace(request={"args": args},
+            collector=types.SimpleNamespace(tmux=self.tmux, environment=self.env))
+        self.assertGreater(len(agent.creation_script(operation, payload, str(uuid.uuid4()), "0" * 64).encode()), 16384)
+        return args, json.dumps(payload, sort_keys=True).encode()
+
+    def assert_started_once(self, result):
+        self.assertEqual(result["status"], "applied")
+        deadline = time.monotonic() + 3
+        while not (self.home / "launches").exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual((self.home / "launches").read_text().splitlines(), ["started"])
+        self.assertEqual((self.home / "received").read_text(), self.brief)
+        command = subprocess.check_output(self.prefix + ["show-option", "-qv", "-t", result["session_id"],
+            "@holy_command"], env=self.env, timeout=2).decode().removesuffix("\n")
+        self.assertEqual(command, self.command)
+        environment = subprocess.check_output(self.prefix + ["show-environment", "-t", result["session_id"],
+            "HOLY_FIXTURE_TEXT"], env=self.env, timeout=2).decode().removesuffix("\n")
+        self.assertEqual(environment, "HOLY_FIXTURE_TEXT=" + self.brief)
+
+    def test_board_sized_creation_on_a_fresh_managed_server(self):
+        args, body = self.payload()
+        identity = str(uuid.uuid4())
+        result = operation_result(self.helper, 2, "session.create", args, operation_id=identity, order=1, body=body)
+        self.assert_started_once(result)
+        self.assertEqual(subprocess.check_output(self.prefix + ["show-option", "-gv", "mouse"], env=self.env).strip(), b"on")
+        self.assertEqual(operation_result(self.helper, 3, "session.create", args,
+            operation_id=identity, order=1, body=body), result)
+        changed = json.loads(body); changed["command"] = "touch MUST_NOT_RUN"
+        with self.assertRaises(agent.LinkError) as conflict:
+            operation_result(self.helper, 4, "session.create", args, operation_id=identity, order=1,
+                body=json.dumps(changed).encode())
+        self.assertEqual(conflict.exception.code, "conflict")
+        self.assertFalse((self.home / "MUST_NOT_RUN").exists())
+
+    def test_board_sized_creation_preserves_an_existing_session(self):
+        subprocess.check_call([self.tmux, "-L", self.socket, "-f", "/dev/null", "new-session", "-d",
+            "-s", "existing-fixture", self.hold], env=self.env)
+        before = subprocess.check_output(self.prefix + ["list-panes", "-a", "-F", "#{pane_id}|#{pane_pid}"], env=self.env)
+        args, body = self.payload()
+        result = operation_result(self.helper, 2, "session.create", args, operation_id=str(uuid.uuid4()), order=1, body=body)
+        self.assert_started_once(result)
+        after = subprocess.check_output(self.prefix + ["list-panes", "-t", "=existing-fixture:", "-F", "#{pane_id}|#{pane_pid}"], env=self.env)
+        self.assertEqual(after, before)
+        self.assertEqual(len(subprocess.check_output(self.prefix + ["list-sessions"], env=self.env).splitlines()), 2)
+
+    def test_lost_reply_reconciles_large_creation_without_starting_twice(self):
+        self.helper.close()
+        source = self.source.replace(b'            result = self.execute()', b'''            result = self.execute()
+            if self.request["op"] == "session.create":
+                raise LinkError("fixture_reply_lost", "operation")''')
+        self.helper = AgentProcess(environment=self.env, source=source)
+        args, body = self.payload()
+        identity = str(uuid.uuid4())
+        with self.assertRaises(agent.LinkError) as lost:
+            operation_result(self.helper, 2, "session.create", args, operation_id=identity, order=1, body=body)
+        self.assertEqual(lost.exception.code, "outcome_unknown")
+        self.helper.close(); self.helper = AgentProcess(environment=self.env, source=self.source)
+        result = operation_result(self.helper, 1, "mutation.reconcile", dict(args,
+            original_op="session.create", original_operation_id=identity), body=body)
+        self.assert_started_once(result)
+        self.assertEqual(len(subprocess.check_output(self.prefix + ["list-sessions"], env=self.env).splitlines()), 1)
+
+    def test_unknown_creation_without_markers_cannot_be_replayed(self):
+        args, body = self.payload()
+        with self.assertRaises(agent.LinkError) as unknown:
+            operation_result(self.helper, 2, "mutation.reconcile", dict(args,
+                original_op="session.create", original_operation_id=str(uuid.uuid4())), body=body)
+        self.assertEqual(unknown.exception.code, "outcome_unknown")
+        self.assertNotEqual(subprocess.run(self.prefix + ["list-sessions"], env=self.env, capture_output=True).returncode, 0)
+        self.assertFalse((self.home / "launches").exists())
+
+    def test_transient_cli_failure_preserves_created_worker_and_reconciles(self):
+        self.helper.close()
+        # Interrupt only the owned CLI after new-session's stdout arrives.
+        # Its cleanup must not signal the server or the hosted program.
+        source = self.source.replace(b'                        on_bytes(block)', b'''                        if "source-file" in argv:
+                            raise LinkError("fixture_reply_lost", "child")
+                        on_bytes(block)''')
+        self.helper = AgentProcess(environment=self.env, source=source)
+        args, body = self.payload()
+        identity = str(uuid.uuid4())
+        with self.assertRaises(agent.LinkError) as lost:
+            operation_result(self.helper, 2, "session.create", args, operation_id=identity, order=1, body=body)
+        self.assertEqual(lost.exception.code, "outcome_unknown")
+        self.helper.close(); self.helper = AgentProcess(environment=self.env, source=self.source)
+        result = operation_result(self.helper, 1, "mutation.reconcile", dict(args,
+            original_op="session.create", original_operation_id=identity), body=body)
+        self.assert_started_once(result)
 
 
 class AttachmentLocaleTests(unittest.TestCase):

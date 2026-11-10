@@ -387,6 +387,17 @@ visible receipt and cannot stop the hosted program. The managed config is the
 same bundled resource for local and remote creation; it is applied on the actual
 remote host only when a new managed server starts.
 
+Creation streams the quoted `new-session` command through `source-file -` on
+the owned tmux child's stdin. The command frame contains only
+`start-server ; source-file -`: tmux's roughly 16 KiB command-message limit
+must not become a limit on an ordinary Board brief plus the bundled journal.
+The input is owned by the existing child supervisor and preserves literal
+arguments, environment markers, the launch payload and the single creation
+attempt. `start-server` is a no-op for an existing server and permits a new
+server only on this already-admitted creation path. Reconciliation never
+enters that path. The OS limits on actually launching the hosted program still
+apply; no payload is silently truncated.
+
 A reply includes exact socket/server/session coordinates after the ready marker.
 The workspace persists that binding before asking for a fresh shared observation
 and creating an attachment. Restored pending rows reconcile the original operation;

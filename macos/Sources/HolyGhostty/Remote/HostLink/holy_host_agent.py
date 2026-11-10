@@ -863,7 +863,7 @@ class Operation:
                 pass
         raise LinkError("canceled", "operation")
 
-    def command(self, arguments, mutation=False):
+    def command(self, arguments, mutation=False, input_data=None):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise LinkError("deadline_before_start", "operation")
@@ -874,7 +874,7 @@ class Operation:
             self.dispatched = True
         result = bytearray()
         self.collector.children.run(arguments, self.cancel, remaining, result.extend,
-                                    self.collector.environment, total_budget=True)
+                                    self.collector.environment, total_budget=True, input_data=input_data)
         return result.decode("utf-8", "strict")
 
     @staticmethod
