@@ -7,7 +7,7 @@ base_commit: 31fa4a6ca4cabe67ddb38d6115acf92e9382f7b8
 scope: 'Terminal responsiveness: incremental background saves, stable roster and nonblocking Git reads'
 inputs:
 - .dev/terminal-interactivity-20261109/investigation.md
-binding: sha256:96a4780b23792d60d258079fcd03b407cd256d997da5544f4d53588d25fcbb71
+binding: sha256:a88ee6594445d986183ea49d6f36db2551c102bb0d78628c7e7d67210a4e30ad
 ---
 
 # Handoff: Terminal responsiveness: incremental background saves, stable roster and nonblocking Git reads
@@ -46,3 +46,13 @@ Source `21e64b7f1b45bf74554d6d70bc9504b33256bd55` is implemented, tested and ins
 Receipt: `.dev/terminal-interactivity-20261109/implementation-receipt.md`. Test results, artifact hashes and preservation checks are beside it under `verification/`. The saved 75 MB comprises changed-file lists, not repository content. Active copies would regenerate after removal; archived copies retain captured status, so both were preserved.
 
 Status: ready for user acceptance, still in_progress. Erik will test normal typing and scrolling. Implementation complete; measured user-facing responsiveness remains unverified. Older mn-490160 is not self-closed here.
+
+## User acceptance finding and correction, 2026-11-09
+
+Erik reported partial improvement but seconds-long session switches with all throbbers pausing. Read-only samples of his MacBook caught `handleRosterSelect`, selected-session seen marking and incoming agent-state updates waiting on synchronous workspace saves. The first implementation missed these direct UI paths.
+
+Correction `d91a172a1fc25737a90e0ed364144d7f5f5772bf` queues those UI/status saves and coalesces pending value snapshots while preserving all event receipts and explicit lifecycle/quit durability barriers. Both new UI-path tests fail against the shipped store and pass on the correction. Executed: 73 navigation/Hosts tests, 50 durability/attention/layout tests, and 9 source checks. No workload simulation or live tmux operation.
+
+Receipt: `.dev/terminal-regression-20261109/review-and-correction.md`, with raw read-only samples, red/green xcresult bundles and exact input hashes beside it. The signed universal ReleaseLocal replacement is installed and running on the Studio; all 7 pre-existing tmux servers, 51 sessions and 51 panes retained identical identities. The signed MacBook copy is exported as `Transfer/Holy-Session-Switch-d91a172a1/Holy-Ghostty-d91a172a1.zip`. No remote installation occurred.
+
+This supersedes the earlier implication that the complete responsiveness goal had been met. The confirmed blocking paths are corrected and tested. Status remains in_progress until Erik's normal-use acceptance; no self-close, push or PR.
