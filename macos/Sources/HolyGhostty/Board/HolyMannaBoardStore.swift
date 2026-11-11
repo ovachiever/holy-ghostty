@@ -23,6 +23,18 @@ struct HolyMannaWorkerConvergence {
     var timeout: Duration = .seconds(60)
 }
 
+/// The one line a link search owns on the board sheet: what it is doing, or
+/// how it ended when it did not reach a board. It is separate from the
+/// focused board's own read failure, which every live read rewrites: the
+/// outcome of a click must not be erased by the refusal of the directory
+/// the click started from (mn-8993cd).
+struct HolyMannaLinkNotice: Equatable, Sendable {
+    let text: String
+    let isSearching: Bool
+    /// When the search began: the seconds a waiting line counts from.
+    let since: Date
+}
+
 @MainActor
 final class HolyMannaBoardModeStore: ObservableObject {
     @Published private(set) var isPresented = false {
@@ -128,9 +140,16 @@ final class HolyMannaBoardModeStore: ObservableObject {
     private var digestFailures: [String: String] = [:]
     private var itemLinkTask: Task<Void, Never>?
     private var itemLinkGeneration = UUID()
-    private var linkedItemID: String?
+    /// The id the board is showing a link search for. Its notice lives and
+    /// dies with it.
+    private var linkedItemID: String? {
+        didSet {
+            if linkedItemID == nil, linkNotice != nil { linkNotice = nil }
+        }
+    }
     private var linkAllowsSelection = false
     @Published private(set) var isResolvingItemLink = false
+    @Published private(set) var linkNotice: HolyMannaLinkNotice?
 
     init(
         client: HolyMannaBoardClient = .init(),
@@ -365,6 +384,8 @@ final class HolyMannaBoardModeStore: ObservableObject {
     func selectEstateBoard(_ board: HolyMannaEstateBoard) {
         guard board.exists else { return }
         cancelItemLink()
+        // The board was chosen by hand: the search's question is answered.
+        linkNotice = nil
         linkAllowsSelection = true
         let next = context.selecting(boardRoot: board.root)
         if next != context {
@@ -393,6 +414,12 @@ final class HolyMannaBoardModeStore: ObservableObject {
 
     /// Navigation only. The shipped Claim & build button owns confirmation and
     /// dispatch; reading scrollback must never request a mutation or a worker.
+    ///
+    /// The origin is where the click happened, not where the answer must be:
+    /// an id cited in one repository's session can live on another board of
+    /// the same host, and a session can sit in a directory that holds no
+    /// board at all. The search stays on the originating host, lands only on
+    /// a match proven unique, and otherwise says what it found.
     func openItemLink(_ id: String, from origin: HolyMannaBoardContext) {
         guard HolyMannaLink.isIdentifier(id) else { return }
         cancelItemLink()
@@ -409,19 +436,28 @@ final class HolyMannaBoardModeStore: ObservableObject {
         selectedPeerID = nil
         pendingMutation = nil
         pendingDispatch = nil
-        dispatchNotice = "Finding \(id)…"
+        let since = Date.now
+        showLinkSearch("Finding \(id)…", since: since)
         isResolvingItemLink = true
         requestGrepFocus()
         let generation = itemLinkGeneration
         itemLinkTask = Task { [weak self, client] in
             do {
-                let result = try await HolyMannaBoardLinkResolver(client: client).resolve(id, from: origin)
+                let result = try await HolyMannaBoardLinkResolver(client: client).resolve(id, from: origin) { [weak self] progress in
+                    await self?.applyItemLinkProgress(
+                        progress, id: id, origin: origin, generation: generation, since: since
+                    )
+                }
                 guard let self, self.itemLinkGeneration == generation, self.isPresented else { return }
-                self.isResolvingItemLink = false
                 if let estate = result.estate { self.applyEstate(.success(estate)) }
                 if result.matches.count == 1, let payload = result.matches.first,
                    let item = payload.item(id: id) {
+                    // The destination is published in one turn: context,
+                    // rows and selection together. A read of the origin that
+                    // finishes later is keyed to the origin and cannot
+                    // replace it (`applyState` keeps only the current key).
                     let target = origin.selecting(boardRoot: payload.root)
+                    self.isResolvingItemLink = false
                     self.context = target
                     self.surface = .board
                     self.linkAllowsSelection = true
@@ -429,23 +465,20 @@ final class HolyMannaBoardModeStore: ObservableObject {
                     self.boardFilter = item.effective == "done" ? .done : .all
                     self.applyState(.success(payload), for: target, key: Self.cacheKey(target))
                     self.dispatchNotice = nil
+                    self.linkNotice = nil
                 } else {
-                    self.selectedItemID = nil
-                    self.dispatchNotice = result.matches.isEmpty
-                        ? "No item \(id) was found. Search the board or choose another board from estate."
-                        : "\(id) exists on \(result.matches.map(\.name).joined(separator: ", ")). Choose its board from estate."
-                    if let notice = self.dispatchNotice { self.showToast(notice) }
-                    if self.state == nil { self.boardFailure = self.dispatchNotice }
-                    self.requestGrepFocus()
+                    self.endItemLinkWithoutDestination(
+                        result.matches.isEmpty
+                            ? Self.notFoundNotice(id, result: result, origin: origin)
+                            : "\(id) exists on \(result.matches.map(\.name).joined(separator: ", ")). Choose its board from estate.",
+                        since: since
+                    )
                 }
             } catch {
                 guard let self, self.itemLinkGeneration == generation, self.isPresented else { return }
-                self.isResolvingItemLink = false
-                self.selectedItemID = nil
-                self.dispatchNotice = "Could not resolve \(id): \(error.localizedDescription)"
-                if let notice = self.dispatchNotice { self.showToast(notice) }
-                if self.state == nil { self.boardFailure = self.dispatchNotice }
-                self.requestGrepFocus()
+                self.endItemLinkWithoutDestination(
+                    "Could not resolve \(id): \(error.localizedDescription)", since: since
+                )
             }
         }
     }
@@ -454,7 +487,63 @@ final class HolyMannaBoardModeStore: ObservableObject {
         itemLinkTask?.cancel()
         itemLinkTask = nil
         itemLinkGeneration = UUID()
+        // A search that was stopped is no longer looking.
+        if let notice = linkNotice, notice.isSearching {
+            if dispatchNotice == notice.text { dispatchNotice = nil }
+            linkNotice = nil
+        }
         isResolvingItemLink = false
+    }
+
+    private func showLinkSearch(_ text: String, since: Date) {
+        dispatchNotice = text
+        linkNotice = .init(text: text, isSearching: true, since: since)
+    }
+
+    /// A full search reads every registered board, and one board's read can
+    /// take half a minute. The line says what is being read while it waits.
+    private func applyItemLinkProgress(
+        _ progress: HolyMannaBoardLinkProgress,
+        id: String,
+        origin: HolyMannaBoardContext,
+        generation: UUID,
+        since: Date
+    ) {
+        guard itemLinkGeneration == generation, isPresented, isResolvingItemLink else { return }
+        let host = origin.remoteHost ?? "this Mac"
+        switch progress {
+        case .readingEstate:
+            showLinkSearch("Finding \(id): reading the boards registered on \(host)…", since: since)
+        case let .readingBoards(answered, total):
+            showLinkSearch("Finding \(id): \(answered) of \(total) other boards on \(host) read…", since: since)
+        }
+    }
+
+    /// The search ended without a board to land on. The origin stays on
+    /// screen with the reason; nothing is selected and nothing is guessed.
+    private func endItemLinkWithoutDestination(_ notice: String, since: Date) {
+        isResolvingItemLink = false
+        selectedItemID = nil
+        dispatchNotice = notice
+        linkNotice = .init(text: notice, isSearching: false, since: since)
+        showToast(notice)
+        // A session without a directory never starts a board read, so no
+        // read will ever replace the waiting line. Say why instead.
+        if state == nil, context.boardRoot == nil {
+            boardFailure = HolyMannaBoardClientError.noFocusedBoard.localizedDescription
+        }
+        requestGrepFocus()
+    }
+
+    private static func notFoundNotice(
+        _ id: String,
+        result: HolyMannaBoardLinkResolution,
+        origin: HolyMannaBoardContext
+    ) -> String {
+        let count = result.readRoots.count
+        let boards = count == 1 ? "the 1 board" : "the \(count) boards"
+        return "No item \(id) was found on \(boards) read on \(origin.remoteHost ?? "this Mac")."
+            + " Search this board or choose another from estate."
     }
 
     func requestGrepFocus() {

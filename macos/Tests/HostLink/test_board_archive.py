@@ -115,6 +115,44 @@ class BoardArchiveTests(unittest.TestCase):
             finally:
                 helper.close()
 
+    def test_board_state_types_an_absent_board_and_carries_an_uninitialized_refusal(self):
+        # mn-8993cd. Holy's Board client reads exactly this failure as "no board
+        # in that directory" (HolyMannaBoardClient.isAbsentBoardReply) and a
+        # Manna-id link then searches the host's other boards. A directory
+        # whose .manna exists but was never initialized passes the open and
+        # answers in the real CLI's own words instead.
+        binary = shutil.which("agent-do")
+        self.assertIsNotNone(binary)
+        with tempfile.TemporaryDirectory(prefix="holy-board-absent-") as folder:
+            home = Path(folder)
+            env = {key: value for key, value in os.environ.items() if key in ("PATH", "TMPDIR", "USER", "LOGNAME", "LANG")}
+            env["HOME"] = folder
+            umbrella = home / "Custom-Coding"
+            umbrella.mkdir()
+            uninitialized = home / "registered"
+            (uninitialized / ".manna").mkdir(parents=True)
+            # The premise: a directory with no board, a path that does not
+            # exist, and a board directory nothing ever initialized.
+            self.assertTrue(umbrella.is_dir() and not (umbrella / ".manna").exists())
+            self.assertFalse((home / "gone").exists())
+            self.assertEqual(list((uninitialized / ".manna").iterdir()), [])
+            helper = AgentProcess(environment=env)
+            try:
+                for number, directory in ((1, umbrella), (2, home / "gone")):
+                    with self.assertRaises(agent.LinkError) as absent:
+                        operation_result(helper, number, "board.state", {"directory": str(directory)}, budget=30000)
+                    self.assertEqual((absent.exception.code, absent.exception.stage), ("FileNotFoundError", "operation"))
+                refusal = operation_result(helper, 3, "board.state", {"directory": str(uninitialized)}, budget=30000)
+                self.assertEqual(refusal["exit_code"], "2", refusal)
+                reply = json.loads(refusal["stdout"])
+                self.assertIs(reply["success"], False)
+                self.assertTrue(reply["error"].startswith("Storage not initialized."), reply)
+                # Neither answer left a board behind in a directory that had none.
+                self.assertFalse((umbrella / ".manna").exists())
+                self.assertEqual(list((uninitialized / ".manna").iterdir()), [])
+            finally:
+                helper.close()
+
     def test_chunked_request_cancel_and_bad_digest_never_start_an_archive_child(self):
         with tempfile.TemporaryDirectory(prefix="holy-p4-upload-") as folder:
             helper = AgentProcess(environment=dict(os.environ, HOME=folder))

@@ -345,6 +345,9 @@ struct HolyMannaBoardView: View {
     @ViewBuilder
     private func boardSheet(availableWidth: CGFloat, windowWidth: CGFloat) -> some View {
         chips
+        if let notice = store.linkNotice {
+            linkNoticeLine(notice)
+        }
         if let state = store.state {
             let sections = store.boardSections
             let showsAge = store.boardFilter == .recent
@@ -1999,6 +2002,37 @@ struct HolyMannaBoardView: View {
         }
         .onAppear { buildingSince = Date() }
         .onDisappear { buildingSince = nil }
+    }
+
+    /// A Command-clicked id that is not on the board in front of the reader:
+    /// what the search is reading and for how long, or how it ended. Without
+    /// this line a search that reads every board on the host shows an empty,
+    /// filtered board for most of a minute and reads as "no results"
+    /// (mn-8993cd). The seconds count from the click, not from this view.
+    @ViewBuilder
+    private func linkNoticeLine(_ notice: HolyMannaLinkNotice) -> some View {
+        if notice.isSearching {
+            TimelineView(.periodic(from: .now, by: spinnerInterval)) { timeline in
+                HStack(alignment: .firstTextBaseline, spacing: Metrics.s2) {
+                    let frame = Int(timeline.date.timeIntervalSinceReferenceDate / spinnerInterval) % spinnerFrames.count
+                    Text(spinnerFrames[frame]).foregroundStyle(Palette.green)
+                    Text(notice.text)
+                        .foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("· \(max(0, Int(timeline.date.timeIntervalSince(notice.since))))s")
+                        .foregroundStyle(Palette.faint)
+                }
+                .padding(.vertical, Metrics.s2)
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: Metrics.s2) {
+                Text("○").foregroundStyle(Palette.amber)
+                Text(notice.text)
+                    .foregroundStyle(Palette.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, Metrics.s2)
+        }
     }
 
     /// A flex cell's text as one paragraph: the main text, then the

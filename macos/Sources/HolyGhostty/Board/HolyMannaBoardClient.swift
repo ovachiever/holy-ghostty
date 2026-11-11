@@ -30,6 +30,10 @@ enum HolyMannaBoardClientError: LocalizedError, Equatable {
     /// The command ran and answered `{"success": false, "error": …}`: its
     /// own words, plus the directory it was asked about.
     case rejected(command: String, error: String, directory: String?)
+    /// A remote host answered that the directory is gone or holds no `.manna`.
+    /// Host Link opens the board directory before it runs the CLI, so this
+    /// absence never arrives in the CLI's own words (mn-8993cd).
+    case noBoard(command: String, directory: String?)
 
     var errorDescription: String? {
         switch self {
@@ -49,6 +53,8 @@ enum HolyMannaBoardClientError: LocalizedError, Equatable {
             "\(command) returned data outside the canonical JSON contract: \(detail)"
         case let .rejected(command, error, directory):
             "\(command) refused: \(error)" + (directory.map { " (in \($0))" } ?? "")
+        case let .noBoard(command, directory):
+            "\(command) found no Manna board" + (directory.map { " in \($0)" } ?? "") + "."
         }
     }
 
@@ -56,11 +62,35 @@ enum HolyMannaBoardClientError: LocalizedError, Equatable {
     /// honest surface, not an alarm.
     var meansNoBoardHere: Bool {
         switch self {
-        case .noFocusedBoard: true
+        case .noFocusedBoard, .noBoard: true
         case let .rejected(_, error, _): error.localizedCaseInsensitiveContains("not initialized")
         default: false
         }
     }
+
+    /// The canonical answer of a directory that holds no board: the CLI's own
+    /// refusal, or a remote host's typed absence. A link search reads either
+    /// as "no item lives here"; every other failure stays a failure.
+    var isAbsentBoard: Bool {
+        switch self {
+        case .noBoard:
+            return true
+        case let .rejected(_, reason, _):
+            return reason.hasPrefix(Self.uninitializedRefusalPrefix)
+        case let .commandFailed(_, _, detail):
+            guard let detail,
+                  let reply = try? JSONDecoder().decode(HolyMannaReplyEnvelope.self, from: Data(detail.utf8)) else {
+                return false
+            }
+            return reply.success == false
+                && (reply.error ?? "").hasPrefix(Self.uninitializedRefusalPrefix)
+        default:
+            return false
+        }
+    }
+
+    /// manna-core's refusal for a directory without an initialized board.
+    static let uninitializedRefusalPrefix = "Storage not initialized."
 }
 
 /// The first thing every manna reply is read as. A refusal carries only
@@ -107,7 +137,15 @@ struct HolyMannaBoardClient: Sendable {
             needsBoardRoot: true,
             identity: nil
         )
-        let output = try await checkedRun(invocation, context: context, timeout: Self.stateTimeout)
+        let output: HolyMannaProcessOutput
+        do {
+            output = try await checkedRun(invocation, context: context, timeout: Self.stateTimeout)
+        } catch let failure as HolyHostLinkFailure where Self.isAbsentBoardReply(failure) {
+            throw HolyMannaBoardClientError.noBoard(
+                command: invocation.displayCommand,
+                directory: Self.directoryDescription(invocation: invocation, context: context)
+            )
+        }
         let payload = try Self.decodeReply(
             HolyMannaStatePayload.self,
             from: output.stdout,
@@ -122,6 +160,17 @@ struct HolyMannaBoardClient: Sendable {
             )
         }
         return payload
+    }
+
+    /// Host Link's reply to `board.state` for a directory that is gone or
+    /// holds no `.manna`: the host helper opens both before it runs the CLI
+    /// (`holy_host_agent.py`, `board`), and an open that finds nothing is
+    /// reported as this failure. Measured against the real helper on
+    /// 2026-11-11; `test_board_archive.py` pins the reply. A directory whose
+    /// `.manna` exists but was never initialized passes that open, so it
+    /// still answers in the CLI's own words.
+    static func isAbsentBoardReply(_ failure: HolyHostLinkFailure) -> Bool {
+        failure.stage == "operation" && failure.code == "FileNotFoundError"
     }
 
     func estate(for context: HolyMannaBoardContext) async throws -> HolyMannaEstatePayload {

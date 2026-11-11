@@ -198,6 +198,15 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
     /// the same session found. Never drawn: it only says where the details
     /// came from, so a row nobody ever inspected has nothing to hand on.
     var remembersInspection = false
+    /// The directory Holy stamped on the session when it created it
+    /// (`@holy_working_directory`), on a report that carries it apart from
+    /// the live pane path. `workingDirectory` is where the session is now.
+    /// A pane that moved keeps both facts: the stamp is evidence of which
+    /// session Holy made, the live path is where its board, its git state
+    /// and its name are. Read as one field, a shell created at the umbrella
+    /// and moved into a project reported the umbrella, and its board link
+    /// stopped there (mn-8993cd). Never drawn.
+    var launchWorkingDirectory: String?
 
     var id: String {
         if let identity = liveIdentity {
@@ -237,16 +246,18 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
         copy.liveIdentity = liveIdentity
         copy.isMetadataComplete = isMetadataComplete
         copy.remembersInspection = remembersInspection
+        copy.launchWorkingDirectory = launchWorkingDirectory
         return copy
     }
 
     /// True when a list would draw both rows identically. Neither the moment
     /// of observation, nor whether an inspection is still pending, nor where
-    /// the details came from is drawn.
+    /// the details came from, nor the creation directory is drawn.
     func hasSameDisplay(as other: HolyDiscoveredTmuxSession) -> Bool {
         var comparable = observed(at: other.discoveredAt)
         comparable.isMetadataComplete = other.isMetadataComplete
         comparable.remembersInspection = other.remembersInspection
+        comparable.launchWorkingDirectory = other.launchWorkingDirectory
         return comparable == other
     }
 
@@ -296,6 +307,9 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
         merged.liveIdentity = liveIdentity
         merged.isMetadataComplete = false
         merged.remembersInspection = true
+        // The census reads the creation register itself; an inspection
+        // prints only where the pane is.
+        merged.launchWorkingDirectory = launchWorkingDirectory ?? previous.launchWorkingDirectory
         return merged
     }
 

@@ -234,8 +234,15 @@ private func linkClient(states: [String: String], calls: LinkCalls = LinkCalls()
         if invocation.displayCommand.contains("estate") {
             return .init(stdout: try linkEstate(roots: states.keys.sorted()), stderr: "", exitCode: 0)
         }
-        let root = invocation.currentDirectoryPath ?? roots.first { invocation.arguments.joined().contains($0 + "'") }
-        if root == missingRoot {
+        // A remote read names its directory as the typed Host Link operation's
+        // argument. Until 2026-11-11 this fixture looked for it in the quoted
+        // argv of the ssh command that Host Link replaced, found nothing for
+        // any remote read, and both remote cases here failed on their first
+        // executed run (mn-8993cd baseline: 2 of 20). `roots` is all a remote
+        // read may name.
+        let root = invocation.currentDirectoryPath
+            ?? invocation.remoteOperation?.arguments["directory"].flatMap { roots.contains($0) ? $0 : nil }
+        if let missingRoot, root == missingRoot {
             return .init(stdout: #"{"success":false,"error":"Storage not initialized. Run 'manna-core init' first."}"#,
                          stderr: "", exitCode: 2)
         }

@@ -105,7 +105,10 @@ extension HolyHostLinkHostsAdapter {
                 tmuxSocketName: pane.identity.socket == "default" && host.tmuxSocketName == nil ? nil : pane.identity.socket,
                 sessionName: pane["session_name"], title: optional("@holy_title"), runtimeRawValue: runtime,
                 objective: optional("@holy_objective"),
-                workingDirectory: optional("@holy_working_directory") ?? optional("pane_current_path"),
+                // Where the session is now, by the rule the rich inspector
+                // uses: the live pane path, and the creation register only
+                // when tmux reports no path. The register rides separately.
+                workingDirectory: optional("pane_current_path") ?? optional("@holy_working_directory"),
                 bootstrapCommand: optional("@holy_command"), taskTitle: optional("@holy_task_title"),
                 taskSource: optional("@holy_task_source"), gitSummary: nil, synchronizedMetadata: metadata,
                 hasHolySessionOptions: pane.fields.contains { $0.key.hasPrefix("@holy_") && !$0.value.isEmpty },
@@ -114,6 +117,7 @@ extension HolyHostLinkHostsAdapter {
             )
             session.liveIdentity = pane.identity
             session.isMetadataComplete = false
+            session.launchWorkingDirectory = optional("@holy_working_directory")
             return session
         }
     }

@@ -246,9 +246,12 @@ enum HolyTmuxIdentityResolver {
             isStrong: true,
             evidence: &evidence
         )
+        // A creation register is compared with a creation register. A report
+        // that carries the stamp apart from the live pane path answers with
+        // the stamp, so a pane that moved is not read as a different session.
         compare(
             normalizedPath(launchSpec.workingDirectory),
-            normalizedPath(discovered.workingDirectory),
+            normalizedPath(discovered.launchWorkingDirectory ?? discovered.workingDirectory),
             isStrong: true,
             evidence: &evidence
         )
