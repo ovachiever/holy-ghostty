@@ -112,6 +112,8 @@ private actor LinkHost {
     private(set) var calls: [HolyMannaProcessInvocation] = []
     private var stateReads: [String: Int] = [:]
     private(set) var estateReadCount = 0
+    private(set) var locateReadCount = 0
+    private var locateHold: HolyHostsGate?
     private var stateHolds: [String: (ordinal: Int, gate: HolyHostsGate)] = [:]
     private var estateHold: HolyHostsGate?
 
@@ -120,6 +122,18 @@ private actor LinkHost {
         self.boards = Dictionary(uniqueKeysWithValues: boards.map { ($0.key, $0.value) })
         self.registered = registered ?? boards.map(\.key)
         self.estate = estate
+    }
+
+    init(boards: [String: LinkBoard]) {
+        self.boards = boards
+        self.registered = boards.keys.sorted()
+        self.estate = .registry
+    }
+
+    func holdLocate() -> HolyHostsGate {
+        let gate = HolyHostsGate()
+        locateHold = gate
+        return gate
     }
 
     func stateReadCount(_ root: String) -> Int { stateReads[root] ?? 0 }
@@ -140,6 +154,37 @@ private actor LinkHost {
     fileprivate func admit(_ invocation: HolyMannaProcessInvocation) throws -> (HolyHostsGate?, Reply) {
         calls.append(invocation)
         let remote = invocation.remoteHost != nil
+        let isLocate = remote ? invocation.remoteOperation?.kind == .boardLocate
+            : invocation.arguments.prefix(2) == ["manna", "locate"]
+        if isLocate {
+            locateReadCount += 1
+            switch estate {
+            case let .broken(stdout, stderr, exitCode):
+                return (locateHold, .output(.init(stdout: stdout, stderr: stderr, exitCode: exitCode)))
+            case let .unreachable(code, stage):
+                return (locateHold, .failure(.init(code: code, stage: stage)))
+            case .registry: break
+            }
+            let id = remote ? invocation.remoteOperation?.arguments["id"] ?? "" : invocation.arguments[2]
+            var matches: [[String: Any]] = []
+            var unreadable: [[String: Any]] = []
+            var absent: [String] = []
+            for root in registered {
+                switch boards[root] ?? .absent {
+                case let .board(ids, status, _):
+                    if ids.contains(id) {
+                        let name = URL(fileURLWithPath: root).lastPathComponent
+                        matches.append(["name": name, "slug": name, "root": root,
+                                        "type": "item", "status": status, "title": "work " + id])
+                    }
+                case .absent, .uninitialized: absent.append(root)
+                case .broken, .unreachable: unreadable.append(["root": root, "reason": "fixture ledger could not be read"])
+                }
+            }
+            return (locateHold, .output(.init(stdout: try linkJSON(["success": true, "id": id,
+                "matches": matches, "unreadable": unreadable, "absent": absent, "examined": registered.count]),
+                stderr: "", exitCode: 0)))
+        }
         let isEstate = remote
             ? invocation.remoteOperation?.kind == .boardEstate
             : invocation.arguments == ["manna", "estate", "--json"]
@@ -199,11 +244,6 @@ private actor LinkHost {
     }
 }
 
-private actor ProgressLog {
-    private(set) var events: [HolyMannaBoardLinkProgress] = []
-    func append(_ event: HolyMannaBoardLinkProgress) { events.append(event) }
-}
-
 private func linkBoardJSON(root: String, ids: [String], status: String = "open", total: Int? = nil) throws -> String {
     let items: [[String: Any]] = ids.map { id in
         ["id": id, "title": "work \(id)", "title_plain": "work \(id)", "status": status,
@@ -239,9 +279,9 @@ private func linkJSON(_ value: [String: Any]) throws -> String {
 /// True for the two read-only verbs a link may run, on either transport.
 private func isBoardRead(_ invocation: HolyMannaProcessInvocation) -> Bool {
     if invocation.remoteHost != nil {
-        return invocation.remoteOperation?.kind == .boardState || invocation.remoteOperation?.kind == .boardEstate
+        return invocation.remoteOperation?.kind == .boardState || invocation.remoteOperation?.kind == .boardLocate
     }
-    return invocation.arguments == ["manna", "state", "--json"] || invocation.arguments == ["manna", "estate", "--json"]
+    return invocation.arguments == ["manna", "state", "--json"] || invocation.arguments.prefix(2) == ["manna", "locate"]
 }
 
 @MainActor private func routingStore(
@@ -353,367 +393,7 @@ struct HolyMannaBoardLinkAbsentBoardTests {
     }
 }
 
-// MARK: - The search
-
-struct HolyMannaBoardLinkSearchTests {
-    @Test(arguments: linkHosts, OriginShape.allCases)
-    func originWithoutTheItemResolvesToItsOwnerOnTheSameHost(host: String?, shape: HolyMannaLinkOriginShape) async throws {
-        let estate = LinkHost(
-            [shape.root: shape.board, ownerRoot: .board(ids: ["mn-111111", citedID])],
-            registered: (shape.isRegistered ? [shape.root] : []) + [ownerRoot]
-        )
-        let result = try await HolyMannaBoardLinkResolver(client: estate.client)
-            .resolve(citedID, from: .init(boardRoot: shape.root, remoteHost: host))
-
-        #expect(result.matches.map(\.root) == [ownerRoot])
-        #expect(result.estate?.boards.map(\.root) == (shape.isRegistered ? [shape.root] : []) + [ownerRoot])
-        #expect(result.absentRoots == (shape == .wrongBoard ? [] : [shape.root]))
-        #expect(result.readRoots == (shape == .wrongBoard ? [wrongRoot, ownerRoot] : [ownerRoot]))
-        let calls = await estate.calls
-        #expect(calls.allSatisfy { $0.remoteHost == host }, "a search never leaves the host the click came from")
-        #expect(calls.allSatisfy(isBoardRead))
-    }
-
-    @Test(arguments: linkHosts)
-    func registeredRootWithoutABoardNeverBlocksTheSearch(host: String?) async throws {
-        // The measured cause: the estate lists a root whose own reply says no
-        // board lives there. Uninitialized, or gone since it was registered.
-        let removed = umbrellaRoot + "/removed-project"
-        let estate = LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), strayRoot: .uninitialized,
-                               removed: .absent, ownerRoot: .board(ids: [citedID])])
-        let result = try await HolyMannaBoardLinkResolver(client: estate.client)
-            .resolve(citedID, from: .init(boardRoot: wrongRoot, remoteHost: host))
-
-        #expect(result.matches.map(\.root) == [ownerRoot])
-        #expect(result.readRoots == [wrongRoot, ownerRoot])
-        #expect(result.absentRoots == [strayRoot, removed])
-        #expect(await estate.stateReadCount(strayRoot) == 1, "absence is proved by asking, never assumed")
-        #expect(await estate.stateReadCount(removed) == 1)
-    }
-
-    @Test(arguments: linkHosts)
-    func focusedBoardThatHoldsTheItemAnswersWithoutReadingTheEstate(host: String?) async throws {
-        // The origin wins even where a copy elsewhere would make the id ambiguous.
-        let copy = umbrellaRoot + "/agent-do-worktree"
-        let estate = LinkHost([ownerRoot: .board(ids: [citedID]), copy: .board(ids: [citedID])])
-        let result = try await HolyMannaBoardLinkResolver(client: estate.client)
-            .resolve(citedID, from: .init(boardRoot: ownerRoot, remoteHost: host))
-
-        #expect(result.matches.map(\.root) == [ownerRoot])
-        #expect(result.estate == nil && result.readRoots == [ownerRoot] && result.absentRoots.isEmpty)
-        #expect(await estate.estateReadCount == 0)
-        #expect(await estate.stateReadCount(copy) == 0)
-    }
-
-    @Test(arguments: linkHosts)
-    func missingIDIsReportedWithEveryBoardThatWasRead(host: String?) async throws {
-        let estate = LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: ["mn-111111"]),
-                               strayRoot: .uninitialized])
-        let result = try await HolyMannaBoardLinkResolver(client: estate.client)
-            .resolve(citedID, from: .init(boardRoot: wrongRoot, remoteHost: host))
-
-        #expect(result.matches.isEmpty)
-        #expect(result.readRoots == [wrongRoot, ownerRoot])
-        #expect(result.absentRoots == [strayRoot])
-    }
-
-    @Test(arguments: linkHosts)
-    func ambiguousIDNamesEveryBoardAndPicksNone(host: String?) async throws {
-        // A git worktree carries a copy of its repository's board.
-        let copy = umbrellaRoot + "/agent-do-worktree"
-        let estate = LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), copy: .board(ids: [citedID]),
-                               ownerRoot: .board(ids: [citedID])])
-        let result = try await HolyMannaBoardLinkResolver(client: estate.client)
-            .resolve(citedID, from: .init(boardRoot: wrongRoot, remoteHost: host))
-
-        #expect(result.matches.map(\.root) == [ownerRoot, copy])
-        #expect(result.matches.map(\.name) == ["agent-do", "agent-do-worktree"])
-    }
-
-    @Test(arguments: [false, true])
-    func failedEstateReadRefusesInItsOwnWords(remote: Bool) async throws {
-        let estate = LinkHost(
-            [wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: [citedID])],
-            estate: remote
-                ? .unreachable(code: "ssh_exit_255", stage: "connect")
-                : .broken(stdout: "", stderr: "registry unreadable\n", exitCode: 1)
-        )
-        do {
-            _ = try await HolyMannaBoardLinkResolver(client: estate.client)
-                .resolve(citedID, from: .init(boardRoot: wrongRoot, remoteHost: remote ? remoteHost : nil))
-            Issue.record("a failed estate read cannot say where an id lives")
-        } catch {
-            #expect(error.localizedDescription.contains(remote ? "ssh_exit_255" : "registry unreadable"))
-            #expect(!HolyMannaBoardLinkResolver.isAbsentBoard(error))
-        }
-        #expect(await estate.stateReadCount(ownerRoot) == 0, "no board is read, and none guessed, past a failed estate")
-    }
-
-    enum Unreadable: String, CaseIterable, Sendable {
-        case malformed, unreachable, incomplete
-    }
-
-    @Test(arguments: Unreadable.allCases)
-    func boardThatCannotBeReadBlocksAUniqueMatchAndNamesItself(kind: Unreadable) async throws {
-        let blocked = umbrellaRoot + "/versova"
-        let board: LinkBoard = switch kind {
-        case .malformed: .broken(stdout: "not json", stderr: "", exitCode: 0)
-        case .unreachable: .unreachable(code: "deadline_before_start", stage: "admission")
-        // Rows omitted from the reply could be the cited one.
-        case .incomplete: .board(ids: ["mn-0b0b0b"], total: 9)
-        }
-        let estate = LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: [citedID]), blocked: board])
-        do {
-            _ = try await HolyMannaBoardLinkResolver(client: estate.client).resolve(
-                citedID, from: .init(boardRoot: wrongRoot, remoteHost: kind == .unreachable ? remoteHost : nil)
-            )
-            Issue.record("one unread board leaves the match on agent-do unproven")
-        } catch {
-            #expect(error.localizedDescription.contains("versova"), "\(error.localizedDescription)")
-            if kind != .incomplete {
-                guard case let HolyMannaBoardLinkError.unreadableBoard(root, reason) = error else {
-                    Issue.record("expected the unread board to be named, got \(error)")
-                    return
-                }
-                #expect(root == blocked && !reason.isEmpty)
-                #expect(error.localizedDescription.contains("a unique match is not proven"))
-            }
-        }
-    }
-
-    @Test func progressNamesTheEstateThenCountsEveryReply() async throws {
-        let estate = LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: [citedID]),
-                               strayRoot: .uninitialized])
-        let log = ProgressLog()
-        _ = try await HolyMannaBoardLinkResolver(client: estate.client)
-            .resolve(citedID, from: .init(boardRoot: wrongRoot, remoteHost: nil)) { await log.append($0) }
-        let events = await log.events
-        #expect(events == [.readingEstate, .readingBoards(answered: 0, total: 2),
-                           .readingBoards(answered: 1, total: 2), .readingBoards(answered: 2, total: 2)])
-
-        // A hit on the origin has nothing to wait for and reports nothing.
-        let direct = ProgressLog()
-        _ = try await HolyMannaBoardLinkResolver(client: estate.client)
-            .resolve(citedID, from: .init(boardRoot: ownerRoot, remoteHost: nil)) { await direct.append($0) }
-        #expect(await direct.events.isEmpty)
-    }
-}
-
-// MARK: - The Board
-
-struct HolyMannaBoardLinkDestinationTests {
-    @Test(arguments: linkHosts, OriginShape.allCases) @MainActor
-    func clickOnAnotherBoardsItemLandsOnThatBoardWithTheItemSelected(host: String?, shape: HolyMannaLinkOriginShape) async throws {
-        let estate = LinkHost(
-            [shape.root: shape.board, ownerRoot: .board(ids: ["mn-111111", citedID]), strayRoot: .uninitialized],
-            registered: (shape.isRegistered ? [shape.root] : []) + [ownerRoot, strayRoot]
-        )
-        var launches = 0
-        let store = routingStore(client: estate.client, launcher: { _ in launches += 1; return UUID() })
-        defer { store.dismiss() }
-
-        store.openItemLink(citedID, from: .init(boardRoot: shape.root, remoteHost: host))
-        #expect(store.linkNotice?.isSearching == true && store.linkNotice?.text == "Finding \(citedID)…")
-        try await settled(store)
-
-        #expect(store.context == .init(boardRoot: ownerRoot, remoteHost: host), "same host, the owning board")
-        #expect(store.surface == .board && store.selectedSheet == .board)
-        #expect(store.state?.root == ownerRoot && store.boardName == "agent-do")
-        #expect(store.selectedItemID == citedID && store.selectedItem?.id == citedID)
-        #expect(store.boardSections.flatMap(\.items).map(\.id) == [citedID])
-        #expect(store.boardFailure == nil && store.linkNotice == nil && store.dispatchNotice == nil)
-        #expect(!store.isRefreshing)
-
-        // Its normal action is offered, and nothing was asked for on the way.
-        #expect(store.workerRefusal(for: try #require(store.selectedItem)) == nil)
-        #expect(store.pendingDispatch == nil && store.pendingMutation == nil && launches == 0)
-        let calls = await estate.calls
-        #expect(calls.allSatisfy(isBoardRead), "navigation reads; it never claims, launches or initializes")
-        #expect(calls.allSatisfy { $0.remoteHost == host })
-    }
-
-    @Test(arguments: [OriginShape.absent, .wrongBoard]) @MainActor
-    func originReadThatFinishesAfterTheDestinationCannotReplaceIt(shape: HolyMannaLinkOriginShape) async throws {
-        let estate = LinkHost(
-            [shape.root: shape.board, ownerRoot: .board(ids: [citedID])],
-            registered: (shape.isRegistered ? [shape.root] : []) + [ownerRoot]
-        )
-        // The Board's own read of the origin, begun before the click, is the
-        // first read of that directory. It is held past the destination.
-        let staleRead = await estate.holdStateRead(1, of: shape.root)
-        let store = routingStore(client: estate.client)
-        defer { store.dismiss() }
-        let origin = HolyMannaBoardContext(boardRoot: shape.root, remoteHost: nil)
-        store.present(context: origin)
-        try await eventually("the Board began reading the origin") { await estate.stateReadCount(shape.root) == 1 }
-
-        store.openItemLink(citedID, from: origin)
-        try await settled(store)
-        #expect(store.context.boardRoot == ownerRoot && store.selectedItemID == citedID)
-
-        // The held read lands now, a refusal or another board's rows, and the
-        // refresh queued behind it follows.
-        staleRead.open()
-        try await eventually("the stale origin reads finished") { await estate.stateReadCount(shape.root) >= 3 }
-        try await Task.sleep(for: .milliseconds(50))
-
-        #expect(store.context == .init(boardRoot: ownerRoot, remoteHost: nil))
-        #expect(store.state?.root == ownerRoot && store.boardName == "agent-do")
-        #expect(store.selectedItemID == citedID && store.selectedItem?.id == citedID)
-        #expect(store.surface == .board && store.boardFailure == nil && store.linkNotice == nil)
-        #expect(!store.isRefreshing)
-    }
-
-    @Test @MainActor func originFailureDuringTheSearchShowsTheSearchThenTheDestination() async throws {
-        let estate = LinkHost([umbrellaRoot: .absent, ownerRoot: .board(ids: [citedID])], registered: [ownerRoot])
-        let heldEstate = await estate.holdEstate()
-        let store = routingStore(client: estate.client)
-        defer { store.dismiss() }
-
-        store.openItemLink(citedID, from: .init(boardRoot: umbrellaRoot, remoteHost: remoteHost))
-        try await eventually("the origin's own read failed while the search waited on the estate") {
-            store.boardFailure != nil && store.linkNotice?.text.contains("reading the boards") == true
-        }
-        // The umbrella's refusal is on screen, and so is the search: the
-        // board stays up for the link instead of falling back to the estate.
-        #expect(store.boardFailure?.contains("found no Manna board") == true)
-        #expect(store.surface == .board && store.state == nil)
-        #expect(store.isResolvingItemLink && store.linkNotice?.isSearching == true)
-        #expect(store.linkNotice?.text.contains("reading the boards registered on \(remoteHost)") == true)
-        #expect(store.selectedItemID == nil)
-
-        heldEstate.open()
-        try await settled(store)
-        #expect(store.context == .init(boardRoot: ownerRoot, remoteHost: remoteHost))
-        #expect(store.state?.root == ownerRoot && store.selectedItemID == citedID)
-        #expect(store.boardFailure == nil && store.linkNotice == nil)
-    }
-
-    @Test @MainActor func outcomeOfASearchThatFoundNothingSurvivesTheOriginsLiveRefresh() async throws {
-        // The first screenshot's state: the origin's refusal is rewritten on
-        // every live read, and it used to replace the answer to the click.
-        let estate = LinkHost([umbrellaRoot: .absent, ownerRoot: .board(ids: ["mn-111111"])], registered: [ownerRoot])
-        let store = routingStore(client: estate.client)
-        defer { store.dismiss() }
-        let origin = HolyMannaBoardContext(boardRoot: umbrellaRoot, remoteHost: nil)
-
-        store.openItemLink(citedID, from: origin)
-        try await settled(store)
-        let outcome = try #require(store.linkNotice)
-        #expect(!outcome.isSearching)
-        #expect(outcome.text == "No item \(citedID) was found on the 1 board read on this Mac."
-            + " Search this board or choose another from estate.")
-        #expect(store.dispatchNotice == outcome.text && store.toast == outcome.text)
-
-        let readsBefore = await estate.stateReadCount(umbrellaRoot)
-        store.requestRefresh(force: true)
-        try await eventually("the live read of the origin landed") {
-            await estate.stateReadCount(umbrellaRoot) > readsBefore && !store.isRefreshing
-        }
-        #expect(store.boardFailure?.contains("Storage not initialized") == true, "the origin's own words stay its own line")
-        #expect(store.linkNotice == outcome, "the click's answer is still on screen")
-        #expect(store.surface == .board && store.context == origin && store.selectedItemID == nil)
-        #expect(store.grep == citedID)
-    }
-
-    enum DeadEnd: String, CaseIterable, Sendable {
-        case missing, ambiguous, estateFailed, unreadableBoard
-    }
-
-    @Test(arguments: DeadEnd.allCases) @MainActor
-    func searchWithoutAProvenOwnerStaysOnTheOriginAndSaysWhy(end: DeadEnd) async throws {
-        let copy = umbrellaRoot + "/agent-do-worktree"
-        let blocked = umbrellaRoot + "/versova"
-        let estate: LinkHost = switch end {
-        case .missing:
-            LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: ["mn-111111"])])
-        case .ambiguous:
-            LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: [citedID]), copy: .board(ids: [citedID])])
-        case .estateFailed:
-            LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: [citedID])],
-                     estate: .broken(stdout: "", stderr: "registry unreadable\n", exitCode: 1))
-        case .unreadableBoard:
-            LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: [citedID]),
-                      blocked: .broken(stdout: "not json", stderr: "", exitCode: 0)])
-        }
-        var launches = 0
-        let store = routingStore(client: estate.client, launcher: { _ in launches += 1; return UUID() })
-        defer { store.dismiss() }
-        let origin = HolyMannaBoardContext(boardRoot: wrongRoot, remoteHost: nil)
-
-        store.openItemLink(citedID, from: origin)
-        try await settled(store)
-        try await eventually("the Board's own read of the origin landed") { store.state?.root == wrongRoot }
-
-        let notice = try #require(store.linkNotice)
-        #expect(!notice.isSearching && store.dispatchNotice == notice.text)
-        switch end {
-        case .missing:
-            #expect(notice.text.hasPrefix("No item \(citedID) was found on the 2 boards read on this Mac."))
-        case .ambiguous:
-            #expect(notice.text == "\(citedID) exists on agent-do, agent-do-worktree. Choose its board from estate.")
-        case .estateFailed:
-            #expect(notice.text.hasPrefix("Could not resolve \(citedID): agent-do manna estate --json exited with status 1."))
-            #expect(notice.text.contains("registry unreadable"))
-        case .unreadableBoard:
-            #expect(notice.text.hasPrefix("Could not resolve \(citedID): \(blocked) could not be read, so a unique match is not proven."))
-        }
-        #expect(store.context == origin && store.state?.root == wrongRoot, "no board is guessed")
-        #expect(store.surface == .board && store.grep == citedID && store.grepFocusRequest > 0)
-        #expect(store.selectedItemID == nil && store.selectedItem == nil)
-        #expect(store.pendingDispatch == nil && store.pendingMutation == nil && launches == 0)
-        #expect(await estate.calls.allSatisfy(isBoardRead))
-
-        if end == .ambiguous {
-            // Choosing by hand is the way through, and it selects the item.
-            let chosen = try #require(store.sortedEstateBoards.first { $0.root == ownerRoot })
-            store.selectEstateBoard(chosen)
-            #expect(store.linkNotice == nil)
-            try await eventually("the chosen board was read") { store.state?.root == ownerRoot }
-            #expect(store.selectedItemID == citedID)
-        }
-    }
-
-    @Test @MainActor func stoppingASearchRemovesItsLineAndALateAnswerChangesNothing() async throws {
-        let estate = LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: [citedID])])
-        let heldEstate = await estate.holdEstate()
-        let store = routingStore(client: estate.client)
-        defer { store.dismiss() }
-        let origin = HolyMannaBoardContext(boardRoot: wrongRoot, remoteHost: nil)
-
-        store.openItemLink(citedID, from: origin)
-        try await eventually("the search reached the estate") { await estate.estateReadCount >= 1 }
-        #expect(store.linkNotice?.isSearching == true)
-
-        store.selectFilter(.live)
-        #expect(store.linkNotice == nil && store.dispatchNotice == nil && !store.isResolvingItemLink)
-
-        heldEstate.open()
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(store.context == origin && store.selectedItemID == nil && store.linkNotice == nil)
-        #expect(await estate.stateReadCount(ownerRoot) == 0)
-    }
-
-    @Test @MainActor func sessionWithoutADirectoryEndsWithAReasonNotASpinner() async throws {
-        let estate = LinkHost([ownerRoot: .board(ids: ["mn-111111"])])
-        let store = routingStore(client: estate.client)
-        defer { store.dismiss() }
-
-        store.openItemLink(citedID, from: .init(boardRoot: nil, remoteHost: nil))
-        try await settled(store)
-        #expect(store.surface == .board && store.state == nil)
-        #expect(store.linkNotice?.text.hasPrefix("No item \(citedID) was found on the 1 board read on this Mac.") == true)
-        #expect(store.boardFailure == HolyMannaBoardClientError.noFocusedBoard.localizedDescription)
-
-        // With an owner on the host, the same click lands on it.
-        let owned = LinkHost([ownerRoot: .board(ids: [citedID])])
-        let second = routingStore(client: owned.client)
-        defer { second.dismiss() }
-        second.openItemLink(citedID, from: .init(boardRoot: nil, remoteHost: nil))
-        try await settled(second)
-        #expect(second.context.boardRoot == ownerRoot && second.selectedItemID == citedID)
-    }
-
+struct HolyMannaBoardLinkRenderTests {
     /// Draws the line the Board shows for a search and for its dead end.
     /// TEST_RUNNER_HOLY_BOARD_RENDER_DIR chooses where the PNGs land.
     @Test @MainActor func searchLineIsDrawnWhileItWaitsAndWhenItEnds() async throws {
@@ -742,12 +422,12 @@ struct HolyMannaBoardLinkDestinationTests {
 
         // Waiting: the origin board is loaded, filtered to an id it does not hold.
         let waiting = LinkHost([wrongRoot: .board(ids: ["mn-0a0a0a"]), ownerRoot: .board(ids: [citedID])])
-        let heldEstate = await waiting.holdEstate()
+        let heldEstate = await waiting.holdLocate()
         let store = routingStore(client: waiting.client)
         defer { store.dismiss() }
         store.openItemLink(citedID, from: .init(boardRoot: wrongRoot, remoteHost: nil))
         try await eventually("the origin board loaded while the search waited") {
-            await waiting.estateReadCount >= 1 && store.state?.root == wrongRoot
+            await waiting.locateReadCount >= 1 && store.state == nil
         }
         #expect(store.linkNotice?.isSearching == true && store.boardSections.flatMap(\.items).isEmpty)
         try await render(store, "link-search-waiting")
@@ -762,7 +442,7 @@ struct HolyMannaBoardLinkDestinationTests {
         defer { ended.dismiss() }
         ended.openItemLink(citedID, from: .init(boardRoot: umbrellaRoot, remoteHost: nil))
         try await settled(ended)
-        try await eventually("the origin's own read failed") { ended.boardFailure != nil }
+        #expect(ended.boardFailure == nil)
         #expect(ended.linkNotice?.isSearching == false)
         try await render(ended, "link-search-dead-end")
     }
@@ -874,7 +554,7 @@ struct HolyMannaBoardLinkOriginTests {
         try await settled(store)
         // Even from there the search now reaches the owner, on the same host.
         #expect(store.context == owner && store.selectedItemID == citedID && store.boardFailure == nil)
-        #expect(await estate.stateReadCount(umbrellaRoot) >= 1)
+        #expect(await estate.stateReadCount(umbrellaRoot) == 0)
         store.dismiss()
 
         // What the census reports now: where the pane is. The launch spec
@@ -900,4 +580,187 @@ struct HolyMannaBoardLinkOriginTests {
         #expect(await direct.stateReadCount(umbrellaRoot) == 0)
         #expect(await direct.stateReadCount(strayRoot) == 0)
     }
+}
+
+// mn-705d1f: locate first, then read only the chosen holder.
+struct HolyMannaBoardLinkDestinationTests {
+    @Test(arguments: linkHosts, OriginShape.allCases) @MainActor
+    func lookupNeverPresentsOrReadsTheOrigin(host: String?, shape: HolyMannaLinkOriginShape) async throws {
+        let estate = LinkHost([shape.root: shape.board, ownerRoot: .board(ids: [citedID])])
+        let gate = await estate.holdLocate()
+        let store = routingStore(client: estate.client)
+        defer { gate.open(); store.dismiss() }
+        store.openItemLink(citedID, from: .init(boardRoot: shape.root, remoteHost: host))
+        try await eventually("lookup began") { await estate.locateReadCount == 1 }
+        #expect(store.context.boardRoot == nil && store.state == nil && store.selectedItemID == nil)
+        #expect(store.linkNotice?.isSearching == true)
+        #expect(await estate.stateReadCount(shape.root) == 0)
+        gate.open()
+        try await settled(store)
+        #expect(store.context == .init(boardRoot: ownerRoot, remoteHost: host))
+        #expect(store.selectedItemID == citedID && store.selectedItem?.id == citedID)
+        #expect(await estate.estateReadCount == 0)
+        #expect(await estate.stateReadCount(ownerRoot) == 1)
+        #expect(await estate.calls.allSatisfy(isBoardRead))
+    }
+
+    @Test(arguments: linkHosts, [0, 1, 2]) @MainActor
+    func thirtyFiveBoardsWithSlowAndFailedBoardsMeetTheClickBound(host: String?, holders: Int) async throws {
+        var boards: [String: LinkBoard] = [:]
+        for i in 0..<35 {
+            boards["/fixture/board-\(i)"] = .board(ids: i < holders ? [citedID] : ["mn-111111"])
+        }
+        boards["/fixture/board-33"] = .broken(stdout: "", stderr: "unreadable ledger", exitCode: 1)
+        let estate = LinkHost(boards: boards)
+        // If routing ever derives this unrelated board, it cannot complete.
+        let slow = await estate.holdStateRead(1, of: "/fixture/board-34")
+        let store = routingStore(client: estate.client)
+        defer { slow.open(); store.dismiss() }
+        let start = ContinuousClock.now
+        store.openItemLink(citedID, from: .init(boardRoot: "/fixture/board-34", remoteHost: host))
+        try await settled(store)
+        let elapsed = start.duration(to: .now)
+        print("MN705D1F fixture click-to-outcome host=\(host ?? "local") holders=\(holders) elapsed=\(elapsed)")
+        #expect(elapsed < .seconds(2))
+        #expect(store.linkNotice?.text.contains("/fixture/board-33") == true)
+        #expect(await estate.estateReadCount == 0)
+        #expect(await estate.stateReadCount("/fixture/board-34") == 0)
+        if holders == 1 {
+            #expect(store.selectedItemID == citedID && store.context.boardRoot == "/fixture/board-0")
+            #expect(store.linkChoices.isEmpty)
+        } else if holders == 2 {
+            #expect(store.state == nil && store.context.boardRoot == nil && store.selectedItemID == nil)
+            #expect(store.linkChoices.count == 2)
+            store.selectItemLinkBoard(try #require(store.linkChoices.first { $0.root == "/fixture/board-1" }))
+            try await settled(store)
+            #expect(store.selectedItemID == citedID && store.context.boardRoot == "/fixture/board-1")
+            #expect(store.linkNotice?.text.contains("/fixture/board-33") == true)
+            #expect(await estate.stateReadCount("/fixture/board-0") == 0)
+        } else {
+            #expect(store.state == nil && store.context.boardRoot == nil)
+            #expect(store.linkNotice?.text.contains("No item") == true)
+        }
+        #expect(store.pendingDispatch == nil && store.pendingMutation == nil)
+    }
+
+    @Test(arguments: linkHosts) @MainActor
+    func locatedItemAppearsBeforeASlowHolderFinishesDeriving(host: String?) async throws {
+        let estate = LinkHost([wrongRoot: .board(ids: ["mn-111111"]), ownerRoot: .board(ids: [citedID])])
+        let slow = await estate.holdStateRead(1, of: ownerRoot)
+        let store = routingStore(client: estate.client)
+        defer { slow.open(); store.dismiss() }
+        let start = ContinuousClock.now
+        store.openItemLink(citedID, from: .init(boardRoot: wrongRoot, remoteHost: host))
+        try await eventually("located item is visible while board details are held") { store.linkDestination != nil }
+        #expect(start.duration(to: .now) < .seconds(2))
+        #expect(store.context == .init(boardRoot: ownerRoot, remoteHost: host))
+        #expect(store.linkDestination?.title == "work " + citedID && store.selectedItemID == citedID)
+        #expect(store.state == nil && store.selectedItem == nil, "no derived item or lifecycle actions are fabricated")
+        #expect(store.pendingDispatch == nil && store.pendingMutation == nil)
+        slow.open()
+        try await settled(store)
+        #expect(store.linkDestination == nil && store.selectedItem?.id == citedID)
+    }
+
+    @Test @MainActor func cancellationAndLateOriginReadsCannotReplaceTheDestination() async throws {
+        let estate = LinkHost([wrongRoot: .board(ids: ["mn-111111"]), ownerRoot: .board(ids: [citedID])])
+        let originRead = await estate.holdStateRead(1, of: wrongRoot)
+        let store = routingStore(client: estate.client)
+        defer { originRead.open(); store.dismiss() }
+        store.present(context: .init(boardRoot: wrongRoot, remoteHost: nil))
+        try await eventually("an earlier user navigation is reading") { await estate.stateReadCount(wrongRoot) == 1 }
+        store.openItemLink(citedID, from: .init(boardRoot: wrongRoot, remoteHost: nil))
+        try await settled(store)
+        originRead.open()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(store.context.boardRoot == ownerRoot && store.selectedItemID == citedID)
+        let gate = await estate.holdLocate()
+        store.openItemLink(citedID, from: .init(boardRoot: wrongRoot, remoteHost: nil))
+        try await eventually("second lookup began") { await estate.locateReadCount == 2 }
+        store.selectFilter(.live)
+        gate.open()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(store.context.boardRoot == nil && store.selectedItemID == nil && store.linkNotice == nil)
+    }
+
+    @Test @MainActor func registryFailureDoesNotDisplayTheOrigin() async throws {
+        let estate = LinkHost([wrongRoot: .board(ids: [citedID])],
+                             estate: .broken(stdout: #"{"success":false,"error":"registry unreadable"}"#, stderr: "", exitCode: 2))
+        let store = routingStore(client: estate.client)
+        defer { store.dismiss() }
+        store.openItemLink(citedID, from: .init(boardRoot: wrongRoot, remoteHost: nil))
+        try await settled(store)
+        #expect(store.state == nil && store.context.boardRoot == nil && store.selectedItemID == nil)
+        #expect(store.linkNotice?.text.contains("registry unreadable") == true)
+        #expect(await estate.stateReadCount(wrongRoot) == 0)
+    }
+
+    @Test @MainActor func realCLIThirtyFiveBoardClickToItem() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("holy-locate-live-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var boards: [String: [String: String]] = [:]
+        for i in 0..<35 {
+            let root = directory.appendingPathComponent("board-\(i)")
+            let manna = root.appendingPathComponent(".manna")
+            try FileManager.default.createDirectory(at: manna, withIntermediateDirectories: true)
+            let item: [String: Any] = ["id": i == 0 ? citedID : "mn-111111", "title": "real CLI item", "status": "open",
+                "blocked_by": [], "created_at": "2026-11-12T00:00:00Z", "updated_at": "2026-11-12T00:00:00Z"]
+            try JSONSerialization.data(withJSONObject: item).write(to: manna.appendingPathComponent("issues.jsonl"))
+            try Data().write(to: manna.appendingPathComponent("sessions.jsonl"))
+            boards["board-\(i)"] = ["path": root.path]
+        }
+        try Data("broken ledger".utf8).write(to: directory.appendingPathComponent("board-33/.manna/issues.jsonl"))
+        let registry = directory.appendingPathComponent("registry/manna/serve")
+        try FileManager.default.createDirectory(at: registry, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["boards": boards]).write(to: registry.appendingPathComponent("boards.json"))
+        let client = HolyMannaBoardClient(identityStore: .init(fileURL: directory.appendingPathComponent("actor.json"))) { invocation, timeout in
+            let isolated = HolyMannaProcessInvocation(
+                executablePath: invocation.executablePath, arguments: invocation.arguments,
+                currentDirectoryPath: invocation.currentDirectoryPath,
+                environment: invocation.environment.merging(["AGENT_DO_HOME": directory.appendingPathComponent("registry").path]) { _, new in new },
+                stdin: invocation.stdin, displayCommand: invocation.displayCommand
+            )
+            let began = ContinuousClock.now
+            let reply = try await HolyMannaProcessRunner.run(isolated, timeout)
+            print("MN705D1F real command \(invocation.displayCommand) elapsed=\(began.duration(to: .now)) exit=\(reply.exitCode)")
+            return reply
+        }
+        let store = routingStore(client: client)
+        defer { store.dismiss() }
+        let start = ContinuousClock.now
+        store.openItemLink(citedID, from: .init(boardRoot: directory.appendingPathComponent("board-34").path, remoteHost: nil))
+        try await eventually("canonical located item appears") { store.linkDestination != nil || store.selectedItem != nil }
+        let elapsed = start.duration(to: .now)
+        print("MN705D1F real CLI 35-board click-to-visible-item: \(elapsed)")
+        #expect(elapsed < .seconds(2))
+        for _ in 0..<3_000 where store.isResolvingItemLink { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(!store.isResolvingItemLink)
+        print("MN705D1F real CLI 35-board full-detail load: \(start.duration(to: .now))")
+        #expect(store.selectedItemID == citedID, Comment(rawValue: store.linkNotice?.text ?? "no selection"))
+        #expect(store.selectedItem?.title == "real CLI item")
+        #expect(store.linkNotice?.text.contains("board-33") == true)
+        #expect(elapsed < .seconds(2))
+    }
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["HOLY_LINK_LIVE_ID"] != nil)) @MainActor
+    func configuredLiveEstateClickToVisibleItem() async throws {
+        let id = try #require(ProcessInfo.processInfo.environment["HOLY_LINK_LIVE_ID"])
+        let origin = try #require(ProcessInfo.processInfo.environment["HOLY_LINK_LIVE_ORIGIN"])
+        let identity = FileManager.default.temporaryDirectory.appendingPathComponent("holy-live-locate-" + UUID().uuidString)
+        let store = routingStore(client: .init(identityStore: .init(fileURL: identity)))
+        defer { store.dismiss(); try? FileManager.default.removeItem(at: identity) }
+        let start = ContinuousClock.now
+        store.openItemLink(id, from: .init(boardRoot: origin, remoteHost: nil))
+        try await eventually("live estate locates the clicked item") { store.linkDestination != nil || store.selectedItem != nil }
+        let elapsed = start.duration(to: .now)
+        let title = store.linkDestination?.title ?? store.selectedItem?.title
+        print("MN705D1F LIVE click-to-visible-item \(id): \(elapsed), root=\(store.context.boardRoot ?? ""), title=\(title ?? "")")
+        #expect(elapsed < .seconds(2))
+        #expect(store.context.boardRoot != origin && store.selectedItemID == id && title?.isEmpty == false)
+        for _ in 0..<3_000 where store.isResolvingItemLink { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(!store.isResolvingItemLink)
+        #expect(store.selectedItem?.id == id)
+        print("MN705D1F LIVE full-detail load: \(start.duration(to: .now))")
+    }
+
 }

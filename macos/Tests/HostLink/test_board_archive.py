@@ -18,6 +18,53 @@ from test_operations import operation_result
 
 
 class BoardArchiveTests(unittest.TestCase):
+    def test_locate_reads_35_boards_through_host_link_without_an_origin_board(self):
+        binary = shutil.which("agent-do")
+        self.assertIsNotNone(binary)
+        with tempfile.TemporaryDirectory(prefix="holy-board-locate-") as folder:
+            home = Path(folder)
+            env = {key: value for key, value in os.environ.items() if key in ("PATH", "TMPDIR", "USER", "LOGNAME", "LANG")}
+            env["HOME"] = folder
+            registry = home / ".agent-do/manna/serve"
+            registry.mkdir(parents=True)
+            boards = {}
+            for i in range(35):
+                root = home / ("board-" + str(i))
+                manna = root / ".manna"
+                manna.mkdir(parents=True)
+                (manna / "issues.jsonl").write_text(json.dumps({
+                    "id": "mn-abcdef" if i == 0 else "mn-111111", "title": "target", "status": "open"}) + "\n")
+                # Full-state derivation of unrelated boards would block here.
+                if i != 0:
+                    os.mkfifo(manna / "drift.yaml")
+                boards[str(i)] = {"path": str(root)}
+            (home / "board-33/.manna/issues.jsonl").write_text("malformed")
+            (registry / "boards.json").write_text(json.dumps({"boards": boards}))
+            helper = AgentProcess(environment=env)
+            try:
+                for number, item, expected in ((1, "mn-abcdef", 1), (2, "mn-222222", 0)):
+                    started = time.monotonic()
+                    result = operation_result(helper, number, "board.locate", {"id": item}, budget=2000)
+                    elapsed = time.monotonic() - started
+                    self.assertEqual(result["exit_code"], "0", result)
+                    payload = json.loads(result["stdout"])
+                    self.assertEqual(len(payload["matches"]), expected)
+                    self.assertEqual(len(payload["unreadable"]), 1)
+                    self.assertEqual(payload["examined"], 35)
+                    self.assertLess(elapsed, 2)
+                    print("MN705D1F Host Link locate", item, "seconds=", elapsed)
+                # Two holders must survive transport as two choices.
+                (home / "board-1/.manna/issues.jsonl").write_text((home / "board-0/.manna/issues.jsonl").read_text())
+                result = operation_result(helper, 3, "board.locate", {"id": "mn-abcdef"}, budget=2000)
+                self.assertEqual(len(json.loads(result["stdout"])["matches"]), 2)
+                for number, arguments in ((4, {"id": "mn-abcdef", "directory": str(home)}),
+                                           (5, {"id": "mn-abcdeF"}), (6, {"id": "mn-abcdef; touch bad"})):
+                    with self.assertRaises(agent.LinkError):
+                        operation_result(helper, number, "board.locate", arguments, budget=2000)
+                self.assertFalse((home / ".manna").exists())
+            finally:
+                helper.close()
+
     def test_real_board_state_action_reconciliation_root_fence_and_credentials(self):
         binary = shutil.which("agent-do")
         self.assertIsNotNone(binary)

@@ -858,7 +858,7 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect", "viewers.inspect", "coord.wake", "session.notifyReceipt", "cleanup.status"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "board.locate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect", "viewers.inspect", "coord.wake", "session.notifyReceipt", "cleanup.status"}
     WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach", "session.create", "session.notify", "cleanup.unlock"}
     NOTIFY_KEYS = {"pane", "runtime", "expected_pid", "expected_pid_start", "expected_session", "instruction", "request_id", "mode", "expected_store"}
     # Everything agent-do, coord or manna would read as the caller's own harness
@@ -1002,7 +1002,7 @@ class Operation:
         if original in ("metadata.compareAndSet", "modelLabel.update"):
             Operation.validate_target(args)
             return
-        if original in ("board.state", "board.estate", "board.action"):
+        if original in ("board.state", "board.estate", "board.locate", "board.action"):
             Operation.board_command(args, original, reconcile=request["op"] == "mutation.reconcile")
             return
         if request["op"] == "archive.query":
@@ -1130,6 +1130,11 @@ class Operation:
             raise LinkError("invalid_directory", "admission")
         if op == "board.estate":
             command = ["manna", "estate", "--json"]
+        elif op == "board.locate":
+            allowed = {"id"}
+            if not re.fullmatch(r"mn-[a-f0-9]{6,}", args.get("id", "")):
+                raise LinkError("invalid_id", "admission")
+            command = ["manna", "locate", args["id"], "--json"]
         elif op == "board.state":
             if not args.get("directory"):
                 raise LinkError("missing_board", "admission")
@@ -1199,7 +1204,7 @@ class Operation:
         try:
             info = os.fstat(descriptor)
             identity = {"root_device": str(info.st_dev), "root_inode": str(info.st_ino), "uid": str(os.getuid()), "host_boot_id": self.collector.boot}
-            if op != "board.estate":
+            if op not in ("board.estate", "board.locate"):
                 board = os.open(".manna", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
                 os.close(board)
             if op == "board.action" and any(args[key] != value for key, value in identity.items()):
@@ -1777,7 +1782,7 @@ class Operation:
                 if op == "session.notify" or args.get("original_op") == "session.notify":
                     return self.session_notify(reconcile=op == "mutation.reconcile")
                 return self.metadata(reconcile=op == "mutation.reconcile")
-        if op in ("board.state", "board.estate"):
+        if op in ("board.state", "board.estate", "board.locate"):
             return self.board()
         if op == "archive.query":
             return self.bounded_process([sys.executable, "-c", ARCHIVE_PROGRAM], 16 * 1024 * 1024, input_file=self.body)

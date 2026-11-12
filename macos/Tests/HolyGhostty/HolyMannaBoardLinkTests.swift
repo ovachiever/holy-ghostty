@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Ghostty
 
-/// App-hosted. Compile during the lane; execute in the coordinated acceptance window.
+/// Focused app-hosted coverage of identifier routing and board-link behavior.
 struct HolyMannaBoardLinkTests {
     @Test(arguments: ["mn-abcdef", "mn-012345", "mn-0123456789abcdef"])
     func validIdentifiersAndURLRoundTrip(id: String) throws {
@@ -68,36 +68,31 @@ struct HolyMannaBoardLinkTests {
                                          clickedColumn: (7 + id.count) % 10) == nil)
     }
 
-    @Test func originatingBoardWinsEvenIfTheEstateWouldBeAmbiguous() async throws {
+    @Test func allHoldersAreLocatedEvenWhenTheOriginHoldsTheItem() async throws {
         let calls = LinkCalls()
         let client = linkClient(states: ["/a": try linkState(root: "/a"), "/b": try linkState(root: "/b")], calls: calls)
         let result = try await HolyMannaBoardLinkResolver(client: client).resolve("mn-abcdef", from: linkOrigin)
-        #expect(result.matches.map(\.root) == ["/a"])
-        #expect(result.estate == nil)
+        #expect(result.matches.map(\.root) == ["/a", "/b"])
         #expect(await calls.values.count == 1)
     }
 
-    @Test func nestedCwdUsesTheCanonicalBoardRoot() async throws {
-        let client = linkClient(states: ["/a/subdir": try linkState(root: "/a")])
-        let result = try await HolyMannaBoardLinkResolver(client: client).resolve(
-            "mn-abcdef", from: .init(boardRoot: "/a/subdir", remoteHost: nil))
-        #expect(result.matches.map(\.root) == ["/a"])
-    }
-
     @Test(arguments: [Optional<String>.none, "builder@example.com"])
-    func uniqueCrossBoardMatchStaysOnTheOriginatingHost(host: String?) async throws {
+    func uniqueCrossBoardMatchUsesOneHostLookup(host: String?) async throws {
         let calls = LinkCalls()
         let client = linkClient(states: ["/a": try linkState(root: "/a", includesItem: false),
                                          "/b": try linkState(root: "/b")], calls: calls)
         let result = try await HolyMannaBoardLinkResolver(client: client).resolve(
             "mn-abcdef", from: .init(boardRoot: "/a", remoteHost: host))
         #expect(result.matches.map(\.root) == ["/b"])
-        #expect(await calls.values.count == 3)
-        #expect(await calls.values.allSatisfy { invocation in
-            invocation.displayCommand.hasPrefix(host.map { "\($0): " } ?? "agent-do")
-                && (invocation.displayCommand.contains("manna state --json")
-                    || invocation.displayCommand.contains("manna estate --json"))
-        })
+        let invocations = await calls.values
+        #expect(invocations.count == 1)
+        #expect(invocations[0].displayCommand.contains("manna locate mn-abcdef --json"))
+        #expect(invocations[0].remoteHost == host)
+        if host != nil {
+            #expect(invocations[0].remoteOperation?.kind == .boardLocate)
+            #expect(invocations[0].remoteOperation?.isMutation == false)
+            #expect(invocations[0].remoteOperation?.arguments == ["id": "mn-abcdef"])
+        }
     }
 
     @Test func ambiguityAndUnknownRemainUnselectedSearches() async throws {
@@ -111,31 +106,23 @@ struct HolyMannaBoardLinkTests {
         }
     }
 
-    @Test(arguments: [Optional<String>.none, "builder@example.com"])
-    func missingFocusedBoardStillSearchesTheEstate(host: String?) async throws {
-        let client = linkClient(states: ["/b": try linkState(root: "/b")], missingRoot: "/a")
-        let result = try await HolyMannaBoardLinkResolver(client: client).resolve(
-            "mn-abcdef", from: .init(boardRoot: "/a", remoteHost: host))
+    @Test func unreadableBoardIsReportedBesideTheMatch() async throws {
+        let client = linkClient(states: ["/b": try linkState(root: "/b"), "/c": "invalid JSON"])
+        let result = try await HolyMannaBoardLinkResolver(client: client).resolve("mn-abcdef", from: linkOrigin)
         #expect(result.matches.map(\.root) == ["/b"])
+        #expect(result.unreadable.map(\.root) == ["/c"])
     }
 
-    @Test func unreadableBoardCannotProveUniqueness() async throws {
-        let client = linkClient(states: ["/a": try linkState(root: "/a", includesItem: false),
-                                         "/b": try linkState(root: "/b"), "/c": "invalid JSON"])
-        await #expect(throws: (any Error).self) {
-            try await HolyMannaBoardLinkResolver(client: client).resolve("mn-abcdef", from: linkOrigin)
-        }
-        await verifySearch(client: client)
-    }
-
-    @Test func omittedDoneRowsCannotProveUniqueness() async throws {
-        var partial = try #require(JSONSerialization.jsonObject(with: Data(linkState(root: "/c").utf8)) as? [String: Any])
-        partial["all"] = []
-        partial["next"] = []
-        let client = linkClient(states: ["/a": try linkState(root: "/a", includesItem: false),
-                                         "/b": try linkState(root: "/b"), "/c": try linkJSON(partial)])
-        await #expect(throws: (any Error).self) {
-            try await HolyMannaBoardLinkResolver(client: client).resolve("mn-abcdef", from: linkOrigin)
+    @Test(arguments: ["wrong-id", "under-count", "relative-root", "duplicate-root"])
+    func inconsistentLookupRepliesRefuse(shape: String) async throws {
+        let match: [String: Any] = ["name": "board", "slug": "board", "root": shape == "relative-root" ? "relative" : "/board",
+                                    "type": "item", "status": "open", "title": "target"]
+        let data = try linkJSON(["success": true, "id": shape == "wrong-id" ? "mn-123456" : "mn-abcdef",
+            "matches": shape == "duplicate-root" ? [match, match] : [match], "unreadable": [], "absent": [],
+            "examined": shape == "under-count" ? 0 : 2])
+        let client = HolyMannaBoardClient { _, _ in .init(stdout: data, stderr: "", exitCode: 0) }
+        await #expect(throws: HolyMannaBoardClientError.self) {
+            try await client.locate("mn-abcdef", for: linkOrigin)
         }
     }
 
@@ -231,6 +218,26 @@ private func linkClient(states: [String: String], calls: LinkCalls = LinkCalls()
     return HolyMannaBoardClient(identityStore: identity) { invocation, _ in
         await calls.record(invocation)
         if delay > .zero { try? await Task.sleep(for: delay) }
+        if invocation.displayCommand.contains("manna locate") {
+            var matches: [[String: Any]] = []
+            var unreadable: [[String: Any]] = []
+            for root in states.keys.sorted() {
+                guard let data = states[root]?.data(using: .utf8),
+                      let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let items = payload["all"] as? [[String: Any]] else {
+                    unreadable.append(["root": root, "reason": "invalid fixture ledger"])
+                    continue
+                }
+                if let item = items.first(where: { $0["id"] as? String == "mn-abcdef" }) {
+                    matches.append(["name": root, "slug": root, "root": payload["root"] ?? root,
+                                    "type": item["kind"] ?? "item", "status": item["status"] ?? "open",
+                                    "title": item["title"] ?? "item"])
+                }
+            }
+            return .init(stdout: try linkJSON(["success": true, "id": "mn-abcdef", "matches": matches,
+                "unreadable": unreadable, "absent": missingRoot.map { [$0] } ?? [], "examined": roots.count]),
+                stderr: "", exitCode: 0)
+        }
         if invocation.displayCommand.contains("estate") {
             return .init(stdout: try linkEstate(roots: states.keys.sorted()), stderr: "", exitCode: 0)
         }

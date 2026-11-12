@@ -18,6 +18,7 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         case modelLabel = "modelLabel.update"
         case boardState = "board.state"
         case boardEstate = "board.estate"
+        case boardLocate = "board.locate"
         case boardAction = "board.action"
         case archiveQuery = "archive.query"
         case bridgeHome = "bridge.home"
@@ -49,7 +50,7 @@ struct HolyHostLinkOperation: Sendable, Equatable {
 
     var maximumResultBytes: Int? {
         switch kind {
-        case .archiveQuery, .boardState, .boardEstate, .boardAction, .coordWake:
+        case .archiveQuery, .boardState, .boardEstate, .boardLocate, .boardAction, .coordWake:
             // Existing 16 MiB Archive page / two 8 MiB Board streams, at
             // worst six JSON bytes per input byte plus one envelope frame.
             6 * 16 * 1_024 * 1_024 + 65_536

@@ -348,6 +348,24 @@ struct HolyMannaBoardView: View {
         if let notice = store.linkNotice {
             linkNoticeLine(notice)
         }
+        if !store.linkChoices.isEmpty {
+            VStack(alignment: .leading, spacing: Metrics.s2) {
+                ForEach(store.linkChoices) { board in
+                    Button {
+                        store.selectItemLinkBoard(board)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(board.name).fontWeight(.semibold)
+                            Text(board.root).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(Metrics.s2)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open " + board.name + " at " + board.root)
+                }
+            }
+        }
         if let state = store.state {
             let sections = store.boardSections
             let showsAge = store.boardFilter == .recent
@@ -444,7 +462,25 @@ struct HolyMannaBoardView: View {
                     }
                 }
             }
-        } else {
+        } else if let destination = store.linkDestination {
+            // Only fields supplied by canonical locate are available yet. Do
+            // not synthesize a derived item or enable its lifecycle actions.
+            VStack(alignment: .leading, spacing: Metrics.s2) {
+                HStack(spacing: Metrics.columnGap) {
+                    Text(store.grep).foregroundStyle(Palette.text)
+                    Text(destination.type).foregroundStyle(Palette.muted)
+                    Text(destination.status).foregroundStyle(Palette.muted)
+                }
+                Text(destination.title)
+                    .foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Loading board details…").foregroundStyle(Palette.muted)
+            }
+            .padding(Metrics.s3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(rowBackground(selected: true, hovered: false, even: false))
+            .textSelection(.enabled)
+        } else if store.linkNotice == nil {
             buildingLine(store.boardFailure ?? "reading the board…", failed: store.boardFailure != nil)
         }
     }
@@ -1181,6 +1217,8 @@ struct HolyMannaBoardView: View {
                 peerInspector(peer)
             } else if let item = store.selectedItem {
                 itemInspector(item)
+            } else if store.linkDestination != nil {
+                emptyLine("Loading this item's board details…")
             } else {
                 emptyLine("select a row")
             }

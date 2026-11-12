@@ -150,6 +150,10 @@ final class HolyMannaBoardModeStore: ObservableObject {
     private var linkAllowsSelection = false
     @Published private(set) var isResolvingItemLink = false
     @Published private(set) var linkNotice: HolyMannaLinkNotice?
+    @Published private(set) var linkChoices: [HolyMannaLocatedBoard] = []
+    /// Canonical lookup fields render immediately while the chosen board derives.
+    @Published private(set) var linkDestination: HolyMannaLocatedBoard?
+    private var itemLinkResolution: HolyMannaBoardLinkResolution?
 
     init(
         client: HolyMannaBoardClient = .init(),
@@ -415,15 +419,22 @@ final class HolyMannaBoardModeStore: ObservableObject {
     /// Navigation only. The shipped Claim & build button owns confirmation and
     /// dispatch; reading scrollback must never request a mutation or a worker.
     ///
-    /// The origin is where the click happened, not where the answer must be:
-    /// an id cited in one repository's session can live on another board of
-    /// the same host, and a session can sit in a directory that holds no
-    /// board at all. The search stays on the originating host, lands only on
-    /// a match proven unique, and otherwise says what it found.
+    /// Locate on the originating host before presenting any board. Neither a
+    /// cached origin nor an estate read belongs on the click-to-item path.
     func openItemLink(_ id: String, from origin: HolyMannaBoardContext) {
         guard HolyMannaLink.isIdentifier(id) else { return }
         cancelItemLink()
-        present(context: origin)
+        liveTask?.cancel()
+        liveTask = nil
+        context = .init(boardRoot: nil, remoteHost: origin.remoteHost)
+        state = nil
+        boardFailure = nil
+        isRefreshing = false
+        lastRefreshedAt = nil
+        digestText = nil
+        digestFailure = nil
+        isDigestLoading = false
+        isPresented = true
         surface = .board
         clearAnswer()
         selectedSheet = .board
@@ -437,57 +448,85 @@ final class HolyMannaBoardModeStore: ObservableObject {
         pendingMutation = nil
         pendingDispatch = nil
         let since = Date.now
-        showLinkSearch("Finding \(id)…", since: since)
+        showLinkSearch("Finding \(id) on \(origin.remoteHost ?? "this Mac")…", since: since)
         isResolvingItemLink = true
         requestGrepFocus()
         let generation = itemLinkGeneration
         itemLinkTask = Task { [weak self, client] in
             do {
-                let result = try await HolyMannaBoardLinkResolver(client: client).resolve(id, from: origin) { [weak self] progress in
-                    await self?.applyItemLinkProgress(
-                        progress, id: id, origin: origin, generation: generation, since: since
-                    )
-                }
+                let result = try await HolyMannaBoardLinkResolver(client: client).resolve(id, from: origin)
                 guard let self, self.itemLinkGeneration == generation, self.isPresented else { return }
-                if let estate = result.estate { self.applyEstate(.success(estate)) }
-                if result.matches.count == 1, let payload = result.matches.first,
-                   let item = payload.item(id: id) {
-                    // The destination is published in one turn: context,
-                    // rows and selection together. A read of the origin that
-                    // finishes later is keyed to the origin and cannot
-                    // replace it (`applyState` keeps only the current key).
-                    let target = origin.selecting(boardRoot: payload.root)
-                    self.isResolvingItemLink = false
-                    self.context = target
-                    self.surface = .board
-                    self.linkAllowsSelection = true
-                    self.selectedItemID = id
-                    self.boardFilter = item.effective == "done" ? .done : .all
-                    self.applyState(.success(payload), for: target, key: Self.cacheKey(target))
-                    self.dispatchNotice = nil
-                    self.linkNotice = nil
+                self.itemLinkResolution = result
+                if result.matches.count == 1, let match = result.matches.first {
+                    await self.openLocatedBoard(match, id: id, generation: generation, since: since)
                 } else {
-                    self.endItemLinkWithoutDestination(
-                        result.matches.isEmpty
-                            ? Self.notFoundNotice(id, result: result, origin: origin)
-                            : "\(id) exists on \(result.matches.map(\.name).joined(separator: ", ")). Choose its board from estate.",
-                        since: since
-                    )
+                    self.linkChoices = result.matches
+                    let answer = result.matches.isEmpty
+                        ? "No item \(id) was found among the readable boards on \(origin.remoteHost ?? "this Mac") (\(result.examined) checked)."
+                        : "\(id) exists on several boards. Choose its board:"
+                    self.endItemLinkWithoutDestination(self.withLinkWarning(answer), since: since)
                 }
             } catch {
                 guard let self, self.itemLinkGeneration == generation, self.isPresented else { return }
-                self.endItemLinkWithoutDestination(
-                    "Could not resolve \(id): \(error.localizedDescription)", since: since
-                )
+                self.endItemLinkWithoutDestination("Could not locate \(id): \(error.localizedDescription)", since: since)
             }
         }
+    }
+
+    func selectItemLinkBoard(_ board: HolyMannaLocatedBoard) {
+        guard let id = linkedItemID, linkChoices.contains(board), !isResolvingItemLink else { return }
+        let generation = itemLinkGeneration
+        let since = linkNotice?.since ?? Date.now
+        linkChoices = []
+        isResolvingItemLink = true
+        itemLinkTask = Task { [weak self] in
+            await self?.openLocatedBoard(board, id: id, generation: generation, since: since)
+        }
+    }
+
+    private func openLocatedBoard(_ board: HolyMannaLocatedBoard, id: String, generation: UUID, since: Date) async {
+        let target = context.selecting(boardRoot: board.root)
+        context = target
+        linkDestination = board
+        selectedItemID = id
+        showLinkSearch(withLinkWarning("Opening \(board.name) · \(id)…"), since: since)
+        isRefreshing = true
+        do {
+            let payload = try await client.state(for: target)
+            guard itemLinkGeneration == generation, isPresented else { return }
+            guard payload.root == board.root, let item = payload.item(id: id) else {
+                linkDestination = nil
+                throw HolyMannaAskError.unavailable("The located board no longer contains \(id). Follow the link again.")
+            }
+            isResolvingItemLink = false
+            isRefreshing = false
+            linkAllowsSelection = true
+            selectedItemID = id
+            boardFilter = item.effective == "done" ? .done : .all
+            applyState(.success(payload), for: target, key: Self.cacheKey(target))
+            linkDestination = nil
+            dispatchNotice = itemLinkResolution?.warning
+            linkNotice = itemLinkResolution?.warning.map { .init(text: $0, isSearching: false, since: since) }
+            loadActorID()
+            startLiveRefresh()
+        } catch {
+            guard itemLinkGeneration == generation, isPresented else { return }
+            isRefreshing = false
+            endItemLinkWithoutDestination(withLinkWarning("Could not open \(board.name): \(error.localizedDescription)"), since: since)
+        }
+    }
+
+    private func withLinkWarning(_ text: String) -> String {
+        text + (itemLinkResolution?.warning.map { " " + $0 } ?? "")
     }
 
     private func cancelItemLink() {
         itemLinkTask?.cancel()
         itemLinkTask = nil
         itemLinkGeneration = UUID()
-        // A search that was stopped is no longer looking.
+        linkChoices = []
+        linkDestination = nil
+        itemLinkResolution = nil
         if let notice = linkNotice, notice.isSearching {
             if dispatchNotice == notice.text { dispatchNotice = nil }
             linkNotice = nil
@@ -500,50 +539,13 @@ final class HolyMannaBoardModeStore: ObservableObject {
         linkNotice = .init(text: text, isSearching: true, since: since)
     }
 
-    /// A full search reads every registered board, and one board's read can
-    /// take half a minute. The line says what is being read while it waits.
-    private func applyItemLinkProgress(
-        _ progress: HolyMannaBoardLinkProgress,
-        id: String,
-        origin: HolyMannaBoardContext,
-        generation: UUID,
-        since: Date
-    ) {
-        guard itemLinkGeneration == generation, isPresented, isResolvingItemLink else { return }
-        let host = origin.remoteHost ?? "this Mac"
-        switch progress {
-        case .readingEstate:
-            showLinkSearch("Finding \(id): reading the boards registered on \(host)…", since: since)
-        case let .readingBoards(answered, total):
-            showLinkSearch("Finding \(id): \(answered) of \(total) other boards on \(host) read…", since: since)
-        }
-    }
-
-    /// The search ended without a board to land on. The origin stays on
-    /// screen with the reason; nothing is selected and nothing is guessed.
     private func endItemLinkWithoutDestination(_ notice: String, since: Date) {
         isResolvingItemLink = false
         selectedItemID = nil
         dispatchNotice = notice
         linkNotice = .init(text: notice, isSearching: false, since: since)
         showToast(notice)
-        // A session without a directory never starts a board read, so no
-        // read will ever replace the waiting line. Say why instead.
-        if state == nil, context.boardRoot == nil {
-            boardFailure = HolyMannaBoardClientError.noFocusedBoard.localizedDescription
-        }
         requestGrepFocus()
-    }
-
-    private static func notFoundNotice(
-        _ id: String,
-        result: HolyMannaBoardLinkResolution,
-        origin: HolyMannaBoardContext
-    ) -> String {
-        let count = result.readRoots.count
-        let boards = count == 1 ? "the 1 board" : "the \(count) boards"
-        return "No item \(id) was found on \(boards) read on \(origin.remoteHost ?? "this Mac")."
-            + " Search this board or choose another from estate."
     }
 
     func requestGrepFocus() {
@@ -944,7 +946,7 @@ final class HolyMannaBoardModeStore: ObservableObject {
             if isPresented {
                 loadSelectedDigest()
             }
-            if estate == nil {
+            if estate == nil, linkedItemID == nil {
                 requestEstateRefresh()
             }
         case let .failure(error):

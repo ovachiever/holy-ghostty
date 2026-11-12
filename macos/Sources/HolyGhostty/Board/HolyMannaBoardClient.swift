@@ -110,6 +110,7 @@ struct HolyMannaBoardClient: Sendable {
 
     static let stateTimeout: TimeInterval = 90
     static let estateTimeout: TimeInterval = 60
+    static let locateTimeout: TimeInterval = 10
     static let mutationTimeout: TimeInterval = 60
 
     private let runner: Runner
@@ -187,6 +188,31 @@ struct HolyMannaBoardClient: Sendable {
             command: invocation.displayCommand,
             directory: Self.directoryDescription(invocation: invocation, context: context)
         )
+    }
+
+    func locate(_ id: String, for context: HolyMannaBoardContext) async throws -> HolyMannaBoardLinkResolution {
+        guard HolyMannaLink.isIdentifier(id) else {
+            throw HolyMannaAskError.unavailable("Invalid Manna item id.")
+        }
+        // A location lookup belongs to the host, even when the origin directory
+        // disappeared. Do not require, open or read the origin board.
+        let host = HolyMannaBoardContext(boardRoot: nil, remoteHost: context.remoteHost)
+        let invocation = try await invocation(
+            arguments: ["manna", "locate", id, "--json"], context: host, needsBoardRoot: false, identity: nil
+        )
+        let output = try await checkedRun(invocation, context: host, timeout: Self.locateTimeout)
+        let payload = try Self.decodeReply(
+            HolyMannaBoardLinkResolution.self, from: output.stdout, command: invocation.displayCommand, directory: nil
+        )
+        let roots = payload.matches.map(\.root) + payload.unreadable.map(\.root) + payload.absent
+        guard payload.success, payload.id == id, payload.examined >= roots.count,
+              Set(roots).count == roots.count, roots.allSatisfy({ $0.hasPrefix("/") }),
+              payload.matches.allSatisfy({ !$0.name.isEmpty && !$0.slug.isEmpty }) else {
+            throw HolyMannaBoardClientError.invalidPayload(
+                command: invocation.displayCommand, detail: "inconsistent locate id, board roots or examined count"
+            )
+        }
+        return payload
     }
 
     /// Decode the `{success, error}` envelope first so a refusal surfaces in
@@ -301,6 +327,11 @@ struct HolyMannaBoardClient: Sendable {
         if arguments == ["manna", "state", "--json"] {
             kind = .boardState
             timeout = Self.stateTimeout
+        } else if arguments.count == 4, arguments.prefix(2) == ["manna", "locate"],
+                  arguments[3] == "--json", HolyMannaLink.isIdentifier(arguments[2]) {
+            kind = .boardLocate
+            timeout = Self.locateTimeout
+            payload = ["id": arguments[2]]
         } else if arguments == ["manna", "estate", "--json"] {
             kind = .boardEstate
             timeout = Self.estateTimeout
@@ -483,7 +514,7 @@ enum HolyMannaProcessRunner {
                 let path = try reply.require("path")
                 return .init(stdout: path.isEmpty ? "" : "HOLY_WORKER_EXECUTABLE=\(path)\n", stderr: "", exitCode: path.isEmpty ? 1 : 0)
             }
-            guard [.boardState, .boardEstate, .boardAction].contains(operation.kind),
+            guard [.boardState, .boardEstate, .boardLocate, .boardAction].contains(operation.kind),
                   let code = Int32(try reply.require("exit_code")) else {
                 throw HolyHostLinkFailure(code: "invalid_response", stage: "board")
             }
