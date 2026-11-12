@@ -19,6 +19,11 @@ class JournalFixture:
         self.root = ROOT / ".dev/host-link-p2" / ("journal-" + uuid.uuid4().hex)
         self.root.mkdir(parents=True)
         self.database = self.root / "host.sqlite3"
+        # The agent keeps its mutation block in ~/.holy-host-link. These tests
+        # own a private HOME so a block recorded on the real machine can never
+        # decide them, and nothing they do can write one there.
+        self.home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.root)
         self.environment = dict(agent.clean_environment(), HOLY_HOST_STATE_DATABASE=str(self.database))
         self.helpers, self.number = [], 0
         self.tmux.run("set-option", "-t", "test", "@holy_runtime", "codex")
@@ -74,6 +79,10 @@ class JournalFixture:
         for helper in self.helpers:
             helper.close()
         self.tmux.close()
+        if self.home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self.home
 
 
 def rows(frames):
