@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'App tests never touch the operator''s desktop: quiet test host, private inputs, isolated session'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:6203f5fa3ecf1b7a2a8115a41d97faf15f7e083883d3a59d03e64e0bb422927f
+binding: sha256:88e5b0c7c03cdc07cf0a4b87db071821bf86e73fedeabe81d0823ed72e136479
 ---
 
 # Handoff: App tests never touch the operator's desktop: quiet test host, private inputs, isolated session
@@ -46,3 +46,15 @@ Running the app-hosted GhosttyTests suite takes over the machine it runs on. Mea
 1. `agent-do manna done mn-94da98` closes the track only when every item in it is done; the board refuses otherwise and lists what is open. Submitted-but-unaccepted items are open. An empty track cannot close; delete it or give it items.
 2. Update this handoff only when continuation context changed; seal with `agent-do manna handoff seal mn-94da98`.
 3. Commit board paperwork with `Manna: mn-94da98` only on a commit that advances the track itself; item work carries the item's own trailer.
+
+## Continuation: 2026-11-12 startup item awaiting acceptance-scope clarification
+
+The track and `mn-14cace` are held by `codex-01a1d1ffbaa07d11`. The track's initial binding was verified against the dispatch and canonical board. Work is sequential; no later item was claimed.
+
+`mn-14cace` implementation is committed as `21e152e25` (`Manna: mn-14cace`). Its sealed handoff contains the commands and receipts. Two focused `xcodebuild test` runs each executed and passed all 22 `HolyClaudeUsageGuardTests`, with 0 failures or skips. The original frontmost app stayed unchanged in 224 samples on the first run and 48 on the final sampler run. Claude was frontmost on the final run. No Info.plist change was needed for this focused spike.
+
+The item's mandatory full noninteractive-plan receipt is not yet present. The dispatch says to run focused suites only, while the sealed item explicitly requires a full default-plan run excluding interactive suites. Erik was asked whether that broader acceptance may run at item close. Do not treat the focused pass as full acceptance or close `mn-14cace` until the scope is resolved and its required verification is complete. Track and child claims remain held while awaiting that answer; this is not a completion or a claim refusal.
+
+The build worktree is `/Users/erik/Custom-Coding/holy-ghostty-mn-94da98`, based on `ae9ece05cee5695138468aafe366f676798ab8d0` with this item's `main.swift` edit. All Manna commands belong in the primary checkout. `/Users/erik/Custom-Coding/holy-ghostty/.dev/mn-94da98/` contains the executed result bundles and frontmost logs; no other worker's source edits were included in the test snapshot. Later track work must refresh source deliberately without overwriting peer edits.
+
+At this receipt the other items are unclaimed: `mn-6a7ad2` and `mn-0addae` are eligible; `mn-26f18f` waits on `mn-6a7ad2`. Re-read canonical `children` after closing the held item. No child is closed yet. No installs, installed-app launches, screenshots, live coding-session spawning, pushes, or pull requests occurred. Final integrated and isolated-desktop acceptance remains open.
