@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'App tests never touch the operator''s desktop: quiet test host, private inputs, isolated session'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:3755ee05cec4d92bd9eb3da2005142ac1b6b806a0008c4c2fa9be18728e6537e
+binding: sha256:388f43f5158253e2cdf3a50f3d6592988be6c03c418738a171776741bdf7cc99
 ---
 
 # Handoff: App tests never touch the operator's desktop: quiet test host, private inputs, isolated session
@@ -66,3 +66,9 @@ Erik resolved the scope conflict by authorizing the broader `mn-14cace` acceptan
 The attempt stopped before Xcode launch: the required `agent-do macos clipboard` baseline read returned exit 6. Executed tests: 0; frontmost samples: 0; frontmost and pasteboard changes: unknown. No retry or alternate path was used. The failure record is `.dev/mn-94da98/mn-14cace-acceptance-once/preflight-failure.json`; the child handoff records the exact boundary. The first-change-abort and clipboard-recording runner edits remain uncommitted and must be preserved for diagnosis.
 
 This lane stops under Erik's explicit stop-on-abort instruction. Release the track with `agent-do manna abandon mn-94da98`; the `mn-14cace` child claim remains where it is, as the dispatch protocol requires. No item is closed and no later item was claimed. The prior focused startup passes remain valid but do not satisfy the missing broader acceptance. Diagnose the clipboard prerequisite and obtain explicit authorization before a fresh acceptance attempt. Canonical board state determines current ownership and eligibility.
+
+## Continuation: 2026-11-12 hash-only preflight stopped on runner bug
+
+Erik explicitly authorized `/usr/bin/pbpaste` with SHA-256-only receipts, standalone preflight before a fresh acceptance attempt, and no retry if preflight failed. The track was reclaimed. The standalone preflight read the pasteboard successfully but failed to write its hash receipt: the worker used unsupported `Path.open(..., opener=...)`, raising `TypeError`. This is a runner bug. No clipboard contents were persisted, no Xcode process started, no tests ran, and no focus samples were collected. No retry occurred.
+
+The exact failure is recorded in `.dev/mn-94da98/mn-14cace-pbpaste-preflight/preflight-failure.json` and the sealed child handoff. Runner changes remain uncommitted and unaccepted. Stop this lane and release the track under the dispatch protocol; keep the `mn-14cace` child claim where it is. All four items remain open. A future authorized continuation must correct the receipt-writing API and verify standalone preflight before attempting acceptance. Do not infer permission for another attempt from the unused Xcode run: Erik explicitly required stopping on another preflight failure.
