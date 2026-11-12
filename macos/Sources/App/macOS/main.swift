@@ -2,6 +2,14 @@ import AppKit
 import Cocoa
 import GhosttyKit
 
+#if DEBUG
+// Set this before NSApplicationMain: applicationDidFinishLaunching is too
+// late to prevent the test host's launch from taking the operator's focus.
+if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+    NSApplication.shared.setActivationPolicy(.accessory)
+}
+#endif
+
 // Initialize Ghostty global state. We do this once right away because the
 // CLI APIs require it and it lets us ensure it is done immediately for the
 // rest of the app.
