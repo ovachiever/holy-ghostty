@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'Spike and build: the test host launches without activating'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:300972f656076b4c7cd7cec43a5c7dbe42218463081e1fb0138b52a119ae656a
+binding: sha256:9fcd018ac8e86e31f3e73c086db3c1af9cca8fdc49218f5c3b9f2a67dab05e4f
 ---
 
 # Handoff: Spike and build: the test host launches without activating
@@ -61,3 +61,17 @@ python3 scripts/test-holy-quiet-host.py \
 ```
 
 The dispatch restricts this lane to focused suites; this sealed work order also requires the full default plan excluding interactive suites. The worker asked Erik whether that broader check may run at this item's close. Until answered, the broader run has not been executed and the item remains in progress. The next step is that acceptance run, excluding `HolyModeClipboardTests`, `HolyAutomationURLEntryPointTests`, `HolyHostsSheetTests`, `HolyHostsProfileTests`, and `GhosttyUITests`, with focus sampling retained. Do not claim a later track item before closing this one.
+
+## Receipt: 2026-11-12 approved acceptance stopped before launch
+
+Erik authorized exactly one broader acceptance run, serially, with the five exclusions above; 0.2-second frontmost sampling for the whole run; immediate abort at the first change; literal general-pasteboard strings before and after; all build output under `.dev/`; no retry after abort. This approval supersedes the earlier focused-only ambiguity for this one attempt.
+
+The attempt stopped at its first prerequisite. `agent-do macos clipboard` returned exit 6 from `clipboard()` before the runner constructed or spawned `xcodebuild`. No clipboard baseline was recorded. No `xcodebuild.log`, result bundle, or frontmost sampling log was created. No retry or alternate clipboard path was attempted.
+
+- Executed tests: **0**. Test pass/fail/skip totals: unavailable because XCTest did not start.
+- Frontmost samples: **0**. Frontmost change: **not measured**.
+- General pasteboard before/after: **not recorded**. Pasteboard change: **unknown**.
+- Retained failure record: `.dev/mn-94da98/mn-14cace-acceptance-once/preflight-failure.json`, explicitly recorded from the failed invocation rather than presented as an XCTest result.
+- The runner changes for first-change abort and private clipboard evidence remain uncommitted in `scripts/test-holy-quiet-host.py`. Syntax and a real SIGINT process-group check passed before this attempt; the full acceptance path has not executed. Preserve these edits for diagnosis; do not claim them as accepted integration.
+
+This item remains in progress and held by `codex-01a1d1ffbaa07d11`. The worker stopped under Erik's no-retry instruction. A successor needs the clipboard prerequisite diagnosed and explicit authorization for any fresh acceptance attempt. No later track item was claimed or built.
