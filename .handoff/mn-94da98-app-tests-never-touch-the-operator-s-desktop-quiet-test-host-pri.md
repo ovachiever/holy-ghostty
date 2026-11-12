@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'App tests never touch the operator''s desktop: quiet test host, private inputs, isolated session'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:88e5b0c7c03cdc07cf0a4b87db071821bf86e73fedeabe81d0823ed72e136479
+binding: sha256:3755ee05cec4d92bd9eb3da2005142ac1b6b806a0008c4c2fa9be18728e6537e
 ---
 
 # Handoff: App tests never touch the operator's desktop: quiet test host, private inputs, isolated session
@@ -58,3 +58,11 @@ The item's mandatory full noninteractive-plan receipt is not yet present. The di
 The build worktree is `/Users/erik/Custom-Coding/holy-ghostty-mn-94da98`, based on `ae9ece05cee5695138468aafe366f676798ab8d0` with this item's `main.swift` edit. All Manna commands belong in the primary checkout. `/Users/erik/Custom-Coding/holy-ghostty/.dev/mn-94da98/` contains the executed result bundles and frontmost logs; no other worker's source edits were included in the test snapshot. Later track work must refresh source deliberately without overwriting peer edits.
 
 At this receipt the other items are unclaimed: `mn-6a7ad2` and `mn-0addae` are eligible; `mn-26f18f` waits on `mn-6a7ad2`. Re-read canonical `children` after closing the held item. No child is closed yet. No installs, installed-app launches, screenshots, live coding-session spawning, pushes, or pull requests occurred. Final integrated and isolated-desktop acceptance remains open.
+
+## Continuation: 2026-11-12 approved attempt stopped at clipboard prerequisite
+
+Erik resolved the scope conflict by authorizing the broader `mn-14cace` acceptance once, with serial execution, the exact five exclusions, 0.2-second frontmost sampling, immediate abort at the first focus change, before/after general-pasteboard strings, and no retry after abort.
+
+The attempt stopped before Xcode launch: the required `agent-do macos clipboard` baseline read returned exit 6. Executed tests: 0; frontmost samples: 0; frontmost and pasteboard changes: unknown. No retry or alternate path was used. The failure record is `.dev/mn-94da98/mn-14cace-acceptance-once/preflight-failure.json`; the child handoff records the exact boundary. The first-change-abort and clipboard-recording runner edits remain uncommitted and must be preserved for diagnosis.
+
+This lane stops under Erik's explicit stop-on-abort instruction. Release the track with `agent-do manna abandon mn-94da98`; the `mn-14cace` child claim remains where it is, as the dispatch protocol requires. No item is closed and no later item was claimed. The prior focused startup passes remain valid but do not satisfy the missing broader acceptance. Diagnose the clipboard prerequisite and obtain explicit authorization before a fresh acceptance attempt. Canonical board state determines current ownership and eligibility.
