@@ -33,6 +33,10 @@ relations:
   kind: depends_on
   to: manna://mb-615bf342bcb87e41e7d54a7c6c0b84ae/mn-88d1ac
   hint: Standalone Coord notification contract; agree contract before implementation, verify before integration
+- from: mn-705d1f
+  kind: depends_on
+  to: manna://mb-615bf342bcb87e41e7d54a7c6c0b84ae/mn-67ea8d
+  hint: agent-do read-only locate producer, approved by Erik 2026-11-12 17:14
 - from: mn-dff267
   kind: counterpart
   to: manna://mb-615bf342bcb87e41e7d54a7c6c0b84ae/mn-a2b986
