@@ -32,7 +32,7 @@ def creation(helper, fixture, home, number=1):
 
 
 class CreationTests(unittest.TestCase):
-    def test_unresolved_cleanup_blocks_writes_across_restart_while_inventory_continues(self):
+    def test_confirmed_dead_cleanup_does_not_block_next_creation_after_restart(self):
         fixture = TmuxFixture()
         with tempfile.TemporaryDirectory(prefix="holy-p4-cleanup-block-") as folder:
             env = dict(os.environ, HOME=folder, HOLY_HOST_STATE_DATABASE=str(Path(folder) / "journal.sqlite"))
@@ -48,17 +48,14 @@ class CreationTests(unittest.TestCase):
                 with self.assertRaises(agent.LinkError) as unknown:
                     operation_result(helper, 2, "session.create", args, operation_id=str(uuid.uuid4()), order=1, body=body)
                 self.assertEqual(unknown.exception.code, "outcome_unknown")
-                for index in range(2):
-                    frames = helper.inventory([fixture.name], number="3")
-                    self.assertEqual(frames[-1]["coverage"][0]["status"], "complete")
-                    with self.assertRaises(agent.LinkError) as blocked:
-                        operation_result(helper, 4, "session.create", dict(args, name="another", creation_id=str(uuid.uuid4())),
-                            operation_id=str(uuid.uuid4()), order=2, body=body)
-                    self.assertEqual(blocked.exception.code, "mutation_cleanup_unresolved")
-                    self.assertEqual(len(fixture.run("list-sessions").splitlines()), 2)
-                    if index == 0:
-                        helper.close(); helper = AgentProcess(environment=env)
-                self.assertEqual(len(list((Path(folder) / ".holy-host-link").glob("cleanup-blocked-*"))), 1)
+                frames = helper.inventory([fixture.name], number="3")
+                self.assertEqual(frames[-1]["coverage"][0]["status"], "complete")
+                helper.close(); helper = AgentProcess(environment=env)
+                result = operation_result(helper, 4, "session.create", dict(args, name="another", creation_id=str(uuid.uuid4())),
+                    operation_id=str(uuid.uuid4()), order=2, body=body)
+                self.assertEqual(result["status"], "applied")
+                self.assertEqual(len(fixture.run("list-sessions").splitlines()), 3)
+                self.assertEqual(list((Path(folder) / ".holy-host-link").glob("cleanup-blocked-*")), [])
             finally:
                 helper.close(); fixture.close()
 

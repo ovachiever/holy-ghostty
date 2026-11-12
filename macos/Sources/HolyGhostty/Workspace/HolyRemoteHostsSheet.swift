@@ -20,6 +20,7 @@ struct HolyRemoteHostsSheet: View {
     @State private var showsHostSettings = false
     @State private var showsStatusDetails = false
     @State private var showsBulkResults = false
+    @State private var cleanupHost: HolyRemoteHostRecord?
 
     init(store: HolyWorkspaceStore) {
         self.store = store
@@ -55,6 +56,9 @@ struct HolyRemoteHostsSheet: View {
             ensureSelection()
             reloadEditor()
             store.refreshConnectionOverview()
+        }
+        .sheet(item: $cleanupHost) { host in
+            HolyHostLinkCleanupSheet(host: host)
         }
         .onChange(of: selectedConnection) { _ in
             reloadEditor()
@@ -316,6 +320,10 @@ struct HolyRemoteHostsSheet: View {
                 .buttonStyle(HolyGhosttyActionButtonStyle())
 
             if let host = selectedRemoteHost {
+                Button("Cleanup Blocks") { cleanupHost = host }
+                    .buttonStyle(HolyGhosttyActionButtonStyle())
+                    .help("Inspect Host Link cleanup evidence and explicitly unlock an affected socket.")
+                    .accessibilityIdentifier("hosts-cleanup-blocks")
                 Button("Host Settings") { showsHostSettings.toggle() }
                     .buttonStyle(HolyGhosttyActionButtonStyle())
                     .popover(isPresented: $showsHostSettings, arrowEdge: .bottom) {
@@ -925,6 +933,89 @@ struct HolyRemoteHostsSheet: View {
             .foregroundStyle(HolyGhosttyTheme.halo.opacity(0.75))
             .textCase(.uppercase)
             .tracking(0.5)
+    }
+}
+
+/// Explicit recovery stays separate from refresh and session attachment.
+/// Loading this sheet reads evidence; only a reviewed Unlock writes anything.
+private struct HolyHostLinkCleanupSheet: View {
+    let host: HolyRemoteHostRecord
+    @Environment(\.dismiss) private var dismiss
+    @State private var blocks: [HolyHostLinkCleanupBlock] = []
+    @State private var selected: HolyHostLinkCleanupBlock?
+    @State private var reason = ""
+    @State private var message: String?
+    @State private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Cleanup Blocks: \(host.displayTitle)").font(.headline)
+            Text("A helper whose cleanup could not be confirmed can block writes to its socket. Unlock allows writes without stopping that helper.")
+                .fixedSize(horizontal: false, vertical: true)
+            if let message { Text(message).textSelection(.enabled) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(blocks) { block in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(block.evidenceDescription)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                            Button("Review Unlock…") { selected = block; reason = "" }
+                                .disabled(busy)
+                                .accessibilityIdentifier("hosts-cleanup-review-\(block.marker)")
+                        }
+                        Divider()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let selected {
+                Text("Unlock \(selected.scopeDescription) on \(selected.host)? The evidence and your account will be recorded.")
+                TextField("Reason it is safe to allow writes", text: $reason)
+                    .accessibilityIdentifier("hosts-cleanup-reason")
+                HStack {
+                    Button("Unlock", role: .destructive) { unlock(selected) }
+                        .disabled(busy || reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("hosts-cleanup-unlock")
+                    Button("Cancel") { self.selected = nil }
+                        .disabled(busy)
+                }
+            }
+            HStack {
+                Button("Refresh Evidence") { refresh() }.disabled(busy)
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.disabled(busy)
+            }
+        }
+        .padding(20)
+        .frame(width: 640, height: 520)
+        .onAppear { refresh() }
+    }
+
+    private func refresh() {
+        busy = true
+        selected = nil
+        Task {
+            do {
+                blocks = try await HolyHostLinkHostsAdapter.cleanupBlocks(on: host)
+                message = blocks.isEmpty ? "No unresolved cleanup blocks on this host." : nil
+            } catch { message = error.localizedDescription }
+            busy = false
+        }
+    }
+
+    private func unlock(_ block: HolyHostLinkCleanupBlock) {
+        busy = true
+        Task {
+            do {
+                try await HolyHostLinkHostsAdapter.unlockCleanup(block, on: host, reason: reason)
+                selected = nil
+                blocks = try await HolyHostLinkHostsAdapter.cleanupBlocks(on: host)
+                message = "Unlocked \(block.scopeDescription). The host recorded the evidence, account, and reason."
+            } catch { message = error.localizedDescription }
+            busy = false
+        }
     }
 }
 

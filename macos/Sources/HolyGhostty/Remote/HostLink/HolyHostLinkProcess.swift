@@ -485,8 +485,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                 counters.failed += 1
                 uploads.removeValue(forKey: id)
                 operationReplies.removeValue(forKey: id)
-                reply.continuation.resume(throwing: HolyHostLinkFailure(
-                    code: frame["code"] as? String ?? "remote_error", stage: frame["stage"] as? String ?? "operation"))
+                reply.continuation.resume(throwing: HolyHostLinkFailure.operationFrame(frame))
             } else if let value = try reply.consume(frame) {
                 counters.completed += 1
                 operationReplies.removeValue(forKey: id)

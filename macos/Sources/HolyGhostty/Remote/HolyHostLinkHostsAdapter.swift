@@ -28,6 +28,24 @@ extension HolyHostLinkHostsAdapter {
 
     private static func observeWake() { _ = wakeObserver }
 
+    static func cleanupBlocks(on host: HolyRemoteHostRecord) async throws -> [HolyHostLinkCleanupBlock] {
+        let result = try await routes.perform(route: host.normalized().sshDestination,
+            operation: .init(kind: .cleanupStatus, arguments: [:], budgetMilliseconds: 10_000))
+        return try HolyHostLinkCleanupBlock.decode(result)
+    }
+
+    static func unlockCleanup(_ block: HolyHostLinkCleanupBlock, on host: HolyRemoteHostRecord,
+                              reason: String) async throws {
+        let route = host.normalized().sshDestination
+        let actor = NSUserName() + "@" + (Host.current().localizedName ?? "this Mac")
+        let result = try await HolyHostLinkOperationsAdapter.mutate(route: route,
+            operation: block.unlockOperation(actor: actor, reason: reason),
+            key: "host_link_cleanup_" + HolyHostLinkLaunch.hash(Data((route + block.marker + block.digest).utf8)))
+        guard result.values["status"] == "applied" else {
+            throw HolyHostLinkFailure(code: "cleanup_unlock_unconfirmed", stage: "cleanup")
+        }
+    }
+
     func discover(host: HolyRemoteHostRecord, timeout: TimeInterval,
                   onProgress: @escaping HolyRemoteTmuxDiscoveryService.HostsProgress) async throws -> Discovery {
         Self.observeWake()

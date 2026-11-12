@@ -4292,7 +4292,7 @@ final class HolyWorkspaceStore: ObservableObject {
                 sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue = "Session created; the host journal could not be restored."
             }
         } catch {
-            sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue = "Remote session preparation: \(error.localizedDescription). Reattach to reconcile."
+            sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue = HolyHostLinkCleanupBlock.preparationMessage(error)
         }
     }
 

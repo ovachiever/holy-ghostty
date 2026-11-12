@@ -25,6 +25,10 @@ import contextlib
 import fcntl
 import uuid
 import tempfile
+import ctypes
+import errno
+import pwd
+import socket
 
 FRAME_BYTES = 65536
 JSON_DEPTH = 3  # envelope -> rows/coverage array -> flat row object
@@ -138,41 +142,252 @@ class TmuxDecoder:
             raise LinkError("truncated_tmux_record")
 
 
+def cleanup_process(pid):
+    """Kernel process incarnation, never a second-resolution ps start date."""
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return {"state": "unknown"}
+        if sys.platform == "darwin":
+            # sys/proc_info.h: proc_bsdinfo / PROC_PIDTBSDINFO. Start time is
+            # the kernel's timeval, including microseconds, not a display date.
+            class BSDInfo(ctypes.Structure):
+                _fields_ = [("head", ctypes.c_uint32 * 12), ("names", ctypes.c_char * 48),
+                            ("tail", ctypes.c_uint32 * 6), ("sec", ctypes.c_uint64),
+                            ("usec", ctypes.c_uint64)]
+            library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+            library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                            ctypes.c_void_p, ctypes.c_int]
+            info = BSDInfo()
+            size = library.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+            if size != ctypes.sizeof(info):
+                return {"state": "gone" if size == 0 and ctypes.get_errno() == errno.ESRCH else "unknown"}
+            if info.head[3] != pid:
+                return {"state": "unknown"}
+            return {"state": "zombie" if info.head[1] == 5 else "alive",
+                    "start": "darwin:%d:%06d" % (info.sec, info.usec), "pgid": str(info.tail[1])}
+        with open("/proc/%d/stat" % pid, encoding="ascii") as stream:
+            fields = stream.read(8192).rsplit(")", 1)[1].split()
+        return {"state": "zombie" if fields[0] == "Z" else "alive",
+                "start": "linux:" + fields[19], "pgid": fields[2]}
+    except FileNotFoundError:
+        return {"state": "gone"}
+    except (OSError, ValueError, TypeError, IndexError):
+        return {"state": "unknown"}
+
+
+def cleanup_group(pgid):
+    """Read-only census. Unknown is distinct from a proven zombie-only group."""
+    try:
+        pgid = int(pgid)
+        if pgid <= 0:
+            return None
+        result = subprocess.run(["/bin/ps", "-axo", "pid=,pgid=,stat="], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2,
+                                env=dict(os.environ, LC_ALL="C"))
+        if result.returncode:
+            return None
+        members = []
+        for line in result.stdout.decode("ascii").splitlines():
+            pid, group, state = line.split()
+            if int(group) == pgid and not state.startswith("Z"):
+                members.append(int(pid))
+        return members
+    except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired):
+        return None
+
+
+class CleanupBlocks:
+    """One private record per failed cleanup; all helpers share the same lock.
+
+    Archived records and an fsynced journal preserve the evidence. No historical
+    PID is ever signaled. An unlock is a compare-and-clear of reviewed evidence.
+    """
+    def __init__(self, boot):
+        self.boot = boot
+
+    @contextlib.contextmanager
+    def locked(self):
+        with private_state_directory() as directory:
+            descriptor = os.open("cleanup.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            try:
+                self.check_file(descriptor)
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                yield directory
+            finally:
+                os.close(descriptor)
+
+    @staticmethod
+    def check_file(descriptor):
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
+            raise LinkError("unsafe_cleanup_record", "cleanup")
+
+    def records(self, directory):
+        prefix = "cleanup-blocked-" + self.boot
+        for name in sorted(os.listdir(directory)):
+            if name != prefix and not re.fullmatch(re.escape(prefix) + r"-[0-9a-f]{32}", name):
+                continue
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            with os.fdopen(descriptor, "rb") as stream:
+                self.check_file(stream.fileno())
+                raw = stream.read(FRAME_BYTES + 1)
+            if len(raw) > FRAME_BYTES:
+                raise LinkError("cleanup_record_too_large", "cleanup", name)
+            try:
+                record = decode(raw)
+                if record.get("boot") != self.boot or not isinstance(record.get("unresolved_child_pid"), str) \
+                        or not re.fullmatch(r"[1-9][0-9]{0,9}", record["unresolved_child_pid"]) \
+                        or any(not isinstance(record.get(key, ""), str) for key in ("process_start", "pgid", "socket")) \
+                        or (record.get("pgid") and record["pgid"] != record["unresolved_child_pid"]) \
+                        or "/" in record.get("socket", ""):
+                    raise ValueError()
+            except (LinkError, ValueError):
+                record = {"boot": self.boot, "invalid": "true"}
+            yield name, record, hashlib.sha256(raw).hexdigest()
+
+    @staticmethod
+    def evidence(record):
+        pid = record.get("unresolved_child_pid", "")
+        process = cleanup_process(pid)
+        start = record.get("process_start", "")
+        group = cleanup_group(record.get("pgid", pid))
+        # A live matching leader still owns the group, even if a racing ps
+        # census missed it. An unidentifiable process is never proof of exit.
+        if process["state"] == "unknown":
+            state = "unknown"
+        elif process["state"] == "alive" and (not start or process.get("start") == start):
+            state = "live" if start else "unknown"
+        elif group == []:
+            state = "gone" if process["state"] != "alive" else "pid_reused"
+        elif (start and process["state"] == "alive" and process.get("start") != start
+              and process.get("pgid") == str(pid)):
+            # A new group leader with this PID proves the previous group ID
+            # was released. A different live descendant group stays blocked.
+            state = "pid_reused"
+        else:
+            state = "group_live" if group else "unknown"
+        return {"state": state, "process": process, "group_members": group}
+
+    @staticmethod
+    def journal(directory, event):
+        descriptor = os.open("cleanup-journal.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory)
+        with os.fdopen(descriptor, "ab") as stream:
+            CleanupBlocks.check_file(stream.fileno())
+            stream.write(encode(dict(event, at_ns=str(time.time_ns()), host=socket.gethostname(),
+                                     uid=str(os.getuid()), account=pwd.getpwuid(os.getuid()).pw_name)) + b"\n")
+            stream.flush(); os.fsync(stream.fileno())
+
+    def clear(self, directory, name, record, digest, evidence, actor, reason):
+        self.journal(directory, {"event": "cleared", "marker": name, "digest": digest,
+                                "record": record, "evidence": evidence, "actor": actor, "reason": reason})
+        os.rename(name, self.archive_name(name, digest), src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+
+    @staticmethod
+    def archive_name(name, digest):
+        return "cleanup-cleared-" + hashlib.sha256((name + digest).encode()).hexdigest()
+
+    def block(self, pid, start, scope, reason):
+        record = {"boot": self.boot, "unresolved_child_pid": str(pid), "process_start": start,
+                  "pgid": str(pid), "socket": scope or "", "reason": reason, "created_ns": str(time.time_ns())}
+        with self.locked() as directory:
+            evidence = self.evidence(record)
+            if evidence["state"] in ("gone", "pid_reused"):
+                self.journal(directory, {"event": "cleanup_confirmed", "record": record, "evidence": evidence})
+                return
+            name = "cleanup-blocked-" + self.boot + "-" + uuid.uuid4().hex
+            descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(encode(record)); stream.flush(); os.fsync(stream.fileno())
+            os.fsync(directory)
+
+    def status(self, reconcile=False):
+        rows = []
+        with self.locked() as directory:
+            for name, record, digest in self.records(directory):
+                evidence = self.evidence(record)
+                if reconcile and evidence["state"] in ("gone", "pid_reused"):
+                    self.clear(directory, name, record, digest, evidence, "automatic", evidence["state"])
+                    continue
+                rows.append({"marker": name, "digest": digest, "host": socket.gethostname(),
+                             "pid": str(record.get("unresolved_child_pid", "unknown")),
+                             "start": str(record.get("process_start", "unknown")),
+                             "pgid": str(record.get("pgid", "unknown")), "socket": str(record.get("socket", "")),
+                             "state": evidence["state"], "observed": json.dumps(evidence, sort_keys=True)})
+        return rows
+
+    def require_mutation(self, scope=None):
+        for row in self.status(reconcile=True):
+            if not row["socket"] or scope == row["socket"]:
+                raise LinkError("mutation_cleanup_unresolved", "admission",
+                    "Host {host}; marker ~/.holy-host-link/{marker}; PID {pid}, start {start}, group {pgid}; "
+                    "scope {scope}; evidence {state}. Open Hosts > Cleanup Blocks > Unlock, or run "
+                    "python3 /path/to/holy_host_agent.py cleanup status then cleanup unlock with the displayed evidence digest.".format(
+                        scope=row["socket"] or "unknown (host-wide)", **row))
+
+    def unlock(self, marker, digest, actor, reason, reconcile=False):
+        if not actor.strip() or not reason.strip() or len(actor) > 256 or len(reason) > 2048:
+            raise LinkError("cleanup_unlock_reason_required", "admission")
+        with self.locked() as directory:
+            for name, record, current in self.records(directory):
+                if name != marker:
+                    continue
+                if current != digest:
+                    raise LinkError("cleanup_evidence_changed", "precondition")
+                if reconcile:
+                    return {"status": "not_applied"}
+                self.clear(directory, name, record, current, self.evidence(record), actor, reason)
+                return {"status": "applied", "marker": marker, "actor": actor}
+            try:
+                descriptor = os.open(self.archive_name(marker, digest), os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            except FileNotFoundError:
+                if reconcile:
+                    return {"status": "unknown"}
+            else:
+                with os.fdopen(descriptor, "rb") as stream:
+                    self.check_file(stream.fileno())
+                    if hashlib.sha256(stream.read(FRAME_BYTES + 1)).hexdigest() == digest:
+                        return {"status": "applied", "marker": marker}
+        raise LinkError("cleanup_marker_changed", "precondition")
+
+
 class Children:
     def __init__(self):
         self.lock = threading.Lock()
         self.started, self.reaped, self.live = 0, 0, set()
-        self.cleanup_failed = False
         self.boot = None
+        self.cleanup_failed = False  # Only a persistence failure is host-wide.
+        self.pending_cleanup = []
 
-    def require_mutation(self):
-        # A failed cleanup is an ownership fault, not a reason to blind core
-        # inventory. Persist the block across helper replacement on this boot.
+    def require_mutation(self, scope=None):
         with self.lock:
-            failed = self.cleanup_failed
-        if failed:
-            raise LinkError("mutation_cleanup_unresolved", "admission")
-        if self.boot:
-            with private_state_directory() as directory:
+            # Retry the evidence write on admission. A recovered filesystem
+            # must not leave an in-memory latch until helper replacement.
+            for pending in list(self.pending_cleanup):
                 try:
-                    os.stat("cleanup-blocked-" + self.boot, dir_fd=directory, follow_symlinks=False)
-                except FileNotFoundError:
-                    return
-                raise LinkError("mutation_cleanup_unresolved", "admission")
+                    if not self.boot:
+                        raise LinkError("cleanup_boot_unknown", "cleanup")
+                    CleanupBlocks(self.boot).block(*pending)
+                except Exception as error:
+                    raise LinkError("cleanup_persistence_failed", "admission", "Host " + socket.gethostname()
+                                    + ": cleanup evidence could not be saved; check ~/.holy-host-link permissions and storage") from error
+                self.pending_cleanup.remove(pending)
+            self.cleanup_failed = False
+        if self.boot:
+            CleanupBlocks(self.boot).require_mutation(scope)
 
-    def block_mutations(self, pid):
-        with self.lock:
-            self.cleanup_failed = True
-        if self.boot:
-            with private_state_directory() as directory:
-                name = "cleanup-blocked-" + self.boot
-                try:
-                    descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-                except FileExistsError:
-                    return
-                with os.fdopen(descriptor, "wb") as stream:
-                    stream.write(encode({"boot": self.boot, "unresolved_child_pid": str(pid)}))
-                    stream.flush(); os.fsync(stream.fileno())
+    def block_mutations(self, pid, start="", scope=None, reason="cleanup_unconfirmed"):
+        try:
+            if not self.boot:
+                raise LinkError("cleanup_boot_unknown", "cleanup")
+            CleanupBlocks(self.boot).block(pid, start, scope, reason)
+        except Exception:
+            with self.lock:
+                self.cleanup_failed = True
+                self.pending_cleanup.append((pid, start, scope, reason))
+            raise
 
     def counts(self):
         with self.lock:
@@ -180,7 +395,8 @@ class Children:
                     "live": str(len(self.live))}
 
     def run(self, argv, cancel, budget, on_bytes, env=None, total_budget=False,
-            input_data=None, input_file=None, pass_fds=(), check=True, diagnostic_limit=DIAGNOSTIC_BYTES):
+            input_data=None, input_file=None, pass_fds=(), check=True, diagnostic_limit=DIAGNOSTIC_BYTES,
+            cleanup_scope=None):
         """Drain both pipes, hold ownership until reap, never inherit protocol stdin."""
         if cancel.is_set():
             raise LinkError("canceled_before_start", "child")
@@ -199,6 +415,9 @@ class Children:
         with self.lock:
             self.started += 1
             self.live.add(process.pid)
+        process_start = cleanup_process(process.pid).get("start", "")
+        if cleanup_scope is None and "-L" in argv:
+            cleanup_scope = argv[argv.index("-L") + 1]
         selector, diagnostic = selectors.DefaultSelector(), bytearray()
         deadline = time.monotonic() + budget
         try:
@@ -249,6 +468,9 @@ class Children:
                             # signal 0 to prove the group disappeared. Never
                             # send another destructive signal after PID reuse
                             # becomes possible; any remaining group fails closed.
+                            if cleanup_group(process.pid) == []:
+                                process.wait(timeout=REAP_SECONDS)
+                                break
                             process.wait(timeout=REAP_SECONDS)
                             try:
                                 os.killpg(process.pid, 0)
@@ -262,7 +484,7 @@ class Children:
                         else:
                             process.wait(timeout=grace)
             except (OSError, subprocess.TimeoutExpired) as error:
-                self.block_mutations(process.pid)
+                self.block_mutations(process.pid, process_start, cleanup_scope, type(error).__name__)
                 raise LinkError("child_cleanup_failed", "cleanup", type(error).__name__) from error
             finally:
                 selector.close()
@@ -458,7 +680,7 @@ class JournalWorker:
     def restore(self, row, option, saved):
         # The journal key intentionally survives a tmux restart; the mutation
         # target must still be the incarnation observed by this helper.
-        self.collector.children.require_mutation()
+        self.collector.children.require_mutation(row["socket_id"])
         scope = row["socket_id"]
         epoch, members, _ = self.collector.census(scope, self.cancel, self.timeout)
         member = tuple(row[key] for key in IDENTITY_FIELDS[4:])
@@ -496,7 +718,10 @@ class JournalWorker:
             try:
                 journal_sync(rows, self.restore, self.timeout, canceled=self.cancel.is_set)
             except Exception as caught:
-                error = type(caught).__name__ + ":" + str(caught)[:DIAGNOSTIC_BYTES // 2]
+                detail = str(caught)
+                if isinstance(caught, LinkError) and caught.evidence:
+                    detail += ": " + caught.evidence
+                error = type(caught).__name__ + ":" + detail[:DIAGNOSTIC_BYTES // 2]
             with self.condition:
                 self.active = None
                 if error:
@@ -633,8 +858,8 @@ class MutationHistory:
 
 class Operation:
     """Enrichment owns a worker and one output part, independent of census/I/O."""
-    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect", "viewers.inspect", "coord.wake", "session.notifyReceipt"}
-    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach", "session.create", "session.notify"}
+    READS = {"git.snapshot", "repo.origin", "worker.preflight", "mutation.reconcile", "board.state", "board.estate", "archive.query", "bridge.home", "bridge.probe", "session.inspect", "session.probe", "session.createContext", "viewer.inspect", "viewers.inspect", "coord.wake", "session.notifyReceipt", "cleanup.status"}
+    WRITES = {"metadata.compareAndSet", "modelLabel.update", "board.action", "bridge.install", "bridge.remove", "session.killVerified", "viewer.detach", "session.create", "session.notify", "cleanup.unlock"}
     NOTIFY_KEYS = {"pane", "runtime", "expected_pid", "expected_pid_start", "expected_session", "instruction", "request_id", "mode", "expected_store"}
     # Everything agent-do, coord or manna would read as the caller's own harness
     # identity (agent-do `PROBE_STRIP`, coord `THREAD_CANDIDATES`, `detect_runtime`,
@@ -664,6 +889,16 @@ class Operation:
             except (KeyError, ValueError, TypeError, AttributeError):
                 raise LinkError("invalid_operation_identity", "admission")
         original = args.get("original_op") if request["op"] == "mutation.reconcile" else request["op"]
+        if original in ("cleanup.status", "cleanup.unlock"):
+            allowed = set() if original == "cleanup.status" else {"marker", "digest", "actor", "reason"}
+            if request["op"] == "mutation.reconcile":
+                allowed.add("original_op")
+            if set(args) != allowed or has_body:
+                raise LinkError("invalid_cleanup_request", "admission")
+            if original == "cleanup.unlock" and (not re.fullmatch(r"cleanup-blocked-[0-9A-Fa-f-]{36}(?:-[0-9a-f]{32})?", args["marker"])
+                    or not re.fullmatch(r"[0-9a-f]{64}", args["digest"])):
+                raise LinkError("invalid_cleanup_request", "admission")
+            return
         if original in ("bridge.home", "session.createContext"):
             if args or has_body:
                 raise LinkError("invalid_bridge_request", "admission")
@@ -870,11 +1105,12 @@ class Operation:
         if self.cancel.is_set():
             raise LinkError("canceled_before_start", "admission")
         if mutation:
-            self.collector.children.require_mutation()
+            self.collector.children.require_mutation(self.request["args"].get("socket"))
             self.dispatched = True
         result = bytearray()
         self.collector.children.run(arguments, self.cancel, remaining, result.extend,
-                                    self.collector.environment, total_budget=True, input_data=input_data)
+                                    self.collector.environment, total_budget=True, input_data=input_data,
+                                    cleanup_scope=self.request["args"].get("socket"))
         return result.decode("utf-8", "strict")
 
     @staticmethod
@@ -943,11 +1179,12 @@ class Operation:
             # preexec_fn is deliberately avoided in this threaded helper.
             argv = [sys.executable, "-c", "import os,sys; f=int(sys.argv[1]); os.fchdir(f); os.close(f); os.execve(sys.argv[2],sys.argv[2:],os.environ)", str(descriptor)] + argv
         if mutation:
-            self.collector.children.require_mutation()
+            self.collector.children.require_mutation(self.request["args"].get("socket"))
             self.dispatched = True
         code, diagnostic = self.collector.children.run(argv, self.cancel, remaining, accept,
             self.collector.environment if environment is None else environment, total_budget=True,
-            input_data=input_data, input_file=input_file, pass_fds=() if descriptor is None else (descriptor,), check=False, diagnostic_limit=diagnostic_limit)
+            input_data=input_data, input_file=input_file, pass_fds=() if descriptor is None else (descriptor,), check=False,
+            diagnostic_limit=diagnostic_limit, cleanup_scope=self.request["args"].get("socket"))
         return {"stdout": output.decode("utf-8", "strict"), "stderr": diagnostic.decode("utf-8", "replace"), "exit_code": str(code)}
 
     def board(self, reconcile=False):
@@ -1356,7 +1593,7 @@ class Operation:
         prefix = [self.collector.tmux, "-N", "-L", args["socket"]]
 
         def dispatching():
-            self.collector.children.require_mutation()
+            self.collector.children.require_mutation(args["socket"])
             self.dispatched = True
         result = notify_execute(request, prefix, self.collector.environment, self.deadline, dispatching)
         if result["status"] == "not_sent":
@@ -1505,6 +1742,14 @@ class Operation:
             if isinstance(self.cached, Exception):
                 raise self.cached
             return self.cached
+        if op == "cleanup.status":
+            return {"blocks": json.dumps(CleanupBlocks(self.collector.boot).status(), sort_keys=True)}
+        if op == "cleanup.unlock" or (op == "mutation.reconcile" and args.get("original_op") == "cleanup.unlock"):
+            # This is the explicit recovery operation, admitted even while
+            # ordinary mutations are blocked. Never dispatch a child or signal.
+            self.dispatched = op == "cleanup.unlock"
+            return CleanupBlocks(self.collector.boot).unlock(args["marker"], args["digest"], args["actor"], args["reason"],
+                                                             reconcile=op == "mutation.reconcile")
         if op in ("bridge.home", "session.createContext"):
             return {"home": os.path.realpath(os.path.expanduser("~")), "uid": str(os.getuid()), "host_boot_id": self.collector.boot}
         if op in ("bridge.probe", "bridge.install", "bridge.remove") or args.get("original_op") in ("bridge.install", "bridge.remove"):
@@ -1575,7 +1820,7 @@ class Operation:
                     self.output.get_nowait()
                 except queue.Empty:
                     break
-            self.output.put(("error", {"code": failure.code, "stage": failure.stage, "retry": "none"}))
+            self.output.put(("error", {"code": failure.code, "stage": failure.stage, "retry": "none", "evidence": failure.evidence}))
             self.wake()
 
     def close(self):
@@ -1991,6 +2236,25 @@ class Agent:
 
 
 def main():
+    if "HOST_LINK_INPUT" not in globals() and len(sys.argv) > 1 and sys.argv[1] == "cleanup":
+        import argparse
+        parser = argparse.ArgumentParser(description="Inspect or explicitly unlock Host Link cleanup blocks on this host. Never signals processes.")
+        commands = parser.add_subparsers(dest="action", required=True)
+        commands.add_parser("status")
+        unlock = commands.add_parser("unlock", help="Clear one reviewed block; the helper may still be running")
+        unlock.add_argument("marker")
+        unlock.add_argument("--evidence", required=True, help="Digest shown by cleanup status")
+        unlock.add_argument("--reason", required=True, help="Why it is safe to allow mutations")
+        args = parser.parse_args(sys.argv[2:])
+        blocks = CleanupBlocks(boot_identity(Children()))
+        try:
+            result = blocks.status() if args.action == "status" else blocks.unlock(
+                args.marker, args.evidence, pwd.getpwuid(os.getuid()).pw_name + "@" + socket.gethostname(), args.reason)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        except (LinkError, OSError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
     agent = Agent(globals().get("HOST_LINK_INPUT", sys.stdin.buffer), sys.stdout.fileno(),
                   globals().get("HOST_LINK_SOURCE_SHA256", ""))
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):

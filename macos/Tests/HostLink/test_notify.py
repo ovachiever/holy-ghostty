@@ -508,7 +508,7 @@ class SessionNotifyOperationTests(unittest.TestCase):
         operation.mutations = []
         operation.collector = types.SimpleNamespace(
             tmux=worker.tmux, environment={},
-            children=types.SimpleNamespace(require_mutation=lambda: operation.mutations.append(True)))
+            children=types.SimpleNamespace(require_mutation=lambda scope: operation.mutations.append(scope)))
         operation.target_row = lambda: {"session_id": "$1"}
         return operation
 
@@ -524,7 +524,7 @@ class SessionNotifyOperationTests(unittest.TestCase):
         result = self.run_notify(operation)
         self.assertEqual((result["status"], result["outcome"], result["record"]), ("applied", "submitted", "written"))
         self.assertTrue(all(isinstance(value, str) for value in result.values()), "the wire carries strings")
-        self.assertEqual((operation.mutations, operation.dispatched), ([True], True))
+        self.assertEqual((operation.mutations, operation.dispatched), ([args["socket"]], True))
         self.assertEqual(len(worker.settle(1)), 1)
         # The same request again: the send record answers and the socket stays untouched.
         replay = self.operation(args)
