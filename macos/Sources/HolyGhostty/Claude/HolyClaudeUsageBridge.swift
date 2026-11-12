@@ -1364,41 +1364,35 @@ enum HolyClaudeUsageBridge {
         return head + body
 
 
-    def state_path(root, session_id):
-        state_dir = os.path.join(root, "guard-state")
-        os.makedirs(state_dir, mode=0o700, exist_ok=True)
-        return os.path.join(state_dir, session_id + ".json")
-
-
-    def should_announce(root, session_id, level, policy, now):
-        """warn/restrain: once on entry plus a reminder every half lead window.
+    def should_announce(root, account_email, level, bucket, now):
+        """warn/restrain: once per level per account, shared by every session,
+        until the window that raised it resets; a higher level announces anew.
         critical/capped: every call, because the instruction is to stop."""
         if level in ("critical", "capped"):
             return True
-        if not session_id:
-            return True
-        path = state_path(root, session_id)
+        state_dir = os.path.join(root, "guard-state")
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        path = os.path.join(state_dir, "announced.json")
         state = read_json(path) or {}
-        last_level = state.get("level")
-        last_at = state.get("announced_at")
-        reminder = policy["lead_minutes"] * 60.0 / 2.0
-        if last_level == level and isinstance(last_at, (int, float)) and now - last_at < reminder:
+        until = state.get("until")
+        if (
+            state.get("account") == account_email
+            and state.get("level") in LEVELS
+            and LEVELS.index(state["level"]) >= LEVELS.index(level)
+            and (not isinstance(until, (int, float)) or now < until)
+        ):
             return False
         try:
             with open(path, "w", encoding="utf-8") as handle:
-                json.dump({"level": level, "announced_at": now}, handle)
+                json.dump({
+                    "account": account_email,
+                    "level": level,
+                    "until": (bucket or {}).get("resets_at"),
+                    "announced_at": now,
+                }, handle)
         except OSError:
             pass
         return True
-
-
-    def clear_state(root, session_id):
-        if not session_id:
-            return
-        try:
-            os.remove(state_path(root, session_id))
-        except OSError:
-            pass
 
 
     def emit(payload):
@@ -1437,14 +1431,13 @@ enum HolyClaudeUsageBridge {
         account_email = current_email or latest_email
         own = session_buckets(root, session_id, now)
         buckets = merged_buckets(latest, own, now)
-        level, _bucket, reason = assess(buckets, policy, now)
+        level, bucket, reason = assess(buckets, policy, now)
         wrap_up = wrap_up_request(root, account_email, now)
         if wrap_up and LEVELS.index(level) < LEVELS.index("critical"):
             level = "critical"
             reason = wrap_up.get("reason") or "user requested pause"
 
         if level == "normal":
-            clear_state(root, session_id)
             return 0
 
         text = message(level, reason, buckets, account_email, now, wrap_up)
@@ -1462,7 +1455,7 @@ enum HolyClaudeUsageBridge {
                     "Wrap up and pause with a 'PAUSED (usage cap):' note." % reason
                 )
             output["additionalContext"] = text
-        elif should_announce(root, session_id, level, policy, now):
+        elif should_announce(root, account_email, level, bucket, now):
             output["additionalContext"] = text
         else:
             return 0

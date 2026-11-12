@@ -148,7 +148,7 @@ struct HolyClaudeUsageGuardTests {
         #expect(output == nil)
     }
 
-    @Test func guardWarnsOnceThenRemindsAfterHalfLead() throws {
+    @Test func guardWarnsOncePerLevelAcrossSessions() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         try fixture.installGuard(policy: policy)
@@ -161,18 +161,32 @@ struct HolyClaudeUsageGuardTests {
         #expect(context.contains("Session (5h) 76%"))
         #expect(first["permissionDecision"] == nil)
 
-        // Same level, immediately again: suppressed.
+        // Same level again, in this session or any other: suppressed.
+        #expect(try fixture.runGuard(event: "PreToolUse", tool: "Bash", sessionID: "s1") == nil)
+        #expect(try fixture.runGuard(event: "UserPromptSubmit", tool: nil, sessionID: "s9") == nil)
+
+        // Crossing into restrain announces once more, then goes quiet too.
+        try fixture.write(latestJSON(percent: policy.restrainPercent + 1), to: fixture.paths.latestURL)
+        let restrain = try #require(try fixture.runGuard(event: "UserPromptSubmit", tool: nil, sessionID: "s9"))
+        #expect((restrain["additionalContext"] as? String)?.contains("no new subagents") == true)
         #expect(try fixture.runGuard(event: "PreToolUse", tool: "Bash", sessionID: "s1") == nil)
 
-        // Back-date the announcement past the reminder interval: announced again.
+        // Falling back to warn inside the same window stays quiet.
+        try fixture.write(latestJSON(percent: policy.warnPercent + 1), to: fixture.paths.latestURL)
+        #expect(try fixture.runGuard(event: "PreToolUse", tool: "Bash", sessionID: "s1") == nil)
+
+        // Once the window that raised it has reset, a fresh crossing announces.
         let stateURL = fixture.paths.usageDirectoryURL
             .appendingPathComponent("guard-state", isDirectory: true)
-            .appendingPathComponent("s1.json")
-        let reminder = policy.leadMinutes * 60 / 2 + 1
+            .appendingPathComponent("announced.json")
         try fixture.write(
-            #"{"level": "warn", "announced_at": \#(Date().timeIntervalSince1970 - reminder)}"#,
+            #"{"account": "erik@example.com", "level": "restrain", "until": \#(Date().timeIntervalSince1970 - 1)}"#,
             to: stateURL
         )
+        #expect(try fixture.runGuard(event: "PreToolUse", tool: "Bash", sessionID: "s1") != nil)
+
+        // Another account starts its own count.
+        try fixture.write(latestJSON(percent: policy.warnPercent + 1, email: "other@example.com"), to: fixture.paths.latestURL)
         #expect(try fixture.runGuard(event: "PreToolUse", tool: "Bash", sessionID: "s1") != nil)
     }
 
@@ -217,7 +231,7 @@ struct HolyClaudeUsageGuardTests {
 
         // Ordinary work is not blocked, and the notice follows the warn cadence:
         // a denial does not count as an announcement, so the next call announces
-        // once, then stays quiet until the reminder interval.
+        // once, then stays quiet.
         let bash1 = try #require(try fixture.runGuard(event: "PreToolUse", tool: "Bash", sessionID: "s3"))
         #expect(bash1["permissionDecision"] == nil)
         #expect((bash1["additionalContext"] as? String)?.contains("no new subagents") == true)
@@ -342,6 +356,10 @@ struct HolyClaudeUsageGuardTests {
                 latestJSON(percent: testCase.percent, severity: testCase.severity, singleBucket: true),
                 to: fixture.paths.latestURL
             )
+            // Warn announces once across sessions; silence here must mean normal.
+            try? FileManager.default.removeItem(at: fixture.paths.usageDirectoryURL
+                .appendingPathComponent("guard-state", isDirectory: true)
+                .appendingPathComponent("announced.json"))
             let output = try fixture.runGuard(event: "PreToolUse", tool: "Agent", sessionID: sessionID)
             let pythonLevel: HolyClaudeUsageLevel
             if output == nil {
