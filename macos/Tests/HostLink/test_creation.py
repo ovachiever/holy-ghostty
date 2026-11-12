@@ -92,6 +92,31 @@ class CreationTests(unittest.TestCase):
             finally:
                 helper.close(); fixture.close()
 
+    def test_streamed_creation_delivers_indented_and_special_text_exactly(self):
+        # The creation command reaches tmux as configuration text. A quoted
+        # word that spans lines loses each continuation line's indentation
+        # there, so every word must travel on one line and arrive unchanged.
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix="holy-p4-create-exact-") as folder:
+            env = dict(os.environ, HOME=folder, HOLY_HOST_STATE_DATABASE=str(Path(folder) / "journal.sqlite"))
+            helper = AgentProcess(environment=env)
+            try:
+                args, body = creation(helper, fixture, folder)
+                text = "~ first\n    indented $HOME \"quoted\" \\ tail\n\tTabbed ~/x"
+                payload = json.loads(body)
+                payload["command"] = "printf %s " + shlex.quote(text) + " > exact; sleep 600"
+                body = json.dumps(payload, sort_keys=True).encode()
+                result = operation_result(helper, 2, "session.create", args, operation_id=str(uuid.uuid4()), order=1, body=body)
+                self.assertEqual(result["status"], "applied")
+                self.assertEqual(result["journal_issue"], "")
+                exact = Path(folder) / "exact"
+                deadline = time.monotonic() + 5
+                while not exact.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertEqual(exact.read_text(), text)
+            finally:
+                helper.close(); fixture.close()
+
     def test_cleanup_after_create_dispatch_cannot_kill_the_detached_server_or_hosted_program(self):
         fixture = TmuxFixture()
         with tempfile.TemporaryDirectory(prefix="holy-p4-create-cleanup-") as folder:

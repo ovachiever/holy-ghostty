@@ -161,6 +161,26 @@ def host_session_create(operation, reconcile=False):
             raise LinkError("outcome_unknown", "reconciliation")
 
 
+def tmux_source_word(value):
+    """One argument as a single-line double-quoted tmux configuration word."""
+    out = ['"']
+    for character in value:
+        if character in '\\"$~':
+            out.append("\\" + character)
+        elif character == "\n":
+            out.append("\\n")
+        elif character == "\t":
+            out.append("\\t")
+        elif character == "\r":
+            out.append("\\r")
+        elif ord(character) < 0x20 or ord(character) == 0x7F:
+            out.append("\\%03o" % ord(character))
+        else:
+            out.append(character)
+    out.append('"')
+    return "".join(out)
+
+
 def creation_dispatch(operation, prefix, payload, operation_id, digest, directory):
     args = operation.request["args"]
     argv = ["new-session", "-d", "-P", "-F", "#{session_id}", "-s", args["name"], "-c", directory]
@@ -178,5 +198,9 @@ def creation_dispatch(operation, prefix, payload, operation_id, digest, director
     # it is not a shell command, a truncation, or a second creation attempt.
     # start-server allows this one admitted creation on an absent socket.
     # On an existing server it is a no-op, preserving every hosted session.
+    # The stream is tmux configuration syntax, not shell syntax. Inside a
+    # quoted word that spans lines tmux drops each continuation line's leading
+    # whitespace, which unindents the journal program and any indented brief.
+    # Every word therefore travels on one line with tmux's own escapes.
     operation.command(prefix + ["start-server", ";", "source-file", "-"], mutation=True,
-                      input_data=(shlex.join(argv) + "\n").encode("utf-8"))
+                      input_data=(" ".join(tmux_source_word(word) for word in argv) + "\n").encode("utf-8"))
