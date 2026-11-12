@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'Spike and build: the test host launches without activating'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:9fcd018ac8e86e31f3e73c086db3c1af9cca8fdc49218f5c3b9f2a67dab05e4f
+binding: sha256:5d05cfd9a84378314e27a1ffd7e795592498d696506c11aa148d3aedb4ef2073
 ---
 
 # Handoff: Spike and build: the test host launches without activating
@@ -75,3 +75,13 @@ The attempt stopped at its first prerequisite. `agent-do macos clipboard` return
 - The runner changes for first-change abort and private clipboard evidence remain uncommitted in `scripts/test-holy-quiet-host.py`. Syntax and a real SIGINT process-group check passed before this attempt; the full acceptance path has not executed. Preserve these edits for diagnosis; do not claim them as accepted integration.
 
 This item remains in progress and held by `codex-01a1d1ffbaa07d11`. The worker stopped under Erik's no-retry instruction. A successor needs the clipboard prerequisite diagnosed and explicit authorization for any fresh acceptance attempt. No later track item was claimed or built.
+
+## Receipt: 2026-11-12 hash-only standalone preflight failed
+
+Erik identified the previous exit 6 as `LIVE_APPROVAL_REQUIRED` for desktop scope and explicitly authorized `/usr/bin/pbpaste` instead, with SHA-256 receipts only and no persisted clipboard contents. He required standalone preflight to write the before-receipt and exit 0 before one fresh acceptance attempt, with an explicit stop if preflight failed again.
+
+The worker reclaimed the track and changed the runner to hash the raw `pbpaste` bytes, adding `--preflight-only`. The standalone command was `python3 scripts/test-holy-quiet-host.py --preflight-only --output .dev/mn-94da98/mn-14cace-pbpaste-preflight`.
+
+Preflight exited 1. `/usr/bin/pbpaste` succeeded, but the worker's receipt writer called `Path.open(..., opener=...)`; `Path.open` rejects that keyword and raised `TypeError` at line 29. The before-receipt was not written. This is an implementation bug, not another desktop-approval refusal. No clipboard contents were persisted. No Xcode process started, no tests executed, and no frontmost samples were collected. Clipboard and frontmost changes are unknown. The failure is retained in `.dev/mn-94da98/mn-14cace-pbpaste-preflight/preflight-failure.json`.
+
+The worker stopped without correcting or retrying after the failed preflight, as Erik required. Runner edits remain uncommitted because they do not yet work; no item was closed. The concrete code correction for a future authorized continuation is to use built-in `open(..., opener=...)` or an equivalent supported file-opening API, rather than `Path.open`. The `mn-14cace` claim remains held. No later item was claimed or built.
