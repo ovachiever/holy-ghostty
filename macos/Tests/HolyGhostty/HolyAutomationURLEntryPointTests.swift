@@ -120,7 +120,11 @@ struct HolyAutomationURLEntryPointTests {
         // when none exists; a fresh workspace restores its persisted roster,
         // which is not a spawn. Take the row snapshot once that workspace is
         // showing, so the comparison below sees only what the route adds.
-        let workspace = HolyWorkspaceWindowController.preferred ?? delegate.automationWorkspaceController()
+        let existing = HolyWorkspaceWindowController.preferred
+        let workspace = existing ?? delegate.automationWorkspaceController()
+        // A workspace this test opened must not outlive it: later suites in
+        // the same process assert that launch left no workspace behind.
+        defer { if existing == nil { workspace.window?.close() } }
         workspace.showAndActivate()
         try await eventually { HolyWorkspaceWindowController.preferred === workspace }
         let sessionsBefore = liveSessionIDs()

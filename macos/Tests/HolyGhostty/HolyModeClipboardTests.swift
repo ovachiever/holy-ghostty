@@ -287,11 +287,16 @@ struct HolyModeClipboardTests {
 
         // An empty selection in an editable field must retain normal Copy
         // semantics rather than replacing the clipboard with a ledger row.
+        // What AppKit's own Copy leaves behind is the system's business:
+        // macOS 26 clears the pasteboard on an empty selection where earlier
+        // releases left it alone. Either way the ledger row must not appear.
         text.isEditable = true
         fixture.clipboard("editor sentinel")
         let copiedEditableText = text.tryToPerform(#selector(NSText.copy(_:)), with: nil)
         #expect(copiedEditableText)
-        #expect(NSPasteboard.general.string(forType: .string) == "editor sentinel")
+        let afterEditableCopy = NSPasteboard.general.string(forType: .string)
+        #expect(afterEditableCopy == nil || afterEditableCopy == "editor sentinel")
+        #expect(afterEditableCopy != fixture.board.selectedRowCopyText)
 
         fixture.dismiss(.board)
         fixture.present(.archive)
@@ -345,7 +350,7 @@ enum ClipboardDestination: String, CaseIterable {
         case .search: "search · / · harness: project: after: before: #tag:"
         case .tag: HolyArchiveAnnotationMode.tag.placeholder
         case .note: HolyArchiveAnnotationMode.note.placeholder
-        case .research: "ask the archive researcher"
+        case .research: "ask the archive"
         }
     }
 }

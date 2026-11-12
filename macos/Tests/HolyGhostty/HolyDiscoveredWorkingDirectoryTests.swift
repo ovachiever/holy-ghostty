@@ -208,7 +208,7 @@ struct HolyDiscoveredWorkingDirectoryTests {
     // MARK: Deliverable 2 end to end on a live HolySession
 
     @MainActor
-    @Test func liveSessionKeepsCreationDirectoryAndRecordsExistingObservation() throws {
+    @Test func liveSessionKeepsCreationDirectoryAndRecordsExistingObservation() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("holy-a7baaa-\(UUID().uuidString)")
         let created = root.appendingPathComponent("created").path
@@ -222,23 +222,29 @@ struct HolyDiscoveredWorkingDirectoryTests {
 
         var spec = HolySessionLaunchSpec.interactiveShell(title: "a7baaa")
         spec.workingDirectory = created
-        let session = HolySession(record: .init(launchSpec: spec), app: app)
+        do {
+            let session = HolySession(record: .init(launchSpec: spec), app: app)
 
-        var discovered = spec
-        discovered.workingDirectory = moved
+            var discovered = spec
+            discovered.workingDirectory = moved
 
-        // Y does not exist: X stands and nothing is observed.
-        session.applyDiscoveredLaunchMetadata(from: discovered, refreshGitSnapshot: false)
-        #expect(session.record.launchSpec.workingDirectory == created)
-        #expect(session.observedWorkingDirectory == nil)
+            // Y does not exist: X stands and nothing is observed.
+            session.applyDiscoveredLaunchMetadata(from: discovered, refreshGitSnapshot: false)
+            #expect(session.record.launchSpec.workingDirectory == created)
+            #expect(session.observedWorkingDirectory == nil)
 
-        // Y exists: X still stands, Y is observed and archived as last known.
-        try FileManager.default.createDirectory(atPath: moved, withIntermediateDirectories: true)
-        session.applyDiscoveredLaunchMetadata(from: discovered, refreshGitSnapshot: false)
-        #expect(session.record.launchSpec.workingDirectory == created)
-        #expect(session.observedWorkingDirectory == moved)
-        #expect(session.archiveSnapshot().lastKnownWorkingDirectory == moved)
-        #expect(session.archiveSnapshot().record.launchSpec.workingDirectory == created)
+            // Y exists: X still stands, Y is observed and archived as last known.
+            try FileManager.default.createDirectory(atPath: moved, withIntermediateDirectories: true)
+            session.applyDiscoveredLaunchMetadata(from: discovered, refreshGitSnapshot: false)
+            #expect(session.record.launchSpec.workingDirectory == created)
+            #expect(session.observedWorkingDirectory == moved)
+            #expect(session.archiveSnapshot().lastKnownWorkingDirectory == moved)
+            #expect(session.archiveSnapshot().record.launchSpec.workingDirectory == created)
+        }
+        // Freeing the app while a surface still exists crashes in the core, so
+        // the session goes first and the app is held until its surface is gone.
+        for _ in 0..<10 { await Task.yield() }
+        withExtendedLifetime(ghostty) {}
     }
 
     // MARK: 2026-10-28: the session's directory is where its pane is now
@@ -249,7 +255,7 @@ struct HolyDiscoveredWorkingDirectoryTests {
     /// spec keeps the creation directory. The board root is the nearest
     /// directory holding `.manna`, never the umbrella that refuses it.
     @MainActor
-    @Test func sessionDirectoryFollowsTheObservedPaneAndBoardFindsItsManna() throws {
+    @Test func sessionDirectoryFollowsTheObservedPaneAndBoardFindsItsManna() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("holy-56c24a-\(UUID().uuidString)")
         let umbrella = root.appendingPathComponent("Custom-Coding").path
@@ -282,5 +288,9 @@ struct HolyDiscoveredWorkingDirectoryTests {
             #expect(HolyMannaBoardContext.focused(session: session).boardRoot == project)
             #expect(HolyMannaBoardContext.focused(session: session).remoteHost == nil)
         }
+        // Freeing the app while a surface still exists crashes in the core, so
+        // the app is held until every session's surface is gone.
+        for _ in 0..<10 { await Task.yield() }
+        withExtendedLifetime(ghostty) {}
     }
 }
