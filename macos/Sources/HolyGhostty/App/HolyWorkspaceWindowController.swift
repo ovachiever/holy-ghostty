@@ -20,6 +20,7 @@ final class HolyWorkspaceWindow: NSWindow {
     private var presentedModes: Set<Mode> = []
     var terminalResponder: (() -> Ghostty.SurfaceView?)?
     var boardCopyText: (() -> String?)?
+    var copyPasteboard: NSPasteboard = .general
 
     var modeOwnsKeyboard: Bool { !presentedModes.isEmpty }
 
@@ -52,8 +53,8 @@ final class HolyWorkspaceWindow: NSWindow {
     /// this row fallback; selection and editable field clipboard verbs stay native.
     @IBAction func copy(_ sender: Any?) {
         guard canCopyBoardRow, let text = boardCopyText?() else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        copyPasteboard.clearContents()
+        copyPasteboard.setString(text, forType: .string)
     }
 
     private var canCopyBoardRow: Bool {

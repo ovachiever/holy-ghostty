@@ -15,6 +15,8 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct HolyHostsSheetTests {
+    init() throws { try requireHolyInteractiveTestSession() }
+
     // MARK: Row states
 
     @Test func rowsShowRestoreConnectingOpenAndTheFailureWithItsRetry() async throws {

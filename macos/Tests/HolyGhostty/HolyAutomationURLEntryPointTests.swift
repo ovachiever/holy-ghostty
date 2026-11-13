@@ -106,40 +106,6 @@ struct HolyAutomationURLEntryPointTests {
         #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 
-    @Test(arguments: Door.allCases)
-    func boardRouteStillNavigatesWithoutTouchingTheGate(door: Door) async throws {
-        let delegate = try #require(NSApp.delegate as? AppDelegate)
-        let url = try #require(URL(string: "holy-ghostty://board?item=mn-abcdef"))
-
-        let seams = Seams(policy: .shippedDefault)
-        let restore = delegate.holyAutomationURLHooks
-        delegate.holyAutomationURLHooks = seams.hooks(interceptLaunch: true)
-        defer { delegate.holyAutomationURLHooks = restore }
-
-        // The route opens the board on the preferred workspace, creating one
-        // when none exists; a fresh workspace restores its persisted roster,
-        // which is not a spawn. Take the row snapshot once that workspace is
-        // showing, so the comparison below sees only what the route adds.
-        let existing = HolyWorkspaceWindowController.preferred
-        let workspace = existing ?? delegate.automationWorkspaceController()
-        // A workspace this test opened must not outlive it: later suites in
-        // the same process assert that launch left no workspace behind.
-        defer { if existing == nil { workspace.window?.close() } }
-        workspace.showAndActivate()
-        try await eventually { HolyWorkspaceWindowController.preferred === workspace }
-        let sessionsBefore = liveSessionIDs()
-
-        deliver(url, through: door, to: delegate)
-        try await eventually { workspace.boardModeStore.isPresented }
-        defer { workspace.boardModeStore.dismiss() }
-
-        #expect(workspace.boardModeStore.surface == .board)
-        #expect(seams.entries.isEmpty, "navigation writes no spawn audit line")
-        #expect(seams.confirmations.isEmpty)
-        #expect(seams.launches.isEmpty)
-        #expect(liveSessionIDs() == sessionsBefore)
-    }
-
     @Test(arguments: Door.allCases, HolyAutomationHostileShape.all)
     func hostileShapeNeverReachesAShellThroughEitherDoor(door: Door, shape: HolyAutomationHostileShape) async throws {
         let delegate = try #require(NSApp.delegate as? AppDelegate)
@@ -175,7 +141,7 @@ struct HolyAutomationURLEntryPointTests {
 
     // MARK: - Doors
 
-    private func deliver(_ url: URL, through door: Door, to delegate: AppDelegate) {
+    fileprivate func deliver(_ url: URL, through door: Door, to delegate: AppDelegate) {
         switch door {
         case .applicationOpen:
             delegate.application(NSApp, open: [url])
@@ -199,7 +165,7 @@ struct HolyAutomationURLEntryPointTests {
 
     // MARK: - Ground truth
 
-    private func liveSessionIDs() -> Set<UUID> {
+    fileprivate func liveSessionIDs() -> Set<UUID> {
         Set(HolyWorkspaceWindowController.all.flatMap { $0.workspaceStore.sessions.map(\.id) })
     }
 
@@ -226,6 +192,49 @@ struct HolyAutomationURLEntryPointTests {
         process.waitUntilExit()
         let text = String(bytes: data, encoding: .utf8) ?? ""
         return Set(text.split(separator: "\n").map(String.init).filter { !$0.isEmpty })
+    }
+}
+
+/// The real navigation route intentionally activates its workspace.
+@MainActor
+@Suite(.serialized)
+struct HolyAutomationURLInteractiveTests {
+    typealias Door = HolyAutomationURLEntryPointTests.Door
+    private let entryPoints = HolyAutomationURLEntryPointTests()
+    init() throws { try requireHolyInteractiveTestSession() }
+
+    @Test(arguments: Door.allCases)
+    func boardRouteStillNavigatesWithoutTouchingTheGate(door: Door) async throws {
+        let delegate = try #require(NSApp.delegate as? AppDelegate)
+        let url = try #require(URL(string: "holy-ghostty://board?item=mn-abcdef"))
+
+        let seams = Seams(policy: .shippedDefault)
+        let restore = delegate.holyAutomationURLHooks
+        delegate.holyAutomationURLHooks = seams.hooks(interceptLaunch: true)
+        defer { delegate.holyAutomationURLHooks = restore }
+
+        // The route opens the board on the preferred workspace, creating one
+        // when none exists; a fresh workspace restores its persisted roster,
+        // which is not a spawn. Take the row snapshot once that workspace is
+        // showing, so the comparison below sees only what the route adds.
+        let existing = HolyWorkspaceWindowController.preferred
+        let workspace = existing ?? delegate.automationWorkspaceController()
+        // A workspace this test opened must not outlive it: later suites in
+        // the same process assert that launch left no workspace behind.
+        defer { if existing == nil { workspace.window?.close() } }
+        workspace.showAndActivate()
+        try await eventually { HolyWorkspaceWindowController.preferred === workspace }
+        let sessionsBefore = entryPoints.liveSessionIDs()
+
+        entryPoints.deliver(url, through: door, to: delegate)
+        try await eventually { workspace.boardModeStore.isPresented }
+        defer { workspace.boardModeStore.dismiss() }
+
+        #expect(workspace.boardModeStore.surface == .board)
+        #expect(seams.entries.isEmpty, "navigation writes no spawn audit line")
+        #expect(seams.confirmations.isEmpty)
+        #expect(seams.launches.isEmpty)
+        #expect(entryPoints.liveSessionIDs() == sessionsBefore)
     }
 }
 

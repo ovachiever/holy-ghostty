@@ -3,9 +3,8 @@ import SwiftUI
 import Testing
 @testable import Ghostty
 
-/// App-hosted. Build in a no-launch lane; execute only at coordinated acceptance.
-/// Real surfaces run /bin/cat, never a shell, tmux, or a provider session. Clipboard
-/// contents stay in memory and are restored, including non-text representations.
+/// Quiet app-hosted coverage: unordered windows and a private named pasteboard.
+/// Real surfaces run /bin/cat, never a shell, tmux, or a provider session.
 @MainActor
 @Suite(.serialized)
 struct HolyModeClipboardTests {
@@ -44,9 +43,128 @@ struct HolyModeClipboardTests {
         #expect(fixture.window.firstResponder === editor)
     }
 
+    @Test func switchingModesNeverRestoresTerminalBetweenThem() async throws {
+        let fixture = try ClipboardFixture()
+        defer { fixture.tearDown() }
+        #expect(fixture.window.makeFirstResponder(fixture.surface))
+        fixture.present(.board)
+        fixture.dismiss(.board)
+        fixture.present(.archive)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(fixture.window.modeOwnsKeyboard)
+        #expect(fixture.window.firstResponder !== fixture.surface)
+        #expect(!fixture.window.makeFirstResponder(fixture.surface))
+        // Duplicate dismissals must not disturb an editor in the other mode.
+        fixture.dismiss(.board)
+        #expect(fixture.window.modeOwnsKeyboard)
+    }
+
+    @Test func fixtureTeardownDrainsSurfaceAndKeepsHostReusable() async throws {
+        weak var retiredSurface: ClipboardSurface?
+        weak var retiredUserdata: Ghostty.SurfaceUserdata?
+        let retainedWindow = try autoreleasepool {
+            let fixture = try ClipboardFixture()
+            defer { fixture.tearDown() }
+            fixture.present(.board)
+            retiredSurface = fixture.surface
+            retiredUserdata = fixture.surface.callbackUserdata
+            return fixture.window
+        }
+        // The weak userdata disappears only after the queued C-surface free.
+        // Reaching the next fixture also proves teardown did not quit the host.
+        try await eventually { retiredSurface == nil && retiredUserdata == nil }
+        #expect(!retainedWindow.isVisible)
+        #expect(!retainedWindow.modeOwnsKeyboard)
+        #expect(NSApp.windows.contains { $0 === retainedWindow })
+
+        let next = try ClipboardFixture()
+        defer { next.tearDown() }
+        #expect(next.window === retainedWindow)
+        #expect(next.window.makeFirstResponder(next.surface))
+        #expect(next.surface.surface != nil)
+    }
+
+    @Test func unhandledBoardCopyUsesSelectedIDAndTitleOnlyInBoard() async throws {
+        let fixture = try ClipboardFixture()
+        defer { fixture.tearDown() }
+        fixture.present(.board)
+        try await eventually { fixture.board.selectedItem != nil }
+        #expect(fixture.board.selectedRowCopyText == "mn-123456 Clipboard fixture")
+        #expect(fixture.window.makeFirstResponder(nil))
+        // Start at this window's real responder chain, independent of which
+        // application the console permits to own system keyboard focus.
+        // Command-key dispatch is covered separately by the editing tests.
+        let responder = try #require(fixture.window.firstResponder)
+        let copiedRow = responder.tryToPerform(#selector(NSText.copy(_:)), with: nil)
+        #expect(copiedRow)
+        #expect(fixture.pasteboard.string(forType: .string) == fixture.board.selectedRowCopyText)
+
+        let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        text.string = "read-only text"
+        text.isEditable = false
+        fixture.window.contentView?.addSubview(text)
+        #expect(fixture.window.makeFirstResponder(text))
+        text.setSelectedRange(NSRange(location: 0, length: 0))
+        fixture.clipboard("empty selection sentinel")
+        // This is the production read-only selection fallback. It must work
+        // for an explicitly delivered event without NSApplication.sendEvent.
+        let copiedUnselectedText = fixture.window.performKeyEquivalent(with: try fixture.key("c", code: 8))
+        #expect(copiedUnselectedText)
+        #expect(fixture.pasteboard.string(forType: .string) == fixture.board.selectedRowCopyText)
+
+        fixture.dismiss(.board)
+        fixture.present(.archive)
+        fixture.clipboard("archive sentinel")
+        let copy = NSMenuItem(title: "Copy", action: #selector(HolyWorkspaceWindow.copy(_:)), keyEquivalent: "c")
+        #expect(!fixture.window.validateMenuItem(copy))
+        fixture.window.copy(nil)
+        #expect(fixture.pasteboard.string(forType: .string) == "archive sentinel")
+    }
+
+    @Test func archiveEditingKeepsLettersAndCommandClipboardKeys() throws {
+        let fixture = try ClipboardFixture()
+        defer { fixture.tearDown() }
+        fixture.present(.archive)
+        fixture.archive.chatIsPresented = true
+        #expect(!fixture.archive.handleKeyEquivalent(try fixture.key("z", code: 6, flags: []), textInputActive: true))
+        #expect(!fixture.archive.chatIsFullscreen)
+        for (key, code): (String, UInt16) in [("c", 8), ("v", 9), ("a", 0)] {
+            #expect(!fixture.archive.handleKeyEquivalent(try fixture.key(key, code: code), textInputActive: true))
+        }
+        #expect(fixture.archive.handleKeyEquivalent(try fixture.key("z", code: 6, flags: []), textInputActive: false))
+        #expect(fixture.archive.chatIsFullscreen)
+    }
+
+    @Test func archiveTranscriptAndResumeCopyVerbsRemainAvailable() async throws {
+        let fixture = try ClipboardFixture()
+        defer { fixture.tearDown() }
+        try fixture.seedArchive()
+        fixture.present(.archive)
+        try await eventually { fixture.archive.sessions.count == 1 }
+        fixture.archive.selectParent("fixture-session")
+        #expect(fixture.archive.handleKeyEquivalent(try fixture.key("\r", code: 36, flags: []), textInputActive: false))
+        #expect(fixture.pasteboard.string(forType: .string) == "codex resume fixture-session")
+        fixture.archive.showTranscript()
+        try await eventually { fixture.archive.transcript.count == 1 }
+        for key in ["y", "a"] {
+            #expect(fixture.archive.handleKeyEquivalent(try fixture.key(key, code: 0, flags: []), textInputActive: false))
+            #expect(fixture.pasteboard.string(forType: .string) == "[Assistant]\nbefore clipboard excerpt after")
+        }
+        #expect(fixture.archive.handleKeyEquivalent(try fixture.key("c", code: 8, flags: []), textInputActive: false))
+        #expect(fixture.pasteboard.string(forType: .string) == "before clipboard excerpt after")
+    }
+}
+
+/// Native key-window, responder-chain and general-pasteboard acceptance.
+/// Selected only by HolyInteractive; never by the default quiet plan.
+@MainActor
+@Suite(.serialized)
+struct HolyModeClipboardInteractiveTests {
+    init() throws { try requireHolyInteractiveTestSession() }
+
     @Test(arguments: ClipboardDestination.allCases)
     func commandPasteInsertsIntoActualModeField(destination: ClipboardDestination) async throws {
-        let fixture = try ClipboardFixture()
+        let fixture = try ClipboardFixture(interactive: true)
         defer { fixture.tearDown() }
         #expect(fixture.window.makeFirstResponder(fixture.surface))
         let hosting: NSView
@@ -104,7 +222,7 @@ struct HolyModeClipboardTests {
 
     @Test(arguments: HolyWorkspaceWindow.Mode.allCases)
     func dismissRestoresTerminalTypingAndPaste(mode: HolyWorkspaceWindow.Mode) async throws {
-        let fixture = try ClipboardFixture()
+        let fixture = try ClipboardFixture(interactive: true)
         defer { fixture.tearDown() }
         #expect(fixture.window.makeFirstResponder(fixture.surface))
         fixture.present(mode)
@@ -122,7 +240,7 @@ struct HolyModeClipboardTests {
 
     @Test(arguments: HolyWorkspaceWindow.Mode.allCases)
     func modeEditingChordsUseNativeSelectionClipboardAndUndo(mode: HolyWorkspaceWindow.Mode) async throws {
-        let fixture = try ClipboardFixture()
+        let fixture = try ClipboardFixture(interactive: true)
         defer { fixture.tearDown() }
         fixture.present(mode)
         let editor = ClipboardUndoTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
@@ -170,7 +288,7 @@ struct HolyModeClipboardTests {
     }
 
     @Test func unhandledModeEditingFallsThrough() async throws {
-        let fixture = try ClipboardFixture()
+        let fixture = try ClipboardFixture(interactive: true)
         defer { fixture.tearDown() }
         fixture.present(.archive)
         #expect(fixture.window.makeFirstResponder(nil))
@@ -183,50 +301,9 @@ struct HolyModeClipboardTests {
         #expect(NSPasteboard.general.string(forType: .string) == "unhandled sentinel")
     }
 
-    @Test func switchingModesNeverRestoresTerminalBetweenThem() async throws {
-        let fixture = try ClipboardFixture()
-        defer { fixture.tearDown() }
-        #expect(fixture.window.makeFirstResponder(fixture.surface))
-        fixture.present(.board)
-        fixture.dismiss(.board)
-        fixture.present(.archive)
-        try await Task.sleep(for: .milliseconds(150))
-        #expect(fixture.window.modeOwnsKeyboard)
-        #expect(fixture.window.firstResponder !== fixture.surface)
-        #expect(!fixture.window.makeFirstResponder(fixture.surface))
-        // Duplicate dismissals must not disturb an editor in the other mode.
-        fixture.dismiss(.board)
-        #expect(fixture.window.modeOwnsKeyboard)
-    }
-
-    @Test func fixtureTeardownDrainsSurfaceAndKeepsHostReusable() async throws {
-        weak var retiredSurface: ClipboardSurface?
-        weak var retiredUserdata: Ghostty.SurfaceUserdata?
-        let retainedWindow = try autoreleasepool {
-            let fixture = try ClipboardFixture()
-            defer { fixture.tearDown() }
-            fixture.present(.board)
-            retiredSurface = fixture.surface
-            retiredUserdata = fixture.surface.callbackUserdata
-            return fixture.window
-        }
-        // The weak userdata disappears only after the queued C-surface free.
-        // Reaching the next fixture also proves teardown did not quit the host.
-        try await eventually { retiredSurface == nil && retiredUserdata == nil }
-        #expect(!retainedWindow.isVisible)
-        #expect(!retainedWindow.modeOwnsKeyboard)
-        #expect(NSApp.windows.contains { $0 === retainedWindow })
-
-        let next = try ClipboardFixture()
-        defer { next.tearDown() }
-        #expect(next.window === retainedWindow)
-        #expect(next.window.makeFirstResponder(next.surface))
-        #expect(next.surface.surface != nil)
-    }
-
     @Test(arguments: HolyWorkspaceWindow.Mode.allCases)
     func selectedModeTextCopiesExcerptThroughPasteboard(mode: HolyWorkspaceWindow.Mode) async throws {
-        let fixture = try ClipboardFixture()
+        let fixture = try ClipboardFixture(interactive: true)
         defer { fixture.tearDown() }
         fixture.present(mode)
         let hosting: NSView
@@ -257,34 +334,16 @@ struct HolyModeClipboardTests {
         #expect(destination.string == "clipboard excerpt")
     }
 
-    @Test func unhandledBoardCopyUsesSelectedIDAndTitleOnlyInBoard() async throws {
-        let fixture = try ClipboardFixture(activate: false)
+    @Test func emptyEditableSelectionNeverCopiesTheBoardRow() async throws {
+        let fixture = try ClipboardFixture(interactive: true)
         defer { fixture.tearDown() }
         fixture.present(.board)
         try await eventually { fixture.board.selectedItem != nil }
-        #expect(fixture.board.selectedRowCopyText == "mn-123456 Clipboard fixture")
-        #expect(fixture.window.makeFirstResponder(nil))
-        // Start at this window's real responder chain, independent of which
-        // application the console permits to own system keyboard focus.
-        // Command-key dispatch is covered separately by the editing tests.
-        let responder = try #require(fixture.window.firstResponder)
-        let copiedRow = responder.tryToPerform(#selector(NSText.copy(_:)), with: nil)
-        #expect(copiedRow)
-        #expect(NSPasteboard.general.string(forType: .string) == fixture.board.selectedRowCopyText)
-
         let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
-        text.string = "read-only text"
-        text.isEditable = false
+        text.string = "editable text"
         fixture.window.contentView?.addSubview(text)
         #expect(fixture.window.makeFirstResponder(text))
         text.setSelectedRange(NSRange(location: 0, length: 0))
-        fixture.clipboard("empty selection sentinel")
-        // This is the production read-only selection fallback. It must work
-        // for an explicitly delivered event without NSApplication.sendEvent.
-        let copiedUnselectedText = fixture.window.performKeyEquivalent(with: try fixture.key("c", code: 8))
-        #expect(copiedUnselectedText)
-        #expect(NSPasteboard.general.string(forType: .string) == fixture.board.selectedRowCopyText)
-
         // An empty selection in an editable field must retain normal Copy
         // semantics rather than replacing the clipboard with a ledger row.
         // What AppKit's own Copy leaves behind is the system's business:
@@ -298,47 +357,8 @@ struct HolyModeClipboardTests {
         #expect(afterEditableCopy == nil || afterEditableCopy == "editor sentinel")
         #expect(afterEditableCopy != fixture.board.selectedRowCopyText)
 
-        fixture.dismiss(.board)
-        fixture.present(.archive)
-        fixture.clipboard("archive sentinel")
-        let copy = NSMenuItem(title: "Copy", action: #selector(HolyWorkspaceWindow.copy(_:)), keyEquivalent: "c")
-        #expect(!fixture.window.validateMenuItem(copy))
-        fixture.window.copy(nil)
-        #expect(NSPasteboard.general.string(forType: .string) == "archive sentinel")
     }
 
-    @Test func archiveEditingKeepsLettersAndCommandClipboardKeys() throws {
-        let fixture = try ClipboardFixture()
-        defer { fixture.tearDown() }
-        fixture.present(.archive)
-        fixture.archive.chatIsPresented = true
-        #expect(!fixture.archive.handleKeyEquivalent(try fixture.key("z", code: 6, flags: []), textInputActive: true))
-        #expect(!fixture.archive.chatIsFullscreen)
-        for (key, code): (String, UInt16) in [("c", 8), ("v", 9), ("a", 0)] {
-            #expect(!fixture.archive.handleKeyEquivalent(try fixture.key(key, code: code), textInputActive: true))
-        }
-        #expect(fixture.archive.handleKeyEquivalent(try fixture.key("z", code: 6, flags: []), textInputActive: false))
-        #expect(fixture.archive.chatIsFullscreen)
-    }
-
-    @Test func archiveTranscriptAndResumeCopyVerbsRemainAvailable() async throws {
-        let fixture = try ClipboardFixture()
-        defer { fixture.tearDown() }
-        try fixture.seedArchive()
-        fixture.present(.archive)
-        try await eventually { fixture.archive.sessions.count == 1 }
-        fixture.archive.selectParent("fixture-session")
-        #expect(fixture.archive.handleKeyEquivalent(try fixture.key("\r", code: 36, flags: []), textInputActive: false))
-        #expect(NSPasteboard.general.string(forType: .string) == "codex resume fixture-session")
-        fixture.archive.showTranscript()
-        try await eventually { fixture.archive.transcript.count == 1 }
-        for key in ["y", "a"] {
-            #expect(fixture.archive.handleKeyEquivalent(try fixture.key(key, code: 0, flags: []), textInputActive: false))
-            #expect(NSPasteboard.general.string(forType: .string) == "[Assistant]\nbefore clipboard excerpt after")
-        }
-        #expect(fixture.archive.handleKeyEquivalent(try fixture.key("c", code: 8, flags: []), textInputActive: false))
-        #expect(NSPasteboard.general.string(forType: .string) == "before clipboard excerpt after")
-    }
 }
 
 enum ClipboardDestination: String, CaseIterable {
@@ -392,13 +412,21 @@ private final class ClipboardFixture {
     let board: HolyMannaBoardModeStore
     let archive: HolyArchiveModeStore
     private let directory: URL
-    private let savedClipboard: [[NSPasteboard.PasteboardType: Data]]
+    let pasteboard: NSPasteboard
+    private let savedClipboard: [[NSPasteboard.PasteboardType: Data]]?
 
-    init(activate: Bool = true) throws {
-        savedClipboard = (NSPasteboard.general.pasteboardItems ?? []).map { item in
-            Dictionary(uniqueKeysWithValues: item.types.compactMap { type in
-                item.data(forType: type).map { (type, $0) }
-            })
+    init(interactive: Bool = false) throws {
+        if interactive {
+            try requireHolyInteractiveTestSession()
+            pasteboard = .general
+            savedClipboard = (pasteboard.pasteboardItems ?? []).map { item in
+                Dictionary(uniqueKeysWithValues: item.types.compactMap { type in
+                    item.data(forType: type).map { (type, $0) }
+                })
+            }
+        } else {
+            pasteboard = .withUniqueName()
+            savedClipboard = nil
         }
         let host = try ClipboardTestHost.shared.get()
         surface = ClipboardSurface(try #require(host.ghostty.app))
@@ -418,16 +446,17 @@ private final class ClipboardFixture {
         )
         archive = HolyArchiveModeStore(
             registry: .init(providers: []), databaseURL: directory.appendingPathComponent("archive.sqlite3"),
-            resumeHandler: { _ in false },
+            copyPasteboard: pasteboard, resumeHandler: { _ in false },
             presentationChanged: { [weak window] in window?.setMode(.archive, presented: $0) }
         )
         window.terminalResponder = { [weak surface] in surface }
         window.boardCopyText = { [weak board] in board?.selectedRowCopyText }
+        window.copyPasteboard = pasteboard
         window.contentView?.addSubview(surface)
         // Failed clipboard expectations must report synthetic text, never the
         // user's saved clipboard. The original formats remain in memory only.
         clipboard("clipboard fixture sentinel")
-        if activate {
+        if interactive {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.makeMain()
@@ -457,8 +486,8 @@ private final class ClipboardFixture {
     }
 
     func clipboard(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     func expectDraft(_ expected: String, at destination: ClipboardDestination) {
@@ -476,6 +505,7 @@ private final class ClipboardFixture {
     }
 
     func requireKeyboardHost() async throws {
+        try #require(savedClipboard != nil, "Quiet fixtures cannot enter application-level keyboard dispatch")
         // NSApplication.sendEvent does not model keyboard input into an inactive
         // app. Fail at that host prerequisite instead of blaming an empty field.
         for _ in 0..<200 {
@@ -524,13 +554,18 @@ private final class ClipboardFixture {
         // window and invoking Holy's normal auto-quit policy. Keep its core app
         // alive too: Surface.deinit queues ghostty_surface_free on the main actor.
         window.orderOut(nil)
-        NSPasteboard.general.clearContents()
-        let items = savedClipboard.map { representations in
-            let item = NSPasteboardItem()
-            for (type, data) in representations { item.setData(data, forType: type) }
-            return item
+        window.copyPasteboard = .general
+        if let savedClipboard {
+            pasteboard.clearContents()
+            let items = savedClipboard.map { representations in
+                let item = NSPasteboardItem()
+                for (type, data) in representations { item.setData(data, forType: type) }
+                return item
+            }
+            pasteboard.writeObjects(items)
+        } else {
+            pasteboard.releaseGlobally()
         }
-        NSPasteboard.general.writeObjects(items)
         try? FileManager.default.removeItem(at: directory)
     }
 }
@@ -604,3 +639,11 @@ private let clipboardBoardJSON = """
   "git": {"dirty_paths": 0, "is_repo": true}, "board": {"order_count": 0}
 }
 """
+
+/// Plan-level exclusion is the first boundary. This guard also prevents an
+/// accidentally selected interactive suite from touching the current desktop.
+@MainActor
+func requireHolyInteractiveTestSession() throws {
+    try #require(ProcessInfo.processInfo.environment["HOLY_INTERACTIVE_TESTS"] == "1",
+                 "Select HolyInteractive deliberately in an isolated test login session")
+}

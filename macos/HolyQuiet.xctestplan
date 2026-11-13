@@ -1,0 +1,34 @@
+{
+  "configurations": [
+    {
+      "id": "3C7FE30D-8829-409C-A795-041EB5AC2D6F",
+      "name": "HolyQuiet",
+      "options": {}
+    }
+  ],
+  "defaultOptions": {
+    "environmentVariableEntries": [
+      {
+        "key": "HOLY_INTERACTIVE_TESTS",
+        "value": "0"
+      }
+    ]
+  },
+  "testTargets": [
+    {
+      "parallelizable": false,
+      "target": {
+        "containerPath": "container:Ghostty.xcodeproj",
+        "identifier": "A54F45F22E1F047A0046BD5C",
+        "name": "GhosttyTests"
+      },
+      "skippedTests": [
+        "HolyModeClipboardInteractiveTests",
+        "HolyAutomationURLInteractiveTests",
+        "HolyHostsSheetTests",
+        "HolyHostsProfileTests"
+      ]
+    }
+  ],
+  "version": 1
+}

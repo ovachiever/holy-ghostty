@@ -422,6 +422,59 @@ GhosttyUITests. Tests are app-hosted. Xcode test execution launches a test app;
 build-for-testing only compiles it. Test builds require a separate output root
 from the installer's `macos/build`. SwiftLint rules are in `macos/.swiftlint.yml`.
 
+### Quiet and interactive test plans
+
+The Ghostty scheme defaults to `HolyQuiet`. It runs GhosttyTests serially,
+with the debug host using accessory activation policy before AppKit startup.
+Board and Archive copy tests use a private named pasteboard. Their windows stay
+unordered, and synthetic key equivalents go directly to the window or store.
+The production copy destinations still default to the general pasteboard.
+
+`HolyInteractive` is an explicit, separate plan for assertions that need the
+WindowServer or application-level input routing:
+
+| Suite | Desktop dependency |
+| --- | --- |
+| `HolyModeClipboardInteractiveTests` | Active app, key/main window, native copy/cut/paste, terminal typing and undo |
+| `HolyAutomationURLInteractiveTests` | The real Board URL route activates its workspace |
+| `HolyHostsSheetTests` | An ordered window for actual sheet mouse delivery and rendered pixel assertions |
+| `HolyHostsProfileTests` | An ordered window for refresh, scrolling and frame timing measurements |
+
+These suites are excluded by `HolyQuiet`, selected by `HolyInteractive`, and
+fail before fixture setup unless the interactive plan supplies
+`HOLY_INTERACTIVE_TESTS=1`. The quiet plan explicitly sets it to `0`. Native
+keyboard assertions remain unchanged; moving them does not count as passing
+interactive acceptance. GhosttyUITests is absent from both plans because its
+runner bootstrap remains broken (`mn-3a4538`), not because it passed.
+
+From the repository root, a worker executes only the affected quiet suites:
+
+```bash
+python3 scripts/test-holy-quiet-host.py \
+  --output .dev/tests/quiet-unique-attempt \
+  --derived-data .dev/tests/DerivedData \
+  -- -testPlan HolyQuiet -only-testing:GhosttyTests/HolyModeClipboardTests \
+     -only-testing:GhosttyTests/HolyAutomationURLEntryPointTests
+```
+
+The output directory must not exist. The runner invokes `xcodebuild test`,
+samples the frontmost application every 0.2 seconds and aborts on its first
+change. It records only SHA-256 hashes of `/usr/bin/pbpaste` before and after
+in mode-0600 files. `--preflight-only` validates that receipt path without
+starting Xcode. Keep DerivedData under repository-root `.dev/`, outside
+`macos/`, so SwiftLint does not traverse generated dependency sources.
+
+Run the full quiet plan at coordinated acceptance. Run `HolyInteractive`
+serially only in a dedicated, unlocked macOS test login session, never on the
+operator's desktop. Its command is `xcodebuild test -scheme Ghostty -testPlan
+HolyInteractive -destination 'platform=macOS' -parallel-testing-enabled NO`,
+with explicit `.dev/` DerivedData and result-bundle paths. The isolated-session
+handover and execution receipt belong to `mn-26f18f`; until that is delivered,
+interactive execution remains pending. Do not use the quiet runner to launch
+interactive tests: their expected activation would violate its focus guard.
+Release certification requires executed receipts from both plans on the same
+commit, with all skips stated. Compilation alone is not acceptance.
+
 ### Release procedure
 
 Release preparation leaves the `1.0.0` changelog header, date placeholder, and
@@ -455,8 +508,8 @@ tests. Compile-only test builds are not executed-test receipts.
    version in `macos/Ghostty.xcodeproj/project.pbxproj`, commit the release
    candidate, and reinstall if the app inputs changed. Preparation does not
    make these version or heading changes.
-4. On that clean, final release commit, run the complete GhosttyTests suite
-   serially. Start at the repository root. The following command retains each
+4. On that clean, final release commit, run `HolyQuiet` serially and
+   `HolyInteractive` in the isolated test login session. Start at the repository root. The following command retains each
    attempt in a new directory under `.dev/release/`, separate from the installer
    output, and reads counts from the result bundle even when the test run fails:
 
@@ -470,8 +523,8 @@ tests. Compile-only test builds are not executed-test receipts.
      acceptance_dir=$(mktemp -d "../.dev/release/${release_commit}.XXXXXX")
      printf '%s\n' "$release_commit" > "$acceptance_dir/commit.txt"
      xcode_status=0
-     xcodebuild test -scheme Ghostty -destination 'platform=macOS' \
-       -parallel-testing-enabled NO -skip-testing:GhosttyUITests \
+     xcodebuild test -scheme Ghostty -testPlan HolyQuiet -destination 'platform=macOS' \
+       -parallel-testing-enabled NO \
        -derivedDataPath "$acceptance_dir/DerivedData" \
        -resultBundlePath "$acceptance_dir/serial.xcresult" \
        > "$acceptance_dir/serial.log" 2>&1 || xcode_status=$?
@@ -504,21 +557,15 @@ tests. Compile-only test builds are not executed-test receipts.
    or a changed release commit blocks certification. Never infer failure counts
    by searching the log. Attach the recorded commit, command, summary counts,
    log, and `.xcresult` bundle to the ceremony item `mn-3bb820`, and copy the
-   receipts to iCloud Transfer. Focused runs and build-for-testing do not replace
-   this full serial run.
+   Manna receipt documents to Obsidian under `+/Holy Artifacts/Manna`; keep
+   bulky evidence in the repository. Focused runs and build-for-testing do not
+   replace the complete serial receipts from both plans.
 
-   The run needs the Studio console unlocked, with the test host able to become
-   the active application. Four `HolyModeClipboardTests` functions, parameterized
-   to six cases (`commandPasteInsertsIntoActualModeField`,
-   `dismissRestoresTerminalTypingAndPaste`,
-   `modeEditingChordsUseNativeSelectionClipboardAndUndo`,
-   `selectedModeTextCopiesExcerptThroughPasteboard`), drive real typing and paste
-   through the key window and assert `NSApp.isActive`; on a locked console they
-   fail for that reason alone (receipt: 2026-09-29 clean-tree run at
-   `d8a94332f`, 55 total, 49 passed, 6 failed, console locked; recorded at the
-   close of `mn-76e6f0`). Those six failing on a locked console are
-   environmental, and they still block certification: unlock the console and
-   run again. No other case is accepted as environmental.
+   The interactive run requires its own unlocked test login session. Its
+   native keyboard assertions must see an active host with a key/main window;
+   a locked-console failure blocks certification. Preserve that receipt and
+   coordinate the missing session prerequisite. Do not rerun on the operator's
+   desktop or silently drop interactive cases to obtain a green quiet result.
 5. Once the recorded commit has its certified green run and visual acceptance,
    create the annotated `v1.0.0` tag at that exact commit only on Erik's explicit
    instruction. Any later release change requires a new commit and certified

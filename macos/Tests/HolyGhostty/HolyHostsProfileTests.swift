@@ -21,6 +21,8 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct HolyHostsProfileTests {
+    init() throws { try requireHolyInteractiveTestSession() }
+
     enum Shape: String, CaseIterable, Sendable {
         /// Rows as this Mac's tmux reports them.
         case local

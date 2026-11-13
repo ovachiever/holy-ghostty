@@ -105,6 +105,7 @@ final class HolyArchiveModeStore: ObservableObject {
     private let federation: HolyArchiveFederation
     private let remoteHostsProvider: @MainActor () -> [HolyRemoteHostRecord]
     private let resumeHandler: @MainActor (HolyArchiveSession) -> Bool
+    private let copyPasteboard: NSPasteboard
     private var searchResponse: HolyArchiveSearchResponse?
     private var federatedChildCountsByParentID: [String: Int] = [:]
     private var didPrepare = false
@@ -119,6 +120,7 @@ final class HolyArchiveModeStore: ObservableObject {
         databaseURL: URL = HolyDatabasePaths.archiveDatabaseURL,
         federation: HolyArchiveFederation? = nil,
         remoteHostsProvider: @escaping @MainActor () -> [HolyRemoteHostRecord] = { [] },
+        copyPasteboard: NSPasteboard = .general,
         resumeHandler: @escaping @MainActor (HolyArchiveSession) -> Bool,
         presentationChanged: @escaping @MainActor (Bool) -> Void = { _ in }
     ) {
@@ -126,6 +128,7 @@ final class HolyArchiveModeStore: ObservableObject {
         self.registry = registry
         self.remoteHostsProvider = remoteHostsProvider
         self.resumeHandler = resumeHandler
+        self.copyPasteboard = copyPasteboard
         let initialResearchModel = UserDefaults.standard.string(forKey: "holy.archive.research.model")
             ?? UserDefaults.standard.string(forKey: "holy.intelligence.deep.model")
             ?? HolyIntelligenceRole.deep.defaultModel
@@ -1351,7 +1354,7 @@ final class HolyArchiveModeStore: ObservableObject {
     }
 
     private func copy(_ value: String, success: String) {
-        let pasteboard = NSPasteboard.general
+        let pasteboard = copyPasteboard
         pasteboard.clearContents()
         let wrote = pasteboard.writeObjects([value as NSString])
         if wrote, pasteboard.string(forType: .string) == value {
