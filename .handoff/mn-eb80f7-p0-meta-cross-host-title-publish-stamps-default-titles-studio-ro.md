@@ -6,7 +6,7 @@ source: null
 base_commit: 5199df90c4b0b92474807b7dd277e283b8fde3c5
 scope: '[P0][META] Cross-host title publish stamps default titles; Studio rows revert to ''Shell N'' and render ''Custom Coding'' with discovery locked out'
 inputs: []
-binding: sha256:a4d000e653f28b68007b0b2921ca7ea3d919c236bab2bc86584c3381ba6c6281
+binding: sha256:e2cf5a7f23a13fa97b8bf52d745d499c6b631a26ec1cdec2240e1753e7eb0e18
 ---
 
 # Handoff: [P0][META] Cross-host title publish stamps default titles; Studio rows revert to 'Shell N' and render 'Custom Coding' with discovery locked out
@@ -64,3 +64,152 @@ Rows Erik started in a project show "Custom Coding" in the left menu for a long 
 - Tests for the merge table: (local "Shell 84" unstamped, remote "Shell 84" stamped) keeps discovery renames possible; (local "Holy Ghostty" unstamped, remote "Shell 84" stamped) keeps "Holy Ghostty".
 - Live: `holy-shell-84-shell-9AF3A056` renders "Holy Ghostty" and `holy-shell-85-shell-6CA42836` renders "Versova Research" after one converge, with the MacBook's Holy running; the MacBook's tmux registers for Studio sessions no longer carry stamped "Shell N" values.
 - A fresh typed session (cd into a project, start claude or codex) renames within two local refresh ticks on both machines, measured from `session_events`.
+
+## Builder return: 2026-11-12 (America/Chicago)
+
+Implementation and focused validation are complete. **Live acceptance remains
+pending; mn-eb80f7 stays in_progress.** Claim owner:
+`codex-01a1d2b331bc7f20`. The initial claim succeeded, and canonical Manna state
+matched the dispatch binding
+`sha256:a4d000e653f28b68007b0b2921ca7ea3d919c236bab2bc86584c3381ba6c6281`.
+Manna lint reported only the pre-existing held filename-order finding for this
+item, with no missing, unsealed or changed-content finding. The nearest
+repository guidance was `../AGENTS.md`, together with the supplied global
+AGENTS instructions and this work order.
+
+Source commit on primary main:
+`7a92710c7` (`fix(metadata): keep generated titles out of cross-host edits`),
+with exact trailer `Manna: mn-eb80f7`. The isolated build lane is
+`/Users/erik/Custom-Coding/holy-ghostty-mn-eb80f7`, branch
+`fix/mn-eb80f7-title-authorship`, source commit `bd43d5a78`.
+It started from `8ff28eb27` and fast-forwarded to `15e02daf5` to include the
+committed quiet-run attribution tooling before final validation. Only
+documentation and board commits separated that base from primary main at
+integration. SHA-256 verification confirmed all nine delivered source/test
+files match the executed lane. Other workers' edits and board records were
+preserved. No push or pull request was made.
+
+### Delivered behavior
+
+- Title merge and payload creation require an existing edit stamp on a
+  non-generated title. An empty host register no longer causes a default,
+  folder-derived or discovery-applied local name to acquire a stamp.
+- Shared live/restore merge ignores stamped generated remote names as edit
+  authority and clears corresponding local stamps. Discovery can replace a
+  stamped default immediately. Workspace attachment cannot replace its
+  discovered project name with the contaminated register. Readoption also
+  adopts a current discovery name when the archived name is a default.
+- Convergence queues repair through the existing local metadata command and
+  remote Host Link `metadata.compareAndSet` operation. The exact observed
+  generated title/stamp pair must still match inside tmux's command queue
+  before the versioned pair is unset. Retries accept an already empty pair;
+  a concurrent rename is preserved. Host Link reconciliation distinguishes
+  unapplied, applied and superseded repair intents. Notes, pins, legacy title
+  fallback and seen state are preserved. There are no manual database or
+  register edits and no separate repair script.
+- A small roster status view observes `HolyHostsPresentation` directly and
+  shows the local discovery error under Sync. Selecting it opens Hosts.
+  Discovery publications do not invalidate the whole roster.
+- Existing meaningful non-default stamps retain their prior authority.
+  Historical records do not identify whether such old names were manually
+  authored; this repair does not guess and discard them. Newly discovered
+  names never receive a stamp. The deterministic migration targets generated
+  defaults and internal Holy tmux names, including the two reported rows.
+
+### Executed verification
+
+Compact evidence is retained in primary
+`.dev/verification/mn-eb80f7/`. Full xcresult bundles and build products remain
+under the isolated lane's identically named `.dev/verification/mn-eb80f7/`.
+These are repository evidence, not Transfer deliveries.
+
+The supported importer accepted the existing CI ReleaseFast core archive;
+`scripts/build-holy-ghostty-core.sh verify` exited 0. Core input fingerprint:
+`df28bebb6ebfe4a473978513324c78da1f5148e4952f7f59d53e3806f7781141`.
+
+From the isolated lane:
+
+```bash
+python3 scripts/test-holy-quiet-host.py \
+  --output .dev/verification/mn-eb80f7/focused-02-attributed \
+  --derived-data .dev/verification/mn-eb80f7/DerivedData \
+  -- -testPlan HolyQuiet \
+     -only-testing:GhosttyTests/HolyTmuxSessionMetadataSyncTests \
+     -only-testing:GhosttyTests/HolySessionMetadataLifecycleTests \
+     -only-testing:GhosttyTests/HolyDiscoveredWorkingDirectoryTests \
+     -only-testing:GhosttyTests/HolySessionPresentationChurnTests \
+     -only-testing:GhosttyTests/HolyHostsRestoreTests
+```
+
+The runner executed **xcodebuild test**, not build-for-testing. Xcode and
+runner both exited 0. Xcode summary: **81 tests passed, 0 failed, 0 skipped**.
+The final receipt records 218 focus samples with 0 changes, 40 pasteboard
+samples with 0 transitions, equal before/after hashes, audit ready, and
+0 test-host pasteboard mutation-API calls. The console was locked
+(`com.apple.loginwindow`); this is not an unlocked visual acceptance receipt.
+
+The earlier `focused-01` run is retained: 79 tests passed with 0 skips and
+Xcode exit 0, but wrapper exit 1 because the clipboard hash changed. Focus
+did not change. That runner could not attribute the clipboard change, and
+its cause remains unproven. The worker preserved the red receipt, coordinated
+the test window with mn-6a7ad2, adopted committed attribution tooling, added
+the final restore coverage, and then executed the final run above. The final
+green receipt does not erase the first failure or claim to identify its cause.
+
+```bash
+python3 -B -m unittest discover -s macos/Tests/HostLink -p 'test_operations.py' -v
+/usr/bin/python3 -B -m unittest discover -s macos/Tests/HostLink -p 'test_operations.py' -v
+```
+
+Both executed **17 tests, all passed**, exit 0. Coverage includes actual
+private tmux fixtures, idempotent cleanup, lost-reply reconciliation, rejection
+of non-generated reset requests, and a real external rename inserted between
+the helper's precondition read and its tmux compare/unset.
+
+```bash
+xcodebuild -project macos/Ghostty.xcodeproj -scheme Ghostty \
+  -configuration ReleaseLocal \
+  -derivedDataPath .dev/verification/mn-eb80f7/DerivedData \
+  SYMROOT=/Users/erik/Custom-Coding/holy-ghostty-mn-eb80f7/.dev/verification/mn-eb80f7/ReleaseBuild \
+  build
+```
+
+Exit 0, **BUILD SUCCEEDED**. This compiles the production configuration; it is
+not test execution or installed acceptance. The executed test receipt is the
+separate run above. No installed-app launch, install, screenshot or live
+coding-session spawn was performed. Only the focused suites' isolated test
+hosts, viewers and scratch tmux servers ran.
+
+`git diff --check` passed. SwiftLint with `macos/.swiftlint.yml` on the seven
+touched Swift files exited 0 with two pre-existing warnings, no new warnings:
+`HolySession.swift` function parameter count and `HolySessionSupervisor.swift`
+large tuple. Strict mode exits 2 for those same warnings. Linting unchanged
+HEAD copies under the identical rules reproduced both; baseline and changed
+receipts are retained. No rule suppression or unrelated refactor was added.
+
+### Required coordinated acceptance
+
+Do not mark done until the original live criteria are recorded on the final
+installed candidate. Coordinate the installation/test window with Erik and
+the active coordinator; this builder did not install or launch either app.
+
+1. Both Macs must run a candidate containing `7a92710c7`. Keep the MacBook's
+   Holy running while the Studio converges. An older client still has the
+   original default-publishing bug and is not a valid fixed-client test.
+2. Through the normal Sync path, verify
+   `holy-shell-84-shell-9AF3A056` renders **Holy Ghostty** and
+   `holy-shell-85-shell-6CA42836` renders **Versova Research** after one
+   converge. Inspect the owning Studio registers as seen from both hosts;
+   they must no longer carry stamped Shell N values. If these historical
+   sessions are absent, record that fact and agree the replacement live
+   reproduction with Erik rather than inventing a pass.
+3. In the coordinated window, create the fresh typed project session through
+   the normal product path, start Claude or Codex, and measure both machines'
+   `session_events`: project name within two local refresh ticks. Preserve
+   timestamps, session identity and host for the receipt.
+4. Check the local-discovery failure line in the roster and its Hosts action
+   in the coordinated visual pass. Record the final candidate revision and
+   the verified behavior. No manual register cleanup substitutes for Sync.
+
+Lessons logged: **4 (new)** (`les-d8e2ad`, `les-529196`, `les-094778`,
+`les-70ac8c`) | Decisions logged: **1 (new)** (`dec-5606a0`).
