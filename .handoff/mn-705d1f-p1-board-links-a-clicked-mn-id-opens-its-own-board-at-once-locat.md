@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: '[P1][BOARD][LINKS] A clicked mn- id opens its own board at once: locate first, never read the whole estate to prove it'
 inputs:
 - Erik, 2026-11-12 16:31, two screenshots of the failed mn-94da98 click; measurements from agent-do session c3f1ed43
-binding: sha256:e4f708178ef2da6eff9f05bd3cc31d0e0c9e1e39fbad40994eed29f25674592b
+binding: sha256:6af0043323110e5a58ad7df3e6f26df17fc108bbfff0449b4e737734f175634c
 ---
 
 # Handoff: [P1][BOARD][LINKS] A clicked mn- id opens its own board at once: locate first, never read the whole estate to prove it
@@ -156,8 +156,10 @@ All three executed runs recorded zero frontmost changes and identical before/aft
 
 `agent-do manna assess mn-705d1f` reported owner authority, no required managed checks and closable true. `agent-do manna done mn-705d1f` then succeeded on the source and executed-test receipts. The original 8dad924ba5f2... work-order binding was reverified before closure. The regression drop drp-dd863f0a80a3 is resolved, and the helper-release drop drp-d24c05bddb1e is resolved.
 
-Closing the item made drp-f5cc02ebc096's pinned assignment stale before its resolve call. Coord refused recipient retirement, so the original owner was sent the completed receipts and an action request to retire that stale drop. This is delivery-ledger cleanup only; the field check is filed and the Manna item is canonically done. The owner request is drp-72ed362d61db, pointing at `.dev/coord-replies/2026-11-12-mn-705d1f-actions-followup.md`. Preserve that refusal; do not bypass the recipient guard.
+Closing the item made drp-f5cc02ebc096's pinned assignment stale before its resolve call. Coord refused recipient retirement, so the original owner was sent the completed receipts through drp-72ed362d61db, pointing at `.dev/coord-replies/2026-11-12-mn-705d1f-actions-followup.md`. The coordinator retired the original closure drop at 02:27:17Z; this was verified from the live Coord ledger, and the follow-up request was then resolved. **All three original drops are resolved.** The refusal remains in the receipt directory; no recipient guard was bypassed. Closure documentation was committed as 07c529a11 before this final ledger confirmation.
 
 Field check mn-49c29a gives Erik exact installation, local single-holder, absent-origin, actual SSH-host, no-holder, duplicate chooser and unreadable-board steps, with the two-second first-visible-item bound and separate full-detail timing. Earlier automated measurements remain 0.665109 seconds on the real 35-board estate and 0.703787 seconds on the unreadable-board fixture. Physical-click measurements are still pending. No install, installed-app launch, screenshot, live session, push or PR occurred during this follow-up.
 
-Lessons logged this follow-up: **3 (new)**, les-fae019 (protocol fixture and nonzero executed counts), les-6873ca (nested CLI discovery), les-34613c (stale item drop after closure). Decisions logged: **1 (new)**, dec-ab5111 (Erik-approved closure with a separate field check).
+The final handoffs and Coord return are mirrored through `agent-do obsidian save` into `+/Holy Artifacts/Manna`. The save API returns `record.path` relative to the configured vault; final verification joins that path to the vault and checks the actual saved content. Nothing was copied to Transfer.
+
+Lessons logged this follow-up: **4 (new)**, les-fae019 (protocol fixture and nonzero executed counts), les-6873ca (nested CLI discovery), les-34613c (stale item drop after closure), and the final Obsidian structured-path receipt lesson. Decisions logged: **1 (new)**, dec-ab5111 (Erik-approved closure with a separate field check).
