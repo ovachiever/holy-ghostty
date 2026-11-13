@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import shlex
 import signal
 import struct
 import subprocess
@@ -123,6 +124,24 @@ class Lab:
 
 
 class PanePoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ssh_lab_owns_remote_home_and_startup_environment(self):
+        lab = await Lab().start(3)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                '/usr/bin/ssh', '-F', lab.info['config'], 'holy-p1-lab',
+                '/usr/bin/python3', '-c', shlex.quote(
+                    'import os; print("\\n".join(os.environ[key] for key in '
+                    '("HOME", "ZDOTDIR", "XDG_STATE_HOME", "AGENT_DO_HOME")))'),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
+            self.assertEqual(process.returncode, 0, stderr.decode())
+            home = lab.info['folder']
+            self.assertEqual(stdout.decode().splitlines(),
+                             [home, home, home + '/.local/state', home + '/.agent-do'])
+            self.assertIn('PermitUserRC no', (Path(home) / 'sshd_config').read_text())
+        finally:
+            await lab.close()
+
     async def test_diagnostic_write_failure_does_not_stop_admission(self):
         folder = ROOT / '.dev' / ('p5-' + uuid.uuid4().hex[:10])
         folder.mkdir(mode=0o700)

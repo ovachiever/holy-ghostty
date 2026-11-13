@@ -7,6 +7,8 @@ import sys
 import unittest
 from pathlib import Path
 
+import private_home  # Establish private state even when this module runs alone.
+
 
 ROOT = Path(__file__).resolve().parents[3]
 BOOTSTRAP = ROOT / "macos/Sources/HolyGhostty/Remote/HostLink/holy_host_bootstrap.py"

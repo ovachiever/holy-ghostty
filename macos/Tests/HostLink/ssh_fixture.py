@@ -50,9 +50,14 @@ def main():
         "Port " + str(port), "ListenAddress 127.0.0.1", "HostKey " + str(folder / "host"),
         "PidFile " + str(folder / "sshd.pid"), "AuthorizedKeysFile " + str(folder / "authorized_keys"),
         "StrictModes yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "UsePAM no",
-        "AuthenticationMethods publickey", "PermitRootLogin no", "AllowUsers " + getpass.getuser(),
+        "AuthenticationMethods publickey", "PermitRootLogin no", "PermitUserRC no", "AllowUsers " + getpass.getuser(),
         "AllowTcpForwarding no", "AllowAgentForwarding no", "X11Forwarding no", "MaxSessions " + str(int(os.environ.get("HOLY_TEST_SSH_MAX_SESSIONS", "1"))),
-        "LogLevel VERBOSE", "SetEnv HOME=" + str(folder) + " HOLY_HOST_STATE_DATABASE=" + str(folder / "host.sqlite3"),
+        "LogLevel VERBOSE", "SetEnv " + " ".join(json.dumps(key + "=" + str(value)) for key, value in {
+            "HOME": folder, "ZDOTDIR": folder, "CFFIXED_USER_HOME": folder,
+            "XDG_STATE_HOME": folder / ".local/state", "XDG_CONFIG_HOME": folder / ".config",
+            "XDG_CACHE_HOME": folder / ".cache", "AGENT_DO_HOME": folder / ".agent-do",
+            "HOLY_HOST_STATE_DATABASE": folder / "host.sqlite3",
+        }.items()),
         "UseDNS no", "PrintMotd no", "PrintLastLog no", "",
     ]))
     client_config = folder / "ssh_config"
@@ -63,6 +68,9 @@ def main():
         "  StrictHostKeyChecking yes", "  BatchMode yes", "",
     ]))
     env = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")}
+    env.update(HOME=str(folder), ZDOTDIR=str(folder), CFFIXED_USER_HOME=str(folder),
+               XDG_STATE_HOME=str(folder / ".local/state"), XDG_CONFIG_HOME=str(folder / ".config"),
+               XDG_CACHE_HOME=str(folder / ".cache"))
     subprocess.run([tmux, "-L", namespace, "-f", "/dev/null", "new-session", "-d", "-s", "preserved", "sleep 600"], env=env, check=True)
     count = int(os.environ.get("HOLY_TEST_SSH_SESSION_COUNT", "1"))
     if not 1 <= count <= 1000:
@@ -76,7 +84,7 @@ def main():
     server = None
     with (folder / "sshd.log").open("wb") as log:
         try:
-            server = subprocess.Popen(["/usr/sbin/sshd", "-D", "-e", "-f", str(config)], stdout=log, stderr=log)
+            server = subprocess.Popen(["/usr/sbin/sshd", "-D", "-e", "-f", str(config)], env=env, stdout=log, stderr=log)
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if server.poll() is not None:

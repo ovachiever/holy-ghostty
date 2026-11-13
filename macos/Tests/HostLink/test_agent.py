@@ -14,6 +14,8 @@ import time
 import unittest
 import uuid
 
+from private_home import BASE, PROCESS_HOME
+
 ROOT = Path(__file__).resolve().parents[3]
 AGENT = ROOT / "macos/Sources/HolyGhostty/Remote/HostLink/holy_host_agent.py"
 BOOTSTRAP = AGENT.with_name("holy_host_bootstrap.py")
@@ -37,7 +39,8 @@ class TmuxFixture:
         self.tmux = shutil.which("tmux")
         if not self.tmux:
             raise RuntimeError("tmux is required for the isolated P1 gate")
-        self.env = agent.clean_environment()
+        self.home = Path(tempfile.mkdtemp(prefix="tmux-", dir=BASE))
+        self.env = dict(agent.clean_environment(), HOME=str(self.home), ZDOTDIR=str(self.home))
         self.run("-f", "/dev/null", "new-session", "-d", "-s", "test", "sleep 600")
 
     def run(self, *args):
@@ -49,6 +52,9 @@ class TmuxFixture:
 
 class AgentProcess:
     def __init__(self, environment=None, source=None):
+        self.home = Path(tempfile.mkdtemp(prefix="helper-", dir=BASE)) if environment is None else None
+        if environment is None:
+            environment = dict(os.environ, HOME=str(self.home), ZDOTDIR=str(self.home))
         source = source if source is not None else helper_source()
         self.digest = hashlib.sha256(source).hexdigest()
         self.process = subprocess.Popen([sys.executable, "-u", str(BOOTSTRAP), str(len(source))],
@@ -114,6 +120,20 @@ class AgentProcess:
 
 
 class CodecAndChildrenTests(unittest.TestCase):
+    def test_default_helper_and_tmux_have_private_homes(self):
+        self.assertEqual(Path(os.environ["HOME"]), PROCESS_HOME)
+        fixture = TmuxFixture()
+        helper = AgentProcess()
+        try:
+            home = fixture.run("show-environment", "-g", "HOME").decode().strip()
+            self.assertEqual(home, "HOME=" + str(fixture.home))
+            self.assertNotEqual(fixture.home, helper.home)
+            self.assertTrue(fixture.home.is_relative_to(BASE))
+            self.assertTrue(helper.home.is_relative_to(BASE))
+        finally:
+            helper.close()
+            fixture.close()
+
     def test_bad_handshakes_are_blocked_and_missing_tmux_is_explicit(self):
         source = helper_source()
         digest = hashlib.sha256(source).hexdigest()
