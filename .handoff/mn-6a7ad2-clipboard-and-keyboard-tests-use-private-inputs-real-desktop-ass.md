@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: Clipboard and keyboard tests use private inputs; real-desktop assertions move to an interactive acceptance plan
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:bb8ed44c1afb78fada510cccc2f6997ed3a4f7556594926ca6c8dc6eeffdf825
+binding: sha256:4f33a7e6d9e7f1810ab55cf80dd542fabbe81ccabe0a951df34f6f847db9ef59
 ---
 
 # Handoff: Clipboard and keyboard tests use private inputs; real-desktop assertions move to an interactive acceptance plan
@@ -143,3 +143,79 @@ failure. This item remains in progress and must not close. The requested
 Erik-owned unlocked-desktop field check is `mn-4d70fd` on mn-94da98, blocked on
 this item so a known-failing plan is not treated as ready for field acceptance.
 The field check is pending, not a substitute for fixing this failed run.
+
+
+## Closure: 2026-11-12 attributed quiet acceptance, named external failure
+
+Fresh approval `drp-6b733f156a45`, bound to the previous sealed revision,
+authorized the repair, focused guarded checks and one additional full HolyQuiet
+attempt. It explicitly permits closing this item when the plan passes apart
+from a named out-of-lane failure. The approval was resolved before resealing.
+
+Commit `15e02daf507fd54dccd615cafb2722dc6247c6b0` fixes typed Swift Testing
+suite selection in both plans, adds `.enabled(if:)` suite traits, and adds
+read-only periodic change-count/hash sampling plus test-host NSPasteboard API
+auditing. Production clipboard calls still execute unchanged. No clipboard
+contents or write arguments are recorded. Private-board regression coverage
+verifies native write semantics, write logging and exclusion of other boards.
+
+Xcode's own identifier serializer showed that Swift Testing suite groups use
+`{"suites": [{"name": "SuiteName"}]}`. Legacy string arrays were interpreted
+as XCTest identifiers. The final guarded flat enumeration recorded 1,455
+enabled tests and all 14 interactive methods disabled, none enabled. Earlier
+discovery runs and the build-for-testing manifest inspection executed zero
+tests and are not acceptance. HolyInteractive was never executed.
+
+Standalone preflight:
+`python3 scripts/test-holy-quiet-host.py --preflight-only --output .dev/mn-94da98/mn-6a7ad2-audit-preflight`
+exited 0, wrote only SHA-256 in the mode-0600 before receipt, and launched no
+Xcode process. Python syntax and strict SwiftLint on seven changed Swift files
+passed. The guarded focused run in `mn-6a7ad2-audit-focused` executed and passed
+10 top-level tests, zero failures/skips. Its command.json selects the audit,
+clipboard and URL suites plus the interactive names under HolyQuiet; the
+plan excluded the interactive tests. There were 42 unchanged focus samples,
+8 stable clipboard samples, and zero general-pasteboard write API calls.
+The traits were compiled; the plan's exclusion meant their skip behavior was
+not independently exercised in that run.
+
+The one full executed acceptance command was:
+
+```bash
+python3 scripts/test-holy-quiet-host.py \
+  --output .dev/mn-94da98/mn-6a7ad2-acceptance-attributed \
+  --derived-data .dev/mn-94da98/DerivedData-mn-6a7ad2 \
+  -- -testPlan HolyQuiet
+```
+
+The runner executed serial `xcodebuild test` from primary main at `15e02daf5`,
+including Board fixture fix `df9dd21a3`. Source stayed unchanged during the run;
+a concurrent documentation-only commit advanced HEAD to `804400ffe`.
+
+**Full plan remains Failed, Xcode 65:** 1,455 top-level tests: 1,450 passed,
+1 failed, 4 skipped. Parameter-expanded totals: 2,064 passed, 1 failed, 4 skipped.
+The sole failure is outside this item:
+`HolyCoordWakeRealContractTests/twoInstallsAreTwoConsumersAndABusyWorkersReservationContinuesWhenItGoesIdle()`,
+`macos/Tests/HolyGhostty/Coord/HolyCoordWakeRealContractTests.swift:238`, expected
+`busy: working for 30 s`, observed `busy: working for 31 s`. This lane did not
+modify that test or its production code, did not fix it, and did not retry.
+The previously failing Board Actions test passed. Existing skips are Benchmark,
+ArchiveDatabaseSoak, CodexLiveAcceptance and configuredLiveEstateClickToVisibleItem.
+
+The quiet desktop checks passed: 1,273 samples at 0.2 seconds, zero frontmost
+changes, no abort; `console_locked=true`, frontmost `loginwindow`. All 233
+pasteboard samples were stable, zero transitions; before and after SHA-256 both
+`b05fec4084a9c8e50beb3945dd0f8c0c81ba101ee5fb1982f338fdee1c636e2a`.
+Audit initialized and recorded zero test-host public NSPasteboard mutation calls.
+This does not identify the cause of clipboard changes in older or peer runs.
+The observer covers the instrumented NSPasteboard APIs in this host, not every
+process or lower-level pasteboard API on the machine.
+
+Close mn-6a7ad2 under the named-out-of-lane exception, not as an all-green plan.
+Evidence: `receipt.json`, `closure.json`, `test-summary.json`, `test-tree.json`,
+`command.json`, focus/pasteboard samples and `tests.xcresult` in the acceptance
+directory. The timing failure was delivered to the coordinating session as
+`drp-4742094ed6a6` for separate disposition. No second full attempt occurred.
+Unlocked desk proof remains Erik's existing field check `mn-4d70fd`; the locked
+pass does not prove the test host stays out of the foreground at an unlocked desk.
+No HolyInteractive run, install, push, PR, screenshot or live coding-session spawn.
+Lessons logged: 1 new (`les-ab0c28`); decisions logged: 0 new.
