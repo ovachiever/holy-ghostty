@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'Spike and build: the test host launches without activating'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:ae16138256e4c4274e6eb42d12c68cec0744fe2e7bc4648a1646d92c733f56d3
+binding: sha256:f9f3f0ccdaa78cdeda35e56f2ec2ac7075c7e1772d7989109a612bdead72a7c5
 ---
 
 # Handoff: Spike and build: the test host launches without activating
@@ -91,3 +91,31 @@ The worker stopped without correcting or retrying after the failed preflight, as
 Erik clarified that the stop-and-report boundary begins only after `xcodebuild` launches. Preflight may be repaired and rerun in fresh directories without asking. One subsequent serial acceptance attempt is authorized with the same five exclusions, 0.2-second frontmost sampling, immediate abort on a focus change, SHA-256-only pasteboard receipts, and output under `.dev/`. Once Xcode launches, any failure or abort stops the lane with no second launch.
 
 The writer now uses built-in `open(output / name, "x", opener=...)`. Standalone command `python3 scripts/test-holy-quiet-host.py --preflight-only --output .dev/mn-94da98/mn-14cace-pbpaste-preflight-fixed` exited 0. The before-receipt was verified to contain exactly one `sha256` field with a 64-character hexadecimal digest and file mode `0600`. Only `receipt.json` and `pasteboard-before.json` were created; `xcodebuild_started` is false. `git diff --check` passed. No clipboard contents were persisted. The runner can now be committed; this preflight is not the broader XCTest acceptance receipt.
+
+## Acceptance: 2026-11-12 broader serial run passed
+
+Implementation commits: `21e152e25` (quiet startup) and `d0d437e45` (hash-only clipboard preflight and abort-on-focus-change runner), both with `Manna: mn-14cace`.
+
+The one authorized broader `xcodebuild test` run completed successfully with exit 0. Evidence is under `.dev/mn-94da98/mn-14cace-acceptance-pbpaste/`: `command.json`, `tests.xcresult`, `test-summary.json`, `test-tree.json`, `frontmost.jsonl`, `pasteboard-before.json`, `pasteboard-after.json`, and `receipt.json`.
+
+- Top-level XCTest summary: **1,452 tests, 1,449 passed, 0 failed, 3 skipped**. Counting parameterized invocations, the device summary reports **1,999 passed, 0 failed, 3 skipped**. These are executed-test results, not compilation-only receipts.
+- Existing skips: `BenchmarkTests/example()`, `HolyArchiveDatabaseSoakTests/fullCorpusIngestDoesNotStallWorkspaceWrites()`, and `HolyCodexLiveAcceptanceTests/freshCodexConversationPersistsItsActualIdentity()`. No additional skips were introduced beyond the five suites explicitly excluded by Erik.
+- **1,167 frontmost samples** on a 0.2-second schedule over 232.834 seconds; **0 changed samples**, no abort. Baseline was `loginwindow` (`com.apple.loginwindow`), so this proves the quiet startup on the locked console. It is not unlocked-desktop or interactive acceptance for the rest of the track.
+- Clipboard hashes before/after match; both files contain only a SHA-256 field and have mode `0600`. No clipboard contents were saved.
+- The source snapshot remains `ae9ece05cee5695138468aafe366f676798ab8d0` plus the committed startup edit in `/Users/erik/Custom-Coding/holy-ghostty-mn-94da98`. This was one Xcode launch, with no retry, install, or push.
+
+Exact invocation from the primary checkout:
+
+```bash
+python3 scripts/test-holy-quiet-host.py \
+  --source-root /Users/erik/Custom-Coding/holy-ghostty-mn-94da98 \
+  --output .dev/mn-94da98/mn-14cace-acceptance-pbpaste \
+  --derived-data .dev/mn-94da98/DerivedData \
+  -- -only-testing:GhosttyTests \
+  -skip-testing:GhosttyTests/HolyAutomationURLEntryPointTests \
+  -skip-testing:GhosttyTests/HolyHostsSheetTests \
+  -skip-testing:GhosttyTests/HolyHostsProfileTests \
+  -skip-testing:GhosttyTests/HolyModeClipboardTests
+```
+
+The runner supplies `-parallel-testing-enabled NO` and `-skip-testing:GhosttyUITests`. This completes this item's startup acceptance; the later track items retain their own claims, private-input changes, state isolation, and isolated-desktop requirements.
