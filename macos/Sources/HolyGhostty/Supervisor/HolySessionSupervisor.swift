@@ -551,6 +551,10 @@ final class HolySessionSupervisor {
             changed = true
         }
 
+        if HolyTmuxSessionTitle.isGenerated(launchSpec.title), launchSpec.titleUpdatedAtMilliseconds != nil {
+            launchSpec.titleUpdatedAtMilliseconds = nil
+            changed = true
+        }
         if launchSpec.titleUpdatedAtMilliseconds == nil,
            let title = stableTitle(metadata.title),
            launchSpec.title.holyTrimmed != title {
@@ -853,10 +857,17 @@ final class HolySessionSupervisor {
         updatedAt: Date
     ) -> HolySessionRecord {
         var restoredLaunchSpec = HolyTmuxCommandBuilder.attachmentLaunchSpec(launchSpec)
-        let metadata = HolyTmuxSessionMetadataMerge.resolve(
+        var metadata = HolyTmuxSessionMetadataMerge.resolve(
             archivedSession.record.launchSpec,
             from: .stored(in: launchSpec)
         ).launchSpec
+        if HolyTmuxSessionTitle.isGenerated(metadata.title),
+           !HolyTmuxSessionTitle.isGenerated(restoredLaunchSpec.title) {
+            // A fresh discovery name repairs an archived default immediately;
+            // it still carries no edit authority of its own.
+            metadata.title = restoredLaunchSpec.title
+            metadata.titleUpdatedAtMilliseconds = restoredLaunchSpec.titleUpdatedAtMilliseconds
+        }
         restoredLaunchSpec.title = metadata.title
         restoredLaunchSpec.titleUpdatedAtMilliseconds = metadata.titleUpdatedAtMilliseconds
         restoredLaunchSpec.note = metadata.note

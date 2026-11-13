@@ -49,6 +49,75 @@ def operation_result(helper, number, op, args, budget=5000, operation_id=None, o
 
 
 class OperationTests(unittest.TestCase):
+    def test_generated_title_repair_is_conditional_idempotent_and_reconcilable(self):
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix="holy-title-repair-") as folder:
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder))
+            try:
+                frames = helper.inventory([fixture.name])
+                row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+                target = dict(socket=fixture.name, server_epoch=row["server_epoch"], session_id=row["session_id"],
+                              created=row["session_created"], uid=str(os.getuid()))
+                encoded = base64.b64encode(b"Shell 84").decode()
+                args = dict(target, title_reset=encoded, title_reset_stamp="200")
+                fixture.run("set-option", "-t", "$0", "@holy_title_v1", encoded)
+                fixture.run("set-option", "-t", "$0", "@holy_title_updated_at_v1", "200")
+                fixture.run("set-option", "-t", "$0", "@holy_note_v1", "aGVsbG8=")
+                reconcile = dict(args, original_op="metadata.compareAndSet")
+                self.assertEqual(operation_result(helper, 2, "mutation.reconcile", reconcile)["status"], "not_applied")
+                identity = str(uuid.uuid4())
+                self.assertEqual(operation_result(helper, 3, "metadata.compareAndSet", args, operation_id=identity, order=1)["status"], "applied")
+                self.assertEqual(operation_result(helper, 4, "metadata.compareAndSet", args, operation_id=identity, order=1)["status"], "applied")
+                self.assertEqual(operation_result(helper, 5, "mutation.reconcile", reconcile)["status"], "applied")
+                self.assertEqual(fixture.run("show-option", "-qv", "-t", "$0", "@holy_title_v1").strip(), b"")
+                self.assertEqual(fixture.run("show-option", "-qv", "-t", "$0", "@holy_title_updated_at_v1").strip(), b"")
+                self.assertEqual(fixture.run("show-option", "-qv", "-t", "$0", "@holy_note_v1").strip(), b"aGVsbG8=")
+                # A preserved human edit can be older than the bogus generated
+                # stamp. Repair reconciliation must still let that edit stand.
+                human = base64.b64encode(b"Human rename").decode()
+                fixture.run("set-option", "-t", "$0", "@holy_title_v1", human)
+                fixture.run("set-option", "-t", "$0", "@holy_title_updated_at_v1", "100")
+                self.assertEqual(operation_result(helper, 6, "mutation.reconcile", reconcile)["status"], "superseded")
+                with self.assertRaises(agent.LinkError) as conflict:
+                    operation_result(helper, 7, "metadata.compareAndSet", args, operation_id=str(uuid.uuid4()), order=2)
+                self.assertEqual(conflict.exception.stage, "precondition")
+                self.assertEqual(fixture.run("show-option", "-qv", "-t", "$0", "@holy_title_v1").strip(), human.encode())
+                for number, invalid in enumerate((dict(args, title_reset=human), dict(args, title_reset_stamp="bad"),
+                                                  dict(args, title=human, title_stamp="300")), 8):
+                    with self.assertRaises(agent.LinkError) as refused:
+                        operation_result(helper, number, "metadata.compareAndSet", invalid, operation_id=str(uuid.uuid4()), order=number)
+                    self.assertEqual(refused.exception.code, "invalid_metadata")
+            finally:
+                helper.close(); fixture.close()
+
+    def test_title_repair_checks_the_register_again_inside_the_tmux_queue(self):
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix="holy-title-race-") as folder:
+            # Put an external rename after the helper's read/precondition and
+            # before its real tmux CAS. The server, not the read, must fence it.
+            source = helper_source().replace(
+                b'command = "; ".join(commands + ["display-message -p HOLY_APPLIED"])',
+                b'''if "title_reset" in args:
+            self.command([self.collector.tmux, "-L", args["socket"], "set-option", "-t", target, "@holy_title_v1", "SHVtYW4gcmVuYW1l"])
+            self.command([self.collector.tmux, "-L", args["socket"], "set-option", "-t", target, "@holy_title_updated_at_v1", "300"])
+        command = "; ".join(commands + ["display-message -p HOLY_APPLIED"])''')
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder), source=source)
+            try:
+                frames = helper.inventory([fixture.name])
+                row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+                encoded = base64.b64encode(b"Shell 85").decode()
+                fixture.run("set-option", "-t", "$0", "@holy_title_v1", encoded)
+                fixture.run("set-option", "-t", "$0", "@holy_title_updated_at_v1", "200")
+                args = dict(socket=fixture.name, server_epoch=row["server_epoch"], session_id=row["session_id"],
+                            created=row["session_created"], uid=str(os.getuid()), title_reset=encoded, title_reset_stamp="200")
+                with self.assertRaises(agent.LinkError) as conflict:
+                    operation_result(helper, 2, "metadata.compareAndSet", args, operation_id=str(uuid.uuid4()), order=1)
+                self.assertEqual(conflict.exception.stage, "precondition")
+                self.assertEqual(fixture.run("show-option", "-qv", "-t", "$0", "@holy_title_v1").strip(), b"SHVtYW4gcmVuYW1l")
+                self.assertEqual(fixture.run("show-option", "-qv", "-t", "$0", "@holy_title_updated_at_v1").strip(), b"300")
+            finally:
+                helper.close(); fixture.close()
+
     def test_unapplied_seen_reconciliation_uses_canonical_tie_order(self):
         fixture = TmuxFixture()
         with tempfile.TemporaryDirectory(prefix="holy-repair-seen-") as folder:

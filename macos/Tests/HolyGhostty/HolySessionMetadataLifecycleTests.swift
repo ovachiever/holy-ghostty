@@ -2,7 +2,91 @@ import Foundation
 import Testing
 @testable import Ghostty
 
+@Suite(.serialized)
 struct HolySessionMetadataLifecycleTests {
+    @MainActor
+    @Test func workspaceAttachmentKeepsDiscoveryNameWhenTheHostCarriesAStampedDefault() async throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        var row = fixture.local("holy-shell-84-shell-9AF3A056", title: "Holy Ghostty")
+        row.synchronizedMetadata.title = .init(value: "Shell 84", updatedAtMilliseconds: 200, isPresent: true)
+        fixture.server.script(row.id, .present(attachedClientCount: 0), .present(attachedClientCount: 1))
+        let outcome = await fixture.store.restoreDiscoveredSession(row, on: nil)
+        let session = try #require(fixture.session(named: row.sessionName))
+        #expect(outcome == .restored(sessionID: session.id))
+        #expect(session.record.launchSpec.title == "Holy Ghostty")
+        #expect(session.record.launchSpec.titleUpdatedAtMilliseconds == nil)
+        #expect(session.rosterTitleOverride == "Holy Ghostty")
+    }
+
+    @Test(arguments: [false, true])
+    func readoptionRepairsAnArchivedDefaultFromTheCurrentDiscoveryName(remote: Bool) {
+        var saved = spec(remote: remote)
+        saved.title = "Shell 85"
+        saved.titleUpdatedAtMilliseconds = 200
+        var discovered = saved
+        discovered.title = "Versova Research"
+        discovered.titleUpdatedAtMilliseconds = nil
+        let record = HolySessionRecord(launchSpec: saved)
+        let readopted = HolySessionSupervisor.readoptedRecordForTesting(archive(record), launchSpec: discovered, updatedAt: .now)
+        #expect(readopted.launchSpec.title == "Versova Research")
+        #expect(readopted.launchSpec.titleUpdatedAtMilliseconds == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func readoptionDoesNotRestoreAStampedDefaultOverAProjectName(remote: Bool) {
+        var saved = spec(remote: remote)
+        saved.title = "Holy Ghostty"
+        saved.titleUpdatedAtMilliseconds = nil
+        let original = HolySessionRecord(launchSpec: saved)
+        var discovered = saved
+        discovered.title = "Shell 84"
+        discovered.titleUpdatedAtMilliseconds = 200
+        let readopted = HolySessionSupervisor.readoptedRecordForTesting(
+            archive(original), launchSpec: discovered, updatedAt: .now
+        )
+        #expect(readopted.launchSpec.title == "Holy Ghostty")
+        #expect(readopted.launchSpec.titleUpdatedAtMilliseconds == nil)
+        #expect(readopted.id == original.id)
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func oneDiscoveryPassRepairsLegacyDefaultWithoutStampingTheProjectName(remote: Bool) async throws {
+        let host = try HolyHostsTestHost.shared.get()
+        let viewers = HolyHostsViewerScript()
+        var saved = spec(remote: remote)
+        saved.title = remote ? "Shell 85" : "Shell 84"
+        saved.titleUpdatedAtMilliseconds = 200
+        saved.note = nil
+        saved.noteUpdatedAtMilliseconds = nil
+        saved.isFocused = nil
+        saved.todayPinUpdatedAtMilliseconds = nil
+        if remote {
+            saved.tmux?.observedIdentity = .init(socket: "metadata-fixture", serverEpoch: String(repeating: "a", count: 64),
+                                                sessionID: "$4", created: "10")
+        }
+        let session = HolySession(record: .init(launchSpec: saved), app: try #require(host.ghostty.app), environment: viewers.environment)
+        // An observed identity admits delivery to the isolated environment.
+        var discovered = saved
+        discovered.title = remote ? "Versova Research" : "Holy Ghostty"
+        discovered.titleUpdatedAtMilliseconds = nil
+        let contaminated = HolyTmuxSessionMetadataSnapshot(title: .init(value: saved.title, updatedAtMilliseconds: 200, isPresent: true))
+        #expect(session.applyDiscoveredLaunchMetadata(from: discovered, synchronizedMetadata: contaminated, refreshGitSnapshot: false))
+        #expect(session.record.launchSpec.title == discovered.title)
+        #expect(session.record.launchSpec.titleUpdatedAtMilliseconds == nil)
+        #expect(session.rosterTitleOverride == discovered.title)
+        #expect(session.metadataSyncIssue == nil)
+        #expect(await holyHostsWait(until: { viewers.deliveries.recorded.contains("session-metadata") }))
+        session.applyDiscoveredLaunchMetadata(from: discovered, synchronizedMetadata: .empty, refreshGitSnapshot: false)
+        #expect(session.record.launchSpec.titleUpdatedAtMilliseconds == nil)
+        session.rename(to: "Human rename")
+        let stamp = try #require(session.record.launchSpec.titleUpdatedAtMilliseconds)
+        session.applyDiscoveredLaunchMetadata(from: discovered, synchronizedMetadata: .empty, refreshGitSnapshot: false)
+        #expect(session.record.launchSpec.title == "Human rename")
+        #expect(session.record.launchSpec.titleUpdatedAtMilliseconds == stamp)
+    }
+
     private func spec(remote: Bool) -> HolySessionLaunchSpec {
         var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Human title")
         spec.titleUpdatedAtMilliseconds = 100

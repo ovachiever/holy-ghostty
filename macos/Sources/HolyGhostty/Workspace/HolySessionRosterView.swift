@@ -338,6 +338,8 @@ struct HolySessionRosterView: View {
                 )
             }
 
+            HolyLocalDiscoveryStatusView(hosts: store.hosts, onPresentHosts: onPresentRemoteHosts)
+
             HStack(spacing: 6) {
                 rosterActionButton(
                     title: "Archive",
@@ -385,6 +387,28 @@ struct HolySessionRosterView: View {
         .help(help)
     }
 
+}
+
+/// Observe discovery separately: an error must appear without a roster
+/// mutation, and each inspected host row must not invalidate the whole roster.
+private struct HolyLocalDiscoveryStatusView: View {
+    @ObservedObject var hosts: HolyHostsPresentation
+    let onPresentHosts: () -> Void
+
+    var body: some View {
+        if let error = hosts.activity(for: .local).error {
+            Button(action: onPresentHosts) {
+                Label("Local sync: \(error)", systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .help(error)
+            .accessibilityIdentifier("holy.local-discovery-error")
+        }
+    }
 }
 
 @MainActor

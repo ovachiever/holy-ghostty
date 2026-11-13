@@ -4911,6 +4911,7 @@ final class HolyWorkspaceStore: ObservableObject {
         var launchSpec = launchSpec
         if let title = synchronizedMetadata.title,
            title.isValid,
+           !HolyTmuxSessionTitle.isGenerated(title.value),
            let stamp = title.updatedAtMilliseconds {
             launchSpec.title = title.value
             launchSpec.titleUpdatedAtMilliseconds = stamp

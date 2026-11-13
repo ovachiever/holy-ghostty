@@ -137,10 +137,43 @@ struct HolyTmuxSessionMetadataSnapshot: Equatable, Sendable {
                 ? .init(value: spec.note, updatedAtMilliseconds: spec.noteUpdatedAtMilliseconds, isPresent: true) : nil,
             todayPin: spec.isFocused == true || spec.todayPinUpdatedAtMilliseconds != nil
                 ? .init(value: spec.isFocused ?? false, updatedAtMilliseconds: spec.todayPinUpdatedAtMilliseconds, isPresent: true) : nil,
-            title: spec.titleUpdatedAtMilliseconds.map {
+            title: HolyTmuxSessionTitle.isUserAuthored(in: spec) ? spec.titleUpdatedAtMilliseconds.map {
                 .init(value: spec.title, updatedAtMilliseconds: $0, isPresent: true)
-            }
+            } : nil
         )
+    }
+}
+
+enum HolyTmuxSessionTitle {
+    /// Generated names are never edits, even when an older client stamped them.
+    /// Unstamped folder/discovery titles also stay local: only an explicit
+    /// rename gives a non-generated title authority to travel between hosts.
+    static func isGenerated(_ title: String) -> Bool {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty
+            || ["shell", "claude", "codex", "opencode"].contains(title.lowercased())
+            || title.range(of: #"^Shell\s+\d+$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            || title.components(separatedBy: CharacterSet(charactersIn: "/: ")).contains {
+                $0.range(of: #"^holy-[a-z0-9-]+-[0-9A-Fa-f]{8}$"#, options: .regularExpression) != nil
+            }
+    }
+
+    static func isUserAuthored(in spec: HolySessionLaunchSpec) -> Bool {
+        spec.titleUpdatedAtMilliseconds != nil && !isGenerated(spec.title)
+    }
+}
+
+struct HolyTmuxSessionTitleRepair: Equatable, Sendable {
+    let encodedTitle: String
+    let updatedAtMilliseconds: Int64
+
+    init?(_ field: HolyTmuxSessionMetadataField<String>?) {
+        guard let field, field.isValid, field.isPresent,
+              let stamp = field.updatedAtMilliseconds, stamp >= 0,
+              HolyTmuxSessionTitle.isGenerated(field.value),
+              let encoded = HolyTmuxSessionMetadataCodec.encodeNote(field.value) else { return nil }
+        encodedTitle = encoded
+        updatedAtMilliseconds = stamp
     }
 }
 
@@ -162,6 +195,7 @@ enum HolyTmuxSessionMetadataMerge {
         var launchSpec: HolySessionLaunchSpec
         var fieldsToPublish: Set<Field> = []
         var conflicts: Set<Field> = []
+        var titleRepair: HolyTmuxSessionTitleRepair?
     }
 
     /// One merge law for live discovery, archive readoption and relaunch.
@@ -186,9 +220,17 @@ enum HolyTmuxSessionMetadataMerge {
             }
         }
         var title = launchSpec.title
-        var titleStamp = launchSpec.titleUpdatedAtMilliseconds
-        field(.title, value: &title, timestamp: &titleStamp,
-              present: !title.isEmpty, remote: remote.title)
+        var titleStamp = HolyTmuxSessionTitle.isUserAuthored(in: launchSpec)
+            ? launchSpec.titleUpdatedAtMilliseconds : nil
+        result.titleRepair = HolyTmuxSessionTitleRepair(remote.title)
+        // A generated remote value is unversioned discovery data, not a
+        // conflicting edit. Repair its old register before publishing a real
+        // local edit on the next observation.
+        let remoteTitleIsGenerated = remote.title.map { $0.isValid && HolyTmuxSessionTitle.isGenerated($0.value) } ?? false
+        if !remoteTitleIsGenerated {
+            field(.title, value: &title, timestamp: &titleStamp,
+                  present: titleStamp != nil, remote: remote.title)
+        }
         var note = launchSpec.note
         var noteStamp = launchSpec.noteUpdatedAtMilliseconds
         field(.note, value: &note, timestamp: &noteStamp,
@@ -257,6 +299,7 @@ enum HolyTmuxSessionMetadataClock {
 struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     let encodedTitle: String?
     let titleUpdatedAtMilliseconds: Int64?
+    let titleRepair: HolyTmuxSessionTitleRepair?
     let encodedNote: String?
     let noteUpdatedAtMilliseconds: Int64?
     let todayPin: Bool?
@@ -267,7 +310,8 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
         launchSpec: HolySessionLaunchSpec,
         includeNote: Bool = true,
         includeTodayPin: Bool = true,
-        includeTitle: Bool = true
+        includeTitle: Bool = true,
+        repairingTitle: HolyTmuxSessionTitleRepair? = nil
     ) {
         var encodedNote: String?
         var noteUpdatedAtMilliseconds: Int64?
@@ -289,14 +333,16 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
             todayPinUpdatedAtMilliseconds = nil
         }
 
-        let encodedTitle = includeTitle && launchSpec.titleUpdatedAtMilliseconds != nil
+        let encodedTitle = includeTitle && repairingTitle == nil && HolyTmuxSessionTitle.isUserAuthored(in: launchSpec)
             ? HolyTmuxSessionMetadataCodec.encodeNote(launchSpec.title) : nil
         let titleStamp = encodedTitle == nil ? nil : launchSpec.titleUpdatedAtMilliseconds
-        guard noteUpdatedAtMilliseconds != nil || todayPinUpdatedAtMilliseconds != nil || titleStamp != nil else {
+        guard noteUpdatedAtMilliseconds != nil || todayPinUpdatedAtMilliseconds != nil
+                || titleStamp != nil || repairingTitle != nil else {
             return nil
         }
         self.encodedTitle = encodedTitle
         self.titleUpdatedAtMilliseconds = titleStamp
+        titleRepair = repairingTitle
         self.encodedNote = encodedNote
         self.noteUpdatedAtMilliseconds = noteUpdatedAtMilliseconds
         self.todayPin = todayPin
@@ -307,6 +353,7 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     init(seenState: HolyAgentSeenState) {
         encodedTitle = nil
         titleUpdatedAtMilliseconds = nil
+        titleRepair = nil
         encodedNote = nil
         noteUpdatedAtMilliseconds = nil
         todayPin = nil
@@ -317,6 +364,7 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     private init(
         encodedTitle: String?,
         titleUpdatedAtMilliseconds: Int64?,
+        titleRepair: HolyTmuxSessionTitleRepair?,
         encodedNote: String?,
         noteUpdatedAtMilliseconds: Int64?,
         todayPin: Bool?,
@@ -325,6 +373,7 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     ) {
         self.encodedTitle = encodedTitle
         self.titleUpdatedAtMilliseconds = titleUpdatedAtMilliseconds
+        self.titleRepair = titleRepair
         self.encodedNote = encodedNote
         self.noteUpdatedAtMilliseconds = noteUpdatedAtMilliseconds
         self.todayPin = todayPin
@@ -333,13 +382,14 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     }
 
     func merging(_ newer: Self) -> Self {
-        let hasNewerTitle = newer.titleUpdatedAtMilliseconds != nil
+        let hasNewerTitle = newer.titleUpdatedAtMilliseconds != nil || newer.titleRepair != nil
         let hasNewerNote = newer.noteUpdatedAtMilliseconds != nil
         let hasNewerTodayPin = newer.todayPinUpdatedAtMilliseconds != nil
         let hasNewerSeenState = newer.seenStateWireValue != nil
         return .init(
             encodedTitle: hasNewerTitle ? newer.encodedTitle : encodedTitle,
             titleUpdatedAtMilliseconds: hasNewerTitle ? newer.titleUpdatedAtMilliseconds : titleUpdatedAtMilliseconds,
+            titleRepair: hasNewerTitle ? newer.titleRepair : titleRepair,
             encodedNote: hasNewerNote ? newer.encodedNote : encodedNote,
             noteUpdatedAtMilliseconds: hasNewerNote
                 ? newer.noteUpdatedAtMilliseconds
@@ -388,6 +438,9 @@ struct HolyTmuxSessionMetadataUpdateCommand: Sendable, Equatable {
         ])
         let resolveSessionNameSuffix = shellCommand(["#{session_name}"])
         var commands: [String] = []
+        if let repair = payload.titleRepair {
+            commands.append(repairTitle(prefix: tmuxCommandPrefix, repair: repair))
+        }
         if let encodedTitle = payload.encodedTitle, let stamp = payload.titleUpdatedAtMilliseconds {
             let legacyTitle: String?
             if case let .value(title) = HolyTmuxSessionMetadataCodec.decodeNote(encodedTitle) {
@@ -479,12 +532,31 @@ struct HolyTmuxSessionMetadataUpdateCommand: Sendable, Equatable {
             + posixQuote("display-message -p HOLY_METADATA_CONFLICT")
     }
 
+    /// Clear only the exact contaminated pair observed by discovery. A newer
+    /// rename between observation and delivery must survive. An already empty
+    /// pair makes retry idempotent, with the compare/unset in one tmux queue.
+    private static func repairTitle(prefix: String, repair: HolyTmuxSessionTitleRepair) -> String {
+        let value = "#{@holy_title_v1}"
+        let stamp = "#{@holy_title_updated_at_v1}"
+        let matches = "#{&&:#{==:\(value),\(repair.encodedTitle)},#{==:\(stamp),\(repair.updatedAtMilliseconds)}}"
+        let empty = "#{&&:#{==:\(value),},#{==:\(stamp),}}"
+        let target = "\"'$holy_session_id'\""
+        let clear = posixQuote("set-option -u -t ") + target + posixQuote(" @holy_title_v1; set-option -u -t ")
+            + target + posixQuote(" @holy_title_updated_at_v1")
+        return "\(prefix) if-shell -F -t \"${holy_session_id}:\" \(posixQuote("#{||:\(matches),\(empty)}")) \(clear) "
+            + posixQuote("display-message -p HOLY_METADATA_CONFLICT")
+    }
+
     func deliver(timeout: TimeInterval = 10) async throws -> Bool {
         guard let spec = remoteSpec, let payload = remotePayload else {
             return await Task.detached(priority: .utility) { run(timeout: timeout) }.value
         }
         let target = try await HolyHostLinkOperationsAdapter.target(spec)
         var arguments = target.arguments
+        if let repair = payload.titleRepair {
+            arguments["title_reset"] = repair.encodedTitle
+            arguments["title_reset_stamp"] = String(repair.updatedAtMilliseconds)
+        }
         if let value = payload.encodedTitle, let stamp = payload.titleUpdatedAtMilliseconds {
             arguments["title"] = value; arguments["title_stamp"] = String(stamp)
         }

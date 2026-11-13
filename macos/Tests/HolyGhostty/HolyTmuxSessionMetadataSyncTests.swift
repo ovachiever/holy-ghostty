@@ -19,6 +19,105 @@ private let holyTmuxAvailableForSessionMetadataTests: Bool = {
 
 @Suite(.serialized)
 struct HolyTmuxSessionMetadataSyncTests {
+    @Test(arguments: ["Shell 84", "Shell", "Claude", "Codex", "OpenCode",
+                      "holy-shell-84-shell-9AF3A056", "Holy Ghostty", "/work/project"])
+    func automaticTitlesNeverAcquirePublishAuthority(title: String) {
+        let spec = HolySessionLaunchSpec.interactiveTmuxShell(title: title)
+        let resolved = HolyTmuxSessionMetadataMerge.resolve(spec, from: .empty)
+        #expect(resolved.launchSpec.title == title)
+        #expect(resolved.launchSpec.titleUpdatedAtMilliseconds == nil)
+        #expect(!resolved.fieldsToPublish.contains(.title))
+        #expect(HolyTmuxSessionMetadataPayload(launchSpec: resolved.launchSpec) == nil)
+    }
+
+    @Test(arguments: ["Shell 84", "Shell 85", "holy-shell-84-shell-9AF3A056"])
+    func stampedGeneratedTitlesStayRenamableAndCannotReplaceDiscoveredNames(title: String) {
+        let remote = HolyTmuxSessionMetadataSnapshot(title: .init(value: title, updatedAtMilliseconds: 200, isPresent: true))
+        let stamps: [Int64?] = [nil, 100]
+        for localTitle in [title, "Holy Ghostty"] {
+            for stamp in stamps {
+                var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: localTitle)
+                spec.titleUpdatedAtMilliseconds = stamp
+                let resolved = HolyTmuxSessionMetadataMerge.resolve(spec, from: remote)
+                #expect(resolved.launchSpec.title == localTitle)
+                #expect(resolved.launchSpec.titleUpdatedAtMilliseconds == (localTitle == title ? nil : stamp))
+                #expect(resolved.conflicts.isEmpty)
+                #expect(!resolved.fieldsToPublish.contains(.title))
+                #expect(resolved.titleRepair?.updatedAtMilliseconds == 200)
+            }
+        }
+    }
+
+    @Test func explicitRenameWinsAnUnstampedDiscoveryNameAndRepublishesToAnEmptyHost() {
+        let automatic = HolySessionLaunchSpec.interactiveTmuxShell(title: "Holy Ghostty")
+        let remote = HolyTmuxSessionMetadataSnapshot(title: .init(value: "My chosen title", updatedAtMilliseconds: 300, isPresent: true))
+        let adopted = HolyTmuxSessionMetadataMerge.resolve(automatic, from: remote)
+        #expect(adopted.launchSpec.title == "My chosen title")
+        #expect(adopted.launchSpec.titleUpdatedAtMilliseconds == 300)
+        #expect(adopted.conflicts.isEmpty)
+        let republished = HolyTmuxSessionMetadataMerge.resolve(adopted.launchSpec, from: .empty)
+        #expect(republished.fieldsToPublish == [.title])
+        #expect(republished.launchSpec.titleUpdatedAtMilliseconds == 300)
+    }
+
+    @Test func invalidTitleStillConflictsAndLegacyDefaultCannotProduceAnEditPayload() {
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Shell 84")
+        spec.titleUpdatedAtMilliseconds = 200
+        #expect(HolyTmuxSessionMetadataPayload(launchSpec: spec) == nil)
+        #expect(HolyTmuxSessionMetadataSnapshot.stored(in: spec).title == nil)
+        let invalid = HolyTmuxSessionMetadataSnapshot(title: .init(value: "", updatedAtMilliseconds: nil, isPresent: true, isValid: false))
+        let resolved = HolyTmuxSessionMetadataMerge.resolve(spec, from: invalid)
+        #expect(resolved.conflicts == [.title])
+        #expect(resolved.titleRepair == nil)
+    }
+
+    @Test func pendingRepairAndRenameCoalesceWithoutLosingOtherFields() throws {
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "My title")
+        spec.titleUpdatedAtMilliseconds = 300
+        spec.note = "keep this note"
+        spec.noteUpdatedAtMilliseconds = 301
+        let edit = try #require(HolyTmuxSessionMetadataPayload(launchSpec: spec))
+        let repair = try #require(HolyTmuxSessionTitleRepair(.init(value: "Shell 84", updatedAtMilliseconds: 200, isPresent: true)))
+        let reset = try #require(HolyTmuxSessionMetadataPayload(launchSpec: spec, includeNote: false, includeTodayPin: false, repairingTitle: repair))
+        let resetting = edit.merging(reset)
+        #expect(resetting.encodedTitle == nil && resetting.titleUpdatedAtMilliseconds == nil)
+        #expect(resetting.titleRepair == repair)
+        #expect(resetting.encodedNote == edit.encodedNote)
+        let renamed = resetting.merging(edit)
+        #expect(renamed.titleRepair == nil)
+        #expect(renamed.encodedTitle == edit.encodedTitle)
+        #expect(renamed.titleUpdatedAtMilliseconds == 300)
+    }
+
+    @Test(.enabled(if: holyTmuxAvailableForSessionMetadataTests))
+    func generatedTitleRepairClearsExactlyTheObservedRegisterAndPreservesNewRenames() throws {
+        let socket = "holy-title-repair-\(UUID().uuidString.prefix(8))"
+        try #require(runShell("tmux -L \(socket) new-session -d -s fixture '/bin/sleep 60'") == 0)
+        defer { _ = runShell("tmux -L \(socket) kill-server") }
+        let encoded = try #require(HolyTmuxSessionMetadataCodec.encodeNote("Shell 84"))
+        try #require(runShell("tmux -L \(socket) set-option -t fixture @holy_title_v1 \(encoded)") == 0)
+        try #require(runShell("tmux -L \(socket) set-option -t fixture @holy_title_updated_at_v1 200") == 0)
+        try #require(runShell("tmux -L \(socket) set-option -t fixture @holy_note_v1 aGVsbG8=") == 0)
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Holy Ghostty")
+        spec.tmux = .init(socketName: socket, sessionName: "fixture", createIfMissing: false)
+        let repair = try #require(HolyTmuxSessionTitleRepair(.init(value: "Shell 84", updatedAtMilliseconds: 200, isPresent: true)))
+        let payload = try #require(HolyTmuxSessionMetadataPayload(launchSpec: spec, repairingTitle: repair))
+        let command = try #require(HolyTmuxSessionMetadataUpdateCommand.command(for: spec, payload: payload))
+        #expect(command.run())
+        #expect(command.run(), "repair is idempotent")
+        #expect(runShellOutput("tmux -L \(socket) show-options -qv -t fixture @holy_title_v1") == "")
+        #expect(runShellOutput("tmux -L \(socket) show-options -qv -t fixture @holy_title_updated_at_v1") == "")
+        #expect(runShellOutput("tmux -L \(socket) show-options -qv -t fixture @holy_note_v1") == "aGVsbG8=")
+        spec.title = "Human rename"
+        spec.titleUpdatedAtMilliseconds = 300
+        let editPayload = try #require(HolyTmuxSessionMetadataPayload(launchSpec: spec))
+        let edit = try #require(HolyTmuxSessionMetadataUpdateCommand.command(for: spec, payload: editPayload))
+        #expect(edit.run())
+        #expect(!command.run(), "a delayed repair must not erase a newer rename")
+        #expect(runShellOutput("tmux -L \(socket) show-options -qv -t fixture @holy_title") == "Human rename")
+        #expect(runShellOutput("tmux -L \(socket) show-options -qv -t fixture @holy_title_updated_at_v1") == "300")
+    }
+
     @Test func multilineEmojiNoteEncodingRoundTripsByteExactly() throws {
         let note = "First line\nSecond line 👻\nCompass: 🧭"
         let encoded = try #require(HolyTmuxSessionMetadataCodec.encodeNote(note))

@@ -684,14 +684,16 @@ final class HolySession: ObservableObject, Identifiable {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
         record.launchSpec.title = title
-        record.launchSpec.titleUpdatedAtMilliseconds = nextMetadataStamp(
+        record.launchSpec.titleUpdatedAtMilliseconds = HolyTmuxSessionTitle.isGenerated(title) ? nil : nextMetadataStamp(
             local: record.launchSpec.titleUpdatedAtMilliseconds,
             remote: discoveredMetadata.title?.updatedAtMilliseconds
         )
         clearMetadataConflict(.title)
         markUpdated()
         objectWillChange.send()
-        requestTmuxSessionMetadataSync(includeTitle: true)
+        if record.launchSpec.titleUpdatedAtMilliseconds != nil {
+            requestTmuxSessionMetadataSync(includeTitle: true)
+        }
     }
 
     func setNote(_ note: String?) {
@@ -847,6 +849,7 @@ final class HolySession: ObservableObject, Identifiable {
         let discoveredLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
         var changed = false
         var synchronizedMetadataToPublish: Set<HolyTmuxSessionMetadataMerge.Field> = []
+        var titleRepair: HolyTmuxSessionTitleRepair?
 
         if record.launchSpec.runtime == .shell,
            discoveredLaunchSpec.runtime != .shell {
@@ -875,6 +878,7 @@ final class HolySession: ObservableObject, Identifiable {
         if let title = Self.normalizedMetadataString(discoveredLaunchSpec.title),
            shouldApplyDiscoveredTitle(title) {
             record.launchSpec.title = title
+            record.launchSpec.titleUpdatedAtMilliseconds = nil
             changed = true
         }
 
@@ -894,14 +898,16 @@ final class HolySession: ObservableObject, Identifiable {
             let synchronizedMerge = applyDiscoveredSynchronizedMetadata(synchronizedMetadata)
             changed = synchronizedMerge.changed || changed
             synchronizedMetadataToPublish = synchronizedMerge.fieldsToPublish
+            titleRepair = synchronizedMerge.titleRepair
         }
 
         guard changed else {
-            if !synchronizedMetadataToPublish.isEmpty {
+            if !synchronizedMetadataToPublish.isEmpty || titleRepair != nil {
                 requestTmuxSessionMetadataSync(
                     includeNote: synchronizedMetadataToPublish.contains(.note),
                     includeTodayPin: synchronizedMetadataToPublish.contains(.todayPin),
-                    includeTitle: synchronizedMetadataToPublish.contains(.title)
+                    includeTitle: synchronizedMetadataToPublish.contains(.title),
+                    repairingTitle: titleRepair
                 )
             }
             return false
@@ -912,11 +918,12 @@ final class HolySession: ObservableObject, Identifiable {
             refreshGitSnapshotIfNeeded(force: true)
         }
         objectWillChange.send()
-        if !synchronizedMetadataToPublish.isEmpty {
+        if !synchronizedMetadataToPublish.isEmpty || titleRepair != nil {
             requestTmuxSessionMetadataSync(
                 includeNote: synchronizedMetadataToPublish.contains(.note),
                 includeTodayPin: synchronizedMetadataToPublish.contains(.todayPin),
-                includeTitle: synchronizedMetadataToPublish.contains(.title)
+                includeTitle: synchronizedMetadataToPublish.contains(.title),
+                repairingTitle: titleRepair
             )
         }
         return true
@@ -924,7 +931,7 @@ final class HolySession: ObservableObject, Identifiable {
 
     private func applyDiscoveredSynchronizedMetadata(
         _ metadata: HolyTmuxSessionMetadataSnapshot
-    ) -> (changed: Bool, fieldsToPublish: Set<HolyTmuxSessionMetadataMerge.Field>) {
+    ) -> (changed: Bool, fieldsToPublish: Set<HolyTmuxSessionMetadataMerge.Field>, titleRepair: HolyTmuxSessionTitleRepair?) {
         discoveredMetadata = metadata
         let resolved = HolyTmuxSessionMetadataMerge.resolve(record.launchSpec, from: metadata)
         var spec = resolved.launchSpec
@@ -932,7 +939,9 @@ final class HolySession: ObservableObject, Identifiable {
         // Discovery can overtake a queued write. Replace that stale desired
         // field with the adopted host value so its retry cannot run forever.
         if tmuxSessionMetadataDelivery.desired != tmuxSessionMetadataDelivery.delivered {
-            if spec.titleUpdatedAtMilliseconds != record.launchSpec.titleUpdatedAtMilliseconds {
+            if spec.titleUpdatedAtMilliseconds != nil,
+               spec.titleUpdatedAtMilliseconds != record.launchSpec.titleUpdatedAtMilliseconds
+                || tmuxSessionMetadataDelivery.desired?.payload.titleRepair != nil && resolved.titleRepair == nil {
                 fieldsToPublish.insert(.title)
             }
             if spec.noteUpdatedAtMilliseconds != record.launchSpec.noteUpdatedAtMilliseconds {
@@ -945,9 +954,7 @@ final class HolySession: ObservableObject, Identifiable {
         for field in resolved.fieldsToPublish {
             switch field {
             case .title:
-                if spec.titleUpdatedAtMilliseconds == nil {
-                    spec.titleUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
-                }
+                break // Only explicit renames mint title stamps.
             case .note:
                 if spec.noteUpdatedAtMilliseconds == nil {
                     spec.noteUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
@@ -962,7 +969,7 @@ final class HolySession: ObservableObject, Identifiable {
         if record.launchSpec != spec { record.launchSpec = spec }
         metadataConflicts = resolved.conflicts
         refreshMetadataConflictMessage()
-        return (changed, fieldsToPublish)
+        return (changed, fieldsToPublish, resolved.titleRepair)
     }
 
     private func nextMetadataStamp(local: Int64?, remote: Int64?) -> Int64 {
@@ -986,7 +993,7 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     private func shouldApplyDiscoveredTitle(_ discoveredTitle: String) -> Bool {
-        guard record.launchSpec.titleUpdatedAtMilliseconds == nil else { return false }
+        guard !HolyTmuxSessionTitle.isUserAuthored(in: record.launchSpec) else { return false }
         guard Self.normalizedMetadataString(record.launchSpec.title) != discoveredTitle else {
             return false
         }
@@ -1001,7 +1008,7 @@ final class HolySession: ObservableObject, Identifiable {
             return false
         }
 
-        if Self.isDefaultTitle(record.launchSpec.title, for: runtime) ||
+        if HolyTmuxSessionTitle.isGenerated(record.launchSpec.title) ||
             Self.isGenericLocalTitle(record.launchSpec.title, transport: record.launchSpec.transport) {
             return true
         }
@@ -1275,7 +1282,8 @@ final class HolySession: ObservableObject, Identifiable {
     private func requestTmuxSessionMetadataSync(
         includeNote: Bool = false,
         includeTodayPin: Bool = false,
-        includeTitle: Bool = false
+        includeTitle: Bool = false,
+        repairingTitle: HolyTmuxSessionTitleRepair? = nil
     ) {
         guard !awaitsRemoteObservation else { return }
         // Invalid or over-cap notes produce no note payload, and incomplete
@@ -1285,7 +1293,8 @@ final class HolySession: ObservableObject, Identifiable {
                   launchSpec: record.launchSpec,
                   includeNote: includeNote,
                   includeTodayPin: includeTodayPin,
-                  includeTitle: includeTitle
+                  includeTitle: includeTitle,
+                  repairingTitle: repairingTitle
               ),
               HolyTmuxSessionMetadataUpdateCommand.command(
                   for: record.launchSpec,

@@ -1632,6 +1632,37 @@ class Operation:
         allowed = set(self.TARGET_KEYS) | {"original_op"}
         target = row["session_id"]
         if op == "metadata.compareAndSet":
+            allowed.update(("title_reset", "title_reset_stamp"))
+            if "title_reset" in args or "title_reset_stamp" in args:
+                value, stamp = args.get("title_reset"), args.get("title_reset_stamp", "")
+                if value is None or not re.fullmatch(r"[0-9]{1,19}", stamp) or int(stamp) > (1 << 63) - 1 or "title" in args:
+                    raise LinkError("invalid_metadata", "admission")
+                try:
+                    decoded = base64.b64decode(value, validate=True)
+                    text = decoded.decode("utf-8", "strict").strip()
+                    generated = (not text or text.lower() in ("shell", "claude", "codex", "opencode")
+                        or re.fullmatch(r"Shell\s+\d+", text, re.IGNORECASE)
+                        or any(re.fullmatch(r"holy-[a-z0-9-]+-[0-9A-Fa-f]{8}", part) for part in re.split(r"[/: ]", text)))
+                    if len(decoded) > 4096 or not generated:
+                        raise ValueError("not a generated title")
+                except (ValueError, UnicodeError):
+                    raise LinkError("invalid_metadata", "admission")
+                previous, previous_stamp = row["@holy_title_v1"], row["@holy_title_updated_at_v1"]
+                contaminated = previous == value and previous_stamp == stamp
+                empty = not previous and not previous_stamp
+                if not reconcile and not (contaminated or empty):
+                    raise LinkError("conflict", "precondition")
+                expected.update({"@holy_title_v1": "", "@holy_title_updated_at_v1": ""})
+                current_or_newer.append(empty or (not contaminated and previous_stamp.isdecimal()))
+                strictly_older.append(contaminated)
+                # Repair and retry are one atomic compare/unset, fenced by the
+                # same exact host identity as normal edits. Never clear a new
+                # rename that landed after this discovery snapshot.
+                matches = "#{&&:#{==:#{@holy_title_v1}," + value + "},#{==:#{@holy_title_updated_at_v1}," + stamp + "}}"
+                empty_condition = "#{&&:#{==:#{@holy_title_v1},},#{==:#{@holy_title_updated_at_v1},}}"
+                conditions.append("#{||:" + matches + "," + empty_condition + "}")
+                commands.extend(["set-option -u -t " + target + " @holy_title_v1",
+                                 "set-option -u -t " + target + " @holy_title_updated_at_v1"])
             for field, option, stamp_option in (
                 ("title", "@holy_title_v1", "@holy_title_updated_at_v1"),
                 ("note", "@holy_note_v1", "@holy_note_updated_at_v1"),
