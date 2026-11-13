@@ -51,7 +51,7 @@ struct HolyRestoreSheet: View {
                 footer
             }
         }
-        .frame(minWidth: 760, minHeight: 480)
+        .holyRestoreSheetSizing()
     }
 
     // MARK: - Header
@@ -864,5 +864,42 @@ struct HolyRestoreBanner: View {
 
     private var headline: String {
         "\(interruptedCount) session\(interruptedCount == 1 ? "" : "s") interrupted by the last shutdown."
+    }
+}
+
+// MARK: - Sheet sizing
+
+/// The sheet states its own size. With only a minimum, macOS sized the sheet
+/// from the scroll view's ideal height, which is the lazy stack's running
+/// ESTIMATE of every row; each scroll realized rows, moved the estimate,
+/// re-measured the sheet and re-placed the stack, and with 110 rows that
+/// never settled (41 s hang, 2026-11-12). A stated ideal height ends the
+/// measurement at this frame: the list scrolls inside a size it cannot move.
+enum HolyRestoreSheetSizing {
+    static let minimumSize = CGSize(width: 760, height: 480)
+    /// Share of the screen's usable height the sheet takes, leaving the
+    /// window's title bar and the sheet's own drop margin visible.
+    static let screenHeightShare: CGFloat = 0.8
+
+    static func idealSize(visibleScreenHeight: CGFloat?) -> CGSize {
+        guard let visibleScreenHeight else { return minimumSize }
+        return CGSize(
+            width: minimumSize.width,
+            height: max(minimumSize.height, (visibleScreenHeight * screenHeightShare).rounded(.down))
+        )
+    }
+}
+
+extension View {
+    func holyRestoreSheetSizing(
+        visibleScreenHeight: CGFloat? = NSScreen.main?.visibleFrame.height
+    ) -> some View {
+        let ideal = HolyRestoreSheetSizing.idealSize(visibleScreenHeight: visibleScreenHeight)
+        return frame(
+            minWidth: HolyRestoreSheetSizing.minimumSize.width,
+            idealWidth: ideal.width,
+            minHeight: HolyRestoreSheetSizing.minimumSize.height,
+            idealHeight: ideal.height
+        )
     }
 }

@@ -241,7 +241,7 @@ struct HolyTmuxLifecycleServiceTests {
                 try? FileManager.default.moveItem(at: parkedSocket, to: socket)
             }
             if refused {
-                // A non-listening endpoint produces a real ECONNREFUSED.
+                // A plain file at the socket path: tmux 3.8 reports ENOTSOCK.
                 try Data().write(to: socket, options: .withoutOverwriting)
                 installedRefusal = true
             }
@@ -255,8 +255,13 @@ struct HolyTmuxLifecycleServiceTests {
             }
             let probe = await HolyTmuxLifecycleService.verifyLiveIdentity(identity)
             if case let .undetermined(failure) = probe {
-                #expect(failure.stage == .probe)
+                // A plain file at the path answers ENOTSOCK ("Socket
+                // operation on non-socket"): unknown even to restore. A
+                // missing path is the one case restore may read as empty.
+                #expect(failure.stage == (refused ? .probe : .serverAbsent))
                 #expect(failure.socketName == server.socketName)
+                let forRestore = HolyRestoreTmuxService.restoreLiveness(probe, identity: identity)
+                #expect(forRestore == (refused ? probe : .absent))
             } else {
                 Issue.record("An unreachable live server must remain unknown")
             }
@@ -266,6 +271,31 @@ struct HolyTmuxLifecycleServiceTests {
             }
         }
         #expect(server.hasSession(name))
+    }
+
+    /// The post-reboot state: no server was ever started on the socket.
+    /// Lifecycle keeps it unknown; restore treats the namespace as empty.
+    @Test(.enabled(if: tmuxAvailableForLifecycleServiceTests))
+    func neverStartedSocketIsUnknownToLifecycleAndAbsentToRestore() async throws {
+        let server = IsolatedTmuxServer()
+        let identity = try server.identity(for: "after-reboot")
+
+        let probe = await HolyTmuxLifecycleService.verifyLiveIdentity(identity)
+        guard case let .undetermined(failure) = probe else {
+            Issue.record("A missing socket must stay undetermined for lifecycle callers")
+            return
+        }
+        #expect(failure.stage == .serverAbsent)
+        #expect(HolyRestoreTmuxService.restoreLiveness(probe, identity: identity) == .absent)
+
+        let otherFailure = HolyTmuxLiveness.undetermined(.init(
+            stage: .probe,
+            socketName: identity.socketName,
+            target: "=after-reboot",
+            stderr: "error connecting to /tmp/x (Permission denied)",
+            underlyingDescription: nil
+        ))
+        #expect(HolyRestoreTmuxService.restoreLiveness(otherFailure, identity: identity) == otherFailure)
     }
 
     @Test(.enabled(if: tmuxAvailableForLifecycleServiceTests))

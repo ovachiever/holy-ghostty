@@ -1221,7 +1221,27 @@ struct HolyRestoreTmuxService: HolyRestoreTmuxControlling {
     static let createTimeout: TimeInterval = 20
 
     func liveness(for identity: HolyTmuxLiveIdentity) async -> HolyTmuxLiveness {
-        await HolyTmuxLifecycleService.verifyLiveIdentity(identity)
+        Self.restoreLiveness(
+            await HolyTmuxLifecycleService.verifyLiveIdentity(identity),
+            identity: identity
+        )
+    }
+
+    /// After a reboot no tmux server exists, so every probe of a local
+    /// identity reports `.serverAbsent`. For restore that is the expected
+    /// starting state, not a blocker: the next step creates the session, and
+    /// tmux refuses a duplicate name if a server turns out to hold it.
+    /// Remote identities and every other failure keep their uncertainty.
+    static func restoreLiveness(
+        _ observed: HolyTmuxLiveness,
+        identity: HolyTmuxLiveIdentity
+    ) -> HolyTmuxLiveness {
+        guard case let .undetermined(failure) = observed,
+              failure.stage == .serverAbsent,
+              !identity.transport.isRemote else {
+            return observed
+        }
+        return .absent
     }
 
     func serverGlobalPath(socketName: String?) async -> String? {

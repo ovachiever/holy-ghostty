@@ -15,6 +15,12 @@ enum HolyTmuxLifecycleStage: String, Sendable {
     case verify
     /// A liveness probe could not determine whether the session exists.
     case probe
+    /// The liveness probe reached no tmux server at all: the local socket
+    /// file is missing or nothing listens on it. Still "unknown" for every
+    /// destructive decision (a live server can lose its socket file); only
+    /// crash restore, whose next step is a create that tmux itself refuses
+    /// on a duplicate name, may read it as an empty namespace.
+    case serverAbsent
     /// The helper process outlived its wall-clock cap and was terminated.
     case timeout
 }
@@ -43,6 +49,8 @@ struct HolyTmuxLifecycleFailure: Error, Sendable, Equatable {
             summary = "tmux still reported the session after the kill attempt"
         case .probe:
             summary = "tmux could not report whether the session is alive"
+        case .serverAbsent:
+            summary = "No tmux server is running on the socket"
         case .timeout:
             summary = "The tmux command did not finish in time"
         }
@@ -466,6 +474,15 @@ struct HolyTmuxLifecycleCommand: Sendable {
     "can't find session:"*|"session not found:"*
     """
 
+    /// tmux 3.8's two "nothing is listening" diagnostics, measured against
+    /// isolated sockets: ENOENT prints `error connecting to <path> (No such
+    /// file or directory)`, ECONNREFUSED prints `no server running on <path>`.
+    /// Anchored at both ends; a permission failure or any other errno stays
+    /// an ordinary probe failure.
+    private static let serverAbsentCasePatterns = """
+    "no server running on "*|"error connecting to "*" (no such file or directory)"
+    """
+
     private static func killScript(killCommand: String, probeCommand: String) -> String {
         """
         unset TMUX TMUX_PANE
@@ -513,6 +530,13 @@ struct HolyTmuxLifecycleCommand: Sendable {
           \(absenceCasePatterns))
             printf '%s\n' '\(absentMarker)'
             exit 0
+            ;;
+        esac
+        case "$lowered" in
+          \(serverAbsentCasePatterns))
+            printf '%s\n' '\(stageMarkerPrefix)\(HolyTmuxLifecycleStage.serverAbsent.rawValue)' >&2
+            printf '%s\n' "$probe_output" >&2
+            exit "$probe_status"
             ;;
         esac
         printf '%s\n' '\(stageMarkerPrefix)probe' >&2
