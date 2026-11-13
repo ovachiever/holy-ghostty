@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: Clipboard and keyboard tests use private inputs; real-desktop assertions move to an interactive acceptance plan
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:edf9a5f011dbcf43c70a36b2a4c785bbbdac8d41c94b11c6c5c50b7912753ea0
+binding: sha256:bb8ed44c1afb78fada510cccc2f6997ed3a4f7556594926ca6c8dc6eeffdf825
 ---
 
 # Handoff: Clipboard and keyboard tests use private inputs; real-desktop assertions move to an interactive acceptance plan
@@ -87,3 +87,59 @@ the one mn-14cace acceptance, which passed and closed that item. This item must
 not be closed until its broader acceptance scope is resolved and the required
 executed receipt exists. No interactive run, install, screenshot, push or live
 coding-session spawn occurred.
+
+## Approved full-plan attempt failed: 2026-11-12
+
+Erik authorized exactly one full HolyQuiet run from primary current main,
+serial, with the existing 0.2-second first-focus-change abort and SHA-256-only
+pasteboard receipts. He explicitly accepted a locked-console pass for this
+item, with unlocked-desktop evidence assigned to a separate Erik-owned field
+check. The canonical sealed binding was independently verified before the run.
+
+Executed once from `/Users/erik/Custom-Coding/holy-ghostty` at main
+`42885227392fb972af0ba8ac7b237c0aa40198d2`:
+
+```bash
+python3 scripts/test-holy-quiet-host.py \
+  --output .dev/mn-94da98/mn-6a7ad2-acceptance-once \
+  --derived-data .dev/mn-94da98/DerivedData-mn-6a7ad2 \
+  -- -testPlan HolyQuiet
+```
+
+The runner executed `xcodebuild test`, not build-for-testing. Xcode exited 65;
+runner exited 1. Top-level totals: 1,468 tests, 1,449 passed, 15 failed, 4
+skipped. Parameter-expanded device totals: 2,063 passed, 26 failed, 4 skipped.
+The test sources compiled, but executed acceptance failed.
+
+The receipt explicitly records `console_locked: true`, inferred from frontmost
+`com.apple.loginwindow`. All 1,237 samples (0.2-second interval) kept the same
+frontmost app; 0 focus changes, no sampler abort. General-pasteboard SHA-256
+changed from `e795aadc494a447facd7e57d609932c09b1f9e394d754cad04e3eed2f3758601`
+to `454f678492f642b1388bf86d54f12686b6b9a974eb7d0a6a56292cdc82d82aa6`.
+Both files contain only the sha256 key and were verified mode 0600. Clipboard
+contents were neither recorded nor restored. The cause of the change is not
+established by this receipt. Source HEAD stayed unchanged throughout the run.
+
+Read-only result inspection established two failure classes:
+
+- HolyQuiet's skippedTests entries did not exclude the four interactive suites.
+  Fourteen top-level tests failed with the explicit interactive-session guard
+  message, before their interactive fixture bodies. The HolyInteractive plan
+  was not run. The filter/schema cause still needs diagnosis; a recognized plan
+  and focused only-testing success had not proved the plan exclusions.
+- `HolyMannaBoardActionsTests/trackLinkSelectsWithoutDispatching()` failed with
+  `Synthetic operation did not settle`. No retry was attempted.
+
+The four skips were `BenchmarkTests/example()`,
+`HolyArchiveDatabaseSoakTests/fullCorpusIngestDoesNotStallWorkspaceWrites()`,
+`HolyCodexLiveAcceptanceTests/freshCodexConversationPersistsItsActualIdentity()`,
+and `HolyMannaBoardLinkDestinationTests/configuredLiveEstateClickToVisibleItem()`.
+The retained directory contains command.json, receipt.json, test-summary.json,
+test-tree.json, xcodebuild.log, focus samples, hash receipts and tests.xcresult.
+
+STOP: Erik's stop-on-failure rule applies. No second xcodebuild launch, source
+repair, later child claim, interactive plan, install or push followed this
+failure. This item remains in progress and must not close. The requested
+Erik-owned unlocked-desktop field check is `mn-4d70fd` on mn-94da98, blocked on
+this item so a known-failing plan is not treated as ready for field acceptance.
+The field check is pending, not a substitute for fixing this failed run.
