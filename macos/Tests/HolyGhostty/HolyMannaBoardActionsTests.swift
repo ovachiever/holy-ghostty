@@ -860,18 +860,28 @@ struct HolyMannaBoardActionsTests {
     @Test @MainActor func trackLinkSelectsWithoutDispatching() async throws {
         let calls = ActionCalls()
         var launches = 0
-        let store = makeStore(calls: calls, client: fixtureClient(calls: calls) { _ in try trackStateJSON() },
+        let client = fixtureClient(calls: calls, locateReply: """
+        {"success":true,"id":"mn-7a0000","examined":1,"unreadable":[],"absent":[],
+         "matches":[{"name":"board","slug":"board","root":"\(context.boardRoot!)",
+                     "type":"track","status":"open","title":"Alpha program"}]}
+        """) { _ in try trackStateJSON() }
+        let store = makeStore(calls: calls, client: client,
                               launcher: { _ in launches += 1; return UUID() })
+        defer { store.dismiss() }
         store.openItemLink("mn-7a0000", from: context)
-        try await eventually { store.selectedItem?.id == "mn-7a0000" }
-        #expect(store.selectedItem?.kind == "track")
+        try await eventually { !store.isResolvingItemLink }
+        let selected = try #require(store.selectedItem, Comment(rawValue: store.dispatchNotice ?? "No selected track"))
+        #expect(selected.id == "mn-7a0000" && selected.kind == "track")
+        let navigation = await calls.values
+        #expect(navigation.count == 2)
+        #expect(navigation.first?.contains("manna locate mn-7a0000 --json") == true)
+        #expect(navigation.last?.contains("manna state --json") == true)
         #expect(store.pendingDispatch == nil && launches == 0)
         store.confirmWorker()
         #expect(launches == 0)
         #expect(await calls.values.allSatisfy { !$0.contains("manna claim") })
-        store.requestWorker(try #require(store.selectedItem))
+        store.requestWorker(selected)
         #expect(store.pendingDispatch?.item.id == "mn-7a0000" && launches == 0)
-        store.dismiss()
     }
 
     /// Individual item dispatch is byte-for-byte what it was before tracks
@@ -1066,11 +1076,16 @@ private actor ActionCalls {
 
 private func fixtureClient(calls: ActionCalls, claimAfterFirstRead: Bool = false,
                            name: String = "board", root: String = context.boardRoot!,
+                           locateReply: String? = nil,
                            stateReply: (@Sendable (Int) async throws -> String)? = nil) -> HolyMannaBoardClient {
     let identity = HolyMannaActorIdentityStore(fileURL: FileManager.default.temporaryDirectory
         .appendingPathComponent("holy-board-actions-\(UUID()).json"))
     return HolyMannaBoardClient(identityStore: identity) { invocation, _ in
         await calls.record(invocation.displayCommand)
+        if invocation.displayCommand.contains("manna locate") {
+            guard let locateReply else { throw HolyMannaAskError.unavailable("No synthetic locate reply") }
+            return .init(stdout: locateReply, stderr: "", exitCode: 0)
+        }
         if invocation.displayCommand.contains("estate") {
             throw HolyMannaAskError.unavailable("No synthetic estate")
         }
