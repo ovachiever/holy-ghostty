@@ -2,8 +2,11 @@
 """Execute an Xcode test selection and retain launch-focus evidence."""
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import time
 
@@ -17,11 +20,49 @@ def frontmost():
     return value
 
 
+def clipboard(output, name):
+    result = subprocess.run(
+        ["/usr/bin/pbpaste"], capture_output=True, check=True, timeout=10,
+    )
+    digest = hashlib.sha256(result.stdout).hexdigest()
+    # Hash the exact bytes. Never persist or print clipboard contents.
+    with open(output / name, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as receipt:
+        json.dump({"sha256": digest}, receipt)
+        receipt.write("\n")
+    return digest
+
+
+def signal_run(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def stop_test_host(derived_data):
+    # LaunchServices may parent the host outside xcodebuild's process group.
+    # Match only this run's exact executable, never an installed app or a peer.
+    executable = str(derived_data / "Build/Products/Debug/Holy Ghostty.app/Contents/MacOS/holy-ghostty")
+    processes = subprocess.check_output(["/bin/ps", "-axo", "pid=,comm="], text=True)
+    stopped = []
+    for line in processes.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) == 2 and fields[1] == executable:
+            pid = int(fields[0])
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped.append(pid)
+            except ProcessLookupError:
+                pass
+    return stopped
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--output", required=True, type=Path, help="New evidence directory")
-    parser.add_argument("--derived-data", required=True, type=Path)
+    parser.add_argument("--derived-data", type=Path)
+    parser.add_argument("--preflight-only", action="store_true", help="Record the clipboard hash without starting Xcode")
     parser.add_argument("xcode_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     root = args.source_root.resolve()
@@ -29,9 +70,31 @@ def main():
     extra = args.xcode_args
     if extra[:1] == ["--"]:
         extra = extra[1:]
-    if not extra:
+    if not args.preflight_only and not extra:
         parser.error("Provide an explicit -only-testing selection or an acceptance test plan")
-    output.mkdir(parents=True, exist_ok=False)
+    if not args.preflight_only and args.derived_data is None:
+        parser.error("--derived-data is required for a test run")
+    output.mkdir(parents=True, exist_ok=False, mode=0o700)
+    try:
+        clipboard_before = clipboard(output, "pasteboard-before.json")
+    except (OSError, subprocess.SubprocessError) as error:
+        receipt = {
+            "passed": False, "phase": "preflight", "xcodebuild_started": False,
+            "failed_command": "/usr/bin/pbpaste", "error_type": type(error).__name__,
+            "command_exit_code": getattr(error, "returncode", None),
+        }
+        (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        print(json.dumps(receipt, indent=2), flush=True)
+        return 1
+    if args.preflight_only:
+        receipt = {
+            "passed": True, "phase": "preflight", "xcodebuild_started": False,
+            "pasteboard_before_sha256": clipboard_before,
+        }
+        (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        print(json.dumps(receipt, indent=2), flush=True)
+        return 0
+    derived_data = args.derived_data.resolve()
     baseline = frontmost()
     baseline_info = subprocess.check_output(
         ["/usr/bin/lsappinfo", "info", "-only", "name,bundleID", baseline], text=True
@@ -40,28 +103,58 @@ def main():
         "/usr/bin/xcodebuild", "test", "-project", str(root / "macos/Ghostty.xcodeproj"),
         "-scheme", "Ghostty", "-destination", "platform=macOS",
         "-parallel-testing-enabled", "NO", "-skip-testing:GhosttyUITests",
-        "-derivedDataPath", str(args.derived_data.resolve()),
+        "-derivedDataPath", str(derived_data),
         "-resultBundlePath", str(output / "tests.xcresult"), *extra,
     ]
     (output / "command.json").write_text(json.dumps(command, indent=2) + "\n")
     samples = []
     started = time.monotonic()
+    abort_reason = None
+    aborted_at = None
+    stopped_host_pids = []
 
     def sample():
-        row = {"elapsed_seconds": round(time.monotonic() - started, 3), "frontmost": frontmost()}
+        nonlocal abort_reason
+        row = {"elapsed_seconds": round(time.monotonic() - started, 3)}
+        try:
+            row["frontmost"] = frontmost()
+            if row["frontmost"] != baseline and abort_reason is None:
+                abort_reason = "frontmost_changed"
+        except (subprocess.SubprocessError, RuntimeError) as error:
+            row["observation_error"] = str(error)
+            if abort_reason is None:
+                abort_reason = "frontmost_unobservable"
         samples.append(row)
         sample_log.write(json.dumps(row) + "\n")
         sample_log.flush()
 
     with (output / "frontmost.jsonl").open("w") as sample_log, (output / "xcodebuild.log").open("w") as log:
         sample()
-        with subprocess.Popen(command, cwd=root / "macos", stdout=log, stderr=subprocess.STDOUT) as process:
-            next_sample = time.monotonic()
-            while process.poll() is None:
-                sample()
-                next_sample += 0.2
-                time.sleep(max(0, next_sample - time.monotonic()))
-            status = process.returncode
+        status = None
+        if abort_reason is None:
+            with subprocess.Popen(command, cwd=root / "macos", stdout=log, stderr=subprocess.STDOUT,
+                                  start_new_session=True) as process:
+                next_sample = time.monotonic()
+                while process.poll() is None:
+                    sample()
+                    if abort_reason is not None:
+                        if aborted_at is None:
+                            aborted_at = time.monotonic()
+                            signal_run(process, signal.SIGINT)
+                            stopped_host_pids = stop_test_host(derived_data)
+                            (output / "abort.json").write_text(json.dumps({
+                                "reason": abort_reason, "sample": samples[-1],
+                                "signal": "SIGINT", "test_host_pids_terminated": stopped_host_pids,
+                            }, indent=2) + "\n")
+                        elif time.monotonic() - aborted_at >= 10:
+                            signal_run(process, signal.SIGKILL)
+                        elif time.monotonic() - aborted_at >= 5:
+                            signal_run(process, signal.SIGTERM)
+                    next_sample += 0.2
+                    time.sleep(max(0, next_sample - time.monotonic()))
+                status = process.returncode
+        sample()
+        clipboard_after = clipboard(output, "pasteboard-after.json")
         sample()
     summary_result = subprocess.run(
         ["/usr/bin/xcrun", "xcresulttool", "get", "test-results", "summary",
@@ -70,16 +163,23 @@ def main():
     (output / "test-summary.json").write_text(summary_result.stdout)
     (output / "test-summary.stderr").write_text(summary_result.stderr)
     summary = json.loads(summary_result.stdout) if summary_result.returncode == 0 else {}
-    changes = [row for row in samples if row["frontmost"] != baseline]
+    changes = [row for row in samples if row.get("frontmost", baseline) != baseline]
+    clipboard_changed = clipboard_before != clipboard_after
     passed = (status == 0 and summary.get("result") == "Passed"
-              and summary.get("totalTestCount", 0) > 0 and not changes)
+              and summary.get("totalTestCount", 0) > 0 and abort_reason is None
+              and not clipboard_changed)
     receipt = {
         "passed": passed, "xcodebuild_status": status, "initial_frontmost": baseline,
+        "aborted": abort_reason is not None, "abort_reason": abort_reason,
+        "test_host_pids_terminated": stopped_host_pids,
         "initial_frontmost_info": baseline_info, "sampling_interval_seconds": 0.2,
         "sample_count": len(samples), "changed_sample_count": len(changes),
         "first_changed_samples": changes[:10], "test_result": summary.get("result"),
         "total_tests": summary.get("totalTestCount"), "passed_tests": summary.get("passedTests"),
         "failed_tests": summary.get("failedTests"), "skipped_tests": summary.get("skippedTests"),
+        "pasteboard_changed": clipboard_changed,
+        "pasteboard_before_sha256": clipboard_before,
+        "pasteboard_after_sha256": clipboard_after,
     }
     (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt, indent=2), flush=True)

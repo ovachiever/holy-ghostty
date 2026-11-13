@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'Spike and build: the test host launches without activating'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:5d05cfd9a84378314e27a1ffd7e795592498d696506c11aa148d3aedb4ef2073
+binding: sha256:ae16138256e4c4274e6eb42d12c68cec0744fe2e7bc4648a1646d92c733f56d3
 ---
 
 # Handoff: Spike and build: the test host launches without activating
@@ -85,3 +85,9 @@ The worker reclaimed the track and changed the runner to hash the raw `pbpaste` 
 Preflight exited 1. `/usr/bin/pbpaste` succeeded, but the worker's receipt writer called `Path.open(..., opener=...)`; `Path.open` rejects that keyword and raised `TypeError` at line 29. The before-receipt was not written. This is an implementation bug, not another desktop-approval refusal. No clipboard contents were persisted. No Xcode process started, no tests executed, and no frontmost samples were collected. Clipboard and frontmost changes are unknown. The failure is retained in `.dev/mn-94da98/mn-14cace-pbpaste-preflight/preflight-failure.json`.
 
 The worker stopped without correcting or retrying after the failed preflight, as Erik required. Runner edits remain uncommitted because they do not yet work; no item was closed. The concrete code correction for a future authorized continuation is to use built-in `open(..., opener=...)` or an equivalent supported file-opening API, rather than `Path.open`. The `mn-14cace` claim remains held. No later item was claimed or built.
+
+## Receipt: 2026-11-12 preflight corrected and verified
+
+Erik clarified that the stop-and-report boundary begins only after `xcodebuild` launches. Preflight may be repaired and rerun in fresh directories without asking. One subsequent serial acceptance attempt is authorized with the same five exclusions, 0.2-second frontmost sampling, immediate abort on a focus change, SHA-256-only pasteboard receipts, and output under `.dev/`. Once Xcode launches, any failure or abort stops the lane with no second launch.
+
+The writer now uses built-in `open(output / name, "x", opener=...)`. Standalone command `python3 scripts/test-holy-quiet-host.py --preflight-only --output .dev/mn-94da98/mn-14cace-pbpaste-preflight-fixed` exited 0. The before-receipt was verified to contain exactly one `sha256` field with a 64-character hexadecimal digest and file mode `0600`. Only `receipt.json` and `pasteboard-before.json` were created; `xcodebuild_started` is false. `git diff --check` passed. No clipboard contents were persisted. The runner can now be committed; this preflight is not the broader XCTest acceptance receipt.
