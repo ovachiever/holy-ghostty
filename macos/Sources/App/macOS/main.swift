@@ -7,6 +7,16 @@ import GhosttyKit
 // late to prevent the test host's launch from taking the operator's focus.
 if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
     NSApplication.shared.setActivationPolicy(.accessory)
+    let environment = ProcessInfo.processInfo.environment
+    if let path = environment["HOLY_TEST_PASTEBOARD_AUDIT_PATH"]
+        ?? environment["TEST_RUNNER_HOLY_TEST_PASTEBOARD_AUDIT_PATH"] {
+        do {
+            try HolyTestPasteboardAudit.start(path: path)
+        } catch {
+            FileHandle.standardError.write(Data("HOLY_PASTEBOARD_AUDIT_ERROR: startup\n".utf8))
+            exit(1)
+        }
+    }
 }
 #endif
 

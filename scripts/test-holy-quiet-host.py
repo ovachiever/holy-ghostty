@@ -11,6 +11,14 @@ import subprocess
 import time
 
 
+def private_file(path):
+    return open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
+def json_lines(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
 def frontmost():
     value = subprocess.check_output(
         ["/usr/bin/lsappinfo", "front"], text=True
@@ -26,7 +34,7 @@ def clipboard(output, name):
     )
     digest = hashlib.sha256(result.stdout).hexdigest()
     # Hash the exact bytes. Never persist or print clipboard contents.
-    with open(output / name, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as receipt:
+    with private_file(output / name) as receipt:
         json.dump({"sha256": digest}, receipt)
         receipt.write("\n")
     return digest
@@ -95,6 +103,21 @@ def main():
         print(json.dumps(receipt, indent=2), flush=True)
         return 0
     derived_data = args.derived_data.resolve()
+    enumeration = "-enumerate-tests" in extra
+    # Compile a read-only command-line observer, not an application. Its bytes
+    # come from pbpaste and only their hash is emitted, alongside changeCount.
+    with (output / "sampler-build.log").open("w") as build_log:
+        subprocess.run([
+            "/usr/bin/xcrun", "swiftc", str(root / "scripts/holy-pasteboard-sample.swift"),
+            "-module-cache-path", str(output / "ModuleCache"),
+            "-o", str(output / "pasteboard-sampler"),
+        ], stdout=build_log, stderr=subprocess.STDOUT, check=True)
+    audit_path = output / "test-host-pasteboard.jsonl"
+    with private_file(audit_path):
+        pass
+    environment = os.environ.copy()
+    environment["TEST_RUNNER_HOLY_TEST_PASTEBOARD_AUDIT_PATH"] = str(audit_path)
+    environment["HOLY_TEST_PASTEBOARD_AUDIT_PATH"] = str(audit_path)
     baseline = frontmost()
     baseline_info = subprocess.check_output(
         ["/usr/bin/lsappinfo", "info", "-only", "name,bundleID", baseline], text=True
@@ -102,7 +125,7 @@ def main():
     command = [
         "/usr/bin/xcodebuild", "test", "-project", str(root / "macos/Ghostty.xcodeproj"),
         "-scheme", "Ghostty", "-destination", "platform=macOS",
-        "-parallel-testing-enabled", "NO", "-skip-testing:GhosttyUITests",
+        "-parallel-testing-enabled", "NO",
         "-derivedDataPath", str(derived_data),
         "-resultBundlePath", str(output / "tests.xcresult"), *extra,
     ]
@@ -115,7 +138,7 @@ def main():
 
     def sample():
         nonlocal abort_reason
-        row = {"elapsed_seconds": round(time.monotonic() - started, 3)}
+        row = {"elapsed_seconds": round(time.monotonic() - started, 3), "timestamp_unix": time.time()}
         try:
             row["frontmost"] = frontmost()
             if row["frontmost"] != baseline and abort_reason is None:
@@ -128,34 +151,59 @@ def main():
         sample_log.write(json.dumps(row) + "\n")
         sample_log.flush()
 
-    with (output / "frontmost.jsonl").open("w") as sample_log, (output / "xcodebuild.log").open("w") as log:
+    with (output / "frontmost.jsonl").open("w") as sample_log, (output / "xcodebuild.log").open("w") as log, \
+            private_file(output / "pasteboard-samples.jsonl") as pasteboard_log, \
+            private_file(output / "pasteboard-sampler.stderr") as pasteboard_errors:
+        sampler = subprocess.Popen([str(output / "pasteboard-sampler")],
+                                   stdout=pasteboard_log, stderr=pasteboard_errors, start_new_session=True)
         sample()
         status = None
-        if abort_reason is None:
-            with subprocess.Popen(command, cwd=root / "macos", stdout=log, stderr=subprocess.STDOUT,
-                                  start_new_session=True) as process:
-                next_sample = time.monotonic()
-                while process.poll() is None:
-                    sample()
-                    if abort_reason is not None:
-                        if aborted_at is None:
-                            aborted_at = time.monotonic()
-                            signal_run(process, signal.SIGINT)
-                            stopped_host_pids = stop_test_host(derived_data)
-                            (output / "abort.json").write_text(json.dumps({
-                                "reason": abort_reason, "sample": samples[-1],
-                                "signal": "SIGINT", "test_host_pids_terminated": stopped_host_pids,
-                            }, indent=2) + "\n")
-                        elif time.monotonic() - aborted_at >= 10:
-                            signal_run(process, signal.SIGKILL)
-                        elif time.monotonic() - aborted_at >= 5:
-                            signal_run(process, signal.SIGTERM)
-                    next_sample += 0.2
-                    time.sleep(max(0, next_sample - time.monotonic()))
-                status = process.returncode
-        sample()
-        clipboard_after = clipboard(output, "pasteboard-after.json")
-        sample()
+        sampler_status = None
+        try:
+            # Require a successful sample before launching the expensive run.
+            deadline = time.monotonic() + 10
+            while (output / "pasteboard-samples.jsonl").stat().st_size == 0:
+                if sampler.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Pasteboard observer did not produce its first sample")
+                time.sleep(0.05)
+            if abort_reason is None:
+                with subprocess.Popen(command, cwd=root / "macos", env=environment,
+                                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as process:
+                    next_sample = time.monotonic()
+                    while process.poll() is None:
+                        sample()
+                        if sampler.poll() is not None and abort_reason is None:
+                            abort_reason = "pasteboard_observer_exited"
+                        if time.time() - (output / "pasteboard-samples.jsonl").stat().st_mtime > 10 and abort_reason is None:
+                            abort_reason = "pasteboard_observer_stalled"
+                        if abort_reason is not None:
+                            if aborted_at is None:
+                                aborted_at = time.monotonic()
+                                signal_run(process, signal.SIGINT)
+                                stopped_host_pids = stop_test_host(derived_data)
+                                (output / "abort.json").write_text(json.dumps({
+                                    "reason": abort_reason, "sample": samples[-1],
+                                    "signal": "SIGINT", "test_host_pids_terminated": stopped_host_pids,
+                                }, indent=2) + "\n")
+                            elif time.monotonic() - aborted_at >= 10:
+                                signal_run(process, signal.SIGKILL)
+                            elif time.monotonic() - aborted_at >= 5:
+                                signal_run(process, signal.SIGTERM)
+                        next_sample += 0.2
+                        time.sleep(max(0, next_sample - time.monotonic()))
+                    status = process.returncode
+            sample()
+            clipboard_after = clipboard(output, "pasteboard-after.json")
+            sample()
+        finally:
+            sampler_status = sampler.poll()
+            if sampler_status is None:
+                signal_run(sampler, signal.SIGTERM)
+            try:
+                sampler.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                signal_run(sampler, signal.SIGKILL)
+                sampler.wait()
     summary_result = subprocess.run(
         ["/usr/bin/xcrun", "xcresulttool", "get", "test-results", "summary",
          "--path", str(output / "tests.xcresult")], capture_output=True, text=True,
@@ -165,14 +213,33 @@ def main():
     summary = json.loads(summary_result.stdout) if summary_result.returncode == 0 else {}
     changes = [row for row in samples if row.get("frontmost", baseline) != baseline]
     clipboard_changed = clipboard_before != clipboard_after
-    passed = (status == 0 and summary.get("result") == "Passed"
-              and summary.get("totalTestCount", 0) > 0 and abort_reason is None
-              and not clipboard_changed)
+    clipboard_samples = json_lines(output / "pasteboard-samples.jsonl")
+    host_audit = json_lines(audit_path)
+    host_writes = [row for row in host_audit if row.get("event") == "write_api" and row.get("phase") == "before"]
+    audit_ready = any(row.get("event") == "audit_ready" for row in host_audit)
+    audit_error = "HOLY_PASTEBOARD_AUDIT_ERROR" in (output / "xcodebuild.log").read_text(errors="replace")
+    transitions = []
+    for previous, current in zip(clipboard_samples, clipboard_samples[1:]):
+        if (previous["change_count_after"], previous["sha256"]) != (current["change_count_after"], current["sha256"]):
+            transitions.append({
+                "previous": previous, "current": current,
+                "host_write_apis_in_interval": [row for row in host_writes
+                    if previous["started_unix"] <= row["timestamp_unix"] <= current["finished_unix"]],
+            })
+    (output / "pasteboard-transitions.json").write_text(json.dumps(transitions, indent=2) + "\n")
+    attribution_ok = bool(clipboard_samples) and sampler_status is None and not audit_error
+    if not enumeration:
+        attribution_ok = attribution_ok and audit_ready
+    tests_passed = summary.get("result") == "Passed" and summary.get("totalTestCount", 0) > 0
+    passed = (status == 0 and (enumeration or tests_passed) and abort_reason is None
+              and not clipboard_changed and not host_writes and attribution_ok)
     receipt = {
         "passed": passed, "xcodebuild_status": status, "initial_frontmost": baseline,
         "aborted": abort_reason is not None, "abort_reason": abort_reason,
         "test_host_pids_terminated": stopped_host_pids,
         "initial_frontmost_info": baseline_info, "sampling_interval_seconds": 0.2,
+        "console_locked": "com.apple.loginwindow" in baseline_info,
+        "phase": "enumeration" if enumeration else "executed_tests",
         "sample_count": len(samples), "changed_sample_count": len(changes),
         "first_changed_samples": changes[:10], "test_result": summary.get("result"),
         "total_tests": summary.get("totalTestCount"), "passed_tests": summary.get("passedTests"),
@@ -180,6 +247,10 @@ def main():
         "pasteboard_changed": clipboard_changed,
         "pasteboard_before_sha256": clipboard_before,
         "pasteboard_after_sha256": clipboard_after,
+        "pasteboard_sample_count": len(clipboard_samples), "pasteboard_transition_count": len(transitions),
+        "test_host_audit_ready": audit_ready, "test_host_write_api_count": len(host_writes),
+        "attribution_complete": attribution_ok,
+        "attribution_scope": "NSPasteboard public mutation APIs in this test host; no contents recorded",
     }
     (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt, indent=2), flush=True)

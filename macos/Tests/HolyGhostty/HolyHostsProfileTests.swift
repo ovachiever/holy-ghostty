@@ -19,9 +19,8 @@ import Testing
 /// Each scenario prints one `HOSTS_PROFILE {json}` line and the report is
 /// written to `.dev/hosts-profile` at the root of the checkout.
 @MainActor
-@Suite(.serialized)
+@Suite(.serialized, .enabled(if: holyInteractiveTestsEnabled))
 struct HolyHostsProfileTests {
-    init() throws { try requireHolyInteractiveTestSession() }
 
     enum Shape: String, CaseIterable, Sendable {
         /// Rows as this Mac's tmux reports them.

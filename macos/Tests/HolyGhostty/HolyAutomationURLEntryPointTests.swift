@@ -197,11 +197,10 @@ struct HolyAutomationURLEntryPointTests {
 
 /// The real navigation route intentionally activates its workspace.
 @MainActor
-@Suite(.serialized)
+@Suite(.serialized, .enabled(if: holyInteractiveTestsEnabled))
 struct HolyAutomationURLInteractiveTests {
     typealias Door = HolyAutomationURLEntryPointTests.Door
     private let entryPoints = HolyAutomationURLEntryPointTests()
-    init() throws { try requireHolyInteractiveTestSession() }
 
     @Test(arguments: Door.allCases)
     func boardRouteStillNavigatesWithoutTouchingTheGate(door: Door) async throws {

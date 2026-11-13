@@ -22,12 +22,22 @@
         "identifier": "A54F45F22E1F047A0046BD5C",
         "name": "GhosttyTests"
       },
-      "skippedTests": [
-        "HolyModeClipboardInteractiveTests",
-        "HolyAutomationURLInteractiveTests",
-        "HolyHostsSheetTests",
-        "HolyHostsProfileTests"
-      ]
+      "skippedTests": {
+        "suites": [
+          {
+            "name": "HolyAutomationURLInteractiveTests"
+          },
+          {
+            "name": "HolyHostsProfileTests"
+          },
+          {
+            "name": "HolyHostsSheetTests"
+          },
+          {
+            "name": "HolyModeClipboardInteractiveTests"
+          }
+        ]
+      }
     }
   ],
   "version": 1

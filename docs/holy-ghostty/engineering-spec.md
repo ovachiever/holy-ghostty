@@ -441,8 +441,12 @@ WindowServer or application-level input routing:
 | `HolyHostsProfileTests` | An ordered window for refresh, scrolling and frame timing measurements |
 
 These suites are excluded by `HolyQuiet`, selected by `HolyInteractive`, and
-fail before fixture setup unless the interactive plan supplies
-`HOLY_INTERACTIVE_TESTS=1`. The quiet plan explicitly sets it to `0`. Native
+use a suite-level `.enabled(if:)` trait to skip before fixture setup unless
+the interactive plan supplies `HOLY_INTERACTIVE_TESTS=1`. The quiet plan
+explicitly sets it to `0`. Both plans encode Swift Testing suite selections
+as `{"suites": [{"name": "SuiteName"}]}`; a legacy array of strings selects
+XCTest identifiers and does not exclude these Swift Testing suites. Verify
+selection with Xcode's `-enumerate-tests` output after changing a plan. Native
 keyboard assertions remain unchanged; moving them does not count as passing
 interactive acceptance. GhosttyUITests is absent from both plans because its
 runner bootstrap remains broken (`mn-3a4538`), not because it passed.
@@ -461,7 +465,18 @@ The output directory must not exist. The runner invokes `xcodebuild test`,
 samples the frontmost application every 0.2 seconds and aborts on its first
 change. It records only SHA-256 hashes of `/usr/bin/pbpaste` before and after
 in mode-0600 files. `--preflight-only` validates that receipt path without
-starting Xcode. Keep DerivedData under repository-root `.dev/`, outside
+starting Xcode. During execution a read-only observer also records timestamped
+pasteboard change counts and hashes approximately once per second. The debug
+test host logs calls to public NSPasteboard mutation APIs, including call stacks
+and change counts, without recording arguments or contents. The audit's private
+pasteboard regression test checks that native writes still work and that
+unregistered boards and contents are absent from its log. A general-pasteboard
+write from the test host fails the receipt even if it restores the original hash.
+Changes without a matching host API call remain outside the observed host APIs;
+they do not identify a particular external process or prove Universal Clipboard
+was responsible. The receipt records whether `loginwindow` was frontmost: a
+locked-console pass does not establish quiet startup at an unlocked desk.
+Keep DerivedData under repository-root `.dev/`, outside
 `macos/`, so SwiftLint does not traverse generated dependency sources.
 
 Run the full quiet plan at coordinated acceptance. Run `HolyInteractive`

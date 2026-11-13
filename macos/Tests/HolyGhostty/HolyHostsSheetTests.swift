@@ -13,9 +13,8 @@ import Testing
 /// a click takes; what a row shows is read from the pixels it drew and from
 /// the AppKit views SwiftUI created for it. Every session name is synthetic.
 @MainActor
-@Suite(.serialized)
+@Suite(.serialized, .enabled(if: holyInteractiveTestsEnabled))
 struct HolyHostsSheetTests {
-    init() throws { try requireHolyInteractiveTestSession() }
 
     // MARK: Row states
 

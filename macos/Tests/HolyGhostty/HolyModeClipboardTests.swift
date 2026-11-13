@@ -158,9 +158,8 @@ struct HolyModeClipboardTests {
 /// Native key-window, responder-chain and general-pasteboard acceptance.
 /// Selected only by HolyInteractive; never by the default quiet plan.
 @MainActor
-@Suite(.serialized)
+@Suite(.serialized, .enabled(if: holyInteractiveTestsEnabled))
 struct HolyModeClipboardInteractiveTests {
-    init() throws { try requireHolyInteractiveTestSession() }
 
     @Test(arguments: ClipboardDestination.allCases)
     func commandPasteInsertsIntoActualModeField(destination: ClipboardDestination) async throws {
@@ -640,10 +639,13 @@ private let clipboardBoardJSON = """
 }
 """
 
-/// Plan-level exclusion is the first boundary. This guard also prevents an
-/// accidentally selected interactive suite from touching the current desktop.
+/// Plan filtering is the first boundary; the trait reports an explicit skip
+/// before suite initialization if an interactive suite is selected by mistake.
+let holyInteractiveTestsEnabled = ProcessInfo.processInfo.environment["HOLY_INTERACTIVE_TESTS"] == "1"
+
+/// Also protect direct construction of an interactive fixture.
 @MainActor
 func requireHolyInteractiveTestSession() throws {
-    try #require(ProcessInfo.processInfo.environment["HOLY_INTERACTIVE_TESTS"] == "1",
+    try #require(holyInteractiveTestsEnabled,
                  "Select HolyInteractive deliberately in an isolated test login session")
 }
