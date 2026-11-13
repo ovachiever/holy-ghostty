@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'App tests never touch the operator''s desktop: quiet test host, private inputs, isolated session'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:bf4e1ffc8c69b57a0d85c4dd6a5864dbd129ca9ca88244b00c768f0ce344fbc3
+binding: sha256:79506c3910ad9955f856de29ecb0e9278a6b8c8f85e91ab563a66b188b88d04d
 ---
 
 # Handoff: App tests never touch the operator's desktop: quiet test host, private inputs, isolated session
@@ -110,3 +110,37 @@ This lane stops awaiting that scope answer and releases the track via
 required by the dispatch. No next child was claimed while this item is awaiting
 acceptance. Reclaim the track before continuing. Lessons logged this resumed
 lane: 1 new (`les-b21bc0`); decisions: 1 new (`dec-fe9237`).
+
+## Continuation: 2026-11-12 approved HolyQuiet acceptance failed; stop
+
+The track was reclaimed and its current sealed binding verified. Erik approved
+one full HolyQuiet acceptance for mn-6a7ad2 from primary main and ruled that a
+locked-console pass could close that item. He requested a separate field check
+owned by Erik, and explicitly prohibited retry after failure, HolyInteractive,
+installs and pushes.
+
+The one run at main `42885227392fb972af0ba8ac7b237c0aa40198d2` failed: Xcode 65,
+1,449 passed, 15 failed, 4 skipped (1,468 top-level tests). Across 1,237 samples,
+frontmost stayed loginwindow, so the receipt records console_locked=true and
+zero focus changes. The general-pasteboard hash changed. Fourteen failures
+were interactive-session guard refusals because the default plan selected
+interactive suites despite its exclusions; one Board navigation test timed
+out. The child handoff records the details and preserved evidence under
+`.dev/mn-94da98/mn-6a7ad2-acceptance-once/`. No retry or source fix was attempted.
+
+The requested new scope is filed as `mn-4d70fd`, titled
+`field check: HolyQuiet leaves an unlocked desktop unchanged (owner: Erik)`.
+It belongs to this track, stays unclaimed by workers, and is blocked on
+mn-6a7ad2. The human field check requires the same full guarded command with
+another app frontmost on an unlocked console, zero focus changes, unchanged
+pasteboard hash, and a passing nonempty result. It is not yet performed.
+
+Stop this lane under Erik's explicit failure rule and release the track with
+`agent-do manna abandon mn-94da98`; keep the mn-6a7ad2 child claim intact. The
+track now has five children: mn-14cace done; mn-6a7ad2 held and failed acceptance;
+mn-26f18f blocked on mn-6a7ad2; mn-0addae still unclaimed; mn-4d70fd pending Erik's
+field check after repair. The requested continuation order remains mn-26f18f,
+then mn-0addae once resumption is authorized and board eligibility permits it.
+Neither was claimed in this stopped run. No HolyInteractive plan, installs,
+pushes, screenshots or live coding sessions were started. Lessons logged this
+continuation: 1 new (`les-b05056`); decisions: 0 new.
