@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'App tests never touch the operator''s desktop: quiet test host, private inputs, isolated session'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:79506c3910ad9955f856de29ecb0e9278a6b8c8f85e91ab563a66b188b88d04d
+binding: sha256:a8b9ccd089a9b7936b20b8a58796c506955c515c12e627146291e1d5cb466856
 ---
 
 # Handoff: App tests never touch the operator's desktop: quiet test host, private inputs, isolated session
@@ -144,3 +144,82 @@ then mn-0addae once resumption is authorized and board eligibility permits it.
 Neither was claimed in this stopped run. No HolyInteractive plan, installs,
 pushes, screenshots or live coding sessions were started. Lessons logged this
 continuation: 1 new (`les-b05056`); decisions: 0 new.
+
+
+## Continuation: 2026-11-12 quiet repair closed; isolated-account decision remains
+
+This receipt supersedes the prior stopped continuation. Fresh coordinator
+replies `drp-6b733f156a45`, `drp-4b096203936e` and `drp-e164c3bcac5c` were read,
+acknowledged and resolved. Work remained sequential in the primary checkout:
+mn-6a7ad2, then mn-26f18f, then mn-0addae under the explicit direction to release
+the machine-gated design item and take the next implementation item. No other
+worker was opened. Canonical Manna state remains the progress authority.
+
+mn-6a7ad2 is DONE. Commit `15e02daf5` implements typed Swift Testing plan
+exclusions, suite-level enabled traits and timestamped pasteboard attribution.
+Ten focused app tests executed and passed; enumeration showed 1,455 enabled
+quiet tests and 14 disabled interactive tests, with no interactive test enabled.
+Enumeration and compiled tests are not execution receipts. The trait-only skip
+behavior was not independently exercised because the corrected plan excluded
+those suites first.
+
+The one authorized attributed full HolyQuiet run executed 1,455 top-level
+app tests: 1,450 passed, one failed, four skipped, Xcode exit 65. The sole
+failure was HolyCoordWakeRealContractTests.twoInstallsAreTwoConsumersAndABusyWorkersReservationContinuesWhenItGoesIdle
+at line 238: 30 s versus 31 s. Coordinator closure explicitly allowed this
+named out-of-lane failure, now tracked separately as mn-100c17. The raw receipt
+remains failed and is not relabeled as a green full plan. Commit `0e8cc5a2d`
+records accepted closure under that exception. Evidence:
+`.dev/mn-94da98/mn-6a7ad2-acceptance-attributed/`. There were 1,273 focus samples
+at 0.2 seconds, zero changes, no abort, loginwindow/locked console, 233 pasteboard
+samples, zero transitions and zero test-host public mutation calls. The hash
+was unchanged. No retry occurred. Erik's unlocked field check mn-4d70fd stays
+open; a locked-console receipt does not satisfy it.
+
+mn-26f18f was claimed, evaluated and RELEASED OPEN. Commit `d3190c946` seals
+the comparison and recommends a dedicated standard test login, with a native
+input capability gate while that session is switched out. A VM is a separate
+fallback decision if that gate fails; no native assertion may be weakened.
+Only Erik may authorize account creation, credentials/sudo, login settings,
+another-account launch-agent installation or a VM. None occurred; no
+HolyInteractive plan ran. The design and exact continuation are in its sealed
+handoff and `.dev/mn-94da98/mn-26f18f-design.md`.
+
+mn-0addae was then claimed and its Python portion committed as `2cbf04459`.
+The canonical HostLink Python package passed 148/148 on Python 3.9.6 and
+148/148 on Python 3.15.2 with an approved temporary real-directory cleanup
+marker present. There were 962 unchanged frontmost samples and matching
+pasteboard hashes. The fixture marker is archived in the run evidence and
+removed from the real directory; the old set-aside marker is unchanged. The
+final native SSH environment regression also passed on both interpreters,
+with 10 unchanged focus samples and identical hashes. See the child handoff
+for the earlier corrected probe failure and the exact commands/source stages.
+
+The app isolation candidate executed one guarded focused run: 79 passed,
+one failed, zero skipped out of 80. HOME and database-path checks passed,
+but native UserDefaults.standard did not persist under the private home.
+The debug preferences plist kept its content hash but changed inode/mtime;
+observed live database changes remain unattributed. The candidate is archived,
+and its owned app startup/runner changes were reversed. No further Xcode run
+was made. The coordinator prohibits a process-level preference workaround and
+directs the app half to wait for mn-26f18f. Commit `3627d83b8` records the sealed
+partial result. mn-0addae is BLOCKED by mn-26f18f and RELEASED, not done.
+
+At release the board has five children, two done and three unfinished:
+mn-26f18f open at Erik's machine decision; mn-0addae blocked by mn-26f18f;
+mn-4d70fd open and explicitly owned by Erik for the unlocked field check.
+No child claim remains held. The board's next is mn-26f18f and stall is null;
+this is an explicit machine-authorization gate, not an eligibility failure.
+Do not loop-reclaim the design item or claim the human field check. The fresh
+coordinator directions govern this stop and the Python child's dependency.
+Release the track with `agent-do manna abandon mn-94da98`; do not mark it done.
+
+All four substantive child/track handoffs are mirrored to
+Obsidian `+/Holy Artifacts/Manna`; bulky receipts stay in the repository.
+Nothing was copied to Transfer. No push, PR, installs, screenshots, installed
+app launches or live coding sessions occurred. Remaining acceptance: establish
+the approved isolated test account/session, execute unchanged HolyInteractive
+assertions there, finish app storage isolation and its full acceptance, and
+have Erik perform the unlocked-desk field check. This track is NOT COMPLETE.
+Lessons logged this lane: 2 new (`les-ab0c28`, `les-c9d690`); decisions logged:
+1 new (`dec-1beb3d`).
