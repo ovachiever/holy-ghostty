@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: '[P1][HOST LINK] One unconfirmed helper cleanup must not lock a whole host until reboot: provable, scoped, self-clearing block with a real unlock'
 inputs:
 - Erik, 2026-11-12 16:45 screenshot from the MacBook; diagnosis in agent-do session c3f1ed43
-binding: sha256:413208a737116ae9efc524e0204bc98f50fab1d81835f29b16e50c69ca6c48c2
+binding: sha256:b9bb4ff97872fb54fb86b09fbf7c54f498d0a50d1ddda1405c996ff629a254e8
 ---
 
 # Handoff: [P1][HOST LINK] One unconfirmed helper cleanup must not lock a whole host until reboot: provable, scoped, self-clearing block with a real unlock
@@ -53,7 +53,7 @@ Implementation and focused automated verification are complete. Installed/live v
 2. Every mutation admission and journal restore rechecks evidence. Proven stale records are removed from the active marker set by archival, with an fsynced journal entry. A live matching child, surviving descendant group, or unknown evidence retains the block. A proven zombie-only EPERM case creates no block. A failed evidence write is retried on later admission instead of permanently latching memory state.
 3. A known socket blocks only that socket. Other sockets and non-socket operations continue. Unknown cleanup scope remains host-wide. Legacy PID-only markers clear only when absence is proven.
 4. The Hosts sheet exposes **Cleanup Blocks**, with process/marker/scope evidence, **Review Unlock**, a required reason, and **Unlock**. The action compares the reviewed marker digest, uses the existing mutation/reconciliation path, and records the authenticated host UID/account, client operator, evidence and reason. Lost replies reconcile against the archived exact record.
-5. CLI on the affected host: `python3 /path/to/holy_host_agent.py cleanup status`, then `python3 /path/to/holy_host_agent.py cleanup unlock <marker> --evidence <digest> --reason '<reason>'`. The script is in `macos/Sources/HolyGhostty/Remote/HostLink/holy_host_agent.py` in this checkout and is bundled as `holy_host_agent.py` in the app's Resources. CLI and Hosts use the same store. Unlock never kills a process.
+5. File-backed helpers offer the existing CLI: their refusal prints the shell-quoted absolute interpreter and helper file followed by `cleanup status`, then the operator can use the same prefix with `cleanup unlock <marker> --evidence <digest> --reason '<reason>'`. CLI and Hosts use the same store; unlock never kills a process. Streamed remote helpers run from memory and have no host-side helper file, so their refusal directs the operator to **Hosts > Cleanup Blocks > Unlock** and explicitly states there is no host-side command. The original unconditional placeholder instruction was corrected by the review return below.
 6. Operation error frames retain evidence through Swift presentation. Cleanup refusals name the host, marker, PID/start/group, affected scope and actual unlock; they do not append `Reattach to reconcile`. `POLICY.md` documents the new ownership and recovery contract.
 
 ### Executed verification
@@ -98,3 +98,54 @@ Record the installed revision, route, operator, observed UI behavior, host audit
 Lessons logged: 3 (new), `les-f74681`, `les-8d856b`, `les-26c920`. Decisions logged: 1 (new), `dec-d20fd4`.
 
 **TL;DR (12th grade):** The code now keeps cleanup blocks tied to the affected socket, clears stale blocks using process evidence, and gives an operator an audited unlock. All focused tests pass. The installed Hosts-sheet check is still required, so the Manna item remains in progress.
+
+
+## Review correction return, 2026-11-12
+
+The conditional recovery hint and its focused verification are complete. The item remains `in_progress` for Erik's installed MacBook-to-Studio acceptance after reinstalling Holy on the MacBook.
+
+### Review and coordination authority
+
+- `drp-17f199dfbe52` identified the non-runnable placeholder in the refusal and POLICY.md and authorized the correction, focused Python execution, one Conventional Commit with `Manna: mn-4bce42`, and resealing.
+- The production bootstrap compiles the streamed source as `<holy-host-helper>` and uses that as `__file__`. The diagnostic `.dev/mn-4bce42/review-command-path-diagnostic.json` proves neither the old printed placeholder nor the streamed source name resolves to a file.
+- `drp-f777d48b9df1`, backed by `.dev/coord-replies/2026-11-12-mn-4bce42-conditional-hint.md`, confirms the conditional CLI hint and matching policy correction. Persisting a recovery CLI is explicitly not approved.
+- `drp-b4ab86e1576d`, backed by `.dev/coord-replies/2026-11-12-mn-4bce42-agent-py-go.md`, permits the confined refusal edit despite the idle mn-705d1f advisory path claim. The file was independently confirmed clean immediately before editing. The neighboring worker's committed board.locate change was preserved. Release request `drp-d24c05bddb1e` remains open so that worker sees the file movement on resumption. No Manna claim or peer path claim was taken over.
+- The prior handoff seal `sha256:413208a737116ae9efc524e0204bc98f50fab1d81835f29b16e50c69ca6c48c2` was reverified against frontmatter, computed binding and canonical Manna before this correction.
+
+### Changes and executed receipts
+
+Only cleanup refusal formatting in `holy_host_agent.py`, its policy row, and focused cleanup tests changed. The file-backed refusal prints an absolute, shell-quoted interpreter and existing script. Missing files produce no invalid command. The real streamed-helper refusal names **Hosts > Cleanup Blocks > Unlock**, explains that it runs from memory, and states that there is no host-side command.
+
+The regression execution before the source edit failed in all three selected cases, confirming the old message did not satisfy the corrected contract. Receipt: `.dev/mn-4bce42/review-command-regression-before.log`.
+
+Executed from `/Users/erik/Custom-Coding/holy-ghostty` after the fix:
+
+```sh
+PYTHONPATH=macos/Tests/HostLink python3 -B -m unittest \
+  test_cleanup test_creation test_journal test_agent.CodecAndChildrenTests \
+  test_notify.SessionNotifyOperationTests -v
+
+/usr/bin/python3 -B -m unittest discover \
+  -s macos/Tests/HostLink -p test_cleanup.py -v
+
+git diff --check -- \
+  macos/Sources/HolyGhostty/Remote/HostLink/holy_host_agent.py \
+  macos/Sources/HolyGhostty/Remote/HostLink/POLICY.md \
+  macos/Tests/HostLink/test_cleanup.py
+```
+
+- Focused Python: **54 executed, 54 passed**, 27.565 seconds. Receipt: `.dev/mn-4bce42/python-focused-review.log`.
+- System Python cleanup compatibility: **16 executed, 16 passed**, 2.793 seconds. Receipt: `.dev/mn-4bce42/system-python-cleanup-review.log`.
+- The message test checks that both printed interpreter and script are absolute existing files, then executes the printed shell command from another directory with spaces and an apostrophe in the helper path. A real bootstrap/wire creation refusal covers the streamed mode. Fixtures use private HOME directories and owned test processes/servers.
+- Owned-path whitespace validation passed. Source and receipt hashes are recorded in `.dev/mn-4bce42/review-verification.json`.
+- No new app-hosted test run or app build was performed for this Python-only correction, as required by the review scope. The prior **11 executed Xcode tests** remain the original implementation receipt, not a claim that the revised source was revalidated by Xcode. No install, installed-app launch, screenshot, live worker-session spawn, push, or pull request was performed.
+
+### Remaining acceptance and recovery limitation
+
+Erik reinstalls Holy on the MacBook after the correction commit, then performs the coordinated MacBook-to-Studio acceptance described above. Record that live receipt and reseal before marking the item done.
+
+On a host running only the streamed helper, an operator without a working Holy client has no supported standalone cleanup CLI file. A separate persisted recovery CLI was explicitly excluded from this correction. The product recovery route for that deployment is the audited Hosts-sheet unlock; any independent no-client recovery surface requires a separate decision.
+
+Lessons logged this review: **1 (new)**, `les-d1a616`. Decisions logged this review: **1 (new)**, `dec-624ddf`. Task totals: 4 lessons and 2 decisions.
+
+**TL;DR (12th grade):** Cleanup refusals now offer a command only when the helper file actually exists. Remote helpers running from memory direct the operator to the Hosts unlock control. All 54 focused tests and 16 system-Python cleanup tests pass. Installed acceptance is still pending, so the item stays open.

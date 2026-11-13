@@ -321,11 +321,19 @@ class CleanupBlocks:
     def require_mutation(self, scope=None):
         for row in self.status(reconcile=True):
             if not row["socket"] or scope == row["socket"]:
+                source = globals().get("__file__", "")
+                if source and not source.startswith("<") and os.path.isfile(source) and os.path.isfile(sys.executable):
+                    import shlex
+                    command = shlex.join([os.path.abspath(sys.executable), os.path.abspath(source), "cleanup", "status"])
+                    recovery = ", or run on this host:\n" + command + "\nThen use the same interpreter and file with cleanup unlock and the displayed evidence digest."
+                elif not source or source.startswith("<"):
+                    recovery = ". This helper runs from memory on this host, so there is no host-side command."
+                else:
+                    recovery = ". The helper file or interpreter is unavailable on this host, so there is no host-side command."
                 raise LinkError("mutation_cleanup_unresolved", "admission",
                     "Host {host}; marker ~/.holy-host-link/{marker}; PID {pid}, start {start}, group {pgid}; "
-                    "scope {scope}; evidence {state}. Open Hosts > Cleanup Blocks > Unlock, or run "
-                    "python3 /path/to/holy_host_agent.py cleanup status then cleanup unlock with the displayed evidence digest.".format(
-                        scope=row["socket"] or "unknown (host-wide)", **row))
+                    "scope {scope}; evidence {state}. Open Hosts > Cleanup Blocks > Unlock".format(
+                        scope=row["socket"] or "unknown (host-wide)", **row) + recovery)
 
     def unlock(self, marker, digest, actor, reason, reconcile=False):
         if not actor.strip() or not reason.strip() or len(actor) > 256 or len(reason) > 2048:

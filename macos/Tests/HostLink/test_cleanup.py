@@ -1,6 +1,8 @@
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -72,11 +74,45 @@ class CleanupTests(unittest.TestCase):
             self.children.require_mutation("fixture")
         self.assertEqual(error.exception.code, "mutation_cleanup_unresolved")
         evidence = error.exception.evidence
-        for expected in (agent.socket.gethostname(), "cleanup-blocked-", str(process.pid), identity["start"], "group", "fixture", "Unlock", "cleanup unlock"):
+        for expected in (agent.socket.gethostname(), "cleanup-blocked-", str(process.pid), identity["start"], "group", "fixture", "Hosts > Cleanup Blocks > Unlock"):
             self.assertIn(expected, evidence)
         self.assertNotIn("Reattach", evidence)
         row = self.blocks.status()[0]
         self.assertEqual(row["pgid"], str(process.pid))
+
+    def test_file_backed_refusal_prints_existing_quoted_command_that_executes(self):
+        process = self.child()
+        marker = self.marker(process.pid, agent.cleanup_process(process.pid)["start"])
+        directory = Path(self.home.name) / "helper's directory"
+        directory.mkdir()
+        source = directory / AGENT.name
+        shutil.copyfile(AGENT, source)
+        with patch.object(agent, "__file__", str(source), create=True):
+            with self.assertRaises(agent.LinkError) as error:
+                self.children.require_mutation("fixture")
+        evidence = error.exception.evidence
+        command = evidence.split("run on this host:\n", 1)[1].split("\n", 1)[0]
+        arguments = shlex.split(command)
+        self.assertEqual(arguments[2:], ["cleanup", "status"])
+        for path in arguments[:2]:
+            self.assertTrue(Path(path).is_absolute(), path)
+            self.assertTrue(Path(path).is_file(), path)
+        # Exercise the printed shell quoting, including spaces and an apostrophe,
+        # from a directory that cannot resolve a checkout-relative script path.
+        result = subprocess.run(command, shell=True, cwd=self.home.name, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[0]["marker"], marker.name)
+        self.assertIn("cleanup unlock", evidence)
+
+    def test_missing_helper_file_does_not_offer_a_nonexistent_command(self):
+        process = self.child()
+        self.marker(process.pid, agent.cleanup_process(process.pid)["start"])
+        with patch.object(agent, "__file__", str(Path(self.home.name) / "missing.py"), create=True):
+            with self.assertRaises(agent.LinkError) as error:
+                self.children.require_mutation("fixture")
+        self.assertIn("Hosts > Cleanup Blocks > Unlock", error.exception.evidence)
+        self.assertIn("no host-side command", error.exception.evidence)
+        self.assertNotIn("cleanup status", error.exception.evidence)
 
     def test_reused_pid_different_start_clears_without_signaling_new_process(self):
         process = self.child()
@@ -213,7 +249,12 @@ class CleanupTests(unittest.TestCase):
                     break
             self.assertEqual(frame["code"], "mutation_cleanup_unresolved")
             self.assertIn(marker.name, frame["evidence"])
-            self.assertIn("Unlock", frame["evidence"])
+            self.assertIn("Hosts > Cleanup Blocks > Unlock", frame["evidence"])
+            self.assertIn("runs from memory", frame["evidence"])
+            self.assertIn("no host-side command", frame["evidence"])
+            self.assertNotIn("cleanup status", frame["evidence"])
+            self.assertNotIn("/path/to", frame["evidence"])
+            self.assertNotIn("<holy-host-helper>", frame["evidence"])
             other = dict(args, socket=second.name, creation_id=str(uuid.uuid4()))
             self.assertEqual(operation_result(helper, 3, "session.create", other,
                 operation_id=str(uuid.uuid4()), order=2, body=body)["status"], "applied")
