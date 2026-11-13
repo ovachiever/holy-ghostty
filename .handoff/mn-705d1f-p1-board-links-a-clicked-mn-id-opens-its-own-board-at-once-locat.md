@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: '[P1][BOARD][LINKS] A clicked mn- id opens its own board at once: locate first, never read the whole estate to prove it'
 inputs:
 - Erik, 2026-11-12 16:31, two screenshots of the failed mn-94da98 click; measurements from agent-do session c3f1ed43
-binding: sha256:8dad924ba5f2f03a188452d4c0b4caa1efa7a841e9a82d69ae92fe3bcae634c4
+binding: sha256:e4f708178ef2da6eff9f05bd3cc31d0e0c9e1e39fbad40994eed29f25674592b
 ---
 
 # Handoff: [P1][BOARD][LINKS] A clicked mn- id opens its own board at once: locate first, never read the whole estate to prove it
@@ -113,3 +113,51 @@ Erik was asked at close to authorize the coordinated installed-app install/relau
 In the acceptance window, verify the actual Command-click displays the correct board and located item immediately, inspect the chooser and retained unreadable-board warning, and check an actual SSH host through Host Link. The remote host must expose the approved `manna locate` producer; its deployment/version has not been inspected or updated here. Do not claim remote installed acceptance from the loopback helper fixture. Preserve the 2-second distinction between first visible canonical item and subsequent full board details. Reseal this handoff with that final evidence, then close only when required acceptance is satisfied.
 
 Lessons logged this continuation: 5 (new), three on agent-do (les-efb65a, les-f18ecb, les-776508) and two on Holy (les-3c5de8, les-4e1ea3). Decisions logged: 2 (new), dec-278955 records Erik's explicit verb approval; dec-88ebb6 records canonical locate fields displayed before full-state derivation. The earlier investigation's two lessons remain separate.
+
+## Closure return: 2026-11-12, Coord follow-up
+
+**Outcome: mn-705d1f is done.** Erik's 19:15 approval, recorded by the coordinator in drp-f5cc02ebc096, explicitly replaced the earlier hold-for-live-acceptance requirement with closure on verified source receipts plus a separate field check owned by Erik. That check is **mn-49c29a**, open and unclaimed, with owner Erik named in its title and work order. Its handoff is `.handoff/mn-49c29a-field-check-locate-first-board-links-locally-and-over-ssh-in-und.md`. Installed local and actual SSH-host acceptance remain pending there; no installed acceptance is claimed by this closure.
+
+The three direct action drops were acknowledged in actual creation order: drp-f5cc02ebc096 (01:16:43Z), drp-dd863f0a80a3 (01:26:05Z), drp-d24c05bddb1e (02:10:10Z). The closure was held until the newer reported test failure was diagnosed and corrected. `holy_host_agent.py` was released at 02:18:09Z; its worker's later revision and commit 8ff28eb27 were acknowledged, and the release request was resolved again. No further helper edits were made.
+
+### Discriminating regression test and correction
+
+The unchanged `HolyMannaBoardActionsTests` suite was executed on both sides of ac5d3abd6 in the isolated worktree:
+
+| Source | Executed result |
+| --- | --- |
+| ac5d3abd6^ = 35710db24 | 39 passed, 0 failed, 0 skipped |
+| ac5d3abd6 | 38 passed, 1 failed, 0 skipped; only trackLinkSelectsWithoutDispatching failed |
+| Current main base 8ff28eb27 plus fixture correction | 39 passed, 0 failed, 0 skipped |
+
+The failure was a missed test-fixture update in my change: the Actions fixture answered the new `manna locate` request with a full `manna state` payload. The production client correctly rejected that mismatched response. The corrected fixture supplies the canonical locate payload, then holder state. The test asserts exactly those two navigation reads, selected track type/id, no claim, no launched worker, and dispatch only after the explicit request. It now dismisses on any assertion failure and surfaces a failed lookup's notice instead of only a generic timeout.
+
+Correction commit on main: **df9dd21a38b6a7729271c3bf76ee9fbe359aa86b**, Conventional Commit `test(board): model locate replies in track navigation fixture`, trailer `Manna: mn-705d1f`. Worktree commit: 745b9efe8a1962fa321fbc0f98e116e3c27f2907. Only `macos/Tests/HolyGhostty/HolyMannaBoardActionsTests.swift` changed; no production behavior or other worker's dirty files changed.
+
+### Executed commands and evidence
+
+All new receipts are under `.dev/verification/mn-705d1f/track-regression/`. `summary.json` pins the source commits and results. Each of `before-actions/`, `after-actions/` and `fixed-actions/` retains the actual command, xcodebuild log, xcresult, parsed executed counts, focus samples and clipboard-hash receipts.
+
+The unchanged guarded runner was pinned from primary ca038fa05 as `quiet-runner-ca038fa05.py`; the peer's ongoing runner and pasteboard-attribution edits were not used or modified. It aborts on focus change and hashes clipboard bytes before and after without recording their contents.
+
+```bash
+python3 /Users/erik/Custom-Coding/holy-ghostty/.dev/verification/mn-705d1f/track-regression/quiet-runner-ca038fa05.py \
+  --source-root /Users/erik/Custom-Coding/holy-ghostty-mn-705d1f-locate-links \
+  --output /Users/erik/Custom-Coding/holy-ghostty/.dev/verification/mn-705d1f/track-regression/fixed-actions \
+  --derived-data .dev/mn-705d1f/DerivedData \
+  -- -testPlan HolyQuiet -only-testing:GhosttyTests/HolyMannaBoardActionsTests
+```
+
+This executed `xcodebuild test`, serially, with GhosttyUITests excluded. Before/after runs used the same suite selector without `-testPlan HolyQuiet` because those exact historical commits predate that plan. Final SwiftLint on the changed Swift file and `git diff --check` passed. The earlier ReleaseLocal build receipt remains valid for unchanged production source; no extra ReleaseLocal build was run for this fixture-only correction.
+
+All three executed runs recorded zero frontmost changes and identical before/after clipboard hashes. The observed frontmost application was loginwindow, so these receipts apply to a locked desktop only. They do not establish unlocked-desktop quietness or attribute clipboard writes. An initial function selector without Swift Testing parentheses matched zero tests; its `before/` receipt is retained as compilation only, not a test pass.
+
+### Closure and remaining field work
+
+`agent-do manna assess mn-705d1f` reported owner authority, no required managed checks and closable true. `agent-do manna done mn-705d1f` then succeeded on the source and executed-test receipts. The original 8dad924ba5f2... work-order binding was reverified before closure. The regression drop drp-dd863f0a80a3 is resolved, and the helper-release drop drp-d24c05bddb1e is resolved.
+
+Closing the item made drp-f5cc02ebc096's pinned assignment stale before its resolve call. Coord refused recipient retirement, so the original owner was sent the completed receipts and an action request to retire that stale drop. This is delivery-ledger cleanup only; the field check is filed and the Manna item is canonically done. The owner request is drp-72ed362d61db, pointing at `.dev/coord-replies/2026-11-12-mn-705d1f-actions-followup.md`. Preserve that refusal; do not bypass the recipient guard.
+
+Field check mn-49c29a gives Erik exact installation, local single-holder, absent-origin, actual SSH-host, no-holder, duplicate chooser and unreadable-board steps, with the two-second first-visible-item bound and separate full-detail timing. Earlier automated measurements remain 0.665109 seconds on the real 35-board estate and 0.703787 seconds on the unreadable-board fixture. Physical-click measurements are still pending. No install, installed-app launch, screenshot, live session, push or PR occurred during this follow-up.
+
+Lessons logged this follow-up: **3 (new)**, les-fae019 (protocol fixture and nonzero executed counts), les-6873ca (nested CLI discovery), les-34613c (stale item drop after closure). Decisions logged: **1 (new)**, dec-ab5111 (Erik-approved closure with a separate field check).
