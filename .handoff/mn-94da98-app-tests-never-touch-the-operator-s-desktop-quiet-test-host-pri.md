@@ -7,7 +7,7 @@ base_commit: c2f5843d91adb2b2e700959de7502a20587919ec
 scope: 'App tests never touch the operator''s desktop: quiet test host, private inputs, isolated session'
 inputs:
 - 'agent-do session c3f1ed43, 2026-11-12: app-hosted test runs stole focus and overwrote the clipboard during /push validation'
-binding: sha256:388f43f5158253e2cdf3a50f3d6592988be6c03c418738a171776741bdf7cc99
+binding: sha256:bf4e1ffc8c69b57a0d85c4dd6a5864dbd129ca9ca88244b00c768f0ce344fbc3
 ---
 
 # Handoff: App tests never touch the operator's desktop: quiet test host, private inputs, isolated session
@@ -72,3 +72,41 @@ This lane stops under Erik's explicit stop-on-abort instruction. Release the tra
 Erik explicitly authorized `/usr/bin/pbpaste` with SHA-256-only receipts, standalone preflight before a fresh acceptance attempt, and no retry if preflight failed. The track was reclaimed. The standalone preflight read the pasteboard successfully but failed to write its hash receipt: the worker used unsupported `Path.open(..., opener=...)`, raising `TypeError`. This is a runner bug. No clipboard contents were persisted, no Xcode process started, no tests ran, and no focus samples were collected. No retry occurred.
 
 The exact failure is recorded in `.dev/mn-94da98/mn-14cace-pbpaste-preflight/preflight-failure.json` and the sealed child handoff. Runner changes remain uncommitted and unaccepted. Stop this lane and release the track under the dispatch protocol; keep the `mn-14cace` child claim where it is. All four items remain open. A future authorized continuation must correct the receipt-writing API and verify standalone preflight before attempting acceptance. Do not infer permission for another attempt from the unused Xcode run: Erik explicitly required stopping on another preflight failure.
+
+## Continuation: 2026-11-12 quiet startup accepted; private-input split ready
+
+Erik clarified that standalone preflight can be corrected and rerun without
+another approval. Built-in `open(..., opener=...)` fixed the receipt writer.
+The new standalone preflight exited 0, wrote only a SHA-256 in a mode-0600
+before-receipt, and did not launch Xcode. The one fresh authorized mn-14cace
+acceptance then passed: 1,452 top-level tests, 1,449 passed, 0 failed, 3 explicit
+opt-in/disabled skips; 1,167 focus samples at 0.2 seconds with no change and
+identical general-pasteboard hashes. The frontmost app was loginwindow on the
+locked console. See the child handoff and `.dev/mn-94da98/mn-14cace-acceptance-pbpaste/`.
+Runner commit `d0d437e45` and accepted closure `17f2923b2` carry the child trailer.
+The board now records mn-14cace done.
+
+The next eligible child mn-6a7ad2 was claimed individually. Its private-input
+fixtures and explicit HolyQuiet/HolyInteractive split are committed at
+`4d01f017a` with that child's trailer. Focused execution passed all 9 top-level
+tests (81 parameter-expanded cases), 0 failed/skipped, 210 unchanged focus
+samples and identical clipboard hashes. Strict lint passed. Its sealed handoff
+records the exact receipt and distinguishes compiled interactive tests from
+executed quiet tests. No native input assertion was removed.
+
+The child remains in progress pending its full default-plan acceptance.
+A scope clarification is pending because the dispatch permits focused suites
+only and Erik explicitly scoped the prior broader exception to mn-14cace.
+Do not launch that broader run without the requested answer. No interactive
+plan may run on the operator desktop. Work remains sequential: mn-0addae is
+unclaimed and eligible; mn-26f18f still depends on mn-6a7ad2. Read canonical
+board state before proceeding. No install, push, screenshot or live coding
+session was performed. The original worktree remains intact; mn-6a7ad2 was
+validated in the primary checkout after concurrent source writers finished.
+
+
+This lane stops awaiting that scope answer and releases the track via
+`agent-do manna abandon mn-94da98`. The mn-6a7ad2 child claim remains held, as
+required by the dispatch. No next child was claimed while this item is awaiting
+acceptance. Reclaim the track before continuing. Lessons logged this resumed
+lane: 1 new (`les-b21bc0`); decisions: 1 new (`dec-fe9237`).
