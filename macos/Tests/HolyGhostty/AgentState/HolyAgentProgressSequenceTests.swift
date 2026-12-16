@@ -9,11 +9,23 @@ import Testing
 /// what the roster would draw. `tmux` on the helper's PATH is a file-backed
 /// stand-in: no tmux server, pane, app database or home directory is touched.
 struct HolyAgentProgressSequenceTests {
+    @Test(arguments: ["codex", "claude", "gemini"])
+    func unmarkedMannaPanePublishesLiveStateAndIdentity(source: String) throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: source == "gemini" ? "antigravity" : source,
+                                                     mannaSession: "manna-worker-mn-a1b2c3-12345678")
+        defer { fixture.remove() }
+        let report = try fixture.report([source, "working", "user-prompt", "manna-conversation"])
+        #expect(report.status == 0, Comment(rawValue: report.complaint))
+        #expect(fixture.register("@holy_agent_state_owner_v1") == "holy")
+        #expect(fixture.register("@holy_runtime") == (source == "gemini" ? "antigravity" : source))
+        #expect(try fixture.latest().lifecycle == .working)
+        #expect(fixture.register("@holy_harness_identity_v1")?.contains("manna-conversation") == true)
+    }
+
     private let lease = HolySessionIndicatorPolicy.workingLease
 
-    // Erik's 2026-11-06 screenshots: two working agents lost their spinner
-    // after 30 minutes because every tool completion after the first was
-    // discarded as a repeat of the same lifecycle fact.
+    // Distinct tool completions must renew a working claim even when the lifecycle value
+    // remains unchanged; deduplicating by lifecycle alone expires active agents.
     @Test(arguments: [HolyAgentStateSource.claude, HolyAgentStateSource.codex])
     func distinctToolCompletionsRenewTheWorkingClaimAcrossExpiry(source: String) throws {
         let fixture = try HolyAgentStateHelperFixture(runtime: source)
@@ -513,6 +525,10 @@ struct HolyAgentProgressSequenceTests {
         let fixture = try HolyAgentStateHelperFixture(runtime: source)
         defer { fixture.remove() }
         let session = "conversation-refused"
+        // Establish the independently guarded owner first. This test refuses
+        // lifecycle comparisons; initial ownership refusal is covered separately.
+        #expect(try fixture.run(source, "idle", "session-start", session) == 0)
+        let initialOSC = try fixture.ttyBytes()
         let claim = try fixture.seed(
             source: source, lifecycle: .working, reason: "tool-complete", session: session, age: 120
         )
@@ -534,7 +550,7 @@ struct HolyAgentProgressSequenceTests {
             [source, "working", "tool-complete", session], refusingComparison: true
         ) == 0)
         #expect(try fixture.latest() == claim)
-        #expect(try fixture.ttyBytes().isEmpty)
+        #expect(try fixture.ttyBytes() == initialOSC)
         #expect(fixture.unconditionalStateWrites == 0)
 
         // The same pane, once tmux answers again.
@@ -865,6 +881,37 @@ enum HolyAgentTransitionFixture: String, CaseIterable, Sendable {
 
 /// The real generated helper beside a file-backed tmux stand-in.
 final class HolyAgentStateHelperFixture {
+    /// A compiled fixture parent keeps a stable executable name and real
+    /// terminal ancestry. Copying Apple's protected shell binaries is killed
+    /// by macOS and is not a valid process fixture.
+    static func buildNativeProducer(at executable: URL) throws {
+        let source = executable.appendingPathExtension("c")
+        try """
+        #include <unistd.h>
+        #include <sys/wait.h>
+        #include <errno.h>
+        int main(int argc, char **argv) {
+            if (argc < 2) return 64;
+            pid_t child = fork();
+            if (child < 0) return 71;
+            if (child == 0) { argv[0] = "/bin/sh"; execv(argv[0], argv); _exit(127); }
+            int status;
+            while (waitpid(child, &status, 0) < 0) { if (errno != EINTR) return 71; }
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        }
+        """.write(to: source, atomically: true, encoding: .utf8)
+        let compiler = Process()
+        compiler.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        compiler.arguments = [source.path, "-o", executable.path]
+        let output = Pipe()
+        compiler.standardOutput = output
+        compiler.standardError = output
+        try compiler.run()
+        let message = String(bytes: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Invalid compiler output"
+        compiler.waitUntilExit()
+        try #require(compiler.terminationStatus == 0, "Native fixture compiler: \(message)")
+    }
+
     /// Where the stand-in can park a hook: with its write of the lifecycle
     /// register issued and not yet at the server, or with that write
     /// committed and nothing after it done.
@@ -907,12 +954,14 @@ final class HolyAgentStateHelperFixture {
     private let stateURL: URL
     private let ttyURL: URL
     private let runtime: String
+    private let mannaSession: String?
     private let endpoint = HolyTmuxAgentStateEndpoint(
         hostID: UUID(), hostLabel: "Fixture", location: .local, socketName: "fixture"
     )
 
-    init(runtime: String, helperScript: String = HolyAgentStateBridge.helperScript) throws {
+    init(runtime: String, helperScript: String = HolyAgentStateBridge.helperScript, mannaSession: String? = nil) throws {
         self.runtime = runtime
+        self.mannaSession = mannaSession
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("holy-progress-\(UUID().uuidString)", isDirectory: true)
         helperURL = root.appendingPathComponent("agent-state-hook.sh")
@@ -923,7 +972,8 @@ final class HolyAgentStateHelperFixture {
         try FileManager.default.createDirectory(at: stateURL, withIntermediateDirectories: true)
         try Data(helperScript.utf8).write(to: helperURL, options: .atomic)
         try Data(Self.tmuxStandIn.utf8).write(to: binURL.appendingPathComponent("tmux"), options: .atomic)
-        for url in [helperURL, binURL.appendingPathComponent("tmux")] {
+        try Data(Self.processStandIn.utf8).write(to: binURL.appendingPathComponent("ps"), options: .atomic)
+        for url in [helperURL, binURL.appendingPathComponent("tmux"), binURL.appendingPathComponent("ps")] {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
         }
         try Data().write(to: ttyURL)
@@ -980,12 +1030,13 @@ final class HolyAgentStateHelperFixture {
         [
             "PATH": "\(binURL.path):/usr/bin:/bin",
             "HOME": root.path,
-            "TMUX": "fixture,1,0",
+            "TMUX": "\(root.path)/socket,1,0",
             "TMUX_PANE": "%1",
             "HOLY_AGENT_STATE_TTY": ttyURL.path,
             "HOLY_HOST_STATE_DATABASE": journalURL.path,
             "HOLY_FAKE_TMUX_STATE_DIR": stateURL.path,
             "HOLY_FAKE_TMUX_RUNTIME": runtime,
+            "HOLY_FAKE_MANNA_SESSION": mannaSession ?? "",
         ]
     }
 
@@ -1155,6 +1206,17 @@ final class HolyAgentStateHelperFixture {
         return process.terminationStatus
     }
 
+    func runNative(_ source: String, _ lifecycle: String, _ reason: String, payload: [String: Any]) throws -> Int32 {
+        let process = hook([source, lifecycle, reason, "--native"], environment: baseEnvironment)
+        let input = Pipe()
+        process.standardInput = input
+        input.fileHandleForWriting.write(try JSONSerialization.data(withJSONObject: payload))
+        try input.fileHandleForWriting.close()
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+
     /// One monitor row, parsed by the app's own register parser. `state`
     /// substitutes the latest register, for a delivery the pane never held.
     func observation(
@@ -1183,6 +1245,18 @@ final class HolyAgentStateHelperFixture {
     /// The stand-in, for the case that exports it beside the helper.
     static var standIn: String { tmuxStandIn }
 
+    /// Process-table evidence for this disposable fixture only. The producer
+    /// executes its real admission path; no test bypass exists in production.
+    static let processStandIn = #"""
+    #!/usr/bin/python3
+    import os
+    native = os.environ.get("HOLY_FAKE_TMUX_RUNTIME") or "claude"
+    native = "agy" if native in ("gemini", "antigravity") else native
+    print(str(os.getppid()) + " 3000 ?? Tue Nov 24 00:00:00 2026 /usr/bin/python3")
+    print("3000 2000 ttysFixture Tue Nov 24 00:00:00 2026 /fixture/" + native)
+    print("2000 1 ttysFixture Tue Nov 24 00:00:00 2026 /bin/zsh")
+    """# + "\n"
+
     /// `tmux` as the helper and its journal call it, backed by one file per
     /// option. Two hooks interleave on a real pane, and a test has three
     /// ways to arrange that: `HOLY_FAKE_TMUX_COMMIT_AFTER_STATE_READ`
@@ -1193,6 +1267,7 @@ final class HolyAgentStateHelperFixture {
     /// command at a time, and the stand-in takes a lock for the same effect.
     private static let tmuxStandIn = #"""
     #!/bin/sh
+    if [ "${1:-}" = "-S" ]; then shift 2; fi
     state=${HOLY_FAKE_TMUX_STATE_DIR:?}
     last=""
     for argument in "$@"; do last=$argument; done
@@ -1213,31 +1288,33 @@ final class HolyAgentStateHelperFixture {
       [ "$1" != "holy_agent_state_v1" ] || printf '%s\n' "$2" >> "$state/.state-history"
     }
     case "$1" in
-      list-panes)
-        /usr/bin/python3 - "$last" "$state" <<'PYTMUX'
+      list-panes|display-message)
+        /usr/bin/python3 - "$state" "$@" <<'PYTMUX'
     import os, pathlib, re, sys
-    fmt, state = sys.argv[1:]
-    root = pathlib.Path(state)
+    root = pathlib.Path(sys.argv[1])
     values = {
-        "socket_path": str(root / "socket"), "session_name": "fixture", "session_id": "$1",
+        "socket_path": str(root / "socket"), "session_name": os.environ.get("HOLY_FAKE_MANNA_SESSION") or "fixture", "session_id": "$1",
         "pane_id": "%1", "window_index": "0", "pane_index": "0", "pane_dead": "0",
         "pane_current_command": "node", "window_activity": "0",
-        "@holy_runtime": os.environ.get("HOLY_FAKE_TMUX_RUNTIME", ""),
+        "@holy_runtime": "" if os.environ.get("HOLY_FAKE_MANNA_SESSION") else os.environ.get("HOLY_FAKE_TMUX_RUNTIME", ""),
         "@holy_agent_state_owner_v1": os.environ.get("HOLY_FAKE_TMUX_OWNER", ""),
         "@holy_host_state_db_v1": str(root / "host.sqlite3"),
+        "pid": "1", "start_time": "1", "pane_pid": "2000", "pane_tty": "/dev/ttysFixture",
     }
     for key in ("@holy_agent_state_v1", "@holy_agent_last_finished_v1", "@holy_agent_last_used_v1",
-                "@holy_harness_identity_v1", "@holy_seen_v1", "@holy_watcher_v1"):
+                "@holy_harness_identity_v1", "@holy_seen_v1", "@holy_watcher_v1", "@holy_hook_owner_v1", "@holy_harness_metadata_v1",
+                "@holy_model_label", "@holy_model_source", "@holy_claude_model_enabled",
+                "@holy_runtime", "@holy_agent_state_owner_v1"):
         path = root / key[1:]
-        values[key] = path.read_text() if path.exists() else ""
-    print(re.sub(r"#\{([^}]+)\}", lambda match: values.get(match[1], ""), fmt))
+        values[key] = path.read_text() if path.exists() else values.get(key, "")
+    command = []
+    for argument in sys.argv[2:] + [";"]:
+        if argument == ";":
+            print(re.sub(r"#\{([^}]+)\}", lambda match: values.get(match[1], ""), command[-1]))
+            command = []
+        else:
+            command.append(argument)
     PYTMUX
-        ;;
-      display-message)
-        case "$last" in
-          '#{@holy_agent_state_owner_v1}') printf '%s\n' "${HOLY_FAKE_TMUX_OWNER:-}" ;;
-          '#{@holy_runtime}') printf '%s\n' "${HOLY_FAKE_TMUX_RUNTIME:-}" ;;
-        esac
         ;;
       show-options)
         name=$(printf '%s' "$last" | sed 's/^@//')
@@ -1294,17 +1371,33 @@ final class HolyAgentStateHelperFixture {
         formatted = formatted or flag == "-F"
         if flag == "-t":
             words.pop(0)
-    comparison = None
-    if formatted and len(words) in (2, 3):
-        comparison = re.fullmatch(r"#\{==:#\{@([a-z0-9_]+)\},([^#,{}]*)\}", words[0])
-    if comparison is None:
+    if not formatted or len(words) not in (2, 3):
         sys.exit(1)
-    name, expected = comparison.groups()
+    def evaluates(value):
+        if value == "1":
+            return True
+        if value.startswith("#{&&:"):
+            body, depth = value[5:-1], 0
+            for index, char in enumerate(body):
+                if char == "{": depth += 1
+                if char == "}": depth -= 1
+                if char == "," and depth == 0:
+                    return evaluates(body[:index]) and evaluates(body[index + 1:])
+            raise ValueError("Invalid fixture conjunction")
+        match = re.fullmatch(r"#\{(==|!=):#\{(@?[a-z0-9_]+)\},([^#,{}]*)\}", value)
+        if match is None:
+            raise ValueError("Unsupported fixture format")
+        op, name, expected = match.groups()
+        if name.startswith("@"):
+            register = state / name[1:]
+            current = register.read_text() if register.exists() else ""
+        else:
+            current = {"pid": "1", "start_time": "1", "pane_pid": "2000", "pane_tty": "/dev/ttysFixture",
+                       "session_name": os.environ.get("HOLY_FAKE_MANNA_SESSION") or "fixture"}.get(name, "")
+        return (current == expected) if op == "==" else (current != expected)
     with open(state / ".server", "a") as server:
         fcntl.flock(server, fcntl.LOCK_EX)
-        register = state / name
-        current = register.read_text() if register.exists() else ""
-        agrees = current == expected and not os.environ.get("HOLY_FAKE_TMUX_REFUSE_COMPARISON")
+        agrees = evaluates(words[0]) and not os.environ.get("HOLY_FAKE_TMUX_REFUSE_COMPARISON")
         branch = words[1] if agrees else (words[2] if len(words) == 3 else "")
         command = []
         for word in shlex.split(branch) + [";"]:
@@ -1315,6 +1408,10 @@ final class HolyAgentStateHelperFixture {
                 if option == os.environ.get("HOLY_FAKE_TMUX_FAIL_OPTION"):
                     sys.exit(1)
                 target = state / option[1:]
+                if "-pu" in command:
+                    target.unlink(missing_ok=True)
+                    command = []
+                    continue
                 scratch = target.with_name(target.name + "." + owner)
                 scratch.write_text(command[-1])
                 os.replace(scratch, target)
@@ -1339,9 +1436,8 @@ final class HolyAgentStateHelperFixture {
     """# + "\n"
 }
 
-/// The three roster rows in Erik's 2026-11-06 screenshots (08:58:39 and
-/// 09:00:02 America/Chicago), as their pane registers read at 15:02:36Z.
-/// Lifecycle metadata only; nothing here is prompt or terminal text.
+/// Captured roster lifecycle metadata and observation timestamps used to reproduce indicator
+/// transitions. These fixtures contain no prompt or terminal text.
 enum HolyCapturedIndicatorScreenshotFixture {
     struct Row {
         let name: String

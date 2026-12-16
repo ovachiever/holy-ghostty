@@ -9,9 +9,9 @@ struct HolySessionRosterView: View {
     var paneLabelsBySessionID: [UUID: String] = [:]
     var paneSlotsBySessionID: [UUID: Int] = [:]
     var onPresentRemoteHosts: () -> Void = {}
+    var onPresentRestore: () -> Void = {}
     var onPresentHistory: () -> Void = {}
-    /// The three faces beside the actions: archive, board, and the GitHub
-    /// inbox (Erik, 2026-09-02: named like New / Clear, under them).
+    /// Archive, Board, and Inbox actions sit below New and Clear with consistent naming.
     var onPresentArchive: () -> Void = {}
     var onPresentBoard: () -> Void = {}
     var inboxEngine: HolyInboxEngine?
@@ -26,7 +26,8 @@ struct HolySessionRosterView: View {
     @State private var pointerInRoster = false
 
     private var sections: [HolyRosterSection] {
-        HolyRosterSections(store: store, layout: layout).sections
+        _ = store.rosterGroupingRevision
+        return HolyRosterSections(store: store, layout: layout).sections
     }
 
     // Split a section's sessions into agent runs (preserving order). Used to
@@ -35,13 +36,12 @@ struct HolySessionRosterView: View {
     private func agentGroups(
         in sessions: [HolySession]
     ) -> [(runtime: HolySessionRuntime, sessions: [HolySession])] {
-        HolySessionRuntime.rosterOrder.compactMap { runtime in
-            let matching = sessions.filter { $0.displayRuntime == runtime }
-            return matching.isEmpty ? nil : (runtime, matching)
-        }
+        HolyRosterSections.agentGroups(in: sessions)
     }
 
-    private func rosterRow(for session: HolySession, dimmed: Bool) -> some View {
+    private func rosterRow(
+        for session: HolySession, dimmed: Bool, parentage: HolyLeadParentage
+    ) -> some View {
         HolyRosterRow(
             session: session,
             primaryTitle: HolySessionRosterOrdering.primaryTitle(for: session),
@@ -55,7 +55,6 @@ struct HolySessionRosterView: View {
             dimmed: dimmed,
             compact: compact,
             onSelect: { store.handleRosterSelect(session.id) },
-            onMenuOpen: { store.selectSession(session.id) },
             onAssignToPane: { store.assignSession(session.id, toSlot: $0) },
             isPaneZoomed: store.soloSessionID == session.id && store.paneSlotsBySessionID[session.id] != nil,
             onTogglePaneZoom: { store.togglePaneZoom(session.id) },
@@ -70,11 +69,15 @@ struct HolySessionRosterView: View {
             commandHeld: store.rosterCommandHeld,
             pointerInRoster: pointerInRoster,
             killPending: store.pendingRosterKills.contains(session.id),
-            killError: store.rosterKillErrors[session.id],
-            onInstantKill: { store.killSessionFromRoster(session) },
+            onInstantKill: { event in
+                store.killSessionFromRoster(session, click: event.map(HolyRosterKillClick.init(event:)))
+            },
             onRename: { store.rename(session, to: $0) },
             onSetNote: { store.setNote(session, to: $0) },
             onSetFocus: { store.setFocus(session, $0) },
+            onSetLead: { store.setLead(session, $0) },
+            parentLeadChoices: parentage.choices(for: session),
+            onSetParentLead: { store.setParentLead($0, for: session.id) },
             canMarkUnread: store.canMarkSessionUnread(session.id),
             onMarkUnread: { store.markSessionUnread(session.id) }
         )
@@ -102,6 +105,7 @@ struct HolySessionRosterView: View {
                 )
                 .frame(maxHeight: .infinity)
             } else {
+                let parentage = HolyRosterSections(store: store, layout: layout).parentage
                 ScrollView {
                     // VStack (not LazyVStack) so the ScrollView knows the full
                     // content height up front and the scrollbar thumb stays a
@@ -116,22 +120,44 @@ struct HolySessionRosterView: View {
                             VStack(alignment: .leading, spacing: 0) {
                                 HolyRosterSectionHeader(
                                     title: section.title,
-                                    count: section.sessions.count,
+                                    count: section.sessions.count - section.childIDs.count,
                                     accent: section.accent
                                 )
 
-                                let groups = agentGroups(in: section.sessions)
-                                let showAgentSubheaders = groups.count > 1
-                                ForEach(groups, id: \.runtime) { group in
-                                    if showAgentSubheaders {
-                                        HolyRosterAgentSubheader(
-                                            runtime: group.runtime,
-                                            count: group.sessions.count
-                                        )
+                                if layout == .lead {
+                                    ForEach(section.sessions) { session in
+                                        HStack(spacing: 2) {
+                                            rosterRow(for: session, dimmed: section.dimmed, parentage: parentage)
+                                            if let drawer = section.drawers[session.id] {
+                                                Button {
+                                                    store.toggleWorkerDrawer(drawer)
+                                                } label: {
+                                                    HStack(spacing: 3) {
+                                                        Image(systemName: drawer.isOpen ? "chevron.down" : "chevron.right")
+                                                        Text("\(drawer.workers.count)")
+                                                    }
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .foregroundStyle(drawer.needsUser ? HolyGhosttyTheme.warning : HolyGhosttyTheme.textSecondary)
+                                                    .padding(5)
+                                                    .background(Capsule().fill(HolyGhosttyTheme.bgElevated))
+                                                }
+                                                .buttonStyle(.plain)
+                                                .help(drawer.isOpen ? "Collapse workers" : "Show all workers")
+                                                .accessibilityLabel("\(drawer.isOpen ? "Collapse" : "Expand") \(drawer.workers.count) workers")
+                                            }
+                                        }
+                                        .padding(.leading, section.childIDs.contains(session.id) ? 18 : 0)
                                     }
-
-                                    ForEach(group.sessions) { session in
-                                        rosterRow(for: session, dimmed: section.dimmed)
+                                } else {
+                                    let groups = agentGroups(in: section.sessions)
+                                    let showAgentSubheaders = groups.count > 1
+                                    ForEach(groups, id: \.runtime) { group in
+                                        if showAgentSubheaders {
+                                            HolyRosterAgentSubheader(runtime: group.runtime, count: group.sessions.count)
+                                        }
+                                        ForEach(group.sessions) { session in
+                                            rosterRow(for: session, dimmed: section.dimmed, parentage: parentage)
+                                        }
                                     }
                                 }
                             }
@@ -150,201 +176,175 @@ struct HolySessionRosterView: View {
     }
 
     private var workspaceToolbar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+        ZStack(alignment: .top) {
+            VStack(spacing: 4) {
                 Image("HolyGhosttyLogo")
                     .resizable()
+                    .interpolation(.high)
                     .scaledToFit()
-                    .frame(height: 22)
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .frame(height: 58)
 
-                Text("Holy Ghostty")
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .foregroundStyle(HolyGhosttyTheme.halo)
+                (Text("HOLY ").foregroundColor(.white.opacity(0.94))
+                    + Text("GHOSTTY").foregroundColor(HolyGhosttyTheme.halo))
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .tracking(2.2)
                     .lineLimit(1)
+                    .accessibilityLabel("Holy Ghostty")
+            }
+            .frame(maxWidth: .infinity)
 
-                Spacer(minLength: 4)
-
-                if let onToggleCollapse {
+            if let onToggleCollapse {
+                HStack {
+                    Spacer(minLength: 0)
                     Button(action: onToggleCollapse) {
                         Image(systemName: "sidebar.leading")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(HolyGhosttyTheme.textSecondary)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 26, height: 26)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Collapse session sidebar")
                 }
-
-                moreMenu
+                .padding(.top, 4)
             }
         }
         .padding(.horizontal, 10)
-        .padding(.top, 8 + titlebarInset)
-        .padding(.bottom, 8)
+        .padding(.top, 2 + titlebarInset)
+        .padding(.bottom, 10)
         .background(HolyGhosttyTheme.bgElevated)
     }
 
-    private var moreMenu: some View {
-        Menu {
-            if !store.builtInTemplates.isEmpty {
-                Section("Built-In Templates") {
-                    ForEach(store.builtInTemplates, id: \.id) { template in
-                        Button(template.name) {
-                            store.launchTemplate(template)
-                        }
-                    }
-                }
-            }
-
-            if !store.savedTemplates.isEmpty {
-                Section("Saved Templates") {
-                    ForEach(store.savedTemplates, id: \.id) { template in
-                        Button(template.name) {
-                            store.launchTemplate(template)
-                        }
-                    }
-                }
-            }
-
-            if !store.launchProfiles.isEmpty {
-                Section("New From Profile") {
-                    ForEach(store.launchProfiles) { profile in
-                        Button {
-                            store.createSession(using: profile)
-                        } label: {
-                            Label(profile.name, systemImage: profile.isRemote ? "network" : "laptopcomputer")
-                        }
-                    }
-                }
-
-                Section("Default New Profile") {
-                    ForEach(store.launchProfiles) { profile in
-                        Button {
-                            store.setDefaultLaunchProfile(profile)
-                        } label: {
-                            Label(
-                                profile.name,
-                                systemImage: store.defaultLaunchProfileID == profile.id ? "checkmark.circle.fill" : "circle"
-                            )
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            Button {
-                onPresentRemoteHosts()
-            } label: {
-                Label("Hosts", systemImage: "network")
-            }
-
-            Button {
-                onPresentHistory()
-            } label: {
-                Label("Session History", systemImage: "clock")
-            }
-
-            if store.claudeUsageGuardInstalled {
-                Button {
-                    store.claudeUsagePresented = true
-                } label: {
-                    Label("Claude Usage…", systemImage: "gauge.with.needle")
-                }
-            }
-
-            if let selected = store.selectedSession {
-                Divider()
-
-                Button("Duplicate Session") {
-                    store.duplicate(selected)
-                }
-
-                if store.canReattachSession(selected) {
-                    Button("Reattach") {
-                        store.reattach(selected)
-                    }
-                }
-
-                Button("Detach From Roster") {
-                    store.close(selected)
-                }
-
-                if store.canKillTmuxSession(selected) {
-                    Button("Kill from Roster", role: .destructive) {
-                        store.killTmuxSession(selected)
-                    }
-                }
-            }
-
-            Divider()
-
-            Toggle(
-                "Keep Mac Awake While Remote Sessions Attached",
-                isOn: Binding(
-                    get: { store.keepAwakeWhileRemoteAttached },
-                    set: { store.keepAwakeWhileRemoteAttached = $0 }
-                )
-            )
-        } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(HolyGhosttyTheme.textSecondary)
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .help("More")
+    struct NewPullDownSummary: Equatable {
+        let harnessTitles: [String]
+        let hostNames: [String]
+        let defaultHostID: UUID?
     }
 
-    /// Actions first, then the filter row: the section needs no name
-    /// (Erik, 2026-09-02: "remove TMUX SESSIONS wording … add the label
-    /// Filter: to the left").
+    var newPullDownSummary: NewPullDownSummary {
+        .init(
+            harnessTitles: store.supportedHarnesses.map(\.menuTitle),
+            hostNames: store.launchProfiles.map(\.name),
+            defaultHostID: store.defaultLaunchProfile?.id
+        )
+    }
+
+    static let hasLegacyOverflowMenu = false
+
+    private func rosterNewSplitButton(descriptor: ToolbarActionDescriptor) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                _ = store.createSessionFromDefaultLaunchProfile()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: descriptor.symbol)
+                        .font(.system(size: 10, weight: .medium))
+                    Text(descriptor.title)
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                }
+                .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                .padding(.leading, 6)
+                .padding(.trailing, 5)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(descriptor.help)
+            .keyboardShortcut("n", modifiers: [.command])
+
+            Rectangle()
+                .fill(HolyGhosttyTheme.borderActive)
+                .frame(width: 0.5, height: 14)
+
+            HolyNewPullDownChevronButton(store: store)
+                .frame(width: 16, height: 22)
+                .help("Launch a harness, choose a folder, or select default host")
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(HolyGhosttyTheme.bg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .stroke(HolyGhosttyTheme.borderActive, lineWidth: 0.5)
+        )
+    }
+
+    struct ToolbarActionDescriptor: Equatable {
+        let title: String
+        let symbol: String
+        let help: String
+        let isEnabled: Bool
+    }
+
+    var primaryToolbarActions: [ToolbarActionDescriptor] {
+        [
+            .init(
+                title: "New",
+                symbol: "rectangle.stack.badge.plus",
+                help: "Start a new shell on \(store.defaultLaunchProfileName)",
+                isEnabled: true
+            ),
+            .init(
+                title: "Clear",
+                symbol: "rectangle.stack.badge.minus",
+                help: "Detach every session from this roster without stopping tmux",
+                isEnabled: !store.sessions.isEmpty
+            ),
+            .init(
+                title: "Attach",
+                symbol: "link",
+                help: "Attach running tmux sessions from any host",
+                isEnabled: true
+            ),
+            .init(
+                title: "Restore",
+                symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",
+                help: "Resume any saved session: after a crash, a reboot, or from history",
+                isEnabled: true
+            ),
+        ]
+    }
+
+    /// Place actions before the labeled filter row; no redundant session-section heading is
+    /// needed.
     private var sessionToolbar: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let actions = primaryToolbarActions
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
-                rosterActionButton(
-                    title: "New",
-                    symbol: "rectangle.stack.badge.plus",
-                    help: "Start a new tmux-backed shell using \(store.defaultLaunchProfileName)",
-                    action: { _ = store.createSessionFromDefaultLaunchProfile() }
-                )
-                .keyboardShortcut("n", modifiers: [.command])
+                rosterNewSplitButton(descriptor: actions[0])
 
                 rosterActionButton(
-                    title: "Clear",
-                    symbol: "rectangle.stack.badge.minus",
-                    help: "Detach every session from this roster without stopping tmux",
+                    title: actions[1].title,
+                    symbol: actions[1].symbol,
+                    help: actions[1].help,
                     action: { store.detachAllSessions() }
                 )
-                .disabled(store.sessions.isEmpty)
+                .disabled(!actions[1].isEnabled)
 
                 rosterActionButton(
-                    title: store.isConverging ? "Syncing" : "Sync",
-                    symbol: "arrow.triangle.2.circlepath",
-                    help: "Converge the roster with live tmux sessions: attach new, repair dead, never touch healthy panes",
-                    action: { store.reattachAllSessions() }
-                )
-                .disabled(store.isConverging)
-
-                rosterActionButton(
-                    title: "Hosts",
-                    symbol: "network",
-                    help: "Open local and remote tmux hosts",
+                    title: actions[2].title,
+                    symbol: actions[2].symbol,
+                    help: actions[2].help,
                     action: onPresentRemoteHosts
+                )
+
+                rosterActionButton(
+                    title: actions[3].title,
+                    symbol: actions[3].symbol,
+                    help: actions[3].help,
+                    action: onPresentRestore
                 )
             }
 
-            HolyLocalDiscoveryStatusView(hosts: store.hosts, onPresentHosts: onPresentRemoteHosts)
-
             HStack(spacing: 6) {
                 rosterActionButton(
-                    title: "Archive",
+                    title: "Library",
                     symbol: "archivebox",
-                    help: "Archive (Command-Shift-A)",
+                    help: "Library (Command-L)",
                     action: onPresentArchive
                 )
 
@@ -389,28 +389,6 @@ struct HolySessionRosterView: View {
 
 }
 
-/// Observe discovery separately: an error must appear without a roster
-/// mutation, and each inspected host row must not invalidate the whole roster.
-private struct HolyLocalDiscoveryStatusView: View {
-    @ObservedObject var hosts: HolyHostsPresentation
-    let onPresentHosts: () -> Void
-
-    var body: some View {
-        if let error = hosts.activity(for: .local).error {
-            Button(action: onPresentHosts) {
-                Label("Local sync: \(error)", systemImage: "exclamationmark.triangle")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-            .help(error)
-            .accessibilityIdentifier("holy.local-discovery-error")
-        }
-    }
-}
-
 @MainActor
 enum HolySessionRosterOrdering {
     private static let cache = HolyRosterOrderingCache()
@@ -427,6 +405,10 @@ enum HolySessionRosterOrdering {
 
     static func primaryTitle(for session: HolySession) -> String {
         cache.key(for: session).primary
+    }
+
+    static func orderingKey(for session: HolySession) -> HolyRosterSortKey {
+        cache.key(for: session)
     }
 
     fileprivate static func makeSortKey(for session: HolySession) -> HolyRosterSortKey {
@@ -476,7 +458,8 @@ enum HolySessionRosterOrdering {
             return nil
         }
 
-        let url = URL(fileURLWithPath: directory).standardizedFileURL
+        let root = HolyMannaWorkerWorktrees.coordinates(directory)?.root ?? directory
+        let url = URL(fileURLWithPath: root).standardizedFileURL
         let target = parent ? url.deletingLastPathComponent() : url
         return target.lastPathComponent.holyRosterTrimmed.nilIfEmpty
     }
@@ -488,16 +471,94 @@ struct HolyRosterSection: Identifiable {
     let sessions: [HolySession]
     var accent: Color?
     var dimmed: Bool = false
+    var drawers: [UUID: HolyLeadWorkerDrawer] = [:]
+    var childIDs: Set<UUID> = []
+}
+
+struct HolyLeadWorkerDrawer {
+    let leadID: UUID
+    let workers: [HolySession]
+    let isOpen: Bool
+    let needsUser: Bool
+}
+
+/// Ephemeral workspace presentation, independent of layout changes and row
+/// recreation. Observation time belongs to roster admission, never rendering.
+struct HolyLeadWorkerDrawerState {
+    static let workerLaunchPeekDuration: TimeInterval = 213
+    private(set) var firstObservedAt: [UUID: Date] = [:]
+    private(set) var expanded: Set<UUID> = []
+    private(set) var collapsedAt: [UUID: Date] = [:]
+
+    mutating func observe(_ ids: Set<UUID>, at now: Date) {
+        firstObservedAt = firstObservedAt.filter { ids.contains($0.key) }
+        expanded.formIntersection(ids)
+        collapsedAt = collapsedAt.filter { ids.contains($0.key) }
+        for id in ids where firstObservedAt[id] == nil { firstObservedAt[id] = now }
+    }
+
+    /// Restarts one worker's peek, for a move the operator just made.
+    mutating func peek(_ worker: UUID, at now: Date) {
+        firstObservedAt[worker] = now
+    }
+
+    func launchPeeks(_ worker: UUID, under lead: UUID, at now: Date) -> Bool {
+        guard let birth = firstObservedAt[worker],
+              now.timeIntervalSince(birth) < Self.workerLaunchPeekDuration else { return false }
+        return collapsedAt[lead].map { birth > $0 } ?? true
+    }
+
+    func isVisible(_ worker: UUID, under lead: UUID, at now: Date, active: Bool, needsUser: Bool) -> Bool {
+        active || needsUser || expanded.contains(lead) || launchPeeks(worker, under: lead, at: now)
+    }
+
+    mutating func toggle(_ lead: UUID, isOpen: Bool, at now: Date) {
+        if isOpen {
+            expanded.remove(lead)
+            collapsedAt[lead] = now
+        } else {
+            expanded.insert(lead)
+        }
+    }
+
+    func nextExpiry(after now: Date) -> Date? {
+        firstObservedAt.values.map { $0.addingTimeInterval(Self.workerLaunchPeekDuration) }
+            .filter { $0 > now }.min()
+    }
 }
 
 /// Shared by rendering and post-kill selection, including triage and Today.
+/// A row whose kill is in flight is already gone from what the operator sees: the click answers at once, and a failed kill brings the row
+/// back at its own position because the store never moved it.
 @MainActor
 struct HolyRosterSections {
     let store: HolyWorkspaceStore
     let layout: HolyRosterLayout
+    /// The one pending row post-kill selection measures from; rendering
+    /// reveals none.
+    var revealing: UUID?
+    var now: Date?
+
+    static func agentGroups(
+        in sessions: [HolySession]
+    ) -> [(runtime: HolySessionRuntime, sessions: [HolySession])] {
+        HolySessionRuntime.rosterOrder.compactMap { runtime in
+            let matching = sessions.filter { $0.displayRuntime == runtime }
+            return matching.isEmpty ? nil : (runtime, matching)
+        }
+    }
+
+    private var ordered: [HolySession] {
+        let hidden = store.pendingRosterKills.subtracting(revealing.map { [$0] } ?? [])
+        let visible = hidden.isEmpty ? store.sessions : store.sessions.filter { !hidden.contains($0.id) }
+        return HolySessionRosterOrdering.orderedSessions(visible)
+    }
+
+    /// The Leads and workers these sections draw, for a row's own menu.
+    var parentage: HolyLeadParentage { HolyLeadParentage(ordered) }
 
     var sections: [HolyRosterSection] {
-        let ordered = HolySessionRosterOrdering.orderedSessions(store.sessions)
+        let ordered = self.ordered
         switch layout {
         case .classic:
             return runtimeSections(ordered)
@@ -505,6 +566,8 @@ struct HolyRosterSections {
             return triageSections(ordered)
         case .focus:
             return focusSections(ordered)
+        case .lead:
+            return leadSections(ordered)
         }
     }
 
@@ -554,6 +617,55 @@ struct HolyRosterSections {
         return result
     }
 
+    /// Remote paths are normalized lexically, never against this Mac's disk.
+    static func canonicalRepoRoot(_ path: String?) -> String? {
+        guard let path = path?.holyRosterTrimmed.nilIfEmpty else { return nil }
+        let root = (path as NSString).standardizingPath
+        if let range = root.range(of: "/.dev/worktrees/"), range.lowerBound != root.startIndex,
+           !root[range.upperBound...].isEmpty {
+            return String(root[..<range.lowerBound])
+        }
+        return root
+    }
+
+    private func leadSections(_ ordered: [HolySession]) -> [HolyRosterSection] {
+        let parentage = HolyLeadParentage(ordered)
+        let standalone = ordered.filter { !$0.isLeadSession && !HolyLeadParentage.isWorker($0) }
+        let active = Set(store.visiblePaneSlots.compactMap { $0?.id })
+            .union(store.selectedSessionID.map { [$0] } ?? [])
+        // The scheduled expiry invalidates the view; read wall time here so
+        // a roster update at the deadline cannot reuse an older minute tick.
+        let clock = now ?? .now
+        let state = store.workerDrawers
+        var leadRows: [HolySession] = []
+        var drawers: [UUID: HolyLeadWorkerDrawer] = [:]
+        var childIDs: Set<UUID> = []
+        for lead in parentage.leads {
+            leadRows.append(lead)
+            guard let matched = parentage.workersByLead[lead.id] else { continue }
+            let needsUser = Set(matched.filter {
+                [.needsUser, .conflict].contains(store.attentionPresentation(for: $0).kind)
+            }.map(\.id))
+            let peeking = Set(matched.filter { state.launchPeeks($0.id, under: lead.id, at: clock) }.map(\.id))
+            let expanded = state.expanded.contains(lead.id)
+            drawers[lead.id] = HolyLeadWorkerDrawer(leadID: lead.id, workers: matched,
+                isOpen: expanded || !peeking.isEmpty, needsUser: !needsUser.isEmpty)
+            let visible = matched.filter {
+                state.isVisible($0.id, under: lead.id, at: clock,
+                    active: active.contains($0.id) || revealing == $0.id, needsUser: needsUser.contains($0.id))
+            }
+            leadRows.append(contentsOf: visible)
+            childIDs.formUnion(visible.map(\.id))
+        }
+        let tiers = [
+            HolyRosterSection(id: "lead.leads", title: "Leads", sessions: leadRows, accent: HolyGhosttyTheme.leadAccent,
+                              drawers: drawers, childIDs: childIDs),
+            HolyRosterSection(id: "lead.workers", title: "Unassigned Workers", sessions: parentage.unassignedWorkers, accent: HolyGhosttyTheme.noteAccent),
+            HolyRosterSection(id: "lead.standalone", title: "Standalone", sessions: standalone),
+        ]
+        return tiers.filter { !$0.sessions.isEmpty }
+    }
+
 }
 
 enum HolyRosterLayout: String, CaseIterable, Identifiable {
@@ -561,6 +673,7 @@ enum HolyRosterLayout: String, CaseIterable, Identifiable {
     case classic
     case triage
     case focus
+    case lead
 
     var id: String { rawValue }
 
@@ -569,6 +682,16 @@ enum HolyRosterLayout: String, CaseIterable, Identifiable {
         case .classic: return "Classic"
         case .triage:  return "Triage"
         case .focus:   return "Focus"
+        case .lead:    return "Lead"
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .classic: return "By Agent"
+        case .triage: return "Triage"
+        case .focus: return "Pinned Today"
+        case .lead: return "Leads & Workers"
         }
     }
 
@@ -577,6 +700,7 @@ enum HolyRosterLayout: String, CaseIterable, Identifiable {
         case .classic: return "person.2"
         case .triage:  return "arrow.up.to.line"
         case .focus:   return "pin"
+        case .lead:    return "crown"
         }
     }
 
@@ -585,6 +709,7 @@ enum HolyRosterLayout: String, CaseIterable, Identifiable {
         case .classic: return "Grouped by agent, canonical status vocabulary"
         case .triage:  return "Lanes by status: what needs you floats up"
         case .focus:   return "Pinned Today sessions on top, the rest dimmed"
+        case .lead:    return "Workers nested under their own Lead, then unassigned and standalone sessions"
         }
     }
 }
@@ -794,7 +919,7 @@ private struct HolyRosterAgentSubheader: View {
 
 // MARK: - Roster Row
 
-private struct HolyRosterRow: View {
+struct HolyRosterRow: View {
     @ObservedObject var session: HolySession
     let primaryTitle: String
     let paneLabel: String?
@@ -807,7 +932,6 @@ private struct HolyRosterRow: View {
     var dimmed: Bool = false
     var compact: Bool = false
     let onSelect: () -> Void
-    let onMenuOpen: () -> Void
     let onAssignToPane: (Int) -> Void
     let isPaneZoomed: Bool
     let onTogglePaneZoom: () -> Void
@@ -822,11 +946,15 @@ private struct HolyRosterRow: View {
     let commandHeld: Bool
     let pointerInRoster: Bool
     let killPending: Bool
-    let killError: String?
-    let onInstantKill: () -> Void
+    /// The click that asked for the kill, when a pointer asked for it.
+    let onInstantKill: (NSEvent?) -> Void
     let onRename: (String) -> Void
     let onSetNote: (String?) -> Void
     let onSetFocus: (Bool) -> Void
+    var onSetLead: (Bool) -> Void = { _ in }
+    /// The Leads this worker can move under. Empty hides Assign to Lead.
+    var parentLeadChoices: [HolyLeadParentage.Choice] = []
+    var onSetParentLead: (String) -> Void = { _ in }
     var canMarkUnread: Bool = false
     var onMarkUnread: () -> Void = {}
 
@@ -905,13 +1033,19 @@ private struct HolyRosterRow: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .opacity(dimmed && !isSelected ? 0.45 : 1)
-        .onTapGesture(perform: onSelect)
+        .onTapGesture {
+            // A Command-click is a kill gesture or nothing; it never switches
+            // the session the operator is reading. The live event
+            // decides, because the rendered Command state can lag activation.
+            guard !HolyRosterCommandClick.isCommandHeld(event: NSApp.currentEvent, rendered: commandHeld) else {
+                return
+            }
+            onSelect()
+        }
         .overlay {
+            // Opening a row's menu acts on that row without selecting it.
             if !isRenaming && !isEditingNote {
-                HolyRowActionContextMenuOverlay(
-                    actions: rowActionMenuActions,
-                    onOpen: onMenuOpen
-                )
+                HolyRowActionContextMenuOverlay(actions: rowActionMenuActions)
             }
         }
     }
@@ -934,6 +1068,14 @@ private struct HolyRosterRow: View {
         actions.append(.item(session.isFocused ? "Unpin from Today" : "Pin to Today") {
             onSetFocus(!session.isFocused)
         })
+
+        actions.append(.item(session.isLeadSession ? "Unmark as Lead" : "Mark as Lead") {
+            onSetLead(!session.isLeadSession)
+        })
+
+        if let assign = HolyRowMenuAction.assignToLead(parentLeadChoices, onSelect: onSetParentLead) {
+            actions.append(assign)
+        }
 
         if canMarkUnread {
             actions.append(.item("Mark Unread") { onMarkUnread() })
@@ -1036,31 +1178,18 @@ private struct HolyRosterRow: View {
 
                 linkageMarker
 
+                leadBadge
+
                 Text(primaryTitle)
                     .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Color.white : HolyGhosttyTheme.textPrimary)
+                    .foregroundColor(isSelected ? .white : HolyGhosttyTheme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .help(primaryTitle)
             }
 
             if !compact {
                 noteLine
-            }
-
-            if let killError {
-                Text(killError)
-                    .font(.system(size: 9))
-                    .foregroundStyle(HolyGhosttyTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help(killError)
-            }
-
-            if let issue = session.remoteAttachmentIssue ?? session.metadataSyncIssue {
-                Label(issue, systemImage: "exclamationmark.triangle")
-                    .font(.system(size: 9))
-                    .foregroundStyle(HolyGhosttyTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help(issue)
             }
 
             if let paneLabel, !isEditingNote {
@@ -1100,29 +1229,50 @@ private struct HolyRosterRow: View {
     }
 
     @ViewBuilder
+    private var leadBadge: some View {
+        if session.isLeadSession {
+            Text("LEAD")
+                .font(.system(size: 8, weight: .bold, design: .rounded))
+                .foregroundStyle(HolyGhosttyTheme.leadAccent.opacity(isSelected ? 1 : 0.94))
+                .padding(.horizontal, 4.5)
+                .frame(height: 13)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(HolyGhosttyTheme.leadAccent.opacity(isSelected ? 0.22 : 0.13))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(HolyGhosttyTheme.leadAccent.opacity(isSelected ? 0.50 : 0.34), lineWidth: 0.5)
+                )
+                .help("Lead / Orchestrator session")
+        }
+    }
+
+    @ViewBuilder
     private var noteLine: some View {
+        let accent = session.isLeadSession ? HolyGhosttyTheme.leadAccent : HolyGhosttyTheme.noteAccent
         if isEditingNote {
             HStack(spacing: 5) {
                 Capsule(style: .continuous)
-                    .fill(HolyGhosttyTheme.noteAccent.opacity(isSelected ? 0.85 : 0.64))
+                    .fill(accent.opacity(isSelected ? 0.85 : 0.64))
                     .frame(width: 3, height: 11)
 
                 TextField("Session note", text: $noteDraft, onCommit: commitNote)
                     .textFieldStyle(.plain)
                     .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(HolyGhosttyTheme.noteAccent)
+                    .foregroundStyle(accent)
                     .focused($focusedEditField, equals: .note)
             }
             .padding(.leading, session.record.launchSpec.transport.isRemote ? 14 : 0)
         } else if let note = session.note {
             HStack(spacing: 5) {
                 Capsule(style: .continuous)
-                    .fill(HolyGhosttyTheme.noteAccent.opacity(isSelected ? 0.88 : 0.58))
+                    .fill(accent.opacity(isSelected ? 0.88 : 0.68))
                     .frame(width: 3, height: 11)
 
                 Text(note)
                     .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(HolyGhosttyTheme.noteAccent.opacity(isSelected ? 0.96 : 0.82))
+                    .foregroundStyle(accent.opacity(isSelected ? 0.98 : 0.88))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -1207,16 +1357,23 @@ private struct HolyRosterRow: View {
     }
 
     // Pinned ("Today") sessions carry a quiet warm wash so they stand out
-    // from the roster without shouting — emphasis by de-emphasizing the rest.
+    // from the roster without shouting; Lead sessions carry a distinct teal-mint
+    // wash and leading bar so the orchestrator is unmistakable at a glance.
     private var rowBackgroundColor: Color {
-        if isSelected { return HolyGhosttyTheme.halo.opacity(0.16) }
+        if isSelected {
+            return (session.isLeadSession ? HolyGhosttyTheme.leadAccent : HolyGhosttyTheme.halo).opacity(0.16)
+        }
+        if session.isLeadSession { return HolyGhosttyTheme.leadAccent.opacity(0.07) }
         if paneSlot != nil { return HolyGhosttyTheme.halo.opacity(0.035) }
         if session.isFocused { return HolyGhosttyTheme.halo.opacity(0.06) }
         return .clear
     }
 
     private var leadingAccentColor: Color {
-        if isSelected { return HolyGhosttyTheme.halo }
+        if isSelected {
+            return session.isLeadSession ? HolyGhosttyTheme.leadAccent : HolyGhosttyTheme.halo
+        }
+        if session.isLeadSession { return HolyGhosttyTheme.leadAccent.opacity(0.75) }
         if paneSlot != nil { return HolyGhosttyTheme.halo.opacity(0.68) }
         if session.isFocused { return HolyGhosttyTheme.halo.opacity(0.5) }
         return .clear
@@ -1236,7 +1393,7 @@ private struct HolyRosterRow: View {
         return "\(hours / 24)d"
     }
 
-    // The watcher eye (mn-f4d77b): a static mark, never a throbber, for a
+    // The watcher eye: a static mark, never a throbber, for a
     // session watching something on its own — an armed /loop wakeup or live
     // background shells reported by the runtime's own footer chrome. Motion
     // stays reserved for burning compute; a promise to wake is not burning.
@@ -1276,8 +1433,7 @@ private struct HolyRosterRow: View {
         }
     }
 
-    /// Erik 2026-08-10: the old 8.5pt textTertiary mark at 0.65 opacity was
-    /// invisible in practice. These glyphs exist to be noticed.
+    /// Attention glyphs must remain legible at their rendered size and opacity.
     private func trailingMark(_ systemName: String, help: String) -> some View {
         Image(systemName: systemName)
             .font(.system(size: 10, weight: .semibold))
@@ -1463,26 +1619,48 @@ enum HolyWaitingFreshness {
     }
 }
 
-private enum HolyRowMenuAction {
-    case item(String, isDestructive: Bool = false, action: () -> Void)
+enum HolyRowMenuAction {
+    case item(String, isDestructive: Bool = false, isChecked: Bool = false, action: () -> Void)
+    case submenu(String, [HolyRowMenuAction])
     case separator
+
+    /// Nil when there is no Lead to assign a worker to.
+    static func assignToLead(
+        _ choices: [HolyLeadParentage.Choice], onSelect: @escaping (String) -> Void
+    ) -> Self? {
+        guard !choices.isEmpty else { return nil }
+        return .submenu("Assign to Lead", choices.map { choice in
+            .item(choice.title, isChecked: choice.isCurrent) { onSelect(choice.token) }
+        } + [
+            .separator,
+            .item("Unassigned", isChecked: !choices.contains(where: \.isCurrent)) {
+                onSelect(HolyLeadParentage.unassignedToken)
+            },
+        ])
+    }
 }
 
-private class HolyRowActionMenuCoordinator: NSObject {
+class HolyRowActionMenuCoordinator: NSObject {
     var actions: [HolyRowMenuAction]
 
     init(actions: [HolyRowMenuAction]) {
         self.actions = actions
     }
 
-    func makeMenu() -> NSMenu {
+    func makeMenu() -> NSMenu { makeMenu(actions) }
+
+    private func makeMenu(_ actions: [HolyRowMenuAction]) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         for action in actions {
             switch action {
             case .separator:
                 menu.addItem(.separator())
-            case let .item(title, isDestructive, handler):
+            case let .submenu(title, children):
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.submenu = makeMenu(children)
+                menu.addItem(item)
+            case let .item(title, isDestructive, isChecked, handler):
                 let item = NSMenuItem(
                     title: title,
                     action: #selector(invoke(_:)),
@@ -1490,6 +1668,7 @@ private class HolyRowActionMenuCoordinator: NSObject {
                 )
                 item.target = self
                 item.representedObject = HolyRowMenuHandler(handler)
+                item.state = isChecked ? .on : .off
                 if isDestructive {
                     item.attributedTitle = NSAttributedString(
                         string: title,
@@ -1562,10 +1741,9 @@ private struct HolyRowActionMenuButton: NSViewRepresentable {
 
 private struct HolyRowActionContextMenuOverlay: NSViewRepresentable {
     let actions: [HolyRowMenuAction]
-    let onOpen: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(actions: actions, onOpen: onOpen)
+        Coordinator(actions: actions)
     }
 
     func makeNSView(context: Context) -> HolyRowContextMenuView {
@@ -1576,21 +1754,12 @@ private struct HolyRowActionContextMenuOverlay: NSViewRepresentable {
 
     func updateNSView(_ nsView: HolyRowContextMenuView, context: Context) {
         context.coordinator.actions = actions
-        context.coordinator.onOpen = onOpen
         nsView.coordinator = context.coordinator
     }
 
     final class Coordinator: HolyRowActionMenuCoordinator {
-        var onOpen: () -> Void
-
-        init(actions: [HolyRowMenuAction], onOpen: @escaping () -> Void) {
-            self.onOpen = onOpen
-            super.init(actions: actions)
-        }
-
         func menuForContextClick() -> NSMenu {
-            onOpen()
-            return makeMenu()
+            makeMenu()
         }
     }
 
@@ -1630,15 +1799,21 @@ private struct HolyRowActionContextMenuOverlay: NSViewRepresentable {
     }
 }
 
-/// Keeps the hit target in the orb's existing slot. AppKit owns the click so
-/// the enclosing SwiftUI row gesture cannot select the victim first.
+/// Keeps the orb's existing 18-point slot. AppKit owns the click so the
+/// enclosing SwiftUI row gesture cannot select the victim first, and the
+/// Command-click target is wider than the glyph: a click that
+/// misses the X by a few points kills instead of selecting.
 struct HolyRosterIndicator: View {
+    /// The handoff's forgiving target: the leading zone around the orb,
+    /// inside the row's own padding so it never reaches the title.
+    static let commandKillTargetSide: CGFloat = 26
+
     let attention: HolySessionAttentionPresentation
     let commandHeld: Bool
     let pointerInRoster: Bool
     let killPending: Bool
     let sessionTitle: String
-    let onKill: () -> Void
+    let onKill: (NSEvent?) -> Void
 
     var body: some View {
         Group {
@@ -1654,14 +1829,124 @@ struct HolyRosterIndicator: View {
             }
         }
         .frame(width: 18, height: 18)
+        .overlay {
+            // Present whether or not the X is drawn: the live click, not the
+            // rendered Command state, decides (see HolyRosterCommandKillZoneView).
+            HolyRosterCommandKillZone(isEnabled: !killPending, onKill: onKill)
+                .frame(width: Self.commandKillTargetSide, height: Self.commandKillTargetSide)
+        }
         .transaction { $0.animation = nil }
+    }
+}
+
+/// Whether a roster click carries Command. The click's own flags are the
+/// truth; the rendered state only answers when no pointer event is at hand.
+enum HolyRosterCommandClick {
+    static func isCommandHeld(event: NSEvent?, rendered: Bool) -> Bool {
+        guard let event, isPointerEvent(event) else { return rendered }
+        return event.modifierFlags.contains(.command)
+    }
+
+    /// A left-button press with Command and without Control (Control-click is
+    /// the context menu).
+    static func isKillClick(_ event: NSEvent) -> Bool {
+        event.type == .leftMouseDown
+            && event.modifierFlags.contains(.command)
+            && !event.modifierFlags.contains(.control)
+    }
+
+    private static func isPointerEvent(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+             .otherMouseDown, .otherMouseUp, .leftMouseDragged, .mouseMoved:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// Where and when a pointer kill landed, in the click's own window and clock.
+struct HolyRosterKillClick: Equatable {
+    /// A 220 ms collapse guard absorbs the second press of a double-click while allowing a
+    /// deliberate subsequent kill at the same position.
+    static let collapseCooldown: TimeInterval = 0.22
+    /// Hand drift between two presses of one gesture. Moving to another row
+    /// always travels farther: a row is at least 26 points tall.
+    static let samePointTolerance: CGFloat = 4
+
+    let windowNumber: Int
+    let locationInWindow: CGPoint
+    let timestamp: TimeInterval
+
+    init(windowNumber: Int, locationInWindow: CGPoint, timestamp: TimeInterval) {
+        self.windowNumber = windowNumber
+        self.locationInWindow = locationInWindow
+        self.timestamp = timestamp
+    }
+
+    init(event: NSEvent) {
+        self.init(windowNumber: event.windowNumber, locationInWindow: event.locationInWindow, timestamp: event.timestamp)
+    }
+
+    /// True when this click is the earlier kill's gesture again: same window,
+    /// the same point, inside the cooldown.
+    func repeatsCollapsedKill(_ earlier: Self) -> Bool {
+        let elapsed = timestamp - earlier.timestamp
+        let drift = hypot(
+            locationInWindow.x - earlier.locationInWindow.x,
+            locationInWindow.y - earlier.locationInWindow.y
+        )
+        return windowNumber == earlier.windowNumber
+            && elapsed >= 0 && elapsed < Self.collapseCooldown
+            && drift <= Self.samePointTolerance
+    }
+}
+
+private struct HolyRosterCommandKillZone: NSViewRepresentable {
+    let isEnabled: Bool
+    let onKill: (NSEvent?) -> Void
+
+    func makeNSView(context: Context) -> HolyRosterCommandKillZoneView {
+        HolyRosterCommandKillZoneView()
+    }
+
+    func updateNSView(_ zone: HolyRosterCommandKillZoneView, context: Context) {
+        zone.isEnabled = isEnabled
+        zone.onKill = onKill
+    }
+}
+
+/// Transparent to everything except a Command left-click inside it, which it
+/// keeps from the row's select gesture and turns into the kill.
+final class HolyRosterCommandKillZoneView: NSView {
+    var isEnabled = true
+    var onKill: (NSEvent?) -> Void = { _ in }
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let event = window?.currentEvent ?? NSApp.currentEvent else { return nil }
+        return claims(point, event: event) ? self : nil
+    }
+
+    /// `point` is in the superview's coordinates, as `hitTest(_:)` receives it.
+    func claims(_ point: NSPoint, event: NSEvent) -> Bool {
+        let local = superview.map { convert(point, from: $0) } ?? point
+        return isEnabled && bounds.contains(local) && HolyRosterCommandClick.isKillClick(event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, HolyRosterCommandClick.isKillClick(event) else { return }
+        onKill(event)
     }
 }
 
 private struct HolyRosterKillButton: NSViewRepresentable {
     let isEnabled: Bool
     let sessionTitle: String
-    let onKill: () -> Void
+    let onKill: (NSEvent?) -> Void
 
     func makeNSView(context: Context) -> HolyRosterKillButtonView {
         HolyRosterKillButtonView()
@@ -1676,7 +1961,7 @@ private struct HolyRosterKillButton: NSViewRepresentable {
 }
 
 final class HolyRosterKillButtonView: NSButton {
-    var onKill: () -> Void = {}
+    var onKill: (NSEvent?) -> Void = { _ in }
 
     init() {
         super.init(frame: .zero)
@@ -1699,12 +1984,12 @@ final class HolyRosterKillButtonView: NSButton {
         // Check the actual event as well as the rendered state: a release can
         // arrive before SwiftUI removes this view. Never fall through to select.
         guard isEnabled, event.type == .leftMouseDown, event.modifierFlags.contains(.command) else { return }
-        onKill()
+        onKill(event)
     }
 
     @objc private func killFromAccessibility() {
         guard isEnabled, NSEvent.modifierFlags.contains(.command) else { return }
-        onKill()
+        onKill(nil)
     }
 }
 
@@ -1986,10 +2271,6 @@ private struct HolyAgentStaticOrb: View {
     }
 }
 
-private extension HolySessionRuntime {
-    static let rosterOrder: [HolySessionRuntime] = [.claude, .codex, .opencode, .shell]
-}
-
 private extension String {
     var holyRosterTrimmed: String {
         trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2000,37 +2281,24 @@ private extension String {
     }
 }
 
-/// Four-way roster layout switcher — one tap, visible active state. Lives
-/// in the left rail's footer beside the pane buttons.
+/// A compact menu bookends the pane layout control across the session count.
 struct HolyRosterLayoutSwitcher: View {
-    @AppStorage("holy.workspace.rosterLayout.v1") private var rosterLayoutRaw = HolyRosterLayout.classic.rawValue
+    @AppStorage(HolyRosterLayout.defaultsKey) private var rosterLayoutRaw = HolyRosterLayout.classic.rawValue
 
     private var layout: HolyRosterLayout {
         HolyRosterLayout(rawValue: rosterLayoutRaw) ?? .classic
     }
 
     var body: some View {
-        HStack(spacing: 1) {
-            ForEach(HolyRosterLayout.allCases) { option in
-                let isActive = layout == option
-                Button {
-                    rosterLayoutRaw = option.rawValue
-                } label: {
-                    Image(systemName: option.symbol)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(isActive ? HolyGhosttyTheme.halo : HolyGhosttyTheme.textTertiary)
-                        .frame(width: 20, height: 18)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(isActive ? HolyGhosttyTheme.halo.opacity(0.16) : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("\(option.displayName) — \(option.helpText)")
-            }
+        HStack(spacing: 5) {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(HolyGhosttyTheme.textSecondary)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 7.5, weight: .bold))
+                .foregroundStyle(HolyGhosttyTheme.textTertiary)
         }
-        .padding(2)
+        .frame(width: 40, height: 24)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(HolyGhosttyTheme.bg)
@@ -2039,6 +2307,55 @@ struct HolyRosterLayoutSwitcher: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .stroke(HolyGhosttyTheme.borderActive, lineWidth: 0.5)
         )
+        .accessibilityHidden(true)
+        .overlay(HolyRosterLayoutMenuButton(layout: layout))
+    }
+
+    @MainActor
+    static func makeRosterLayoutMenu(defaults: UserDefaults = .standard) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let layout = HolyRosterLayout(rawValue: defaults.string(forKey: HolyRosterLayout.defaultsKey) ?? "") ?? .classic
+        for option in HolyRosterLayout.allCases {
+            let item = HolyBlockMenuItem(title: option.menuTitle) {
+                defaults.set(option.rawValue, forKey: HolyRosterLayout.defaultsKey)
+            }
+            item.image = nil
+            item.state = layout == option ? .on : .off
+            item.toolTip = option.helpText
+            menu.addItem(item)
+        }
+        return menu
+    }
+}
+
+/// The native button creates a fresh menu from the persisted choice on click.
+private struct HolyRosterLayoutMenuButton: NSViewRepresentable {
+    let layout: HolyRosterLayout
+
+    func makeNSView(context: Context) -> RosterButton {
+        let button = RosterButton()
+        button.title = ""
+        button.isBordered = false
+        button.setButtonType(.momentaryChange)
+        button.target = button
+        button.action = #selector(RosterButton.presentMenu(_:))
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        button.setContentHuggingPriority(.defaultLow, for: .vertical)
+        return button
+    }
+
+    func updateNSView(_ button: RosterButton, context: Context) {
+        button.setAccessibilityLabel("Roster layout: \(layout.menuTitle)")
+        button.toolTip = "Change roster layout"
+    }
+
+    final class RosterButton: NSButton {
+        @objc func presentMenu(_ sender: Any?) {
+            let menu = HolyRosterLayoutSwitcher.makeRosterLayoutMenu()
+            let top = isFlipped ? -menu.size.height - 4 : bounds.height + menu.size.height + 4
+            menu.popUp(positioning: nil, at: NSPoint(x: bounds.width - menu.size.width, y: top), in: self)
+        }
     }
 }
 
@@ -2074,6 +2391,48 @@ struct HolyInboxRosterButton: View {
         }
         .buttonStyle(HolyRosterActionButtonStyle())
         .foregroundStyle(isOpen ? HolyGhosttyTheme.halo : HolyGhosttyTheme.textSecondary)
-        .help("GitHub attention (⌘P)")
+        .help("GitHub attention (⌘I)")
+    }
+}
+
+final class HolyNewPullDownNSButton: NSButton {
+    weak var store: HolyWorkspaceStore?
+
+    @MainActor
+    func buildPullDownMenu() -> NSMenu? {
+        guard let store else { return nil }
+        return HolySessionMenuBuilder.makeNewPullDownMenu(from: store)
+    }
+
+    @objc func presentPullDownMenu(_ sender: Any?) {
+        guard let menu = buildPullDownMenu() else { return }
+        let origin = NSPoint(x: 0, y: isFlipped ? bounds.height + 2 : -2)
+        menu.popUp(positioning: nil, at: origin, in: self)
+    }
+}
+
+private struct HolyNewPullDownChevronButton: NSViewRepresentable {
+    @ObservedObject var store: HolyWorkspaceStore
+
+    func makeNSView(context: Context) -> HolyNewPullDownNSButton {
+        let button = HolyNewPullDownNSButton(frame: NSRect(x: 0, y: 0, width: 16, height: 22))
+        button.isBordered = false
+        button.bezelStyle = .regularSquare
+        button.imagePosition = .imageOnly
+        if let symbol = NSImage(
+            systemSymbolName: "chevron.down",
+            accessibilityDescription: "New Session Options"
+        )?.withSymbolConfiguration(.init(pointSize: 8, weight: .semibold)) {
+            button.image = symbol
+        }
+        button.contentTintColor = NSColor(HolyGhosttyTheme.textSecondary)
+        button.target = button
+        button.action = #selector(HolyNewPullDownNSButton.presentPullDownMenu(_:))
+        button.store = store
+        return button
+    }
+
+    func updateNSView(_ nsView: HolyNewPullDownNSButton, context: Context) {
+        nsView.store = store
     }
 }

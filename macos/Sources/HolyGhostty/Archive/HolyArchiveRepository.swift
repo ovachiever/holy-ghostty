@@ -409,6 +409,11 @@ struct HolyArchiveRepository: Sendable {
         )
     }
 
+    /// Top-level sessions already indexed on this Mac (children excluded).
+    func parentSessionCount() throws -> Int {
+        Int(try open(readOnly: true).scalarInt64("SELECT COUNT(*) FROM archive_sessions WHERE is_child = 0;"))
+    }
+
     func sessions(
         query: HolyArchiveSearchQuery? = nil,
         parentsOnly: Bool = false,
@@ -530,6 +535,7 @@ struct HolyArchiveRepository: Sendable {
             WHERE s.harness = ?
               AND s.project_path = ?
               AND s.is_child = 0
+              AND s.extra_json NOT LIKE ?
               AND ABS(COALESCE(s.timestamp_end, s.timestamp) - ?) <= ?
             ORDER BY
               ABS(COALESCE(s.timestamp_end, s.timestamp) - ?) ASC,
@@ -537,8 +543,12 @@ struct HolyArchiveRepository: Sendable {
               s.id ASC
             LIMIT ?;
             """,
+            // A conversation retained from agent-sessions has no provider
+            // transcript to resume, so it is never a restore candidate.
             bindings: [
-                .text(harness.rawValue), .text(projectPath), .double(near.timeIntervalSince1970),
+                .text(harness.rawValue), .text(projectPath),
+                .text("%\(HolyArchiveOrigin.retainedExtraFragment)%"),
+                .double(near.timeIntervalSince1970),
                 .double(window), .double(near.timeIntervalSince1970), .int64(Int64(max(0, limit))),
             ]
         ) { statement in
@@ -1157,6 +1167,10 @@ struct HolyArchiveRepository: Sendable {
 
     func saveChat(_ chat: HolyArchiveResearchChat) throws {
         let database = try open()
+        try saveChat(chat, in: database)
+    }
+
+    private func saveChat(_ chat: HolyArchiveResearchChat, in database: HolyDatabase) throws {
         try write(
             """
             INSERT INTO archive_research_chats(
@@ -1185,6 +1199,44 @@ struct HolyArchiveRepository: Sendable {
         citedSessionIDs: [String] = []
     ) throws -> HolyArchiveResearchMessage {
         let database = try open()
+        return try appendResearchMessage(
+            chatID: chatID, role: role, content: content, toolCallJSON: toolCallJSON,
+            toolOutputJSON: toolOutputJSON, citedSessionIDs: citedSessionIDs, in: database
+        )
+    }
+
+    /// The final answer and its provider cursor commit together. A crash or
+    /// failed write can leave evidence, but cannot publish an unfinished cursor.
+    func completeResearchTurn(
+        chat: HolyArchiveResearchChat, content: String, citedSessionIDs: [String]
+    ) throws -> HolyArchiveResearchMessage {
+        let database = try open()
+        var answer: HolyArchiveResearchMessage?
+        try database.withTransaction {
+            let message = try appendResearchMessage(
+                chatID: chat.id, role: .assistant, content: content, toolCallJSON: nil,
+                toolOutputJSON: nil, citedSessionIDs: citedSessionIDs, in: database
+            )
+            var completed = chat
+            completed.stateJSON = try HolyArchiveResearchCheckpoint.completing(
+                stateJSON: chat.stateJSON, messageID: message.id
+            )
+            try saveChat(completed, in: database)
+            answer = message
+        }
+        guard let answer else {
+            throw HolyArchiveResearchError.invalidResponse("The completed answer was not saved.")
+        }
+        return answer
+    }
+
+    // The existing message fields plus a shared connection for atomic completion.
+    // swiftlint:disable:next function_parameter_count
+    private func appendResearchMessage(
+        chatID: String, role: HolyArchiveMessageRole, content: String,
+        toolCallJSON: String?, toolOutputJSON: String?, citedSessionIDs: [String],
+        in database: HolyDatabase
+    ) throws -> HolyArchiveResearchMessage {
         let sequence = Int(try database.scalarInt64(
             "SELECT COALESCE(MAX(sequence), -1) + 1 FROM archive_research_messages WHERE chat_id = '\(Self.sqlLiteral(chatID))';"
         ))
@@ -1294,6 +1346,295 @@ struct HolyArchiveRepository: Sendable {
     func checkpointWAL() throws {
         let database = try open()
         try write("PRAGMA wal_checkpoint(PASSIVE);", table: "wal", verb: .checkpoint, in: database)
+    }
+
+    // MARK: agent-sessions import
+
+    func indexMeta(key: String) throws -> String? {
+        let database = try open(readOnly: true)
+        var value: String?
+        try database.query(
+            "SELECT value FROM archive_index_meta WHERE key = ? LIMIT 1;",
+            bindings: [.text(key)]
+        ) { statement in value = optionalText(statement, 0) }
+        return value
+    }
+
+    func setIndexMeta(key: String, value: String) throws {
+        let database = try open()
+        try write(
+            """
+            INSERT INTO archive_index_meta(key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
+            """,
+            bindings: [.text(key), .text(value), .double(Date.now.timeIntervalSince1970)],
+            table: "archive_index_meta", verb: .update, in: database
+        )
+    }
+
+    func indexRow(sessionID: String) throws -> HolyArchiveIndexRow? {
+        let database = try open(readOnly: true)
+        var row: HolyArchiveIndexRow?
+        try database.query(
+            "SELECT \(Self.indexRowColumns) FROM archive_sessions WHERE id = ? LIMIT 1;",
+            bindings: [.text(sessionID)]
+        ) { statement in row = Self.indexRow(from: statement) }
+        return row
+    }
+
+    /// The stored messages of several sessions in one read, each list in
+    /// stored order. The caller pages its ids; one statement binds them all.
+    func messages(sessionIDs: [String]) throws -> [String: [HolyArchiveMessage]] {
+        guard !sessionIDs.isEmpty else { return [:] }
+        let database = try open(readOnly: true)
+        let placeholders = Array(repeating: "?", count: sessionIDs.count).joined(separator: ",")
+        var rows: [String: [HolyArchiveMessage]] = [:]
+        try database.query(
+            """
+            SELECT id, session_id, role, content, timestamp, sequence
+            FROM archive_messages WHERE session_id IN (\(placeholders))
+            ORDER BY session_id, sequence, rowid;
+            """,
+            bindings: sessionIDs.map(HolyDatabaseBinding.text)
+        ) { statement in
+            let message = Self.message(from: statement)
+            rows[message.sessionID, default: []].append(message)
+        }
+        return rows
+    }
+
+    /// Sessions Holy holds only because agent-sessions retained them. They
+    /// have no provider file, so they are not evidence that a provider's
+    /// files were ever indexed.
+    func retainedSessionCount(harness: HolyArchiveHarness) throws -> Int {
+        let database = try open(readOnly: true)
+        var count = 0
+        try database.query(
+            "SELECT COUNT(*) FROM archive_sessions WHERE harness = ? AND extra_json LIKE ?;",
+            bindings: [.text(harness.rawValue), .text("%\(HolyArchiveOrigin.retainedExtraFragment)%")]
+        ) { statement in count = Int(sqlite3_column_int64(statement, 0)) }
+        return count
+    }
+
+    /// Records a predecessor's parent link only where the Archive has none.
+    /// A link Holy derived from a provider transcript is never replaced.
+    func adoptParentLinks(_ links: [(childID: String, parentID: String)]) throws -> Int {
+        guard !links.isEmpty else { return 0 }
+        let database = try open()
+        var adopted = 0
+        try database.withTransaction {
+            for link in links {
+                adopted += try write(
+                    """
+                    UPDATE archive_sessions SET parent_id = ?
+                    WHERE id = ? AND parent_id IS NULL AND id <> ?
+                      AND EXISTS (SELECT 1 FROM archive_sessions WHERE id = ?);
+                    """,
+                    bindings: [
+                        .text(link.parentID), .text(link.childID), .text(link.parentID), .text(link.parentID),
+                    ],
+                    table: "archive_sessions", verb: .update, in: database
+                )
+            }
+        }
+        return adopted
+    }
+
+    /// A title lands only on a session that has none, with the model and
+    /// time the predecessor recorded for it.
+    func importPredecessorSummaries(_ entries: [HolyArchivePredecessorSummary]) throws -> Int {
+        guard !entries.isEmpty else { return 0 }
+        let database = try open()
+        var imported = 0
+        try database.withTransaction {
+            for entry in entries {
+                try write(
+                    """
+                    INSERT OR IGNORE INTO archive_summaries(
+                        session_id, summary, model, content_hash, created_at
+                    )
+                    SELECT ?, ?, ?, ?, ?
+                    WHERE EXISTS (
+                        SELECT 1 FROM archive_sessions
+                        WHERE id = ? AND (summary IS NULL OR TRIM(summary) = '')
+                    );
+                    """,
+                    bindings: [
+                        .text(entry.sessionID), .text(entry.summary), .text(entry.model),
+                        .text(entry.contentHash),
+                        .double((entry.createdAt ?? .now).timeIntervalSince1970), .text(entry.sessionID),
+                    ],
+                    table: "archive_summaries", verb: .insert, in: database
+                )
+                imported += try write(
+                    """
+                    UPDATE archive_sessions SET summary = ?
+                    WHERE id = ? AND (summary IS NULL OR TRIM(summary) = '');
+                    """,
+                    bindings: [.text(entry.summary), .text(entry.sessionID)],
+                    table: "archive_sessions", verb: .update, in: database
+                )
+            }
+        }
+        return imported
+    }
+
+    func importPredecessorAnnotations(_ entries: [HolyArchivePredecessorAnnotation]) throws -> Int {
+        guard !entries.isEmpty else { return 0 }
+        let database = try open()
+        var imported = 0
+        try database.withTransaction {
+            for entry in entries {
+                let timestamp = entry.timestamp.timeIntervalSince1970
+                imported += try write(
+                    """
+                    INSERT INTO archive_annotations(session_id, timestamp, type, value, source)
+                    SELECT ?, ?, ?, ?, ?
+                    WHERE EXISTS (SELECT 1 FROM archive_sessions WHERE id = ?)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM archive_annotations
+                          WHERE session_id = ? AND timestamp = ? AND type = ? AND value = ? AND source = ?
+                      );
+                    """,
+                    bindings: [
+                        .text(entry.sessionID), .double(timestamp), .text(entry.kind.rawValue),
+                        .text(entry.value), .text(entry.source), .text(entry.sessionID),
+                        .text(entry.sessionID), .double(timestamp), .text(entry.kind.rawValue),
+                        .text(entry.value), .text(entry.source),
+                    ],
+                    table: "archive_annotations", verb: .insert, in: database
+                )
+            }
+        }
+        return imported
+    }
+
+    /// Inserts a predecessor chat and one batch of its messages. A chat the
+    /// Archive already holds is left as it is; a message lands only in the
+    /// chat that began at the same moment and only where no message sits,
+    /// so a continued chat keeps every row it gained in Holy.
+    func importPredecessorChat(
+        _ chat: HolyArchiveResearchChat,
+        messages: [HolyArchivePredecessorChatMessage]
+    ) throws -> (chatInserted: Bool, messagesInserted: Int) {
+        let database = try open()
+        var chatInserted = false
+        var messagesInserted = 0
+        let createdAt = chat.createdAt.timeIntervalSince1970
+        try database.withTransaction {
+            chatInserted = try write(
+                """
+                INSERT INTO archive_research_chats(
+                    id, title, created_at, updated_at, backend, model, state_json, metadata_json
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM archive_research_chats WHERE id = ?);
+                """,
+                bindings: [
+                    .text(chat.id), .text(chat.title), .double(createdAt),
+                    .double(chat.updatedAt.timeIntervalSince1970), .text(chat.backend), .text(chat.model),
+                    .text(chat.stateJSON), .text(chat.metadataJSON), .text(chat.id),
+                ],
+                table: "archive_research_chats", verb: .insert, in: database
+            ) == 1
+            for message in messages {
+                messagesInserted += try write(
+                    """
+                    INSERT INTO archive_research_messages(
+                        chat_id, sequence, role, content, tool_call_json,
+                        tool_output_json, cited_session_ids_json, created_at
+                    )
+                    SELECT ?, ?, ?, ?, ?, ?, ?, ?
+                    WHERE EXISTS (SELECT 1 FROM archive_research_chats WHERE id = ? AND created_at = ?)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM archive_research_messages WHERE chat_id = ? AND sequence = ?
+                      );
+                    """,
+                    bindings: [
+                        .text(chat.id), .int64(Int64(message.sequence)), .text(message.role),
+                        .text(message.content),
+                        message.toolCallJSON.map(HolyDatabaseBinding.text) ?? .null,
+                        message.toolOutputJSON.map(HolyDatabaseBinding.text) ?? .null,
+                        .text(message.citedSessionIDsJSON), .double(message.createdAt.timeIntervalSince1970),
+                        .text(chat.id), .double(createdAt), .text(chat.id), .int64(Int64(message.sequence)),
+                    ],
+                    table: "archive_research_messages", verb: .insert, in: database
+                )
+            }
+        }
+        return (chatInserted, messagesInserted)
+    }
+
+    /// A chat's stored rows with every column as written, for comparison
+    /// against the predecessor's.
+    func predecessorChatMessages(chatID: String) throws -> [HolyArchivePredecessorChatMessage] {
+        let database = try open(readOnly: true)
+        var rows: [HolyArchivePredecessorChatMessage] = []
+        try database.query(
+            """
+            SELECT sequence, role, content, tool_call_json, tool_output_json,
+                   cited_session_ids_json, created_at
+            FROM archive_research_messages WHERE chat_id = ? ORDER BY sequence;
+            """,
+            bindings: [.text(chatID)]
+        ) { statement in
+            rows.append(.init(
+                sequence: Int(sqlite3_column_int64(statement, 0)),
+                role: text(statement, 1),
+                content: text(statement, 2),
+                toolCallJSON: optionalText(statement, 3),
+                toolOutputJSON: optionalText(statement, 4),
+                citedSessionIDsJSON: text(statement, 5),
+                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 6))
+            ))
+        }
+        return rows
+    }
+
+    func importPredecessorSearchHistory(_ entries: [HolyArchivePredecessorSearch]) throws -> Int {
+        guard !entries.isEmpty else { return 0 }
+        let database = try open()
+        var imported = 0
+        try database.withTransaction {
+            for entry in entries {
+                let timestamp = entry.timestamp.timeIntervalSince1970
+                imported += try write(
+                    """
+                    INSERT INTO archive_search_history(
+                        query, result_count, top_session_ids_json, search_time_ms, timestamp
+                    )
+                    SELECT ?, ?, ?, ?, ?
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM archive_search_history
+                        WHERE query = ? AND timestamp = ? AND result_count = ?
+                    );
+                    """,
+                    bindings: [
+                        .text(entry.query), .int64(Int64(entry.resultCount)), .text(entry.topSessionIDsJSON),
+                        .double(entry.searchTimeMilliseconds), .double(timestamp),
+                        .text(entry.query), .double(timestamp), .int64(Int64(entry.resultCount)),
+                    ],
+                    table: "archive_search_history", verb: .insert, in: database
+                )
+            }
+        }
+        return imported
+    }
+
+    func holdsPredecessorSearch(_ entry: HolyArchivePredecessorSearch) throws -> Bool {
+        let database = try open(readOnly: true)
+        var held = false
+        try database.query(
+            """
+            SELECT 1 FROM archive_search_history
+            WHERE query = ? AND timestamp = ? AND result_count = ? AND top_session_ids_json = ? LIMIT 1;
+            """,
+            bindings: [
+                .text(entry.query), .double(entry.timestamp.timeIntervalSince1970),
+                .int64(Int64(entry.resultCount)), .text(entry.topSessionIDsJSON),
+            ]
+        ) { _ in held = true }
+        return held
     }
 
     private func open(readOnly: Bool = false) throws -> HolyDatabase {
@@ -1611,9 +1952,9 @@ enum HolyArchiveRepositoryError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .emptyAnnotation: "An archive annotation cannot be empty."
+        case .emptyAnnotation: "A library annotation cannot be empty."
         case let .incompleteStaging(expectedMessages, actualMessages, expectedChunks, actualChunks):
-            "Archive staging is incomplete: messages \(actualMessages)/\(expectedMessages), chunks \(actualChunks)/\(expectedChunks)."
+            "Library staging is incomplete: messages \(actualMessages)/\(expectedMessages), chunks \(actualChunks)/\(expectedChunks)."
         }
     }
 }

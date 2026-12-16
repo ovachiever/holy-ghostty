@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 import GhosttyKit
 import Testing
@@ -53,6 +54,7 @@ struct HolyHostLinkRendererTests {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let fixture = Process(), input = Pipe(), output = Pipe()
+        try #require(fcntl(input.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0)
         fixture.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         let terminfo = try #require(Bundle.main.resourceURL?.appendingPathComponent("terminfo"))
         #expect(FileManager.default.fileExists(atPath: terminfo.appendingPathComponent("78/xterm-ghostty").path))
@@ -61,23 +63,28 @@ struct HolyHostLinkRendererTests {
         fixture.standardInput = input
         fixture.standardOutput = output
         try fixture.run()
+        defer {
+            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
+            try? input.fileHandleForWriting.close()
+            if fixture.isRunning { fixture.terminate() }
+        }
         try input.fileHandleForReading.close()
         try output.fileHandleForWriting.close()
-        defer { try? input.fileHandleForWriting.close() }
         var line = Data()
         while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty {
             if byte == Data([10]) { break }
             line.append(byte)
         }
         let manifest = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        let route = try #require(manifest["route"] as? String)
         let config = try #require(manifest["config"] as? String)
         let scope = try #require(manifest["socket"] as? String)
-        let base = try HolyHostLinkLaunch.ssh(destination: "holy-p1-lab")
+        let base = try HolyHostLinkLaunch.ssh(destination: route)
         let registry = HolyHostLinkRegistry(launch: { _ in
             .init(executable: base.executable, arguments: ["-F", config] + base.arguments, source: base.source, digest: base.digest)
         })
-        let observation = try await registry.read(route: "holy-p1-lab", owner: "renderer-test", scopes: [scope], budgetMilliseconds: 10_000)
-        let evidence = try HolyHostLinkEvidence(route: "holy-p1-lab", observation: observation)
+        let observation = try await registry.read(route: route, owner: "renderer-test", scopes: [scope], budgetMilliseconds: 10_000)
+        let evidence = try HolyHostLinkEvidence(route: route, observation: observation)
         let identity = try #require(evidence.completePanes.first?.identity)
         // Keep the owned Unix socket within sockaddr_un's path budget even
         // when this suite is compiled from an isolated validation worktree.
@@ -90,7 +97,7 @@ struct HolyHostLinkRendererTests {
         let ghostty = Ghostty.App(configPath: temporaryConfig.temporaryFile.path)
         let app = try #require(ghostty.app)
         var spec = HolySessionLaunchSpec.interactiveTmuxShell()
-        spec.transport = .init(kind: .ssh, sshDestination: "holy-p1-lab")
+        spec.transport = .init(kind: .ssh, sshDestination: route)
         spec.tmux = .init(socketName: scope, sessionName: "preserved", createIfMissing: false, observedIdentity: identity)
         var sessions: [HolySession] = []
         var views: [(id: UUID, view: Ghostty.SurfaceView)] = []
@@ -114,7 +121,7 @@ struct HolyHostLinkRendererTests {
             var attached = Set<UUID>()
             for _ in 0..<150 {
                 for entry in views where !attached.contains(entry.id) {
-                    let state = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: entry.id)
+                    let state = try await registry.inspectViewer(route: route, identity: identity, viewer: entry.id)
                     if state["status"] == "attached" { attached.insert(entry.id) }
                 }
                 if attached.count == views.count { break }
@@ -128,12 +135,12 @@ struct HolyHostLinkRendererTests {
                 entry.view.surfaceModel?.sendKeyEvent(.init(key: .b, mods: [.ctrl]))
                 entry.view.surfaceModel?.sendKeyEvent(.init(key: .d, text: "d"))
                 for _ in 0..<100 {
-                    let state = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: entry.id)
+                    let state = try await registry.inspectViewer(route: route, identity: identity, viewer: entry.id)
                     if state["status"] == "prepared" { break }
                     ghostty.appTick()
                     try await Task.sleep(for: .milliseconds(50))
                 }
-                let state = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: entry.id)
+                let state = try await registry.inspectViewer(route: route, identity: identity, viewer: entry.id)
                 #expect(state["status"] == "prepared")
             }
             #expect(sessions.allSatisfy { !$0.paneAttachmentQueued && $0.remoteAttachmentIssue == nil })
@@ -142,17 +149,21 @@ struct HolyHostLinkRendererTests {
             views.removeAll()
             sessions.removeAll()
             await registry.release(owner: "renderer-test")
-            await registry.release(owner: "pane-pool:holy-p1-lab")
+            await registry.release(owner: "pane-pool:" + route)
             throw error
         }
         views.removeAll()
         sessions.removeAll()
         await registry.release(owner: "renderer-test")
-        await registry.release(owner: "pane-pool:holy-p1-lab")
+        await registry.release(owner: "pane-pool:" + route)
         pool.drain()
+        try input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
         try input.fileHandleForWriting.close()
-        fixture.waitUntilExit()
-        #expect(fixture.terminationStatus == 0)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while fixture.isRunning && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!fixture.isRunning && fixture.terminationStatus == 0)
         withExtendedLifetime(ghostty) {}
     }
 }

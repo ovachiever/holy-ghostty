@@ -16,10 +16,56 @@ struct HolyRestoreSheet: View {
     @State private var expandedOlderGroups: Set<HolyRestoreCrashGroupKey> = []
     @State private var expandedOlderHelperGroups: Set<HolyRestoreCrashGroupKey> = []
     @State private var clearOlderConfirmationPresented = false
+    @State private var historySearchText = ""
+    @State private var inspectedHistoryArchiveID: UUID?
+
+    static let historySectionAnchorID = "holy.restore.history-section"
 
     init(store: HolyWorkspaceStore) {
         self.store = store
         self.engine = store.restoreEngine
+    }
+
+    /// Archived sessions not already in the fresh or earlier crash batches,
+    /// ordered newest first.
+    var historySessions: [HolyArchivedSession] {
+        let engineIDs = Set(engine.rows.map(\.id))
+        return store.archivedSessions
+            .filter { !engineIDs.contains($0.id) }
+            .sorted { $0.archivedAt > $1.archivedAt }
+    }
+
+    private var filteredHistorySessions: [HolyArchivedSession] {
+        historySessions.filter { HolySessionHistorySheet.matchesSearch($0, query: historySearchText) }
+    }
+
+    enum SectionKind: Equatable {
+        case interrupted
+        case earlierInterruptions
+        case history
+    }
+
+    var hasAnySavedSessions: Bool {
+        !engine.rows.isEmpty || !historySessions.isEmpty
+    }
+
+    var emptyStateTitle: String? {
+        hasAnySavedSessions ? nil : "Nothing saved yet"
+    }
+
+    var visibleSectionKinds: [SectionKind] {
+        guard hasAnySavedSessions else { return [] }
+        var kinds: [SectionKind] = []
+        if !engine.freshRows.isEmpty {
+            kinds.append(.interrupted)
+        }
+        if engine.olderCount > 0 {
+            kinds.append(.earlierInterruptions)
+        }
+        if !historySessions.isEmpty || store.restoreScrollTarget == .history {
+            kinds.append(.history)
+        }
+        return kinds
     }
 
     var body: some View {
@@ -33,11 +79,13 @@ struct HolyRestoreSheet: View {
                     .fill(HolyGhosttyTheme.border)
                     .frame(height: 0.5)
 
-                if engine.rows.isEmpty {
+                HolyRestoreRunsSectionView(store: store)
+
+                if !hasAnySavedSessions {
                     HolyGhosttyEmptyStateView(
-                        title: "Nothing to restore",
-                        subtitle: "No interrupted sessions were found from the last cold boot.",
-                        symbol: "checkmark.seal"
+                        title: "Nothing saved yet",
+                        subtitle: "Interrupted and archived sessions appear here.",
+                        symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90"
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -58,7 +106,7 @@ struct HolyRestoreSheet: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Text("Session Restore")
+            Text("Restore")
                 .font(.system(size: 14, weight: .semibold, design: .rounded))
                 .foregroundStyle(HolyGhosttyTheme.halo)
 
@@ -88,15 +136,20 @@ struct HolyRestoreSheet: View {
     }
 
     /// Itemized rather than summed: the interrupted count is parents only,
-    /// so helpers get their own number instead of quietly disappearing from
-    /// a total the user could otherwise check against the row list.
+    /// so helpers, earlier interruptions, and history get their own numbers.
     private var headerCounts: String {
-        var parts = ["\(engine.interruptedCount) interrupted"]
+        var parts: [String] = []
+        if !engine.freshRows.isEmpty || engine.rows.isEmpty && historySessions.isEmpty {
+            parts.append("\(engine.interruptedCount) interrupted")
+        }
         if engine.freshHelperCount > 0 {
             parts.append("\(engine.freshHelperCount) helper\(engine.freshHelperCount == 1 ? "" : "s")")
         }
         if engine.olderCount > 0 {
-            parts.append("\(engine.olderCount) older")
+            parts.append("\(engine.olderCount) earlier")
+        }
+        if !historySessions.isEmpty {
+            parts.append("\(historySessions.count) in history")
         }
         return parts.joined(separator: " · ")
     }
@@ -115,31 +168,56 @@ struct HolyRestoreSheet: View {
     }
 
     private var rowList: some View {
-        ScrollView {
-            LazyVStack(spacing: 1) {
-                if !engine.freshRows.isEmpty {
-                    freshSectionHeader
-                    ForEach(engine.freshParentRows) { row in
-                        restoreRow(row, rank: HolyRestoreEngine.freshCrashRank)
+        ScrollViewReader { proxy in
+            ScrollView {
+                // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+                VStack(spacing: 1) {
+                    if !engine.freshRows.isEmpty {
+                        freshSectionHeader
+                        ForEach(engine.freshParentRows) { row in
+                            restoreRow(row, rank: HolyRestoreEngine.freshCrashRank)
+                        }
+                        helperSection(
+                            rows: engine.freshHelperRows,
+                            isExpanded: $freshHelpersExpanded,
+                            rank: HolyRestoreEngine.freshCrashRank
+                        )
                     }
-                    helperSection(
-                        rows: engine.freshHelperRows,
-                        isExpanded: $freshHelpersExpanded,
-                        rank: HolyRestoreEngine.freshCrashRank
-                    )
-                }
 
-                if engine.olderCount > 0 {
-                    olderSectionHeader
-                    ForEach(engine.olderCrashSections) { section in
-                        olderCrashSectionView(section)
+                    if engine.olderCount > 0 {
+                        olderSectionHeader
+                        ForEach(engine.olderCrashSections) { section in
+                            olderCrashSectionView(section)
+                        }
+                    }
+
+                    if !historySessions.isEmpty || store.restoreScrollTarget == .history {
+                        historySection
+                            .id(Self.historySectionAnchorID)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .scrollIndicators(.hidden)
+            .onAppear {
+                applyScrollTargetIfNeeded(using: proxy)
+            }
+            .onChange(of: store.restoreScrollRevision) { _ in
+                applyScrollTargetIfNeeded(using: proxy)
+            }
         }
-        .scrollIndicators(.hidden)
+    }
+
+    private func applyScrollTargetIfNeeded(using proxy: ScrollViewProxy) {
+        guard store.restoreScrollTarget == .history else { return }
+        if inspectedHistoryArchiveID == nil {
+            inspectedHistoryArchiveID = store.selectedArchivedSessionID
+        }
+        DispatchQueue.main.async {
+            proxy.scrollTo(Self.historySectionAnchorID, anchor: .top)
+        }
     }
 
     /// One crash event: a header naming when and how much, its parent rows,
@@ -312,11 +390,16 @@ struct HolyRestoreSheet: View {
                         + "\(Self.relativeTime(tick.occurredAt))."
                 )
             },
-            isBusy: engine.isRestoring,
+            isBusy: engine.isRestoring || engine.isPreflighting,
+            candidates: engine.availableCandidates(rowID: row.id),
             onToggleSelection: { engine.setSelected(!row.isSelected, rowID: row.id) },
-            onPickCandidate: { engine.pickCandidate(rowID: row.id, candidateID: $0) },
+            onPickCandidates: { engine.pickCandidates(rowID: row.id, candidateIDs: $0) },
             onRetry: { Task { await engine.retry(rowID: row.id) } },
-            onAttach: { Task { await engine.attach(rowID: row.id) } }
+            onAttach: { Task { await engine.attach(rowID: row.id) } },
+            onRekey: { expected, observed in
+                Task { await engine.rekey(rowID: row.id, expectedConversationID: expected, confirmed: observed) }
+            },
+            onRecreateShell: { Task { await engine.recreateShell(rowID: row.id) } }
         )
     }
 
@@ -361,7 +444,7 @@ struct HolyRestoreSheet: View {
     /// honest region total and carries the one destructive action.
     private var olderSectionHeader: some View {
         HStack(spacing: 8) {
-            Text("Older interruptions (\(engine.olderCount))")
+            Text("Earlier interruptions (\(engine.olderCount))")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(HolyGhosttyTheme.textTertiary)
                 .textCase(.uppercase)
@@ -372,7 +455,7 @@ struct HolyRestoreSheet: View {
             // Quiet by weight, danger by color: it sits in a header row, so
             // it must never outrank the restore actions below it, and it
             // must never be mistaken for one of them.
-            Button("Clear older interruptions…") { clearOlderConfirmationPresented = true }
+            Button("Clear earlier interruptions…") { clearOlderConfirmationPresented = true }
                 .buttonStyle(.plain)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(HolyGhosttyTheme.danger)
@@ -403,14 +486,131 @@ struct HolyRestoreSheet: View {
 
     private var clearOlderConfirmationTitle: String {
         engine.olderCount == 1
-            ? "Clear 1 older interruption?"
-            : "Clear \(engine.olderCount) older interruptions?"
+            ? "Clear 1 earlier interruption?"
+            : "Clear \(engine.olderCount) earlier interruptions?"
     }
 
     private var clearOlderConfirmationAction: String {
         engine.olderCount == 1
             ? "Clear 1 record"
             : "Clear \(engine.olderCount) records"
+    }
+
+    // MARK: - History section
+
+    @ViewBuilder
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("History (\(historySessions.count))")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                    .textCase(.uppercase)
+                    .tracking(0.5)
+
+                Spacer()
+
+                if !historySessions.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(HolyGhosttyTheme.textTertiary)
+
+                        TextField("Search history", text: $historySearchText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11))
+                            .foregroundStyle(HolyGhosttyTheme.textPrimary)
+
+                        if !historySearchText.isEmpty {
+                            Button {
+                                historySearchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .frame(width: 240)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(HolyGhosttyTheme.bgSurface)
+                    )
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.top, 12)
+            .padding(.bottom, 2)
+
+            if historySessions.isEmpty {
+                Text("No other archived sessions.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+            } else if filteredHistorySessions.isEmpty {
+                Text("No archived sessions match “\(historySearchText.trimmingCharacters(in: .whitespacesAndNewlines))”.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(filteredHistorySessions) { archived in
+                        let isInspected = inspectedHistoryArchiveID == archived.id
+                        VStack(alignment: .leading, spacing: 0) {
+                            RestoreHistoryRowView(
+                                archived: archived,
+                                isInspected: isInspected,
+                                onToggleInspect: {
+                                    if isInspected {
+                                        inspectedHistoryArchiveID = nil
+                                    } else {
+                                        inspectedHistoryArchiveID = archived.id
+                                        store.selectedArchivedSessionID = archived.id
+                                    }
+                                },
+                                onRelaunch: {
+                                    let isCrashCandidate = HolyWorkspaceStore.isCrashRestoreCandidate(archived)
+                                    store.relaunch(archived)
+                                    if !isCrashCandidate {
+                                        store.restorePresented = false
+                                    }
+                                },
+                                onDelete: {
+                                    if isInspected {
+                                        inspectedHistoryArchiveID = nil
+                                    }
+                                    store.deleteArchive(archived)
+                                }
+                            )
+
+                            if isInspected {
+                                HolyArchivedSessionDetailContent(
+                                    store: store,
+                                    archived: archived,
+                                    onDismissSheet: { store.restorePresented = false }
+                                )
+                                .padding(14)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(HolyGhosttyTheme.bgElevated.opacity(0.85))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(HolyGhosttyTheme.border, lineWidth: 0.5)
+                                )
+                                .padding(.top, 2)
+                                .padding(.bottom, 6)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Footer
@@ -431,22 +631,30 @@ struct HolyRestoreSheet: View {
 
             Spacer()
 
-            // Deliberately NOT disabled while preflight is still running:
-            // rows whose checks finished are restorable immediately, and
-            // rows still checking are skipped honestly (blocked state) and
-            // restorable once ready. A slow resolver must never hold rows
-            // that are already verified hostage.
-            Button("Restore All (\(engine.interruptedCount), headless)") {
-                Task { await engine.restoreAll() }
+            if engine.selectedCount > 0 && engine.selectedCount != engine.interruptedCount && engine.interruptedCount > 0 {
+                Button("Restore All (\(engine.interruptedCount))") {
+                    Task { await engine.restoreAll() }
+                }
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+                .disabled(engine.isRestoring)
+                .opacity(engine.isRestoring ? 0.45 : 1)
             }
-            .buttonStyle(HolyGhosttyActionButtonStyle())
-            .disabled(engine.isRestoring || engine.interruptedCount == 0)
 
-            Button("Restore Selected (\(engine.selectedCount))") {
-                Task { await engine.restoreSelected() }
+            if engine.selectedCount > 0 {
+                Button("Restore Selected (\(engine.selectedCount))") {
+                    Task { await engine.restoreSelected() }
+                }
+                .buttonStyle(HolyGhosttyProminentButtonStyle())
+                .disabled(engine.isRestoring)
+                .opacity(engine.isRestoring ? 0.45 : 1)
+            } else {
+                Button("Restore All (\(engine.interruptedCount))") {
+                    Task { await engine.restoreAll() }
+                }
+                .buttonStyle(HolyGhosttyProminentButtonStyle())
+                .disabled(engine.isRestoring || engine.interruptedCount == 0)
+                .opacity(engine.isRestoring || engine.interruptedCount == 0 ? 0.45 : 1)
             }
-            .buttonStyle(HolyGhosttyProminentButtonStyle())
-            .disabled(engine.isRestoring || engine.selectedCount == 0)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -464,17 +672,120 @@ struct HolyRestoreSheet: View {
         }.count
 
         var parts: [String] = []
-        if restored > 0 { parts.append("\(restored) restored") }
+        let shells = engine.rows.filter { if case .shellRecreated = $0.phase { return true }; return false }.count
+        let existing = engine.rows.filter { if case .existingAttached = $0.phase { return true }; return false }.count
+        let pending = engine.rows.filter { if case .unconfirmed = $0.phase { return true }; return false }.count
+        if restored > 0 { parts.append("\(restored) conversations restored") }
+        if existing > 0 { parts.append("\(existing) existing attached") }
+        if shells > 0 { parts.append("\(shells) shells recreated") }
+        if pending > 0 { parts.append("\(pending) unconfirmed") }
         if failed > 0 { parts.append("\(failed) failed — retry available") }
         if engine.lastRestoreSkippedCount > 0 {
             parts.append(
-                "\(engine.lastRestoreSkippedCount) skipped — not restorable until their checks pass"
+                "\(engine.lastRestoreSkippedCount) skipped — pick a conversation or recreate shell"
             )
         }
         if parts.isEmpty {
-            return "Selected sessions attach; Restore All recreates them headless."
+            return engine.rows.isEmpty
+                ? "Select a history row to inspect, relaunch, or delete it."
+                : "Selected sessions attach; Restore All recreates them headless."
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+private struct RestoreHistoryRowView: View {
+    let archived: HolyArchivedSession
+    let isInspected: Bool
+    let onToggleInspect: () -> Void
+    let onRelaunch: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Button(action: onToggleInspect) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: isInspected ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                        .frame(width: 10)
+
+                    HolyGhosttyStatusDot(color: phaseColor)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(archived.title)
+                                .font(.system(size: 12, weight: isInspected ? .semibold : .medium))
+                                .foregroundStyle(HolyGhosttyTheme.textPrimary)
+                                .lineLimit(1)
+
+                            Text(archived.runtime.displayName)
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                        .fill(HolyGhosttyTheme.bgSurface)
+                                )
+
+                            if let recoveryLabel = HolySessionHistorySheet.recoveryStateLabel(for: archived) {
+                                Text(recoveryLabel)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(recoveryLabel == "Interrupted"
+                                        ? HolyGhosttyTheme.warning
+                                        : HolyGhosttyTheme.danger)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill((recoveryLabel == "Interrupted"
+                                                ? HolyGhosttyTheme.warning
+                                                : HolyGhosttyTheme.danger).opacity(0.12))
+                                    )
+                            }
+                        }
+
+                        Text(archived.workingDirectoryDisplay)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+
+                        Text("\(archived.primarySignal?.headline ?? archived.phase.displayName) · \(archived.archivedAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.system(size: 10))
+                            .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(HolyWorkspaceStore.isCrashRestoreCandidate(archived) ? "Restore" : archived.relaunchActionTitle, action: onRelaunch)
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+
+            Button("Delete", action: onDelete)
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isInspected ? HolyGhosttyTheme.bgSurface : HolyGhosttyTheme.bgElevated.opacity(0.6))
+        )
+    }
+
+    private var phaseColor: Color {
+        switch archived.phase {
+        case .active:       return HolyGhosttyTheme.success
+        case .working:      return HolyGhosttyTheme.accent
+        case .waitingInput: return HolyGhosttyTheme.warning
+        case .completed:    return HolyGhosttyTheme.success
+        case .failed:       return HolyGhosttyTheme.danger
+        }
     }
 }
 
@@ -496,12 +807,16 @@ private struct RestoreRowView: View {
     let batchHue: Color
     let lineageTicks: [RestoreLineageTickDisplay]
     let isBusy: Bool
+    let candidates: [HolyRestoreResolveCandidate]
     let onToggleSelection: () -> Void
-    let onPickCandidate: (String) -> Void
+    let onPickCandidates: ([String]) -> Bool
     let onRetry: () -> Void
     let onAttach: () -> Void
+    let onRekey: (String, HolyRestoreLiveIdentity) -> Void
+    let onRecreateShell: () -> Void
 
     @State private var pickerPresented = false
+    @State private var rekeyConfirmation: HolyRestoreRowState?
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
@@ -571,6 +886,14 @@ private struct RestoreRowView: View {
                     .foregroundStyle(statusColor)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
+                if row.selectedCandidateIDs.count > 1 {
+                    Text(row.siblingLaunchError ?? (row.phase == .ready
+                        ? "\(row.selectedCandidateIDs.count - 1) additional conversations will open as sibling sessions."
+                        : "\(row.launchedSiblings.count) of \(row.selectedCandidateIDs.count - 1) sibling launches requested."))
+                        .font(.system(size: 10))
+                        .foregroundStyle(row.siblingLaunchError == nil ? HolyGhosttyTheme.textSecondary : HolyGhosttyTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Spacer(minLength: 8)
@@ -603,32 +926,66 @@ private struct RestoreRowView: View {
         case .preflighting, .restoring:
             ProgressView()
                 .controlSize(.small)
+        case .unconfirmed:
+            Button("Check Again", action: onRetry)
+                .buttonStyle(HolyGhosttyActionButtonStyle())
+                .disabled(isBusy)
         case .failed:
             Button("Retry", action: onRetry)
                 .buttonStyle(HolyGhosttyActionButtonStyle())
                 .disabled(isBusy)
-        case .restored(attached: false):
+        case .restored(attached: false), .existingAttached(attached: false), .shellRecreated(attached: false):
             Button("Attach", action: onAttach)
                 .buttonStyle(HolyGhosttyActionButtonStyle())
                 .disabled(isBusy)
-        case .restored(attached: true):
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(HolyGhosttyTheme.success)
+        case .restored(attached: true), .existingAttached(attached: true), .shellRecreated(attached: true):
+            if row.siblingLaunchError != nil {
+                Button("Retry Siblings", action: onRetry)
+                    .buttonStyle(HolyGhosttyActionButtonStyle())
+                    .disabled(isBusy)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(HolyGhosttyTheme.success)
+            }
         case .pending, .ready:
-            if case let .ambiguous(candidates) = row.state {
-                Button("Pick…") { pickerPresented = true }
+            if case .rekeyRequired = row.state {
+                Button("Re-key…") { rekeyConfirmation = row.state }
+                    .buttonStyle(HolyGhosttyActionButtonStyle())
+                    .disabled(isBusy)
+                    .confirmationDialog("Replace the live conversation?", isPresented: .init(
+                        get: { rekeyConfirmation != nil }, set: { if !$0 { rekeyConfirmation = nil } }
+                    ), titleVisibility: .visible) {
+                        if case let .rekeyRequired(expected, observed) = rekeyConfirmation {
+                            Button("Replace and Resume Saved Conversation", role: .destructive) {
+                                onRekey(expected, observed)
+                            }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        if case let .rekeyRequired(expected, observed) = rekeyConfirmation {
+                            Text("This stops the live \(observed.runtime.displayName) conversation \(observed.conversationID) and resumes the saved conversation \(expected). Unsubmitted input and running work in this pane will be lost. Holy will recheck the pane before replacing it.")
+                        }
+                    }
+            } else if !candidates.isEmpty {
+                Button(row.selectedCandidateIDs.isEmpty ? "Pick…" : "Change…") { pickerPresented = true }
                     .buttonStyle(HolyGhosttyActionButtonStyle())
                     .disabled(isBusy)
                     .popover(isPresented: $pickerPresented, arrowEdge: .bottom) {
                         CandidatePicker(
                             rowTitle: row.archived.title,
                             rowNote: row.noteDisplay,
-                            candidates: candidates
-                        ) { candidateID in
-                            pickerPresented = false
-                            onPickCandidate(candidateID)
+                            candidates: candidates,
+                            initialSelection: row.selectedCandidateIDs
+                        ) { candidateIDs in
+                            let accepted = onPickCandidates(candidateIDs)
+                            if accepted { pickerPresented = false }
+                            return accepted
                         }
                     }
+            } else if case .missingHistory = row.state {
+                Button("Recreate Shell", action: onRecreateShell)
+                    .buttonStyle(HolyGhosttyActionButtonStyle())
+                    .disabled(isBusy)
             } else if case .alreadyRestored = row.state {
                 Button("Attach", action: onAttach)
                     .buttonStyle(HolyGhosttyActionButtonStyle())
@@ -640,6 +997,12 @@ private struct RestoreRowView: View {
     /// One honest line combining the preflight verdict and lifecycle phase.
     private var statusLine: String {
         switch row.phase {
+        case let .unconfirmed(reason):
+            return "Unconfirmed: \(reason)"
+        case let .existingAttached(attached):
+            return attached ? "Attached to the existing session." : "Existing session available to attach."
+        case let .shellRecreated(attached):
+            return attached ? "Intentional shell recreated and attached." : "Intentional shell recreated."
         case let .failed(reason):
             return reason
         case .restoring:
@@ -647,14 +1010,11 @@ private struct RestoreRowView: View {
         case .preflighting, .pending:
             return "Checking…"
         case let .restored(attached):
-            // The argv is the identity: we launched `--resume <exact id>` as
-            // an argument array, so the resumed conversation IS that id. No
-            // re-resolve happens, and nothing here claims one did.
             if case let .exactResume(providerSessionID) = row.state {
                 let shortID = String(providerSessionID.prefix(8))
                 return attached
-                    ? "Restored and attached — resumed conversation \(shortID)…"
-                    : "Restored headless — resumed conversation \(shortID)…, attach when ready."
+                    ? "Native conversation \(shortID)… confirmed and attached."
+                    : "Native conversation \(shortID)… confirmed; attach when ready."
             }
             return attached
                 ? "Restored and attached."
@@ -666,16 +1026,20 @@ private struct RestoreRowView: View {
         switch row.state {
         case let .exactResume(providerSessionID):
             return "Exact resume — conversation \(String(providerSessionID.prefix(8)))…"
-        case let .ambiguous(candidates):
-            return "\(candidates.count) conversations match — pick the one to resume."
+        case .ambiguous:
+            return candidates.isEmpty
+                ? "Matching conversations are already selected or running elsewhere."
+                : "\(candidates.count) conversations match. Pick one or more to resume."
         case .shellOnly:
             return "Shell only — recreates the directory and command. Processes and scrollback are gone."
         case .missingHistory:
             return "No conversation history found — offers a shell-only recreate, not a resume."
         case .wrongHost:
-            return "Remote session — restore is local-only for now."
+            return "The execution host is unresolved."
         case .alreadyRestored:
             return "Already live — restoring adopts the existing session."
+        case let .rekeyRequired(expected, observed):
+            return "Live conversation \(observed.conversationID) differs from saved \(expected). Re-key requires confirmation."
         case let .conflict(reason):
             return reason
         case let .blocked(reason):
@@ -687,8 +1051,10 @@ private struct RestoreRowView: View {
         switch row.phase {
         case .failed:
             return HolyGhosttyTheme.danger
-        case .restored:
+        case .restored, .existingAttached, .shellRecreated:
             return HolyGhosttyTheme.success
+        case .unconfirmed:
+            return HolyGhosttyTheme.warning
         case .restoring, .preflighting:
             return HolyGhosttyTheme.accent
         case .pending, .ready:
@@ -702,7 +1068,7 @@ private struct RestoreRowView: View {
             return HolyGhosttyTheme.warning
         case .shellOnly, .missingHistory:
             return HolyGhosttyTheme.accent
-        case .wrongHost, .conflict, .blocked:
+        case .wrongHost, .conflict, .blocked, .rekeyRequired:
             return HolyGhosttyTheme.danger
         }
     }
@@ -749,12 +1115,15 @@ private struct CandidatePicker: View {
     let rowTitle: String
     let rowNote: String?
     let candidates: [HolyRestoreResolveCandidate]
-    let onPick: (String) -> Void
+    let initialSelection: [String]
+    let onPick: ([String]) -> Bool
+    @State private var selection: [String] = []
+    @State private var selectionError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Which conversation was this session running?")
+                Text("Choose conversations to restore")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(HolyGhosttyTheme.textPrimary)
 
@@ -768,11 +1137,24 @@ private struct CandidatePicker: View {
                 }
             }
 
+            Text("The first choice keeps this session's title, notes and pins. Additional choices open as separate sessions in the same folder.")
+                .font(.system(size: 10))
+            Text("Matches can be a parent thread and its fork. Restoring both may duplicate conversation history. Compare previews and timestamps.")
+                .font(.system(size: 10))
+                .foregroundStyle(HolyGhosttyTheme.warning)
+
             ForEach(candidates) { candidate in
                 Button {
-                    onPick(candidate.id)
+                    if selection.contains(candidate.id) {
+                        selection.removeAll { $0 == candidate.id }
+                    } else {
+                        selection.append(candidate.id)
+                    }
+                    selectionError = nil
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
+                        Text(selection.first == candidate.id ? "✓ Primary: keeps session identity" : (selection.contains(candidate.id) ? "✓ Sibling session" : "Select conversation"))
+                            .font(.system(size: 10, weight: .medium))
                         Text(candidate.preview.isEmpty ? "(no first prompt)" : candidate.preview)
                             .font(.system(size: 11))
                             .foregroundStyle(HolyGhosttyTheme.textPrimary)
@@ -792,9 +1174,24 @@ private struct CandidatePicker: View {
                 }
                 .buttonStyle(.plain)
             }
+            if let selectionError {
+                Text(selectionError).font(.system(size: 10)).foregroundStyle(HolyGhosttyTheme.danger)
+            }
+            Button("Use \(selection.count) \(selection.count == 1 ? "Conversation" : "Conversations")") {
+                if !onPick(selection) {
+                    selectionError = "A choice is no longer available. Review the remaining conversations."
+                }
+            }
+            .disabled(selection.isEmpty)
+            Text("This saves your choices. Restore Selected starts the sessions.")
+                .font(.system(size: 10)).foregroundStyle(HolyGhosttyTheme.textSecondary)
         }
         .padding(12)
         .frame(width: 380)
+        .onAppear { selection = initialSelection }
+        .onChange(of: candidates) { available in
+            selection.removeAll { id in !available.contains { $0.id == id } }
+        }
     }
 
     private func endDateText(_ candidate: HolyRestoreResolveCandidate) -> String {
@@ -808,7 +1205,7 @@ private struct CandidatePicker: View {
 /// Bar above the workspace after a cold boot: states this reboot's
 /// interrupted count and offers the restore sheet as its one primary
 /// action. Never launches anything itself. The mount pads below the
-/// transparent-titlebar strip (mn-9a6145 D5a: flush to the top, the native
+/// transparent-titlebar strip (flush to the top, the native
 /// tab bar covered everything but the trailing button); the warning tint
 /// and accent edge keep it findable in a stressed glance.
 struct HolyRestoreBanner: View {

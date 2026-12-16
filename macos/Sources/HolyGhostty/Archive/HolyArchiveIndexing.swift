@@ -419,12 +419,18 @@ actor HolyArchiveIndexer {
                     uniquingKeysWith: { _, latest in latest }
                 )
                 let byID = Dictionary(uniqueKeysWithValues: indexed.map { ($0.sessionID, $0) })
-                let hasBacklog = files.count > indexed.count
+                // Sessions retained from agent-sessions have no file here, so
+                // they say nothing about how many of these files are indexed.
+                let retained = try repository.retainedSessionCount(harness: provider.harness)
+                let hasBacklog = files.count > indexed.count - retained
                 for file in files {
                     let mtime = try provider.modificationDate(for: file)
-                    if let cutoff, !hasBacklog, mtime < cutoff { continue }
                     let known = byPath[file.path] ?? byID[file.deletingPathExtension().lastPathComponent]
-                    if let known, mtime <= known.indexedAt { continue }
+                    let needsBackfill = known.map { provider.needsTranscriptBackfill(for: file, existing: $0) } ?? false
+                    if !needsBackfill {
+                        if let cutoff, !hasBacklog, mtime < cutoff { continue }
+                        if let known, mtime <= known.indexedAt { continue }
+                    }
                     work.append(.init(provider: provider, path: file, existing: known))
                 }
             } catch {
@@ -474,7 +480,11 @@ actor HolyArchiveIndexer {
             do {
                 let mtime = try provider.modificationDate(for: path)
                 let existing = byCanonicalPath[HolyArchiveFilePath.canonical(path)]
-                if let existing, HolyArchiveFileTime.matches(mtime, existing.fileMTime) { continue }
+                if let existing,
+                   !provider.needsTranscriptBackfill(for: path, existing: existing),
+                   HolyArchiveFileTime.matches(mtime, existing.fileMTime) {
+                    continue
+                }
                 work.append(.init(provider: provider, path: path, existing: existing))
             } catch {
                 receipt.failures.append("\(path.path): \(error.localizedDescription)")
@@ -517,13 +527,13 @@ actor HolyArchiveIndexer {
             do {
                 try repository.ensureDeletionIndexes()
             } catch {
-                receipt.failures.append("Archive deletion index: \(error.localizedDescription)")
+                receipt.failures.append("Library deletion index: \(error.localizedDescription)")
             }
         }
         for (position, item) in work.enumerated() {
             if Task.isCancelled {
                 completedAllWork = false
-                receipt.failures.append("Archive ingest paused after \(position) of \(work.count) sessions.")
+                receipt.failures.append("Library ingest paused after \(position) of \(work.count) sessions.")
                 break
             }
             let provider = item.provider
@@ -538,12 +548,7 @@ actor HolyArchiveIndexer {
                 guard var (session, messages) = try provider.parseSession(at: path) else { continue }
                 messages = synthesizedMessages(for: session, ifEmpty: messages)
                 messages = Self.storageMessages(sessionID: session.id, messages: messages)
-                session.firstPrompt = Self.indexPreview(session.firstPrompt, prefixCount: 200)
-                session.lastPrompt = Self.indexPreview(session.lastPrompt, prefixCount: 2_000)
-                session.lastResponse = Self.indexPreview(session.lastResponse, prefixCount: 500)
-                session.messageCount = messages.count
-                session.turnCount = messages.filter { $0.role == .user }.count
-                session.autoTags = HolyArchiveTagger.tags(session: session, messages: messages)
+                Self.applyStorageDerivations(to: &session, messages: messages)
                 session.resumeCommand = provider.resumeCommand(for: session)
                 session.indexedAt = .now
                 let chunks = metadataOnly ? [] : HolyArchiveChunker.chunks(session: session, messages: messages)
@@ -590,9 +595,9 @@ actor HolyArchiveIndexer {
                     : try repository.replaceProjectStats(projectPaths: touchedProjectPaths)
             }
         } catch {
-            receipt.failures.append("Archive finishing: \(error.localizedDescription)")
+            receipt.failures.append("Library finishing: \(error.localizedDescription)")
         }
-        await progress?(.init(phase: .finishing, completed: work.count, total: work.count, detail: "Archive ready"))
+        await progress?(.init(phase: .finishing, completed: work.count, total: work.count, detail: "Library ready"))
         if completedAllWork { try? repository.clearIndexProgress() }
         try? repository.checkpointWAL()
         receipt.elapsedMilliseconds = Date().timeIntervalSince(started) * 1000
@@ -806,11 +811,70 @@ actor HolyArchiveIndexer {
         return String(value.prefix(prefixCount)) + "..."
     }
 
+    /// What a session row keeps of its first prompt, last prompt and last
+    /// response; the stored messages hold the rest. The first and last widths
+    /// are agent-sessions' own (index/indexer.py), which the Archive's list
+    /// and detail panes were transcribed against.
+    static let firstPromptPreviewCharacters = 200
+    static let lastPromptPreviewCharacters = 2_000
+    static let lastResponsePreviewCharacters = 500
+
+    /// The fields every stored session derives from its messages, whether a
+    /// provider file or a retained store supplied them.
+    static func applyStorageDerivations(to session: inout HolyArchiveSession, messages: [HolyArchiveMessage]) {
+        session.firstPrompt = indexPreview(session.firstPrompt, prefixCount: firstPromptPreviewCharacters)
+        session.lastPrompt = indexPreview(session.lastPrompt, prefixCount: lastPromptPreviewCharacters)
+        session.lastResponse = indexPreview(session.lastResponse, prefixCount: lastResponsePreviewCharacters)
+        session.messageCount = messages.count
+        session.turnCount = messages.filter { $0.role == .user }.count
+        session.autoTags = HolyArchiveTagger.tags(session: session, messages: messages)
+    }
+
+    struct RetainedPublishReceipt: Equatable, Sendable {
+        var rowsWritten = 0
+        var messagesWritten = 0
+        var chunksWritten = 0
+        var embeddingsKept = 0
+    }
+
+    /// The publish half of ingest for a session whose messages come from a
+    /// retained store, not a provider file: the same chunker, digest, pacing
+    /// and staged atomic publish as a parsed transcript. A chunk whose text a
+    /// stored embedding already describes keeps that vector; no model is
+    /// asked for anything.
+    func publishRetained(
+        session: HolyArchiveSession,
+        messages: [HolyArchiveMessage],
+        reusableEmbeddings: [String: HolyArchiveReusableEmbedding]
+    ) async throws -> RetainedPublishReceipt {
+        var chunks = HolyArchiveChunker.chunks(session: session, messages: messages)
+        var kept = 0
+        for index in chunks.indices {
+            guard let reusable = reusableEmbeddings[chunks[index].content] else { continue }
+            chunks[index].embedding = reusable.vector
+            chunks[index].embeddingModel = reusable.model
+            kept += 1
+        }
+        let outcome = try await persist(
+            session: session,
+            messages: messages,
+            chunks: chunks,
+            existing: try repository.indexRow(sessionID: session.id),
+            metadataOnly: false
+        )
+        return .init(
+            rowsWritten: outcome.rowsWritten,
+            messagesWritten: outcome.messagesWritten,
+            chunksWritten: outcome.chunksWritten,
+            embeddingsKept: kept
+        )
+    }
+
     /// Provider message IDs are only session-scoped in real stores. Forked
     /// Claude and Codex sessions can legitimately repeat them, while Archive's
     /// message primary key is global. Namespace by the stable owning session
     /// and sequence before chunk references are built.
-    private static func storageMessages(
+    static func storageMessages(
         sessionID: String,
         messages: [HolyArchiveMessage]
     ) -> [HolyArchiveMessage] {

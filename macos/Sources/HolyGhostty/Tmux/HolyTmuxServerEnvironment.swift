@@ -48,7 +48,7 @@ enum HolyTmuxServerEnvironment {
     static func showEnvironmentCommand(socketName: String?, variable: String) -> Command {
         var tmuxArguments = ["tmux"]
         if let socketName = socketName?.holyServerEnvironmentTrimmed.nilIfEmpty {
-            tmuxArguments += ["-L", socketName]
+            tmuxArguments += HolyTmuxSource.arguments(socketName)
         }
         tmuxArguments += ["show-environment", "-g", variable]
         let script = "unset TMUX TMUX_PANE TMUX_TMPDIR; "

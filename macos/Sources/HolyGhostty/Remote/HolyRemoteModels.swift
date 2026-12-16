@@ -8,6 +8,12 @@ struct HolyRemoteHostRecord: Codable, Equatable, Identifiable {
     var createdAt: Date
     var updatedAt: Date
     var lastDiscoveredAt: Date?
+    /// Per-refresh evidence from the roster and previous observations; not configuration.
+    var knownTmuxSources: Set<String> = []
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, sshDestination, tmuxSocketName, createdAt, updatedAt, lastDiscoveredAt
+    }
 
     init(
         id: UUID = UUID(),
@@ -39,7 +45,7 @@ struct HolyRemoteHostRecord: Codable, Equatable, Identifiable {
 
     var tmuxSummary: String {
         let socketName = tmuxSocketName?.holyTrimmed.nilIfEmpty
-        return socketName.map { "tmux -L \($0)" } ?? "Automatic: default tmux + holy"
+        return socketName.map { "tmux \($0.hasPrefix("/") ? "-S" : "-L") \($0)" } ?? "Automatic: available user tmux sources"
     }
 
     func normalized() -> HolyRemoteHostRecord {
@@ -48,7 +54,7 @@ struct HolyRemoteHostRecord: Codable, Equatable, Identifiable {
             ?? normalizedDestination.nilIfEmpty
             ?? "Machine"
 
-        return .init(
+        var result = Self(
             id: id,
             label: normalizedLabel,
             sshDestination: normalizedDestination,
@@ -57,28 +63,12 @@ struct HolyRemoteHostRecord: Codable, Equatable, Identifiable {
             updatedAt: updatedAt,
             lastDiscoveredAt: lastDiscoveredAt
         )
+        result.knownTmuxSources = knownTmuxSources
+        return result
     }
 }
 
-/// Inventory progress is independent of runtime classification. Every known
-/// session already has a row, including while its details are still loading.
-struct HolyHostsDiscoveryProgress: Equatable {
-    var inspectedSocketCount = 0
-    let socketCount: Int
-    var coreInventoryOnly = false
-    var lastSuccessAt: Date?
-    var isStale = false
-    var linkStatus: String?
-    var failure: String?
-    var journalIssue: String?
-    var scopeIssues: [String: String] = [:]
-    var observedSocketNames: Set<String> = []
-    /// Sessions the census listed on the servers it reached, and how many of
-    /// them this refresh has inspected. Progress alone: the rows are already
-    /// on screen, so counting never has to move one.
-    var detailCount = 0
-    var inspectedDetailCount = 0
-
+extension HolyHostsDiscoveryProgress {
     /// Only a successful census may replace rows for its own namespace.
     /// Refresh start, a failed sibling, and an all-failed refresh retain rows.
     ///
@@ -89,6 +79,10 @@ struct HolyHostsDiscoveryProgress: Equatable {
         let observedIDs = Set(observed.map(\.id))
         let retained = previous.filter {
             !observedSocketNames.contains($0.tmuxSocketName ?? "default") && !observedIDs.contains($0.id)
+        }.map { row in
+            var row = row
+            row.isStale = row.isStale || isStale || failure != nil || scopeIssues[row.tmuxSocketName ?? "default"] != nil
+            return row
         }
         let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let current = observed.map { row in
@@ -100,35 +94,6 @@ struct HolyHostsDiscoveryProgress: Equatable {
         return (retained + current).holySorted(by: \.id, <)
     }
 
-    var inventoryComplete: Bool { inspectedSocketCount == socketCount }
-
-    func summary(sessionCount: Int, isBusy: Bool, error: String?) -> String {
-        inventorySummary(sessionCount: sessionCount, isBusy: isBusy, error: error)
-            + (journalIssue.map { " " + $0 } ?? "")
-            + (scopeIssues.isEmpty ? "" : " Unavailable tmux servers: " + HolyHostLinkHostsAdapter.describe(scopeIssues) + ".")
-    }
-
-    private func inventorySummary(sessionCount: Int, isBusy: Bool, error: String?) -> String {
-        if coreInventoryOnly {
-            let age = lastSuccessAt.map { " Last observation: \($0.formatted(date: .omitted, time: .standard))." } ?? ""
-            if let reason = failure ?? error {
-                return "Showing \(sessionCount) retained sessions. Inventory incomplete: \(reason).\(age)"
-            }
-            if isStale { return "Showing \(sessionCount) retained sessions. \(linkStatus ?? "Inventory is stale.")\(age)" }
-            return "\(sessionCount) tmux sessions. Session list is current.\(age)"
-        }
-        let count = "Showing \(sessionCount) of \(sessionCount) discovered so far."
-        if let error {
-            return "\(count) Discovery incomplete. \(error)"
-        }
-        if isBusy {
-            let phase = inventoryComplete
-                ? "Reading session details."
-                : "Inventory incomplete: checked \(inspectedSocketCount) of \(socketCount) tmux servers."
-            return "\(count) \(phase)"
-        }
-        return sessionCount == 1 ? "1 tmux session discovered" : "\(sessionCount) tmux sessions discovered"
-    }
 }
 
 /// The badge and the rendered groups consume exactly the same row set.
@@ -146,7 +111,7 @@ struct HolyHostsSessionList {
 
     init(_ sessions: [HolyDiscoveredTmuxSession]) {
         let grouped = Dictionary(grouping: sessions, by: \.runtime)
-        let order: [HolySessionRuntime?] = [.claude, .codex, .opencode, .shell, nil]
+        let order = HolySessionRuntime.optionalRosterOrder
         groups = order.compactMap { runtime in
             guard let rows = grouped[runtime], !rows.isEmpty else { return nil }
             return Group(runtime: runtime, sessions: rows.holySorted(by: { ($0.hostsDisplayTitle, $0.id) }, { lhs, rhs in
@@ -192,8 +157,12 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
     let attachedClientCount: Int
     let windowCount: Int
     let discoveredAt: Date
+    /// Kernel PID reported by the local socket census, not a session or pane PID.
+    var serverPID: Int32?
     var liveIdentity: HolyHostLinkSessionIdentity?
     var isMetadataComplete = true
+    /// Presentation only. Never supplies lifecycle or attachment authority.
+    var isStale = false
     /// Set on a census row that carries the details an earlier inspection of
     /// the same session found. Never drawn: it only says where the details
     /// came from, so a row nobody ever inspected has nothing to hand on.
@@ -205,7 +174,7 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
     /// session Holy made, the live path is where its board, its git state
     /// and its name are. Read as one field, a shell created at the umbrella
     /// and moved into a project reported the umbrella, and its board link
-    /// stopped there (mn-8993cd). Never drawn.
+    /// stopped there. Never drawn.
     var launchWorkingDirectory: String?
 
     var id: String {
@@ -243,8 +212,10 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
         )
         copy.synchronizedMetadata = synchronizedMetadata
         copy.hasHolySessionOptions = hasHolySessionOptions
+        copy.serverPID = serverPID
         copy.liveIdentity = liveIdentity
         copy.isMetadataComplete = isMetadataComplete
+        copy.isStale = isStale
         copy.remembersInspection = remembersInspection
         copy.launchWorkingDirectory = launchWorkingDirectory
         return copy
@@ -299,13 +270,14 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
         )
         // A remote census reads the synchronized registers itself; a local
         // census does not, so only the inspection knows them.
-        merged.synchronizedMetadata = synchronizedMetadata == .empty
+        merged.synchronizedMetadata = liveIdentity == nil && synchronizedMetadata == .empty
             ? previous.synchronizedMetadata : synchronizedMetadata
         // The inspector and the census decide this differently. The row keeps
         // the inspector's answer, the one it already shows.
         merged.hasHolySessionOptions = previous.hasHolySessionOptions
         merged.liveIdentity = liveIdentity
         merged.isMetadataComplete = false
+        merged.isStale = isStale
         merged.remembersInspection = true
         // The census reads the creation register itself; an inspection
         // prints only where the pane is.
@@ -367,7 +339,16 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
 
     /// Inferred presentation metadata is not proof of Holy ancestry.
     var hasHolyProvenance: Bool {
-        sessionName.hasPrefix("holy-") || hasHolySessionOptions
+        sessionName.hasPrefix("holy-") || Self.isMannaWorkerSessionName(sessionName) || hasHolySessionOptions
+    }
+
+    static func isMannaWorkerSessionName(_ sessionName: String) -> Bool {
+        sessionName.holyTrimmed.range(of: "^manna-worker-mn-[0-9a-f]{6}(?:-[0-9a-f]+)?$",
+                                     options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    static func isHolyManagedWorkerSession(_ sessionName: String) -> Bool {
+        isMannaWorkerSessionName(sessionName) || sessionName.holyTrimmed.hasPrefix("holy-worker-")
     }
 
     var shouldHideFromDiscovery: Bool {
@@ -539,6 +520,9 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
 
     private var usableExplicitTitle: String? {
         guard let title = normalizedTitle,
+              !(HolyMannaWorkerWorktrees.coordinates(workingDirectory ?? "") != nil
+                && HolyTmuxSessionTitle.isMannaWorkerPlaceholder(title)
+                && synchronizedMetadata.title?.updatedAtMilliseconds == nil),
               !Self.isGeneratedDefaultTitle(title),
               !Self.isInternalHolyTmuxTitle(title),
               !Self.isLocalMachineTitle(title),
@@ -553,6 +537,11 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
     private var projectTitleForDefaultSession: String? {
         guard usableExplicitTitle == nil else {
             return nil
+        }
+
+        if let directory = workingDirectory, let root = HolyMannaWorkerWorktrees.coordinates(directory)?.root {
+            let name = URL(fileURLWithPath: root).lastPathComponent
+            return Self.displayName(fromPathComponent: name) ?? name
         }
 
         if let gitSummary {
@@ -670,7 +659,7 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
             .joined(separator: " ")
     }
 
-    private static func displayName(fromPathComponent component: String) -> String? {
+    static func displayName(fromPathComponent component: String) -> String? {
         let normalized = component
             .holyTrimmed
             .replacingOccurrences(of: "_", with: " ")
@@ -740,7 +729,7 @@ struct HolyDiscoveredTmuxSession: Equatable, Identifiable {
 
     var tmuxServerSummary: String {
         if let tmuxSocketName = tmuxSocketName?.holyTrimmed.nilIfEmpty {
-            return "tmux -L \(tmuxSocketName)"
+            return "tmux \(tmuxSocketName.hasPrefix("/") ? "-S" : "-L") \(tmuxSocketName)"
         }
 
         return "Default tmux server"

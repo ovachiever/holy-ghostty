@@ -6,13 +6,41 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import signal
 import subprocess
 import time
+import uuid
 
 
 def private_file(path):
     return open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
+def test_home_environment(test_home, search_path):
+    test_home.mkdir(mode=0o700)
+    # Discover tooling before isolating HOME. Keep the command's directory,
+    # not its symlink target, so PATH still contains an entry named agent-do.
+    paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    agent_do = shutil.which("agent-do", path=search_path)
+    if agent_do is not None:
+        directory = os.path.dirname(os.path.abspath(agent_do))
+        paths = [directory] + [path for path in paths if path != directory]
+    test_path = os.pathsep.join(paths)
+    # Owned login profiles expose only the selected tooling directory and the
+    # baseline PATH, without reading the user's startup files.
+    for profile in (".zprofile", ".profile"):
+        with private_file(test_home / profile) as stream:
+            stream.write("export PATH=" + shlex.quote(test_path) + "\n")
+    return {
+        "HOME": str(test_home), "CFFIXED_USER_HOME": str(test_home), "ZDOTDIR": str(test_home),
+        "XDG_CONFIG_HOME": str(test_home / ".config"), "XDG_CACHE_HOME": str(test_home / ".cache"),
+        "XDG_STATE_HOME": str(test_home / ".local/state"), "AGENT_DO_HOME": str(test_home / ".agent-do"),
+        "CODEX_HOME": str(test_home / ".codex"), "HOLY_CODEX_HOME": str(test_home / ".codex"),
+        "CLAUDE_CONFIG_DIR": str(test_home / ".claude"),
+        "PATH": test_path,
+    }
 
 
 def json_lines(path):
@@ -118,6 +146,17 @@ def main():
     environment = os.environ.copy()
     environment["TEST_RUNNER_HOLY_TEST_PASTEBOARD_AUDIT_PATH"] = str(audit_path)
     environment["HOLY_TEST_PASTEBOARD_AUDIT_PATH"] = str(audit_path)
+    state_directory = output / "state"
+    state_directory.mkdir(mode=0o700)
+    test_run_id = str(uuid.uuid4())
+    with private_file(state_directory / ".holy-test-run") as marker:
+        marker.write(test_run_id + "\n")
+    for key, value in {"HOLY_TEST_STATE_DIRECTORY": str(state_directory), "HOLY_TEST_RUN_ID": test_run_id}.items():
+        environment[key] = value
+        environment["TEST_RUNNER_" + key] = value
+    test_home = state_directory / "home"
+    for key, value in test_home_environment(test_home, environment.get("PATH", "")).items():
+        environment["TEST_RUNNER_" + key] = value
     baseline = frontmost()
     baseline_info = subprocess.check_output(
         ["/usr/bin/lsappinfo", "info", "-only", "name,bundleID", baseline], text=True

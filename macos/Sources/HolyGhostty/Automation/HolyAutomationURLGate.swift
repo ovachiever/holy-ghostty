@@ -12,9 +12,9 @@ import OSLog
 /// opted in, refused again when the URL carries a command and commands were
 /// not separately allowed, refused when any value is shaped like an
 /// injection, and even then it only ever asks: a session exists only after
-/// the confirmation sheet's non-default button is clicked (mn-e9f9a9). tmux
+/// the confirmation sheet's non-default button is clicked. tmux
 /// session and socket names are held to a strict allowlist on top of that,
-/// as defense in depth behind the builder's quoting (mn-e6e3d0).
+/// as defense in depth behind the builder's quoting.
 enum HolyAutomationURLGate {
     struct Policy: Equatable, Sendable {
         var allowSpawnURL: Bool
@@ -230,7 +230,7 @@ enum HolyAutomationURLGate {
         return nil
     }
 
-    // MARK: - tmux names (mn-e6e3d0)
+    // MARK: - tmux names
 
     /// ASCII letters, digits, `_`, and `-`. A session name becomes a tmux
     /// target (`-t name`), where `:` separates session from window and `.`

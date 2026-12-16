@@ -339,9 +339,15 @@ extension HolyHostLinkProcessTests {
         let first = HolyHostLinkRegistry(policy: policy, launch: { _ in launch })
         let second = HolyHostLinkRegistry(policy: policy, launch: { _ in launch })
         do {
-            try fixture.hook(["codex", "working", "user-prompt", "real-thread"])
-            try fixture.hook(["codex", "finished", "turn-finished", "turn-1", "real-thread"])
-            try fixture.hook(["codex", "needs-user", "permission", "real-thread"])
+            try fixture.prepareProducer()
+            try await fixture.hook(["codex", "working", "user-prompt", "real-thread"])
+            try await fixture.hook(["codex", "finished", "turn-finished", "turn-1", "real-thread"])
+            try await fixture.hook(["codex", "needs-user", "permission", "real-thread"])
+            let owner = try fixture.tmux(["display-message", "-p", "-t", "preserved", "#{@holy_hook_owner_v1}"])
+            let fields = owner.components(separatedBy: "|")
+            try #require(fields.count == 8)
+            let panePID = try fixture.tmux(["display-message", "-p", "-t", "preserved", "#{pane_pid}"])
+            #expect(fields[1] == "codex" && fields[4] == panePID && fields[5] == panePID && fields[7] == "real-thread")
             let original = try await fixture.read(first, owner: "hosts", journal: false)
             async let hosts = fixture.read(first, owner: "hosts", journal: false)
             async let monitor = fixture.read(first, owner: "monitor", journal: true)
@@ -380,7 +386,8 @@ extension HolyHostLinkProcessTests {
 
             // The exact shipped hook generator continues persisting with both
             // viewers gone. Clear only the fixture register, then reattach.
-            try fixture.hook(["codex", "finished", "turn-finished", "turn-2", "real-thread"])
+            try await fixture.hook(["codex", "finished", "turn-finished", "turn-2", "real-thread"])
+            #expect(try fixture.tmux(["display-message", "-p", "-t", "preserved", "#{@holy_hook_owner_v1}"]) == owner)
             let savedFinish = try fixture.tmux(["display-message", "-p", "-t", "preserved", "#{@holy_agent_last_finished_v1}"])
             _ = try fixture.tmux(["set-option", "-pq", "-t", "preserved", "@holy_agent_last_finished_v1", ""])
             let restored = try await fixture.eventually(first) { value in
@@ -425,7 +432,7 @@ extension HolyHostLinkProcessTests {
 }
 
 final class MonitoringSSHFixture: @unchecked Sendable {
-    let route = "holy-p1-lab"
+    let route: String
     let process: Process
     let input: Pipe
     let folder: URL
@@ -437,6 +444,7 @@ final class MonitoringSSHFixture: @unchecked Sendable {
     init() throws {
         process = Process()
         input = Pipe()
+        try #require(fcntl(input.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0)
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         process.arguments = ["-B", URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("ssh_fixture.py").path]
@@ -453,6 +461,7 @@ final class MonitoringSSHFixture: @unchecked Sendable {
         }
         try output.fileHandleForReading.close()
         let manifest = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        route = try #require(manifest["route"] as? String)
         config = try #require(manifest["config"] as? String)
         socket = try #require(manifest["socket"] as? String)
         log = try #require(manifest["log"] as? String)
@@ -503,11 +512,60 @@ final class MonitoringSSHFixture: @unchecked Sendable {
 
     func tmux(_ arguments: [String]) throws -> String { try run(tmuxPath, ["-L", socket] + arguments) }
 
-    func hook(_ arguments: [String]) throws {
-        let pane = try tmux(["display-message", "-p", "-t", "preserved", "#{pane_id}"])
-        let address = try tmux(["display-message", "-p", "-t", "preserved", "#{socket_path},#{pid},0"])
-        _ = try run("/bin/sh", [folder.appendingPathComponent("producer.sh").path] + arguments,
-                    extra: ["TMUX": address, "TMUX_PANE": pane, "HOLY_AGENT_STATE_TTY": folder.appendingPathComponent("osc").path])
+    /// Match the native producer fixture used by HolyHostStateTestFixture:
+    /// a compiled provider-named parent supplies real pane/terminal ancestry.
+    /// This exercises the shipped hook, not an actual model-provider session.
+    func prepareProducer() throws {
+        let native = folder.appendingPathComponent("codex")
+        let source = native.appendingPathExtension("c")
+        try """
+        #include <unistd.h>
+        #include <sys/wait.h>
+        #include <errno.h>
+        int main(int argc, char **argv) {
+            if (argc < 2) return 64;
+            pid_t child = fork();
+            if (child < 0) return 71;
+            if (child == 0) { argv[0] = "/bin/sh"; execv(argv[0], argv); _exit(127); }
+            int status;
+            while (waitpid(child, &status, 0) < 0) { if (errno != EINTR) return 71; }
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        }
+        """.write(to: source, atomically: true, encoding: .utf8)
+        _ = try run("/usr/bin/cc", [source.path, "-o", native.path])
+        let command = ["/usr/bin/env", "HOLY_HOST_STATE_DATABASE=" + folder.appendingPathComponent("host.sqlite3").path,
+                       "HOLY_AGENT_STATE_TTY=" + folder.appendingPathComponent("osc").path, native.path, "-s"]
+            .map(HolyHostStateMirror.quote).joined(separator: " ")
+        _ = try tmux(["respawn-pane", "-k", "-t", "preserved", "exec " + command])
+    }
+
+    func hook(_ arguments: [String]) async throws {
+        let request = folder.appendingPathComponent(UUID().uuidString)
+        let status = request.appendingPathExtension("status")
+        let output = request.appendingPathExtension("output")
+        let quote = HolyHostStateMirror.quote
+        let command = (["/bin/sh", folder.appendingPathComponent("producer.sh").path] + arguments)
+            .map(quote).joined(separator: " ")
+        try """
+        \(command) < /dev/null > \(quote(output.path)) 2>&1
+        printf '%s' $? > \(quote(status.path + ".tmp"))
+        mv \(quote(status.path + ".tmp")) \(quote(status.path))
+        """.write(to: request, atomically: true, encoding: .utf8)
+        // Keep the same native parent alive across every event and detach.
+        // Send only the script path, below the terminal's input-line limit.
+        _ = try tmux(["send-keys", "-t", "preserved", "-l", "/bin/sh " + quote(request.path)])
+        _ = try tmux(["send-keys", "-t", "preserved", "Enter"])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while !FileManager.default.fileExists(atPath: status.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let evidence = (try? String(contentsOf: output, encoding: .utf8)) ?? "No producer output"
+        guard FileManager.default.fileExists(atPath: status.path) else {
+            throw HolyHostLinkFailure(code: "producer_fixture_timeout", stage: "test", evidence: evidence)
+        }
+        guard try String(contentsOf: status, encoding: .utf8) == "0" else {
+            throw HolyHostLinkFailure(code: "producer_fixture_failed", stage: "test", evidence: evidence)
+        }
     }
 
     func prepareArchive() throws {
@@ -520,14 +578,13 @@ final class MonitoringSSHFixture: @unchecked Sendable {
             """])
     }
 
-    private func run(_ executable: String, _ arguments: [String], extra: [String: String] = [:]) throws -> String {
+    private func run(_ executable: String, _ arguments: [String]) throws -> String {
         let child = Process(), output = Pipe()
         child.executableURL = URL(fileURLWithPath: executable)
         child.arguments = arguments
         var env = ProcessInfo.processInfo.environment.filter { !["TMUX", "TMUX_PANE", "TMUX_TMPDIR"].contains($0.key) }
         env["HOLY_HOST_STATE_DATABASE"] = folder.appendingPathComponent("host.sqlite3").path
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env.merge(extra) { _, value in value }
         child.environment = env
         child.standardOutput = output
         child.standardError = output
@@ -540,6 +597,7 @@ final class MonitoringSSHFixture: @unchecked Sendable {
     }
 
     func close() async throws {
+        try input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
         try input.fileHandleForWriting.close()
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while process.isRunning && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }

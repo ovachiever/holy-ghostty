@@ -5,6 +5,39 @@ import Testing
 
 struct HolyWorkspacePersistenceRetentionTests {
     @MainActor
+    @Test func attentionSurvivesArchiveReloadAndReadoptionUntilItsRecordIsRemoved() throws {
+        try withTemporaryDatabase { database, _ in
+            let archive = archivedSession(sourceSessionID: UUID(), gitSnapshot: nil)
+            let seen = Date(timeIntervalSince1970: 2_000_000_000)
+            let metadata = HolySessionAttentionMetadata(
+                sessionID: archive.sourceSessionID,
+                lastSeenAt: seen,
+                lastAgentFinishedAt: seen.addingTimeInterval(10),
+                seenTrackingVersion: HolySessionAttentionMetadata.currentSeenTrackingVersion,
+                lastUsedAt: seen.addingTimeInterval(-60),
+                notificationTrackingVersion: HolySessionAttentionMetadata.currentNotificationTrackingVersion,
+                lastNotifiedAuthoritativeEventID: "finish-before-clear",
+                updatedAt: seen
+            )
+            let orphan = HolySessionAttentionMetadata(sessionID: UUID())
+            try persist(.init(sessions: [], selectedSessionID: nil,
+                archivedSessions: [archive], attentionMetadata: [metadata, orphan]), in: database)
+            let cleared = try #require(try HolyWorkspaceDatabasePersistence.load(from: database))
+            #expect(cleared.attentionMetadata == [metadata])
+
+            try persist(.init(sessions: [archive.record], selectedSessionID: archive.sourceSessionID,
+                attentionMetadata: cleared.attentionMetadata), in: database)
+            let readopted = try #require(try HolyWorkspaceDatabasePersistence.load(from: database))
+            #expect(readopted.attentionMetadata == [metadata])
+            #expect(readopted.archivedSessions.isEmpty)
+
+            try persist(.init(sessions: [], selectedSessionID: nil,
+                attentionMetadata: readopted.attentionMetadata), in: database)
+            #expect(try HolyWorkspaceDatabasePersistence.load(from: database)?.attentionMetadata.isEmpty == true)
+        }
+    }
+
+    @MainActor
     @Test func eventAgeRetentionKeepsTheTimelineTailAndNextSequence() throws {
         try withTemporaryDatabase { database, _ in
             let now = Date(timeIntervalSince1970: 2_000_000_000)

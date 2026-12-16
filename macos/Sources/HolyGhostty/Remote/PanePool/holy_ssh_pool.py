@@ -24,6 +24,8 @@ FRAME_BYTES = 65536
 # Same bound as HolySSHPaneLaunchQueue, measured through the real renderer,
 # private SSH listener and 50 tmux sessions. Authentication stays single-flight.
 OPENINGS = 16
+FOREGROUND_MASTER_CAP = 4
+SHARED_MASTER_CAP = 12
 CONNECT_SECONDS = 8
 OBSERVE_SECONDS = 8
 DIAGNOSTIC_SECONDS = 5
@@ -31,7 +33,14 @@ ALIVE_INTERVAL = 15
 ALIVE_COUNT = 4
 POLL_SECONDS = .1
 HISTORY = 128
-SUPPORTED_SSH = "OpenSSH_10.3p1"
+MIN_OPENSSH_VERSION = (9, 8)
+
+
+def supported_openssh_version(banner):
+    match = re.match(r"OpenSSH_([0-9]+)\.([0-9]+)", banner)
+    if not match:
+        return False
+    return (int(match.group(1)), int(match.group(2))) >= MIN_OPENSSH_VERSION
 
 
 class PoolError(Exception):
@@ -66,8 +75,21 @@ def quote(value):
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
+def pid_alive(pid):
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def valid_request(request):
-    if set(request) != {"route", "target", "viewer", "priority"}:
+    keys = set(request)
+    if keys not in ({"route", "target", "viewer", "priority"}, {"route", "target", "viewer", "priority", "lane"}):
         raise PoolError("invalid_pane_request")
     route, target = request["route"], request["target"]
     if not isinstance(route, str) or len(route.encode()) > 512 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9%\-.:@\[\]_]*", route):
@@ -75,29 +97,31 @@ def valid_request(request):
     if not isinstance(target, dict) or set(target) != {"socket", "server_epoch", "session_id", "created"} \
             or any(not isinstance(v, str) or "\x00" in v for v in target.values()):
         raise PoolError("invalid_target")
-    if not target["socket"] or len(target["socket"].encode()) > 255 or "/" in target["socket"] or not re.fullmatch(r"[a-f0-9]{64}", target["server_epoch"]) \
+    if not target["socket"] or len(target["socket"].encode()) > 255 or ("/" in target["socket"] and not target["socket"].startswith("/")) or any(ord(c) < 32 or ord(c) == 127 for c in target["socket"]) or not re.fullmatch(r"[a-f0-9]{64}", target["server_epoch"]) \
             or not re.fullmatch(r"\$[0-9]{1,20}", target["session_id"]) or not re.fullmatch(r"[0-9]{1,20}", target["created"]):
         raise PoolError("invalid_target")
-    if str(uuid.UUID(request["viewer"])).lower() != request["viewer"].lower() or request["priority"] not in ("user", "batch"):
+    if str(uuid.UUID(request["viewer"])).lower() != request["viewer"].lower() \
+            or request["priority"] not in ("user", "batch") \
+            or request.get("lane", "shared") not in ("shared", "foreground"):
         raise PoolError("invalid_viewer")
 
 
 def parse_channels(raw):
-    """Pinned 10.3p1 -O channels. Any unknown row fails closed."""
+    """Parse OpenSSH -O channels output by channel class; unknown rows fail closed."""
     lines = raw.splitlines()
     if not lines or lines[0] != "The following connections are open:":
         raise PoolError("channels_format_unknown")
     sessions, controls = set(), 0
     for line in lines[1:]:
-        match = re.fullmatch(r"  #([0-9]+) (client-session|mux-control) \(t([0-9]+) \[([^\]]+)\] .+\)", line)
+        match = re.fullmatch(r"  #([0-9]+) (client-session|mux-control) \(t[0-9]+ \[([^\]]+)\] .+\)", line)
         if not match:
             raise PoolError("channels_format_unknown")
-        number, kind, type_number, description = match.groups()
-        if kind == "client-session" and type_number == "4" and description == "session":
+        number, kind, description = match.groups()
+        if kind == "client-session" and (description == "session" or description.startswith("session:")):
             if int(number) in sessions:
                 raise PoolError("channels_duplicate_identity")
             sessions.add(int(number))
-        elif kind == "mux-control" and type_number == "16" and description == "mux-control":
+        elif kind == "mux-control" and (description == "mux-control" or description.startswith("mux-control:")):
             controls += 1
         else:
             raise PoolError("channels_format_unknown")
@@ -131,8 +155,9 @@ class Feedback:
 
 
 class Master:
-    def __init__(self, route, path, process):
+    def __init__(self, route, path, process, lane="shared"):
         self.route, self.path, self.process = route, path, process
+        self.lane = lane
         self.inode = None
         self.state = "starting"
         self.leases = {}
@@ -177,12 +202,13 @@ class Pool:
         status = dict(pid=os.getpid(), accepting=self.accepting, opening=self.opening,
             max_opening=self.max_opening, queued=len(self.queue), counts=self.counts,
             policy=dict(openings=OPENINGS, route_openings=OPENINGS, route_admissions=1, connect_seconds=CONNECT_SECONDS,
+                foreground_master_cap=FOREGROUND_MASTER_CAP, shared_master_cap=SHARED_MASTER_CAP,
                 observe_seconds=OBSERVE_SECONDS, diagnostic_seconds=DIAGNOSTIC_SECONDS,
                 alive_interval=ALIVE_INTERVAL, alive_count=ALIVE_COUNT, frame_bytes=FRAME_BYTES,
                 poll_seconds=POLL_SECONDS, history=HISTORY),
             status_error=self.status_error, failure=self.failure,
             circuits=self.circuits, events=list(self.events), masters=[dict(pid=m.process.pid, path=m.path,
-                route=m.route, state=m.state, successful_opens=m.successes, rejections=m.rejections,
+                route=m.route, lane=m.lane, state=m.state, successful_opens=m.successes, rejections=m.rejections,
                 evidence=m.evidence, observed_channels=m.observed_channels, unaccounted_channels=m.unaccounted_channels, leases=m.leases) for m in self.masters])
         temporary = self.folder / "status.new"
         try:
@@ -219,6 +245,7 @@ class Pool:
     def options(self, path):
         args = ["-F", self.config] if self.config else []
         return args + ["-S", path, "-o", "ControlPath=" + path, "-o", "ControlPersist=no",
+            "-o", "Compression=yes", "-o", "IPQoS=ef",
             "-o", "ForkAfterAuthentication=no", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
             "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none"]
 
@@ -250,7 +277,7 @@ class Pool:
             self.circuit(master.route, "unaccounted_channels")
         return sessions, controls
 
-    async def create_master(self, route):
+    async def create_master(self, route, lane="shared"):
         path = str(self.folder / ("m" + uuid.uuid4().hex[:16]))
         if len(path.encode()) > 86 or os.path.lexists(path):
             raise PoolError("private_master_path_invalid")
@@ -261,7 +288,7 @@ class Pool:
             "-o", "ServerAliveCountMax=" + str(ALIVE_COUNT), "-o", "TCPKeepAlive=no", "--", route,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             env=dict(os.environ, LC_ALL="C"))
-        master = Master(route, path, process)
+        master = Master(route, path, process, lane=lane)
         self.masters.append(master)
         self.counts["masters_started"] += 1
         errors = bytearray()
@@ -290,7 +317,7 @@ class Pool:
                     if sessions or controls != 1:
                         raise PoolError("new_master_not_empty")
                     master.state = "accepting"
-                    self.record("master_ready", route=route, pid=process.pid)
+                    self.record("master_ready", route=route, pid=process.pid, lane=lane)
                     return master
                 await asyncio.sleep(POLL_SECONDS)
             raise PoolError("master_connect_timeout")
@@ -317,7 +344,7 @@ class Pool:
     async def start(self):
         version = await asyncio.create_subprocess_exec(self.ssh, "-V", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await version.communicate()
-        if version.returncode or not (out + err).decode().startswith(SUPPORTED_SSH + ","):
+        if version.returncode or not supported_openssh_version((out + err).decode(errors="replace")):
             raise PoolError("ssh_feedback_version_unsupported")
         info = self.folder.stat()
         if self.folder.is_symlink() or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
@@ -360,8 +387,14 @@ class Pool:
             if self.opening < OPENINGS and eligible:
                 # Alternating classes, FIFO within class: a batch ages by at
                 # most one user grant, so continuous clicks cannot starve it.
+                # Within user requests, visible foreground panes go first.
                 opposite = "batch" if self.last_priority == "user" else "user"
-                index, request, future = next((item for item in eligible if item[1]["priority"] == opposite), eligible[0])
+                chosen = None
+                if opposite == "user":
+                    chosen = next((item for item in eligible if item[1]["priority"] == "user" and item[1].get("lane") == "foreground"), None)
+                if chosen is None:
+                    chosen = next((item for item in eligible if item[1]["priority"] == opposite), eligible[0])
+                index, request, future = chosen
                 self.queue.pop(index)
                 self.last_priority = request["priority"]
                 self.routes_opening[request["route"]] = self.routes_opening.get(request["route"], 0) + 1
@@ -423,12 +456,15 @@ class Pool:
             # This also makes capacity expansion single-flight: one rejected
             # channel fences one master and creates at most one replacement.
             admission = self.admissions.setdefault(request["route"], asyncio.Lock())
+            lane = request.get("lane", "shared")
+            cap = FOREGROUND_MASTER_CAP if lane == "foreground" else SHARED_MASTER_CAP
             async with admission:
                 blocked = self.circuits.get(request["route"])
                 if blocked and time.monotonic() < blocked["retry_after"]:
                     raise PoolError(blocked["reason"])
-                masters = [m for m in self.masters if m.route == request["route"] and m.state == "accepting" and m.process.returncode is None]
-                master = masters[-1] if masters else await self.create_master(request["route"])
+                masters = [m for m in self.masters if m.route == request["route"] and m.lane == lane
+                           and m.state == "accepting" and m.process.returncode is None and len(m.leases) < cap]
+                master = masters[-1] if masters else await self.create_master(request["route"], lane=lane)
                 fresh = not masters
                 for attempt in range(2):
                     lease = dict(viewer=request["viewer"], stage="reserved", channel=None, pid=None, reaped=False, uncertain=False)
@@ -443,7 +479,7 @@ class Pool:
                         break
                     if result == "rejected" and not fresh and attempt == 0:
                         master.state = "draining"
-                        master = await self.create_master(request["route"])
+                        master = await self.create_master(request["route"], lane=lane)
                         fresh = True
                         continue
                     if result == "rejected":
@@ -509,6 +545,10 @@ class Pool:
         deadline = time.monotonic() + OBSERVE_SECONDS
         ended = asyncio.create_task(receive(reader))
         try:
+            # Give the remote shell/tmux client a brief head start so we don't
+            # burn a guaranteed-miss WAN viewer.inspect at t=0ms.
+            await asyncio.wait([ended], timeout=min(0.04, POLL_SECONDS))
+            delay = POLL_SECONDS
             while time.monotonic() < deadline:
                 if ended.done():
                     async with admission:
@@ -525,7 +565,8 @@ class Pool:
                     self.counts["attached"] += 1
                     self.record("viewer_attached", viewer=request["viewer"], client=evidence)
                     return "attached"
-                await asyncio.sleep(POLL_SECONDS)
+                await asyncio.wait([ended], timeout=delay)
+                delay = min(0.25, delay * 1.5)
             raise PoolError("attachment_outcome_unknown")
         finally:
             ended.cancel()
@@ -556,7 +597,28 @@ class Pool:
         while True:
             await asyncio.sleep(POLL_SECONDS)
             for master in list(self.masters):
-                if master.leases or master.route in self.routes_opening or master.state == "starting":
+                if master.state == "starting":
+                    continue
+                if master.process.returncode is not None:
+                    await master.process.wait()
+                    master.state = "closed"
+                    master.leases.clear()
+                    self.counts["masters_reaped"] += 1
+                    self.masters.remove(master)
+                    self.record("master_retired", pid=master.process.pid)
+                    continue
+                if not self.accepting and master.leases and master.route not in self.routes_opening:
+                    if all(lease.get("uncertain") and not pid_alive(lease.get("pid")) for lease in master.leases.values()):
+                        try:
+                            sessions, controls = await self.channels(master)
+                            if not sessions and controls <= 1:
+                                for viewer in list(master.leases):
+                                    master.leases.pop(viewer, None)
+                                    self.counts["released"] += 1
+                                    self.record("lease_released", viewer=viewer, status=255)
+                        except (OSError, PoolError):
+                            pass
+                if master.leases or master.route in self.routes_opening:
                     continue
                 try:
                     sessions, controls = await self.channels(master)

@@ -28,6 +28,7 @@ actor HolyRemoteTmuxDiscoveryService {
         subsystem: Bundle.main.bundleIdentifier ?? "org.holyghostty.app",
         category: "HolyRemoteTmuxDiscovery"
     )
+    private var knownLocalSources: [UUID: Set<String>] = [:]
 
     func discoverSessions(for host: HolyRemoteHostRecord) async -> [HolyDiscoveredTmuxSession] {
         do {
@@ -59,7 +60,11 @@ actor HolyRemoteTmuxDiscoveryService {
         // complete metadata or absence authority.
         var sessions = HolyHostLinkHostsAdapter.sessions(result.inventory.panes.filter {
             !result.completedScopes.contains($0.identity.socket)
-        }, host: host)
+        }, host: host).map { session in
+            var session = session
+            session.isStale = true
+            return session
+        }
         for inspection in result.inspections {
             let socket = inspection.identity.socket == "default" && host.tmuxSocketName == nil ? nil : inspection.identity.socket
             let rows = try parseHostsSessions(output: inspection.output, host: host, socketName: socket)
@@ -168,11 +173,12 @@ actor HolyRemoteTmuxDiscoveryService {
                     throw friendlyDiscoveryError(for: host, result: detail)
                 }
                 let sessions = try parseHostsSessions(output: detail.stdout, host: host, socketName: socketName)
-                guard sessions.count == 1, let session = sessions.first, session.id == expected.id else {
+                guard sessions.count == 1, var session = sessions.first, session.id == expected.id else {
                     throw HolyTmuxDiscoveryExecutionError.incomplete(
                         "Session \(expected.sessionName) changed during inspection. Sync again to reconcile the inventory."
                     )
                 }
+                session.serverPID = expected.serverPID
                 try await onInspected(session)
                 inspectNext()
             }
@@ -190,17 +196,22 @@ actor HolyRemoteTmuxDiscoveryService {
     ) async throws -> [HolyDiscoveredTmuxSession] {
         let host = host.normalized()
         if usesSSH {
-            let result = try await HolyHostLinkHostsAdapter.shared.discover(host: host, timeout: timeout, onProgress: onProgress)
+            let result = try await HolyHostLinkHostsAdapter.shared.discover(host: host, timeout: timeout, discoversSources: true, onProgress: onProgress)
             let details = try inspectedSessions(result, host: host, includeHiddenSessions: true)
             var progress = HolyHostsDiscoveryProgress(socketCount: result.inventory.scopes.count)
             progress.inspectedSocketCount = result.completedScopes.count
+            progress.checkedSocketCount = result.inventory.scopes.count
+            progress.observedSocketNames = result.inventory.completeScopes
+            progress.isFinished = true
             progress.scopeIssues = result.issues
             progress.lastSuccessAt = .now
             await onProgress(details, progress)
             return details
         }
+        let sources = HolyTmuxSources.local(explicit: host.tmuxSocketName, known: (knownLocalSources[host.id] ?? []).union(host.knownTmuxSources))
+        if host.tmuxSocketName == nil { knownLocalSources[host.id, default: []].formUnion(sources.scopes) }
         let discover: @Sendable () async throws -> [HolyDiscoveredTmuxSession] = {
-            try await self.discoverHostsInventory(for: host, onProgress: onProgress) { socket, sessionName in
+            try await self.discoverHostsInventory(for: host, sources: sources, onProgress: onProgress) { socket, sessionName in
                 let script = await self.detailOrCensusScript(
                     socketName: socket, sessionName: sessionName
                 )
@@ -212,12 +223,17 @@ actor HolyRemoteTmuxDiscoveryService {
 
     private func discoverHostsInventory(
         for host: HolyRemoteHostRecord,
+        sources: HolyTmuxSources? = nil,
         detailPublicationInterval: Duration = HolyRemoteTmuxDiscoveryService.hostsDetailPublicationInterval,
         onProgress: HostsProgress,
         using runDiscovery: @escaping @Sendable (String?, String?) async -> HolyProcessRunOutcome
     ) async throws -> [HolyDiscoveredTmuxSession] {
-        let targets = probeTargets(for: host)
+        let targets = sources.map { sources in
+            sources.scopes.map { HolyRemoteProbeTarget(socketName: $0 == "default" && host.tmuxSocketName == nil ? nil : $0,
+                                                       isExplicit: host.tmuxSocketName != nil) }
+        } ?? probeTargets(for: host)
         var progress = HolyHostsDiscoveryProgress(socketCount: targets.count)
+        progress.scopeIssues = sources?.issues ?? [:]
         var inventory: [String: HolyDiscoveredTmuxSession] = [:]
         var firstFailure: Error?
         var completedScopes = Set<String>()
@@ -248,6 +264,7 @@ actor HolyRemoteTmuxDiscoveryService {
                 firstFailure = firstFailure ?? error
                 progress.scopeIssues[scope] = error.localizedDescription
             }
+            progress.checkedSocketCount += 1
             await onProgress(sortedSessions(Array(inventory.values)), progress)
         }
 
@@ -286,7 +303,12 @@ actor HolyRemoteTmuxDiscoveryService {
                 lastPublication = clock.now
             }
         }
+        progress.isFinished = true
+        await onProgress(sortedSessions(Array(inventory.values)), progress)
         if completedScopes.isEmpty, let firstFailure { throw firstFailure }
+        if targets.isEmpty, !progress.scopeIssues.isEmpty {
+            throw HolyTmuxDiscoveryExecutionError.incomplete(HolyHostLinkHostsAdapter.describe(progress.scopeIssues))
+        }
         try Task.checkCancellation()
         return sortedSessions(Array(inventory.values))
     }
@@ -569,7 +591,8 @@ actor HolyRemoteTmuxDiscoveryService {
                     hasHolySessionOptions: fields.count > 23 && fields[23] == "1",
                     attachedClientCount: Int(fields[1]) ?? 0,
                     windowCount: Int(fields[2]) ?? 0,
-                    discoveredAt: discoveredAt
+                    discoveredAt: discoveredAt,
+                    serverPID: fields.count == 11 ? Int32(fields[10]).flatMap { $0 > 0 ? $0 : nil } : nil
                 )
 
                 guard includeHiddenSessions || !session.shouldHideFromDiscovery else { return nil }
@@ -616,16 +639,7 @@ actor HolyRemoteTmuxDiscoveryService {
     }
 
     private static func runtimeSortRank(_ runtime: HolySessionRuntime) -> Int {
-        switch runtime {
-        case .claude:
-            return 0
-        case .codex:
-            return 1
-        case .opencode:
-            return 2
-        case .shell:
-            return 3
-        }
+        HolySessionRuntime.rosterOrder.firstIndex(of: runtime) ?? HolySessionRuntime.rosterOrder.count
     }
 
     private func localDiscoveryScript(
@@ -655,14 +669,18 @@ actor HolyRemoteTmuxDiscoveryService {
         sep=$'\\x1f'
         clean_format_prefix=$'#{s|[\\n\\r\\x1f]| |:'
         clean_format_suffix='}'
-        tmux_cmd=(tmux)
+        tmux_cmd=(tmux -N)
         if [[ -n "$socket_name" ]]; then
-          tmux_cmd+=(-L "$socket_name")
+          if [[ "$socket_name" == /* ]]; then
+            tmux_cmd+=(-S "$socket_name")
+          else
+            tmux_cmd+=(-L "$socket_name")
+          fi
         fi
 
         # tmux options may contain literal newlines or our field separator.
         # Sanitize inside tmux's format engine so list-sessions remains the only
-        # process and every session is exactly one ten-field row.
+        # process and every session is exactly one eleven-field row.
         format="${clean_format_prefix}#{session_name}${clean_format_suffix}${sep}#{session_attached}${sep}#{session_windows}${sep}"
         format+="${clean_format_prefix}#{@holy_title}${clean_format_suffix}${sep}"
         format+="${clean_format_prefix}#{@holy_runtime}${clean_format_suffix}${sep}"
@@ -670,7 +688,7 @@ actor HolyRemoteTmuxDiscoveryService {
         format+="${clean_format_prefix}#{?#{@holy_working_directory},#{@holy_working_directory},#{pane_current_path}}${clean_format_suffix}${sep}"
         format+="${clean_format_prefix}#{@holy_command}${clean_format_suffix}${sep}"
         format+="${clean_format_prefix}#{@holy_task_title}${clean_format_suffix}${sep}"
-        format+="${clean_format_prefix}#{@holy_task_source}${clean_format_suffix}"
+        format+="${clean_format_prefix}#{@holy_task_source}${clean_format_suffix}${sep}#{pid}"
         sessions=$("${tmux_cmd[@]}" list-sessions -F "$format" 2>&1)
         exit_status=$?
         if (( exit_status != 0 )); then
@@ -742,14 +760,21 @@ actor HolyRemoteTmuxDiscoveryService {
 private extension HolyRemoteTmuxDiscoveryService {
     static func makeSynchronizedMetadata(from fields: [String]) -> HolyTmuxSessionMetadataSnapshot {
         guard fields.count >= 23 else { return .empty }
-        return HolyTmuxSessionMetadataCodec.decodeSnapshot(
+        var snapshot = HolyTmuxSessionMetadataCodec.decodeSnapshot(
             encodedNote: fields[19],
             noteUpdatedAt: fields[20],
             todayPin: fields[21],
             todayPinUpdatedAt: fields[22],
             encodedTitle: fields.count > 24 ? fields[24] : "",
-            titleUpdatedAt: fields.count > 25 ? fields[25] : ""
+            titleUpdatedAt: fields.count > 25 ? fields[25] : "",
+            lead: fields.count > 28 ? fields[28] : "",
+            leadUpdatedAt: fields.count > 29 ? fields[29] : "",
+            parentLead: fields.count > 30 ? fields[30] : "",
+            parentLeadUpdatedAt: fields.count > 31 ? fields[31] : ""
         )
+        snapshot.modelLabel = fields.count > 26 ? fields[26].holyTrimmed.nilIfEmpty : nil
+        snapshot.modelSource = fields.count > 27 ? fields[27].holyTrimmed.nilIfEmpty : nil
+        return snapshot
     }
 
     static func makeGitSummary(from fields: [String]) -> HolyRemoteGitSummary? {
@@ -950,11 +975,12 @@ extension HolyRemoteTmuxDiscoveryService {
         host: HolyRemoteHostRecord,
         inventory: [String: HostsTestReply],
         details: [String: HostsTestReply],
+        sources: HolyTmuxSources? = nil,
         detailPublicationInterval: Duration = HolyRemoteTmuxDiscoveryService.hostsDetailPublicationInterval,
         onProgress: @escaping HostsProgress
     ) async throws -> [HolyDiscoveredTmuxSession] {
         try await localHostsDiscoveryForTesting(
-            host: host, inventory: inventory, detailPublicationInterval: detailPublicationInterval, onProgress: onProgress
+            host: host, inventory: inventory, sources: sources, detailPublicationInterval: detailPublicationInterval, onProgress: onProgress
         ) { socket, sessionName in
             let fixture = details[socket ?? "default"]
             guard case let .output(output) = fixture else { return fixture }
@@ -968,12 +994,13 @@ extension HolyRemoteTmuxDiscoveryService {
     static func localHostsDiscoveryForTesting(
         host: HolyRemoteHostRecord,
         inventory: [String: HostsTestReply],
+        sources: HolyTmuxSources? = nil,
         detailPublicationInterval: Duration = HolyRemoteTmuxDiscoveryService.hostsDetailPublicationInterval,
         onProgress: @escaping HostsProgress,
         detail: @escaping @Sendable (String?, String) async -> HostsTestReply?
     ) async throws -> [HolyDiscoveredTmuxSession] {
         try await shared.discoverHostsInventory(
-            for: host, detailPublicationInterval: detailPublicationInterval, onProgress: onProgress
+            for: host, sources: sources, detailPublicationInterval: detailPublicationInterval, onProgress: onProgress
         ) { socket, sessionName in
             let reply: HostsTestReply? = if let sessionName {
                 await detail(socket, sessionName)

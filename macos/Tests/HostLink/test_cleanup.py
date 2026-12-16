@@ -87,6 +87,7 @@ class CleanupTests(unittest.TestCase):
         directory.mkdir()
         source = directory / AGENT.name
         shutil.copyfile(AGENT, source)
+        shutil.copyfile(AGENT.with_name("holy_host_identity.py"), directory / "holy_host_identity.py")
         with patch.object(agent, "__file__", str(source), create=True):
             with self.assertRaises(agent.LinkError) as error:
                 self.children.require_mutation("fixture")

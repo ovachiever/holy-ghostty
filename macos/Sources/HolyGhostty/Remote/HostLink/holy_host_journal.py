@@ -68,6 +68,19 @@ def journal_canonical(wire):
     return "|".join(fields)
 
 
+def journal_database(row, requested_db=""):
+    """The one database a Holy-owned pane's registers are journaled to.
+
+    The writer (journal_sync) and Host Link's change detection
+    (JournalWorker.snapshot_signature) both resolve through here, so the file
+    whose change triggers a sync is the file the sync writes. Precedence: the
+    HOLY_HOST_STATE_DATABASE override, the caller's request, the pane's
+    @holy_host_state_db_v1 register, then the release app's default.
+    """
+    return (os.environ.get("HOLY_HOST_STATE_DATABASE") or requested_db or row.get("@holy_host_state_db_v1")
+            or os.path.expanduser("~/Library/Application Support/org.holyghostty.app/HolyGhostty/holy-ghostty.sqlite3"))
+
+
 def journal_sync(rows, tmux, busy_timeout, requested_db="", restore=True, canceled=lambda: False):
     """Live values win; only a still-missing register may be restored.
 
@@ -75,13 +88,10 @@ def journal_sync(rows, tmux, busy_timeout, requested_db="", restore=True, cancel
     An equal-time disagreement is reported, never resolved by arrival order.
     Seen state retains its existing canonical-wire tie break.
     """
-    requested_db = os.environ.get("HOLY_HOST_STATE_DATABASE") or requested_db
-    default_db = os.path.expanduser("~/Library/Application Support/org.holyghostty.app/HolyGhostty/holy-ghostty.sqlite3")
     groups, conflicts, invalid = {}, 0, 0
     for row in rows:
         if row.get("@holy_runtime") or row.get("@holy_agent_state_owner_v1") == "holy":
-            path = requested_db or row.get("@holy_host_state_db_v1") or default_db
-            groups.setdefault(path, []).append(row)
+            groups.setdefault(journal_database(row, requested_db), []).append(row)
     for path, group in groups.items():
         if canceled():
             raise JournalError("canceled")
@@ -93,10 +103,24 @@ def journal_sync(rows, tmux, busy_timeout, requested_db="", restore=True, cancel
             # transaction. The first producer still creates the same table.
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_indicator_state'").fetchone():
                 db.execute(JOURNAL_SCHEMA)
+                db.commit()
             if canceled():
                 raise JournalError("canceled")
-            db.execute("BEGIN IMMEDIATE")
+            realpaths = {}
             for row in group:
+                raw_socket = row["socket_path"]
+                if raw_socket not in realpaths:
+                    realpaths[raw_socket] = os.path.realpath(raw_socket)
+            saved_by_key = {}
+            for socket_name in set(realpaths.values()):
+                for s_name, p_key, o_name, w_val in db.execute(
+                    "SELECT session_name, pane_key, option_name, wire_value FROM host_indicator_state WHERE socket_name=?",
+                    (socket_name,),
+                ):
+                    saved_by_key[(socket_name, s_name, p_key, o_name)] = w_val
+            candidates = []
+            for row in group:
+                socket_name = realpaths[row["socket_path"]]
                 for option in JOURNAL_OPTIONS:
                     if canceled():
                         raise JournalError("canceled")
@@ -107,21 +131,47 @@ def journal_sync(rows, tmux, busy_timeout, requested_db="", restore=True, cancel
                         invalid += 1
                         continue
                     pane_key = "session" if option == "@holy_seen_v1" else row["window_index"] + ":" + row["pane_index"]
-                    key = (os.path.realpath(row["socket_path"]), row["session_name"], pane_key, option)
-                    saved = db.execute("SELECT wire_value FROM host_indicator_state WHERE socket_name=? AND session_name=? AND pane_key=? AND option_name=?", key).fetchone()
+                    key = (socket_name, row["session_name"], pane_key, option)
+                    saved_val = saved_by_key.get(key)
                     value = row.get(option, "")
-                    if (saved and not journal_valid(option, saved[0])) or (value and not journal_valid(option, value)):
+                    if (saved_val is not None and not journal_valid(option, saved_val)) or (value and not journal_valid(option, value)):
                         invalid += 1
                         continue
-                    if not value and saved and restore:
-                        value = tmux(row, option, saved[0])
+                    if not value and saved_val is not None and restore:
+                        value = tmux(row, option, saved_val)
                         row[option] = value
                         if value and not journal_valid(option, value):
                             invalid += 1
                             continue
-                    if not value or (saved and journal_canonical(value) == journal_canonical(saved[0])):
+                    if not value or (saved_val is not None and journal_canonical(value) == journal_canonical(saved_val)):
                         continue
+                    if saved_val is not None:
+                        stamp, previous = journal_stamp(value), journal_stamp(saved_val)
+                        if stamp < previous:
+                            continue
+                        if stamp == previous:
+                            if option == "@holy_seen_v1":
+                                if journal_canonical(value) <= journal_canonical(saved_val):
+                                    continue
+                            else:
+                                conflicts += 1
+                                continue
+                    candidates.append((key, option, value))
+            if candidates:
+                db.execute("BEGIN IMMEDIATE")
+                for key, option, value in candidates:
+                    if canceled():
+                        raise JournalError("canceled")
+                    saved = db.execute(
+                        "SELECT wire_value FROM host_indicator_state WHERE socket_name=? AND session_name=? AND pane_key=? AND option_name=?",
+                        key,
+                    ).fetchone()
                     if saved:
+                        if not journal_valid(option, saved[0]):
+                            invalid += 1
+                            continue
+                        if journal_canonical(value) == journal_canonical(saved[0]):
+                            continue
                         stamp, previous = journal_stamp(value), journal_stamp(saved[0])
                         if stamp < previous:
                             continue
@@ -132,8 +182,12 @@ def journal_sync(rows, tmux, busy_timeout, requested_db="", restore=True, cancel
                             else:
                                 conflicts += 1
                                 continue
-                    db.execute("INSERT INTO host_indicator_state VALUES (?,?,?,?,?) ON CONFLICT(socket_name,session_name,pane_key,option_name) DO UPDATE SET wire_value=excluded.wire_value", key + (value,))
-            db.commit()
+                    db.execute(
+                        "INSERT INTO host_indicator_state VALUES (?,?,?,?,?) "
+                        "ON CONFLICT(socket_name,session_name,pane_key,option_name) DO UPDATE SET wire_value=excluded.wire_value",
+                        key + (value,),
+                    )
+                db.commit()
         finally:
             db.close()
     if invalid:

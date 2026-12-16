@@ -38,7 +38,7 @@ struct HolyClaudeUsageDetailView: View {
                 Circle()
                     .fill(HolyClaudeUsagePalette.color(for: store.claudeUsageAssessment.level))
                     .frame(width: 8, height: 8)
-                Text("Claude usage · \(store.claudeUsageAssessment.level.title)")
+                Text("Account usage · This Mac")
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundStyle(HolyGhosttyTheme.textPrimary)
                 Spacer()
@@ -49,7 +49,7 @@ struct HolyClaudeUsageDetailView: View {
                 }
             }
             if let snapshot = report.snapshot {
-                Text([snapshot.account.displayName, snapshot.account.tier].compactMap { $0 }.joined(separator: " · "))
+                Text("Claude · " + [snapshot.account.displayName, snapshot.account.tier].compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(HolyGhosttyTheme.textSecondary)
                     .lineLimit(1)
@@ -70,22 +70,67 @@ struct HolyClaudeUsageDetailView: View {
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(HolyClaudeUsagePalette.color(for: store.claudeUsageAssessment.level))
             }
+            if store.selectedSession?.record.launchSpec.transport.isRemote == true {
+                Text("Selected remote host: account quota unavailable in this sheet. Its own status bar reports that host's readings.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+            }
         }
     }
 
     private var windows: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(report.snapshot?.buckets ?? []) { bucket in
+        let primaryBuckets = report.snapshot?.buckets ?? []
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(primaryBuckets) { bucket in
                 bucketRow(bucket)
-            }
-            if (report.snapshot?.buckets ?? []).isEmpty {
-                Text("No windows reported yet.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
             }
             if let codex = report.snapshot?.codex, !codex.summaryText.isEmpty {
                 codexCreditsRow(codex)
             }
+            if primaryBuckets.isEmpty {
+                Text("Claude/Codex account windows unavailable.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(HolyGhosttyTheme.textTertiary)
+            }
+            geminiQuota
+        }
+    }
+
+    private var geminiQuota: some View {
+        let presentation = HolyGeminiUsagePresentation(status: report.snapshot?.gemini, now: now)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("Gemini account quota · This Mac")
+                .font(.system(size: 11, weight: .medium))
+            Text(presentation.accountLabel)
+                .font(.system(size: 10, design: .monospaced))
+            if let unavailable = presentation.unavailableReason {
+                Text(unavailable).font(.system(size: 10))
+            }
+            ForEach(presentation.buckets) { bucket in
+                if let unavailable = HolyGeminiUsagePresentation.unavailableReason(for: bucket, now: now) {
+                    Text("\(bucket.label) · \(unavailable)").font(.system(size: 10))
+                } else {
+                    bucketRow(bucket)
+                }
+            }
+            if let creditsText = presentation.creditsSummaryText {
+                geminiCreditsRow(creditsText, drawing: presentation.credits?.onCredits == true)
+            }
+            Text("Provider quota, separate from conversation tokens and API costs.")
+                .font(.system(size: 9))
+        }
+        .foregroundStyle(HolyGhosttyTheme.textSecondary)
+    }
+
+    private func geminiCreditsRow(_ summaryText: String, drawing: Bool) -> some View {
+        HStack {
+            Text("Gemini credits")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(HolyGhosttyTheme.textPrimary)
+            Spacer()
+            Text(summaryText)
+                .font(.system(size: 11, weight: drawing ? .semibold : .regular, design: .monospaced))
+                .foregroundStyle(drawing ? HolyClaudeUsagePalette.color(for: .warn) : HolyGhosttyTheme.textSecondary)
         }
     }
 
@@ -228,7 +273,7 @@ struct HolyClaudeUsageDetailView: View {
                 Button {
                     store.requestClaudeWrapUp()
                 } label: {
-                    Label("Wrap up all sessions", systemImage: "pause.circle")
+                    Label("Wrap up Claude sessions", systemImage: "pause.circle")
                         .font(.system(size: 10, weight: .medium))
                 }
                 .buttonStyle(.bordered)
@@ -237,6 +282,74 @@ struct HolyClaudeUsageDetailView: View {
                 .help("Every running Claude session is told, on its next tool call, to checkpoint and pause with a PAUSED note. Lasts \(Int(store.claudeUsagePolicy.leadMinutes)) minutes or until the keychain account changes.")
             }
         }
+    }
+}
+
+/// Presentation of the existing host-local usage snapshot. No I/O or probes
+/// occur here, including when a row is selected or its details are opened.
+struct HolyGeminiUsagePresentation {
+    let accountLabel: String
+    let unavailableReason: String?
+    let buckets: [HolyClaudeUsageBucket]
+    let credits: HolyClaudeUsageCodexCredits?
+    let creditsSummaryText: String?
+
+    init(status: HolyGeminiUsageStatus?, now: Date) {
+        guard let status else {
+            accountLabel = "Antigravity account unavailable"
+            unavailableReason = "Unavailable: no Antigravity quota observation"
+            buckets = []
+            credits = nil
+            creditsSummaryText = nil
+            return
+        }
+        // Same source freshness limits as the accepted usage bridge. A sheet
+        // left open must not preserve old percentages after the probe stops.
+        let maxAge: TimeInterval? = switch status.source {
+        case "antigravity-statusline": 120
+        case "antigravity-cli": 180
+        default: nil
+        }
+        let fresh = maxAge.map { limit in
+            status.observedAt.map { now.timeIntervalSince($0) >= -5 && now.timeIntervalSince($0) <= limit } ?? false
+        } ?? false
+        let email = status.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        accountLabel = email.flatMap { $0.isEmpty ? nil : $0 }.map {
+            (status.status == "current" && fresh ? "Antigravity account: " : "Last observed Antigravity account: ") + $0
+        } ?? "Antigravity account unavailable"
+        guard status.status == "current", fresh else {
+            buckets = []
+            credits = nil
+            creditsSummaryText = nil
+            unavailableReason = switch status.status {
+            case "signed_out": "Unavailable: Antigravity is signed out"
+            case "unsupported": "Unavailable: this account route reports no supported Gemini quota"
+            case "stale", "current": "Unavailable: stale or unverified Antigravity observation"
+            default: "Unavailable: Antigravity quota could not be read"
+            }
+            return
+        }
+        buckets = Array(status.buckets.filter { $0.key.hasPrefix("gemini:") }.prefix(64))
+        let activeCredits = status.credits?.hasCredits == true ? status.credits : nil
+        credits = activeCredits
+        let summary = status.creditsSummaryText
+        creditsSummaryText = summary.isEmpty ? nil : summary
+        unavailableReason = buckets.isEmpty ? "Unavailable: no supported Gemini quota windows" : nil
+    }
+
+    static func unavailableReason(for bucket: HolyClaudeUsageBucket, now: Date) -> String? {
+        if let reset = bucket.resetsAt, reset <= now { return "Unavailable: waiting for a reading after reset" }
+        switch bucket.status {
+        case "disabled": return "Unavailable: pool disabled"
+        case "unit_unknown": return "Unavailable: native amount has unknown units"
+        case "stale": return "Unavailable: stale observation"
+        case "current": break
+        default: return "Unavailable: no measured quota"
+        }
+        guard let percent = bucket.percent, percent.isFinite, (0...100).contains(percent) else {
+            return "Unavailable: no measured percentage"
+        }
+        return nil
     }
 }
 

@@ -12,6 +12,8 @@ struct HolyAttachAllPerformanceTests {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let fixture = Process(), input = Pipe(), output = Pipe()
+        try #require(fcntl(input.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0)
+        try #require(fcntl(output.fileHandleForReading.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0)
         fixture.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         fixture.arguments = ["-B", root.appendingPathComponent("macos/Tests/HostLink/ssh_fixture.py").path,
             "--terminfo", try #require(Bundle.main.resourceURL).appendingPathComponent("terminfo").path]
@@ -19,21 +21,27 @@ struct HolyAttachAllPerformanceTests {
             ["HOLY_TEST_SSH_MAX_SESSIONS": "10", "HOLY_TEST_SSH_SESSION_COUNT": "50"], uniquingKeysWith: { _, new in new })
         fixture.standardInput = input; fixture.standardOutput = output
         try fixture.run()
+        defer {
+            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
+            try? input.fileHandleForWriting.close()
+            try? output.fileHandleForReading.close()
+            if fixture.isRunning { fixture.terminate() }
+        }
         try input.fileHandleForReading.close(); try output.fileHandleForWriting.close()
-        defer { try? input.fileHandleForWriting.close() }
         var line = Data()
         while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty {
             if byte == Data([10]) { break }
             line.append(byte)
         }
         let manifest = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        let route = try #require(manifest["route"] as? String)
         let config = try #require(manifest["config"] as? String), scope = try #require(manifest["socket"] as? String)
         let folder = URL(fileURLWithPath: try #require(manifest["folder"] as? String))
-        let base = try HolyHostLinkLaunch.ssh(destination: "holy-p1-lab")
+        let base = try HolyHostLinkLaunch.ssh(destination: route)
         let registry = HolyHostLinkRegistry(launch: { _ in
             .init(executable: base.executable, arguments: ["-F", config] + base.arguments, source: base.source, digest: base.digest)
         })
-        let host = HolyRemoteHostRecord(label: "Private lab", sshDestination: "holy-p1-lab", tmuxSocketName: scope)
+        let host = HolyRemoteHostRecord(label: "Private lab", sshDestination: route, tmuxSocketName: scope)
         let observed = try await registry.read(route: host.sshDestination, owner: "bulk-test", scopes: [scope], budgetMilliseconds: 10_000)
         let evidence = try HolyHostLinkEvidence(route: host.sshDestination, observation: observed)
         let rows = HolyHostLinkHostsAdapter.sessions(evidence.completePanes, host: host)
@@ -123,7 +131,7 @@ struct HolyAttachAllPerformanceTests {
         let status = try #require(JSONSerialization.jsonObject(with: statusData) as? [String: Any])
         let counts = try #require(status["counts"] as? [String: Int])
         #expect(counts["attached"] == 50)
-        #expect(counts["masters_started"] == 5, "Share channels without duplicate master authentication")
+        #expect(counts["masters_started"] == 6, "One foreground master plus five shared masters for 49 background sessions")
         #expect(counts["uncertain"] == 0)
         #expect(status["max_opening"] as? Int == HolySSHPaneLaunchQueue.width)
         try statusData.write(to: folder.appendingPathComponent("pool-receipt.json"))
@@ -138,8 +146,12 @@ struct HolyAttachAllPerformanceTests {
         await adapter.remove(hostID: host.id)
         await registry.release(owner: "bulk-test")
         await registry.release(owner: "pane-pool:" + host.sshDestination)
+        try input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
         try input.fileHandleForWriting.close()
-        fixture.waitUntilExit()
-        #expect(fixture.terminationStatus == 0)
+        let shutdownDeadline = ContinuousClock.now + .seconds(5)
+        while fixture.isRunning && ContinuousClock.now < shutdownDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!fixture.isRunning && fixture.terminationStatus == 0)
     }
 }

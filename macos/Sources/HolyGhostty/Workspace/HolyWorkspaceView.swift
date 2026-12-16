@@ -4,7 +4,7 @@ import GhosttyKit
 import AppKit
 #endif
 
-private enum HolyWorkspaceLayout {
+enum HolyWorkspaceLayout {
     static let rosterMinWidth: CGFloat = 180
     static let rosterDefaultWidth: CGFloat = 272
     static let rosterMaxWidth: CGFloat = 560
@@ -12,6 +12,50 @@ private enum HolyWorkspaceLayout {
     static let detailMinimumVisibleWidth: CGFloat = 420
     static let splitHandleWidth: CGFloat = 8
     static let titlebarControlInset: CGFloat = 42
+}
+
+/// Dismissal is scoped to the session and the exact issue, so another session
+/// or a changed failure can never inherit a hidden warning.
+struct HolySessionIssueDismissals {
+    private var dismissed: [UUID: Set<String>] = [:]
+
+    func visibleIssue(sessionID: UUID, issues: [String?]) -> String? {
+        issues.compactMap { $0 }.first {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !(dismissed[sessionID]?.contains($0) ?? false)
+        }
+    }
+
+    mutating func dismiss(_ issue: String, sessionID: UUID) {
+        dismissed[sessionID, default: []].insert(issue)
+    }
+}
+
+struct HolySessionIssueStrip: View {
+    let issue: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle")
+            Text(issue.components(separatedBy: .newlines).joined(separator: " "))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss session issue")
+        }
+        .font(.system(size: 10))
+        .foregroundStyle(HolyGhosttyTheme.textSecondary)
+        .padding(.horizontal, 10)
+        .frame(height: 22)
+        .background(HolyGhosttyTheme.bgElevated)
+        .help(issue)
+    }
 }
 
 #if os(macOS)
@@ -108,6 +152,7 @@ struct HolyWorkspaceRootView: View {
     @ObservedObject var store: HolyWorkspaceStore
     @ObservedObject var boardModeStore: HolyMannaBoardModeStore
     @ObservedObject var archiveModeStore: HolyArchiveModeStore
+    @ObservedObject private var welcomeSetup = HolyWelcomeSetupPresenter.shared
     @State private var diffCompareSessionIDRaw: String?
     @State private var lastFocusedSurface: Weak<Ghostty.SurfaceView>?
     @FocusState private var workspaceFocused: Bool
@@ -122,7 +167,14 @@ struct HolyWorkspaceRootView: View {
         ZStack {
             HolyGhosttyBackdrop()
             workspaceContent
+            if welcomeSetup.isSuspended(for: store) {
+                VStack {
+                    Spacer()
+                    HolyWelcomeSetupResumeChip(presenter: welcomeSetup)
+                }
+            }
             if !boardModeStore.isPresented,
+               !boardModeStore.isWarPlanPresented,
                !archiveModeStore.isPresented,
                let selectedSession = store.selectedSession {
                 TerminalCommandPaletteView(
@@ -134,6 +186,27 @@ struct HolyWorkspaceRootView: View {
                     performCommandPaletteAction(action, on: selectedSession.surfaceView)
                 }
             }
+            // War Plan floats over everything the workspace shows: the
+            // roster, the panes, the Board, the Library and the right
+            // panel. None of them changes while it is up.
+            if boardModeStore.isWarPlanPresented {
+                HolyWarPlanOverlay(
+                    store: boardModeStore,
+                    onDismiss: { boardModeStore.dismissWarPlan() },
+                    onFocusPeer: { identity in
+                        guard focusMannaPeer(identity) else { return false }
+                        revealTerminal()
+                        return true
+                    },
+                    onFocusWorker: { id in
+                        guard let session = store.sessions.first(where: { $0.id == id }) else { return false }
+                        revealTerminal()
+                        focus(session)
+                        return true
+                    }
+                )
+                .transition(.opacity)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea(.container, edges: .top)
@@ -143,25 +216,11 @@ struct HolyWorkspaceRootView: View {
         .sheet(isPresented: $store.claudeUsagePresented) {
             HolyClaudeUsageDetailView(store: store, showsClose: true)
         }
-        .sheet(isPresented: $store.composerPresented) {
-            HolyNewSessionSheet(
-                draft: $store.draft,
-                templates: store.availableTemplates,
-                ownershipPreview: store.draftOwnershipPreview,
-                launchGuardrail: store.draftLaunchGuardrail,
-                isCheckingLaunchOwnership: store.draftLaunchGuardrailRefreshing,
-                errorMessage: store.composerErrorMessage,
-                isBusy: store.composerBusy,
-                onApplyTemplate: { store.applyTemplateToDraft($0) },
-                onDraftChanged: { store.refreshDraftLaunchGuardrail() },
-                onSaveTemplate: { store.saveDraftAsTemplate() },
-                onCreate: { store.createFromDraft() },
-                onCancel: { store.composerPresented = false }
-            )
-            .frame(width: 560, height: 600)
+        .sheet(isPresented: $store.workerSweepPresented) {
+            HolyWorkerSweepSheet(store: store)
         }
-        .sheet(isPresented: $store.historyPresented) {
-            HolySessionHistorySheet(store: store)
+        .sheet(isPresented: $store.launchSheetPresented) {
+            HolyHarnessLaunchSheet(store: store)
         }
         .sheet(isPresented: $store.restorePresented) {
             HolyRestoreSheet(store: store)
@@ -171,6 +230,22 @@ struct HolyWorkspaceRootView: View {
         }
         .sheet(isPresented: $store.remoteHostsPresented) {
             HolyRemoteHostsSheet(store: store)
+        }
+        .sheet(isPresented: $store.manageHostsPresented) {
+            HolyManageHostsSheet(store: store)
+        }
+        .sheet(isPresented: welcomeSetup.isPresented(for: store)) {
+            HolyWelcomeSetupView(store: store, presenter: welcomeSetup)
+        }
+        // War Plan's Claim & build sheet when the popup is not up to carry
+        // it: a terminal Command-click on an item id opens it over the panes. While the popup is up, the popup's own sheet shows it.
+        .sheet(item: Binding(
+            get: { boardModeStore.isWarPlanPresented ? nil : boardModeStore.warPlanPreflight },
+            set: { next in
+                if next == nil, !boardModeStore.isWarPlanPresented { boardModeStore.cancelWaveLaunch() }
+            }
+        )) { preflight in
+            HolyWarPlanPreflightSheet(store: boardModeStore, opened: preflight)
         }
         .alert(
             "Couldn’t Kill tmux Session",
@@ -185,19 +260,37 @@ struct HolyWorkspaceRootView: View {
         } message: {
             Text(store.tmuxSessionTerminationError ?? "tmux did not confirm the session was killed.")
         }
+        .alert(
+            "Couldn’t Start New Lead",
+            isPresented: Binding(
+                get: { store.freshLead.standaloneLaunchError != nil },
+                set: { if !$0 { store.freshLead.standaloneLaunchError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                store.freshLead.standaloneLaunchError = nil
+            }
+        } message: {
+            Text(store.freshLead.standaloneLaunchError ?? "Holy could not open the new Lead session.")
+        }
         .onAppear {
             workspaceFocused = true
-            boardModeStore.prepare(context: focusedBoardContext)
-            if !boardModeStore.isPresented, !archiveModeStore.isPresented {
+            if boardModeStore.isPresented {
+                boardModeStore.prepare(context: focusedBoardContext)
+            } else if !archiveModeStore.isPresented {
                 focusSelectedSession()
             }
         }
         .onChange(of: store.selectedSessionID) { _ in
             guard !archiveModeStore.isPresented else { return }
-            boardModeStore.prepare(context: focusedBoardContext)
-            // The board follows the selected session; the terminal only
-            // takes keyboard focus back when it is the thing on screen.
-            guard !boardModeStore.isPresented else { return }
+            // Only refresh Board over SSH/CLI while Board is actually presented;
+            // opening Board passes focusedBoardContext into present(context:).
+            guard !boardModeStore.isPresented else {
+                boardModeStore.prepare(context: focusedBoardContext)
+                return
+            }
+            // The popup keeps the board it opened on: a worker it launched
+            // becoming the selected session is not a request for another.
             focusSelectedSession()
         }
         .onChange(of: selectedSessionObjectIdentifier) { _ in
@@ -206,7 +299,11 @@ struct HolyWorkspaceRootView: View {
         }
         .onChange(of: boardModeStore.isPresented) { isPresented in
             if !isPresented, !archiveModeStore.isPresented {
-                boardModeStore.prepare(context: focusedBoardContext)
+                focusSelectedSession()
+            }
+        }
+        .onChange(of: boardModeStore.isWarPlanPresented) { isPresented in
+            if !isPresented, !boardModeStore.isPresented, !archiveModeStore.isPresented {
                 focusSelectedSession()
             }
         }
@@ -220,9 +317,8 @@ struct HolyWorkspaceRootView: View {
 
     // MARK: - Helpers
 
-    /// The roster and the right panel stay in place whatever the pane area
-    /// shows: terminal panes, the board, or the archive (Erik, 2026-09-02:
-    /// "the left menu always stays in place and visible").
+    /// Keep the roster and right panel mounted when switching the central pane between
+    /// terminals, Board, and Archive.
     private var workspaceContent: some View {
         standardContent
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -246,6 +342,7 @@ struct HolyWorkspaceRootView: View {
                                 paneLabelsBySessionID: store.paneLabelsBySessionID,
                                 paneSlotsBySessionID: store.paneSlotsBySessionID,
                                 onPresentRemoteHosts: { store.presentRemoteHosts() },
+                                onPresentRestore: { store.presentRestore() },
                                 onPresentHistory: { store.presentHistory() },
                                 onPresentArchive: { showArchive() },
                                 onPresentBoard: { showBoard() },
@@ -345,16 +442,26 @@ struct HolyWorkspaceRootView: View {
                     onRestore: { store.presentRestore() },
                     onDismiss: { store.dismissRestoreBanner() }
                 )
-                // Below the transparent-titlebar strip, where the native tab
-                // bar draws: mounted flush to the top, only the banner's
-                // trailing button peeked past the tabs (Erik found restore by
-                // clicking an unlabeled box — mn-9a6145 D5a).
+                // Position the restore banner below the transparent titlebar and native tabs
+                // so its full message and controls remain visible.
                 .padding(.top, HolyWorkspaceLayout.titlebarControlInset)
             }
 
             primaryWorkspaceContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .layoutPriority(1)
+
+            if let session = store.selectedSession {
+                HolyObservedSessionContent(session: session) { observed in
+                    if let issue = store.sessionIssueDismissals.visibleIssue(sessionID: observed.id, issues: [
+                        store.rosterKillErrors[observed.id], observed.remoteAttachmentIssue, observed.metadataSyncIssue,
+                    ]) {
+                        HolySessionIssueStrip(issue: issue) {
+                            store.sessionIssueDismissals.dismiss(issue, sessionID: observed.id)
+                        }
+                    }
+                }
+            }
 
             bottomSessionStatusRail
         }
@@ -402,34 +509,33 @@ struct HolyWorkspaceRootView: View {
     }
 
     private var bottomSessionStatusRail: some View {
-        HStack(spacing: 7) {
-            if let session = store.selectedSession {
-                let state = statusRailState(for: session)
-                statusRailPill(
-                    symbol: state.symbolName,
-                    text: statusRailTitle(for: session, state: state),
-                    color: state.kind.holyColor
-                )
-
-                if let detail = statusRailDetail(for: session, stateTitle: state.title) {
-                    Text(detail)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(HolyGhosttyTheme.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                Spacer(minLength: 8)
-
-                ForEach(Array(sessionRiskStatusItems(for: session).enumerated()), id: \.offset) { entry in
-                    statusRailPill(
-                        symbol: entry.element.symbol,
-                        text: entry.element.text,
-                        color: entry.element.color
+        let activeSession = store.selectedSession
+            ?? (store.visiblePaneLayoutKind == .single ? store.visiblePaneSlots.compactMap(\.self).first : nil)
+        return HStack(spacing: 8) {
+            if let activeSession {
+                HolyObservedSessionContent(session: activeSession) { session in
+                    HolySessionFreshLeadAccessory(
+                        session: session,
+                        coordinator: store.freshLead,
+                        canOffer: store.canOfferFreshLead(session),
+                        onFreshLead: { store.startFreshLead(replacing: session) }
                     )
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    Spacer(minLength: 12)
+
+                    HStack(spacing: 7) {
+                        ForEach(Array(sessionRiskStatusItems(for: session).enumerated()), id: \.offset) { entry in
+                            statusRailPill(
+                                symbol: entry.element.symbol,
+                                text: entry.element.text,
+                                color: entry.element.color
+                            )
+                        }
+                    }
+                    .lineLimit(1)
                 }
             } else {
-                statusRailPill(symbol: "circle", text: "Ready", color: HolyGhosttyTheme.textTertiary)
                 Spacer(minLength: 0)
             }
         }
@@ -449,11 +555,16 @@ struct HolyWorkspaceRootView: View {
             let zoomedSlot = store.soloSessionID == session.id ? store.normalizedPaneLayout.slot(for: session.id) : nil
             paneSurface(for: session, slot: zoomedSlot)
         } else {
-            HolyGhosttyEmptyStateView(
-                title: "No session selected",
-                subtitle: "Start or attach a tmux session from the left rail.",
-                symbol: "terminal"
-            )
+            switch HolyWorkspaceEmptyState.terminal(sessionCount: store.sessions.count) {
+            case .firstWorkspace:
+                HolyFirstWorkspaceCard(store: store)
+            case .noSelection:
+                HolyGhosttyEmptyStateView(
+                    title: "No session selected",
+                    subtitle: "Start or attach a tmux session from the left rail.",
+                    symbol: "terminal"
+                )
+            }
         }
     }
 
@@ -461,108 +572,16 @@ struct HolyWorkspaceRootView: View {
     /// keep Panes and Sort together and centered, stacking at narrow widths.
     /// Selected-session status belongs in the rail beneath the terminal.
     private var leftRailViewControls: some View {
-        ViewThatFits(in: .horizontal) {
-            railControlsRow
-                .fixedSize(horizontal: true, vertical: false)
-            VStack(spacing: 4) {
-                paneLayoutControls
-                rosterSortControls
+        HolyRosterFooterControls(store: store)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.horizontal, HolyRosterFooterControls.horizontalInset)
+            .padding(.vertical, 8)
+            .background(HolyGhosttyTheme.bgElevated)
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(HolyGhosttyTheme.border)
+                    .frame(height: 0.5)
             }
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(HolyGhosttyTheme.bgElevated)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(HolyGhosttyTheme.border)
-                .frame(height: 0.5)
-        }
-    }
-
-    private var railControlsRow: some View {
-        HStack(spacing: 32) {
-            paneLayoutControls
-            rosterSortControls
-        }
-    }
-
-    private var paneLayoutControls: some View {
-        HStack(spacing: 0) {
-            Text("Panes:")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                .padding(.trailing, 4)
-
-            // Tight enough that Panes and Sort share one footer row.
-            HStack(spacing: 0) {
-                layoutControlButton(
-                    title: "Single",
-                    systemName: "rectangle",
-                    isActive: store.visiblePaneLayoutKind == .single
-                ) {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        store.showSinglePane()
-                    }
-                }
-
-                layoutControlButton(
-                    title: "Split Right",
-                    systemName: "rectangle.split.2x1",
-                    isActive: store.visiblePaneLayoutKind == .splitRight
-                ) {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        store.splitPaneRight()
-                    }
-                }
-
-                layoutControlButton(
-                    title: "Split Down",
-                    systemName: "rectangle.split.2x1",
-                    rotation: .degrees(90),
-                    isActive: store.visiblePaneLayoutKind == .splitDown
-                ) {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        store.splitPaneDown()
-                    }
-                }
-
-                layoutControlButton(
-                    title: "Triple",
-                    systemName: "rectangle.split.3x1",
-                    isActive: store.visiblePaneLayoutKind == .triple
-                ) {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        store.showTriplePaneLayout()
-                    }
-                }
-
-                layoutControlButton(
-                    title: "Quad",
-                    systemName: "square.grid.2x2",
-                    isActive: store.visiblePaneLayoutKind == .quad
-                ) {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        store.showQuadPaneLayout()
-                    }
-                }
-            }
-
-        }
-    }
-
-    private var rosterSortControls: some View {
-        HStack(spacing: 4) {
-            Text("Sort:")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(HolyGhosttyTheme.textTertiary)
-            HolyRosterLayoutSwitcher()
-            Text("\(store.sessions.count)")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                .lineLimit(1)
-        }
     }
 
     private var collapsedRosterRail: some View {
@@ -589,24 +608,23 @@ struct HolyWorkspaceRootView: View {
             }
 
             collapsedRailButton(
-                title: store.isConverging ? "Syncing Sessions" : "Sync Sessions",
-                systemName: "arrow.triangle.2.circlepath"
-            ) {
-                store.reattachAllSessions()
-            }
-            .disabled(store.isConverging)
-
-            collapsedRailButton(
-                title: "Hosts",
-                systemName: "network"
+                title: "Attach",
+                systemName: "link"
             ) {
                 store.presentRemoteHosts()
+            }
+
+            collapsedRailButton(
+                title: "Restore",
+                systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90"
+            ) {
+                store.presentRestore()
             }
 
             collapsedRailButton(title: "Board (Command-B)", systemName: "scroll") {
                 showBoard()
             }
-            collapsedRailButton(title: "Archive (Command-Shift-A)", systemName: "archivebox") {
+            collapsedRailButton(title: "Library (Command-L)", systemName: "archivebox") {
                 showArchive()
             }
             HolyInboxToggleButton(store: store, engine: store.inboxEngine)
@@ -757,29 +775,6 @@ struct HolyWorkspaceRootView: View {
             }
         }
         .help(session == nil ? "Pane \(slot)" : "Pane \(slot). Double-click to \(isZoomed ? "show split" : "zoom").")
-    }
-
-    private func layoutControlButton(
-        title: String,
-        systemName: String,
-        rotation: Angle = .zero,
-        isActive: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 10, weight: .medium))
-                .symbolVariant(isActive ? .fill : .none)
-                .rotationEffect(rotation)
-                .frame(width: 20, height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? HolyGhosttyTheme.halo.opacity(0.14) : Color.clear)
-                )
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(isActive ? HolyGhosttyTheme.halo : HolyGhosttyTheme.textSecondary)
-        .help(title)
     }
 
     private var standardSessionDetail: some View {
@@ -1123,7 +1118,8 @@ struct HolyWorkspaceRootView: View {
     }
 
     private func focusSelectedSession() {
-        guard !boardModeStore.isPresented, !archiveModeStore.isPresented else { return }
+        guard !boardModeStore.isPresented, !boardModeStore.isWarPlanPresented,
+              !archiveModeStore.isPresented else { return }
         guard let session = store.selectedSession else { return }
         lastFocusedSurface = Weak(session.surfaceView)
         Ghostty.moveFocus(to: session.surfaceView)
@@ -1143,6 +1139,14 @@ struct HolyWorkspaceRootView: View {
     private func showArchive() {
         boardModeStore.dismiss()
         archiveModeStore.present()
+    }
+
+    /// A session was asked for from the popup: the popup closes, and so
+    /// does the face that was covering the panes, so the session is seen.
+    private func revealTerminal() {
+        boardModeStore.dismissWarPlan()
+        boardModeStore.dismiss()
+        archiveModeStore.dismiss()
     }
 
     private func focusMannaPeer(_ identity: String) -> Bool {
@@ -1197,54 +1201,6 @@ struct HolyWorkspaceRootView: View {
         #endif
 
         Ghostty.moveFocus(to: session.surfaceView)
-    }
-
-    private func statusRailState(for session: HolySession) -> HolySessionAttentionPresentation {
-        store.attentionPresentation(for: session)
-    }
-
-    private func statusRailTitle(
-        for session: HolySession,
-        state: HolySessionAttentionPresentation
-    ) -> String {
-        switch state.kind {
-        case .conflict, .unverifiedWork, .needsUser, .unread:
-            return "\(state.title) \(elapsedText(since: state.becameAvailableAt ?? session.activityAt))"
-        case .working, .usedToday, .inactive, .sleeping:
-            return state.title
-        }
-    }
-
-    private func statusRailDetail(for session: HolySession, stateTitle: String) -> String? {
-        let state = statusRailState(for: session)
-        if let detail = state.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !detail.isEmpty {
-            return detail
-        }
-
-        // Once a pane has an authoritative producer, do not decorate its state
-        // with screen-derived prose that may contradict the hook event.
-        if session.agentStateEnvelope != nil {
-            return nil
-        }
-
-        let telemetry = session.runtimeTelemetry
-        let values: [String?]
-
-        switch telemetry.activityKind {
-        case .planningQuestion, .approval:
-            values = [telemetry.detail, telemetry.nextStepHint, telemetry.headline]
-        case .stalled, .looping, .failure:
-            values = [telemetry.detail, telemetry.headline, telemetry.nextStepHint]
-        case .swarming, .reading, .editing, .command, .progress:
-            values = [telemetry.headline, telemetry.detail, telemetry.command, telemetry.filePath]
-        case .completion:
-            values = [telemetry.headline, telemetry.artifactSummary, telemetry.artifactPath]
-        case .idle:
-            values = [session.missionDisplay == "No mission defined" ? nil : session.missionDisplay]
-        }
-
-        return firstRailText(values, excluding: [stateTitle, session.compactStatusText])
     }
 
     private func sessionRiskStatusItems(
@@ -1305,35 +1261,6 @@ struct HolyWorkspaceRootView: View {
             "[y/n]",
             "(y/n)",
         ].contains { evidence.contains($0) }
-    }
-
-    private func firstRailText(_ values: [String?], excluding excluded: [String] = []) -> String? {
-        let excludedValues = Set(excluded.compactMap { normalizedRailText($0)?.lowercased() })
-
-        for value in values {
-            guard let text = normalizedRailText(value) else { continue }
-            guard !excludedValues.contains(text.lowercased()) else { continue }
-            return text
-        }
-
-        return nil
-    }
-
-    private func normalizedRailText(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let normalized = value
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return normalized.isEmpty ? nil : normalized
-    }
-
-    private func elapsedText(since date: Date) -> String {
-        let seconds = max(0, Int(Date.now.timeIntervalSince(date)))
-        if seconds < 60 { return "now" }
-        if seconds < 3_600 { return "\(seconds / 60)m" }
-        if seconds < 86_400 { return "\(seconds / 3_600)h" }
-        return "\(seconds / 86_400)d"
     }
 
     private var focusSummaryText: String {
@@ -1419,18 +1346,6 @@ struct HolyWorkspaceRootView: View {
         let available = max(260, totalHeight - verticalChrome - spacing)
         return max(260, available / CGFloat(rows))
     }
-
-    @ViewBuilder
-    private func templateSection(title: String, templates: [HolySessionTemplate]) -> some View {
-        Section(title) {
-            ForEach(templates) { template in
-                Menu(template.name) {
-                    Button("Launch Now") { store.launchTemplate(template) }
-                    Button("Edit Before Launch") { store.presentComposer(using: template) }
-                }
-            }
-        }
-    }
 }
 
 private struct HolySessionGridTile: View {
@@ -1448,7 +1363,7 @@ private struct HolySessionGridTile: View {
             HolyGhosttySurfaceFrame(halo: isSelected) {
                 if session.awaitsRemoteObservation {
                     HolyGhosttyEmptyStateView(title: "Waiting for remote session",
-                        subtitle: session.remoteAttachmentIssue ?? "Run Sync to check again.", symbol: "network")
+                        subtitle: session.remoteAttachmentIssue ?? "Open Attach to check again.", symbol: "network")
                 } else {
                     Ghostty.SurfaceWrapper(surfaceView: session.surfaceView, isSplit: true)
                         .environmentObject(ghosttyApp)
@@ -1904,5 +1819,189 @@ private struct HolySessionDiffFileBucket: View {
 
     private var fileCountLabel: String {
         files.count == 1 ? "1 file" : "\(files.count) files"
+    }
+}
+
+/// Matching bookend pills keep the session count centered in the footer.
+/// Narrow rails stack the count above the two menus.
+struct HolyRosterFooterControls: View {
+    enum Arrangement {
+        case adaptive
+        case row
+        case stacked
+    }
+
+    static let horizontalInset: CGFloat = 10
+
+    @ObservedObject var store: HolyWorkspaceStore
+    var arrangement: Arrangement = .adaptive
+
+    var body: some View {
+        switch arrangement {
+        case .adaptive:
+            ViewThatFits(in: .horizontal) {
+                controlsRow
+                controlsStack
+            }
+        case .row:
+            controlsRow
+        case .stacked:
+            controlsStack
+        }
+    }
+
+    private var controlsRow: some View {
+        HStack(spacing: 0) {
+            paneLayoutControls
+            Spacer(minLength: 8)
+            sessionCount
+            Spacer(minLength: 8)
+            rosterLayoutControls
+        }
+    }
+
+    private var controlsStack: some View {
+        VStack(spacing: 4) {
+            sessionCount
+            HStack(spacing: 0) {
+                paneLayoutControls
+                Spacer(minLength: 8)
+                rosterLayoutControls
+            }
+        }
+    }
+
+    private var paneLayoutControls: some View {
+        let layout = store.visiblePaneLayoutKind
+        return HStack(spacing: 5) {
+            Image(systemName: layout.footerSymbol)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(layout.isSplit ? HolyGhosttyTheme.halo : HolyGhosttyTheme.textSecondary)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 7.5, weight: .bold))
+                .foregroundStyle(HolyGhosttyTheme.textTertiary)
+        }
+        .frame(width: 40, height: 24)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(layout.isSplit ? HolyGhosttyTheme.halo.opacity(0.10) : HolyGhosttyTheme.bg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(layout.isSplit ? HolyGhosttyTheme.halo.opacity(0.35) : HolyGhosttyTheme.borderActive, lineWidth: 0.5)
+        )
+        .accessibilityHidden(true)
+        .overlay(HolyPaneLayoutMenuButton(store: store))
+    }
+
+    private var rosterLayoutControls: some View {
+        HolyRosterLayoutSwitcher()
+    }
+
+    private var sessionCount: some View {
+        Text(Self.formattedSessionCount(store.sessions.count))
+            .font(.system(size: 11, weight: .medium, design: .rounded))
+            .foregroundStyle(HolyGhosttyTheme.halo.opacity(0.76))
+            .lineLimit(1)
+            .fixedSize()
+            .help("\(store.sessions.count) sessions in the roster")
+    }
+
+    static func formattedSessionCount(_ count: Int) -> String {
+        let small = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+                     "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+                     "seventeen", "eighteen", "nineteen"]
+        let tens = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+        let number: String
+        switch count {
+        case 0..<20:
+            number = small[count]
+        case 20..<100:
+            number = tens[count / 10] + (count % 10 == 0 ? "" : "-" + small[count % 10])
+        default:
+            number = String(count)
+        }
+        return "\(number) \(count == 1 ? "session" : "sessions")"
+    }
+
+    @MainActor
+    static func makePaneLayoutMenu(store: HolyWorkspaceStore) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let layouts: [HolyPaneLayoutKind] = [.single, .splitRight, .splitDown, .triple, .quad]
+        for layout in layouts {
+            let item = HolyBlockMenuItem(title: layout.footerTitle) { [weak store] in
+                guard let store else { return }
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    switch layout {
+                    case .single: store.showSinglePane()
+                    case .splitRight: store.splitPaneRight()
+                    case .splitDown: store.splitPaneDown()
+                    case .triple: store.showTriplePaneLayout()
+                    case .quad: store.showQuadPaneLayout()
+                    }
+                }
+            }
+            item.image = nil
+            item.state = store.visiblePaneLayoutKind == layout ? .on : .off
+            menu.addItem(item)
+        }
+        return menu
+    }
+}
+
+private extension HolyPaneLayoutKind {
+    var footerTitle: String {
+        switch self {
+        case .single: return "Single Pane"
+        case .splitRight: return "Split Right"
+        case .splitDown: return "Split Down"
+        case .triple: return "Triple Pane"
+        case .quad: return "Quad Grid"
+        }
+    }
+
+    var footerSymbol: String {
+        switch self {
+        case .single: return "rectangle"
+        case .splitRight: return "rectangle.split.2x1"
+        case .splitDown: return "rectangle.split.1x2"
+        case .triple: return "rectangle.split.3x1"
+        case .quad: return "square.grid.2x2"
+        }
+    }
+}
+
+/// The native button owns interaction; menu construction happens only on click.
+private struct HolyPaneLayoutMenuButton: NSViewRepresentable {
+    @ObservedObject var store: HolyWorkspaceStore
+
+    func makeNSView(context: Context) -> PaneButton {
+        let button = PaneButton()
+        button.title = ""
+        button.isBordered = false
+        button.setButtonType(.momentaryChange)
+        button.target = button
+        button.action = #selector(PaneButton.presentMenu(_:))
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        button.setContentHuggingPriority(.defaultLow, for: .vertical)
+        return button
+    }
+
+    func updateNSView(_ button: PaneButton, context: Context) {
+        button.store = store
+        button.setAccessibilityLabel("Pane layout: \(store.visiblePaneLayoutKind.footerTitle)")
+        button.toolTip = "Change pane layout"
+    }
+
+    final class PaneButton: NSButton {
+        weak var store: HolyWorkspaceStore?
+
+        @objc func presentMenu(_ sender: Any?) {
+            guard let store else { return }
+            let menu = HolyRosterFooterControls.makePaneLayoutMenu(store: store)
+            let top = isFlipped ? -menu.size.height - 4 : bounds.height + menu.size.height + 4
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: top), in: self)
+        }
     }
 }

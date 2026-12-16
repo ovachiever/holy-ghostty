@@ -14,6 +14,7 @@ final class HolySSHPanePool: @unchecked Sendable {
         let target: Target
         let viewer: UUID
         let priority: String
+        let lane: String?
     }
     private struct Target: Codable {
         let socket: String
@@ -51,6 +52,7 @@ final class HolySSHPanePool: @unchecked Sendable {
     private var generation = UUID()
     private var drainingOwners: [UUID: Process] = [:]
     private var preparations: [UUID: (generation: UUID, route: String, identity: HolyHostLinkSessionIdentity)] = [:]
+    private var foregroundViewers: Set<UUID> = []
 
     init(directory: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".holy/ssh/p" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()),
@@ -61,12 +63,30 @@ final class HolySSHPanePool: @unchecked Sendable {
         self.observe = observe
     }
 
-    func command(route: String, identity: HolyHostLinkSessionIdentity, viewer: UUID, batch: Bool = false) throws -> String {
+    func setForegroundLane(_ isForeground: Bool, for viewer: UUID) {
+        lock.withLock {
+            if isForeground {
+                foregroundViewers.insert(viewer)
+            } else {
+                foregroundViewers.remove(viewer)
+            }
+        }
+    }
+
+    func command(route: String, identity: HolyHostLinkSessionIdentity, viewer: UUID, batch: Bool = false, foreground: Bool = false) throws -> String {
         let owner = try start(viewer: viewer, route: route, identity: identity)
+        let usesForeground = foreground || lock.withLock { foregroundViewers.contains(viewer) }
         let payload = Launch(socket: owner.directory.appendingPathComponent("pool.sock").path,
-            request: Pane(route: route, target: Target(identity), viewer: viewer, priority: batch ? "batch" : "user"))
+            request: Pane(
+                route: route,
+                target: Target(identity),
+                viewer: viewer,
+                priority: (batch && !usesForeground) ? "batch" : "user",
+                lane: usesForeground ? "foreground" : "shared"
+            ))
         let json = try Self.json(payload)
-        return ["/usr/bin/python3", "-u", "-c", try Self.program(), "pane", json].map(Self.quote).joined(separator: " ")
+        let scriptPath = owner.directory.appendingPathComponent("pool.py").path
+        return ["/usr/bin/python3", "-B", "-u", scriptPath, "pane", json].map(Self.quote).joined(separator: " ") + " # Pane-only OpenSSH owner"
     }
 
     /// Draining stops new opens. The owner stays alive for existing/uncertain
@@ -117,11 +137,19 @@ final class HolySSHPanePool: @unchecked Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
         created = true
+        let scriptURL = directory.appendingPathComponent("pool.py")
+        guard FileManager.default.createFile(
+            atPath: scriptURL.path,
+            contents: Data((try Self.program()).utf8),
+            attributes: [.posixPermissions: 0o400]
+        ) else {
+            throw failure("pane_pool_script_write_failed")
+        }
         var configuration = ["folder": path, "ssh": sshPath]
         configuration["config"] = sshConfig
         let launch = Process()
         launch.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        launch.arguments = ["-u", "-c", try Self.program(), "owner",
+        launch.arguments = ["-B", "-u", scriptURL.path, "owner",
             try Self.json(configuration)]
         let requests = Pipe(), responses = Pipe()
         _ = fcntl(responses.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -221,7 +249,10 @@ final class HolySSHPanePool: @unchecked Sendable {
     private func receive(_ line: Data, generation ownerGeneration: UUID) {
         if let event = try? JSONDecoder().decode([String: String].self, from: line) {
             if let finished = event["finished"], let id = UUID(uuidString: finished) {
-                _ = lock.withLock { preparations.removeValue(forKey: id) }
+                lock.withLock {
+                    _ = preparations.removeValue(forKey: id)
+                    foregroundViewers.remove(id)
+                }
                 Task { await launches.complete(id) }
                 return
             }
@@ -257,11 +288,15 @@ final class HolySSHPanePool: @unchecked Sendable {
 
     private func failure(_ code: String) -> HolyHostLinkFailure { .init(code: code, stage: "pane_pool") }
 
-    static func program() throws -> String {
+    private static let cachedProgram: Result<String, any Error> = Result {
         let attach = try HolyHostLinkLaunch.attachmentSource()
         let literal = "__import__(\"base64\").b64decode(\"" + Data(attach.utf8).base64EncodedString() + "\").decode(\"utf-8\")"
         return try HolyHostLinkLaunch.bundledProgram("holy_ssh_pool")
             .replacingOccurrences(of: "ATTACH_PROGRAM = \"\"", with: "ATTACH_PROGRAM = " + literal)
+    }
+
+    static func program() throws -> String {
+        try cachedProgram.get()
     }
 
     private static func json<Value: Encodable>(_ value: Value) throws -> String {

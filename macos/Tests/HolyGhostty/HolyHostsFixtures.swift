@@ -295,6 +295,29 @@ final class HolyHostsServerScript: @unchecked Sendable {
     }
 }
 
+private struct HolyHostsFixtureRestoreResolver: HolyRestoreBatchResolving {
+    func resolveBatch(_ requests: [HolyRestoreResolveBatchRequest]) async -> HolyRestoreBatchResolveOutcome {
+        .resolved(requests.map {
+            .init(cwd: $0.cwd, harness: $0.harness, runtime: $0.harness, candidates: [], error: nil)
+        })
+    }
+}
+
+private struct HolyHostsFixtureRestoreTmux: HolyRestoreTmuxControlling {
+    func liveness(for identity: HolyTmuxLiveIdentity) async -> HolyTmuxLiveness { .absent }
+    func createDetached(for launchSpec: HolySessionLaunchSpec) async -> String? {
+        "fixture restore tmux never creates real sessions"
+    }
+    func serverGlobalPath(socketName: String?) async -> String? { "/usr/bin:/bin" }
+}
+
+private struct HolyHostsFixtureRestoreEnvironment: HolyRestoreEnvironmentProbing {
+    func directoryExists(_ path: String) -> Bool { true }
+    func discoverExecutable(_ name: String, tmuxServerPath: String?) async -> HolyRestoreExecutableDiscovery {
+        .tmuxServerPath("/usr/bin/\(name)")
+    }
+}
+
 /// A store whose every outside dependency is owned by the fixture.
 @MainActor
 final class HolyHostsStoreFixture {
@@ -309,6 +332,8 @@ final class HolyHostsStoreFixture {
     let saves = HolyHostsDeliveryLog()
     let store: HolyWorkspaceStore
     let directory: URL
+    let keepAwakeDefaults: UserDefaults
+    private let keepAwakeDefaultsSuiteName: String
     /// Unique to this fixture. No tmux server answers on it, and nothing here
     /// would ask one.
     let socket = "holy-fixture-" + UUID().uuidString.prefix(8).lowercased()
@@ -327,6 +352,9 @@ final class HolyHostsStoreFixture {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("holy-hosts-fixture-" + UUID().uuidString.lowercased())
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suiteName = "org.holyghostty.fixture." + UUID().uuidString.lowercased()
+        keepAwakeDefaultsSuiteName = suiteName
+        keepAwakeDefaults = UserDefaults(suiteName: suiteName) ?? .standard
 
         let supervisor = HolySessionSupervisor(
             ghostty: host.ghostty,
@@ -353,6 +381,11 @@ final class HolyHostsStoreFixture {
             hostsRestore: server.dependencies(
                 budget: budget, pollInterval: pollInterval, reconnectRemoteSession: reconnectRemoteSession
             ),
+            restoreBatchResolver: HolyHostsFixtureRestoreResolver(),
+            restoreTmuxController: HolyHostsFixtureRestoreTmux(),
+            restoreEnvironmentProbe: HolyHostsFixtureRestoreEnvironment(),
+            keepAwakeDefaults: keepAwakeDefaults,
+            hostsSourceDefaults: keepAwakeDefaults,
             repositories: .init(
                 saveRemoteHosts: { [saves] _ in saves.record("remote-hosts") },
                 saveLaunchProfiles: { [saves] _ in saves.record("launch-profiles") },
@@ -366,6 +399,7 @@ final class HolyHostsStoreFixture {
             sessions: [], savedTemplates: [], archivedSessions: [],
             selectedSessionID: nil, selectedArchivedSessionID: nil
         ))
+        keepAwakeDefaults.removePersistentDomain(forName: keepAwakeDefaultsSuiteName)
         try? FileManager.default.removeItem(at: directory)
     }
 

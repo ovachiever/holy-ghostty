@@ -300,7 +300,9 @@ struct HolyModeClipboardInteractiveTests {
         #expect(NSPasteboard.general.string(forType: .string) == "unhandled sentinel")
     }
 
-    @Test(arguments: HolyWorkspaceWindow.Mode.allCases)
+    /// The two faces whose text can be selected. The War Plan popup is a
+    /// table of rows and offers no selection to copy from.
+    @Test(arguments: [HolyWorkspaceWindow.Mode.board, .archive])
     func selectedModeTextCopiesExcerptThroughPasteboard(mode: HolyWorkspaceWindow.Mode) async throws {
         let fixture = try ClipboardFixture(interactive: true)
         defer { fixture.tearDown() }
@@ -311,7 +313,10 @@ struct HolyModeClipboardInteractiveTests {
                 id: "fixture-message", sessionID: "fixture-session", role: .assistant,
                 content: "before clipboard excerpt after", timestamp: nil, sequence: 0
             )
-            hosting = NSHostingView(rootView: HolyArchiveTranscriptMessageView(index: 1, message: message, find: ""))
+            hosting = NSHostingView(rootView: HolyArchiveTranscriptView(
+                sessionID: "fixture-session", projectPath: "/fixture", messages: [message],
+                isLoading: false, find: "", matchIndex: 0, onVisibleMessage: { _ in }
+            ))
         } else {
             try await eventually { fixture.board.selectedItem != nil }
             hosting = NSHostingView(rootView: HolyMannaBoardView(
@@ -369,7 +374,7 @@ enum ClipboardDestination: String, CaseIterable {
         case .search: "search · / · harness: project: after: before: #tag:"
         case .tag: HolyArchiveAnnotationMode.tag.placeholder
         case .note: HolyArchiveAnnotationMode.note.placeholder
-        case .research: "ask the archive"
+        case .research: "ask the library"
         }
     }
 }
@@ -439,9 +444,10 @@ private final class ClipboardFixture {
         let client = HolyMannaBoardClient(identityStore: .init(fileURL: directory.appendingPathComponent("actor.json"))) { _, _ in
             .init(stdout: clipboardBoardJSON, stderr: "", exitCode: 0)
         }
-        board = HolyMannaBoardModeStore(
+        board = HolyMannaBoardModeStore(workerPlanner: .fixture,
             client: client, prewarmer: ClipboardPrewarmer(),
-            presentationChanged: { [weak window] in window?.setMode(.board, presented: $0) }
+            presentationChanged: { [weak window] in window?.setMode(.board, presented: $0) },
+            warPlanPresentationChanged: { [weak window] in window?.setMode(.warPlan, presented: $0) }
         )
         archive = HolyArchiveModeStore(
             registry: .init(providers: []), databaseURL: directory.appendingPathComponent("archive.sqlite3"),
@@ -466,6 +472,7 @@ private final class ClipboardFixture {
         switch mode {
         case .board: board.present(context: .init(boardRoot: directory.path, remoteHost: nil))
         case .archive: archive.present()
+        case .warPlan: board.presentWarPlan(context: .init(boardRoot: directory.path, remoteHost: nil))
         }
     }
 
@@ -473,6 +480,7 @@ private final class ClipboardFixture {
         switch mode {
         case .board: board.dismiss()
         case .archive: archive.dismiss()
+        case .warPlan: board.dismissWarPlan()
         }
     }
 
@@ -545,6 +553,7 @@ private final class ClipboardFixture {
     func tearDown() {
         window.terminalResponder = nil
         window.boardCopyText = nil
+        board.dismissWarPlan()
         board.dismiss()
         archive.dismiss()
         _ = window.makeFirstResponder(nil)

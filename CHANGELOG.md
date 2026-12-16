@@ -2,17 +2,41 @@
 
 All notable Holy Ghostty changes are recorded in this file.
 
-<!--
-## 1.0.0 (YYYY-MM-DD)
+## 1.0.0 (2026-12-15)
 
-Holy Ghostty brings live terminals, project boards, and searchable conversation archives onto one native surface. Shared session identity connects local and SSH sessions to native crash restore, while host-owned attention keeps status consistent across viewers. Confirmed worker dispatch, bounded SSH transport, and Claude and Codex usage readings support a workspace for managing many concurrent agents.
--->
+Holy Ghostty combines terminal sessions, Manna work orders, conversation history,
+and host-owned attention in a native macOS workspace.
 
-## Unreleased
+- **Four coding harnesses:** Claude Code, Codex, Antigravity, and OpenCode v2
+  have launch, lifecycle indicators, Restore, Library, and CLI Readiness
+  integration. OpenCode's state plugin supports standalone sessions and routes
+  shared-service callbacks to the matching foreground client, including
+  `opencode attach`. Usage and headroom remain provider-specific: Claude and
+  Codex publish account readings, Antigravity exposes native quota/credits,
+  and OpenCode has no quota headroom reading. The usage guard acts on Claude.
+- **Leads & Workers:** collapsible per-Lead drawers expose new workers for
+  3m33s. Explicit parent identity supports cross-repository grouping; untagged
+  workers use the most recently active same-host, same-repository Lead, then
+  Unassigned Workers. Host-pushed `coord-wake` delivery carries pending work.
+  `Sweep Done Workers…` and `agent-do manna reap` recheck completion and
+  session identity before cleanup.
+- **Session survival and recovery:** the default local `tmux -L holy` server
+  starts in the separate launchd job `org.holyghostty.tmux`, isolating it from
+  app force-quits. Restore (`Command-R`) recreates interrupted sessions from
+  recorded provider identities after a server loss or host reboot.
+- **Native work surfaces:** Board (`Command-B`), War Plan (`Command-W`),
+  Library (`Command-L`, formerly Archive mode), and the GitHub Inbox
+  (`Command-I`). Board contains Manna asks and decisions. Library provides
+  full-text session search and transcript history. `Help > Welcome & Setup…`
+  reopens the guided tour and CLI Readiness checks.
+- **Release core baseline:** Ghostty 1.4.0 with Zig 0.17, built through the Holy
+  core script as a universal `ReleaseFast` `GhosttyKit.xcframework`. Source and
+  payload receipts bind the framework and generated resources to the app.
+- **Repository ownership:** review requests go to `@ovachiever`; stale tracked
+  prompt and indicator-spec artifacts have been removed.
 
-The workspace brings live terminals, project boards, and conversation archives onto one native surface, with shared session identity and host-owned attention state.
-
-<!-- Headline option: One ledger, two faces: the terminal became the whole surface. -->
+- **Experimental:** Holy Shoggoth local and remote base-model continuation
+  workspaces ship as experimental in 1.0.0.
 
 ### Added
 
@@ -22,16 +46,26 @@ The workspace brings live terminals, project boards, and conversation archives o
 - Board actions run the corresponding CLI verbs after confirmation. The search
   bar filters while typing and answers board questions on Enter, with clickable
   item citations and the selected model shown beside the answer.
-- `Claim & build` starts a confirmed Claude or Codex worker in the board's
-  repository. The worker receives the sealed handoff and instructions to claim
+- `Claim & build` starts a confirmed Claude Code, Codex, or Antigravity worker
+  in the board's repository. The worker receives the sealed handoff and instructions to claim
   before editing. Unready, claimed, or unsealed items cannot dispatch.
-- Native Archive mode indexes Claude Code, Codex, Droid, Cursor, and OpenCode
-  history into its own SQLite database. It includes parent and child sessions,
+- Native Library mode indexes Claude Code, Codex, Antigravity, Droid, Cursor,
+  OpenCode, and Shoggoth (experimental) history into its own SQLite database. It includes
+  parent and child sessions,
   transcripts, tags, notes, generated titles, keyword and semantic search, and
   saved research chats with archive tools.
-- Federated Archive browsing combines local history with indexed history from
+- Federated Library browsing combines local history with indexed history from
   configured SSH hosts. Rows retain host identity, cache age, and read failures.
   Supported conversations resume through the owning host's managed roster.
+- Library imports the conversations the standalone `agent-sessions` index
+  retained, including those whose provider files have since been deleted, with
+  their messages, titles, notes, tags, research chats, and search history. It
+  reads that index read-only through one pinned copy, resumes after an
+  interruption, and records completion only after every predecessor row is
+  reconciled. A retained conversation reads and searches like any other and is
+  never offered for resume. For a conversation Holy indexed itself, any
+  message the index held that Holy's transcript does not hold word for word is
+  stored beside it as retained text.
 - Harness conversation identity persists independently of lifecycle state and
   joins restore records to the provider conversation. Claude and Codex hooks
   capture identity at the source; explicit launch runtimes govern roster groups.
@@ -72,23 +106,49 @@ The workspace brings live terminals, project boards, and conversation archives o
 
 ### Changed
 
-- Board and Archive replace the terminal area while preserving the session
+- Board and Library replace the terminal area while preserving the session
   roster. Both use full-width ledgers, resizable columns, and compact detail
   navigation when the window narrows.
 - Board snapshots appear from cache while refreshing. Content-keyed digests and
   summaries prewarm in the background and retain their source fields.
-- Crash restore resolves through the native Archive in process. Captured
+- Crash restore resolves through the native Library in process. Captured
   conversation IDs take precedence; fallback candidates receive unique
   assignments across the restore group, with a picker for ambiguous matches.
 - The right dock contains GitHub attention only. All repositories is the default
   tab; the project tab follows the selected session's owned repository.
   Notifications retain their separate SQLite delivery history.
-- The roster offers Classic, Triage, and Focus sorting. Archive, Board, and Inbox
+- The roster offers Classic, Triage, Focus, and Lead sorting. Library, Board, and Inbox
   sit below session actions; pane controls remain in the footer.
-- The database removes the external index compatibility views. Archive ingest
+- The database removes the external index compatibility views. Library ingest
   and embedding writes use a separate database and bounded writer transactions.
 - The Board topbar keeps the terminal crumb, host tag, and status labels
   visible at every window width.
+- Archive is named Library in the menu bar, the roster, and its own face:
+  `View ▸ Library Mode`, `Command-L` (was `Command-Shift-A`). Its database
+  file and `holy.archive.*` settings keep their names.
+- Workspace shortcuts are bare Command keys: `Command-B` Board, `Command-L`
+  Library, `Command-I` Inbox (was `Command-P`), `Command-R` Restore Sessions,
+  and `Command-N` New Session. Attach, Detach From Roster, Session History,
+  and Claude Usage have no shortcut. `Command-W` no longer detaches the
+  selected session.
+- War Plan (`Command-W`, `View ▸ War Plan`, and the Board's
+  `[war plan · ⌘W]`) is a popup over the whole window. The terminal, Board, or
+  Library underneath stays as it was; `Command-W`, Escape, or a click on the
+  dimmed margin closes the popup.
+- War Plan shows the focused board's items in launch waves, computed from
+  standing blockers and each ticket's `dispatch.wave_hint`, as a bordered
+  seven-column table: wave, item, lab, parallel lanes and isolation, blockers,
+  what the row unlocks, and its scope. Cells wrap instead of truncating. Manna
+  ids, tags, labs, paths, flags, and code identifiers each have a color.
+- War Plan's header has a board switcher, a track picker, a search (`/`), and
+  a live tally. Finished waves fold to one line by default; `c` shows them
+  crossed off in place.
+- `[Launch Wave N]` opens a pre-flight sheet for a wave's unlocked builder
+  rows, skipping reviewer and operator rows. A row's `[Claim & build]` opens
+  the same sheet for that row. Each row can change lab, model, and level.
+  Return checks every row and launches only a set that passed whole.
+- Selecting a ticket with a Manna `dispatch` block sets the Board's worker
+  pickers to that ticket's lab, model, and level.
 
 ### Fixed
 
@@ -113,7 +173,7 @@ The workspace brings live terminals, project boards, and conversation archives o
   working indicators.
 - Ledger divider drags resize the adjacent columns and preserve the dropped
   position. Narrow windows retain reachable controls and detail views.
-- Archive project labels use provider working-directory metadata with explicit
+- Library project labels use provider working-directory metadata with explicit
   fallbacks. Ingest staging keeps partial writes out of visible sessions and
   yields between batches so indexing does not monopolize the workspace writer.
 - Restored window frames stay on the visible display and resist unintended
@@ -133,7 +193,7 @@ The workspace brings live terminals, project boards, and conversation archives o
   grouping, and kill targeting see the agent rather than a wrapper shell.
 - Command-click opens URLs while tmux owns the mouse. The terminal passes the
   link through during mouse capture instead of dropping the click.
-- Board and Archive own the keyboard under their overlays. Copy, paste, cut,
+- Board and Library own the keyboard under their overlays. Copy, paste, cut,
   select-all, and undo route to the native responder in text fields; Board rows
   copy their id and title when nothing else handles the chord.
 - The restore sheet decides "interrupted by the last shutdown" from the
@@ -181,9 +241,9 @@ The workspace brings live terminals, project boards, and conversation archives o
 ## 0.50 (2026-08-22)
 
 A shutdown is no longer a loss, and attention has a home: whenever the tmux
-server goes away — a reboot, a deliberate kill, a crash — Session Restore
+server goes away (a reboot, a deliberate kill, a crash), Session Restore
 rebuilds every session with its exact conversation, and a new right-hand
-Inbox panel shows what waits on the human — nothing else.
+Inbox panel shows what waits on the human.
 
 ### Added
 
@@ -220,7 +280,7 @@ Inbox panel shows what waits on the human — nothing else.
 
 - Restored sessions can no longer receive another session's conversation:
   all rows resolve through one batched index call and a globally unique
-  assignment — each conversation can be claimed by exactly one row, near
+  assignment: each conversation can be claimed by exactly one row, near
   ties open the candidate picker instead of guessing, and the post-restore
   "identity confirmed" ceremony is gone because launching
   `claude --resume <exact id>` as an argument array is the identity
@@ -231,7 +291,7 @@ Inbox panel shows what waits on the human — nothing else.
   executable discovery asks the tmux server's own PATH first, then searches
   every nvm version (plus volta, bun, pyenv, and the usual directories),
   and pins the absolute path into the launch command whenever the runtime's
-  PATH could not have resolved the bare name — so a passed preflight can
+  PATH could not have resolved the bare name, so a passed preflight can
   never precede a "command not found."
 - Two sessions sharing one checkout no longer read as file contention: the
   panel counts "N uncommitted files in the shared checkout" without

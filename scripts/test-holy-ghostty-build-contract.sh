@@ -22,9 +22,10 @@ TEST_REPO="$TEMP_DIR/repo"
   "$TEST_REPO/images"
 /bin/cp "$ROOT_DIR/scripts/build-holy-ghostty-core.sh" "$TEST_REPO/scripts/"
 /bin/cp "$ROOT_DIR/scripts/install-holy-ghostty.sh" "$TEST_REPO/scripts/"
+/bin/cp "$ROOT_DIR/scripts/holy-agy-rotate.py" "$TEST_REPO/scripts/"
 
 printf 'pub fn build() void {}\n' > "$TEST_REPO/build.zig"
-printf '.{ .name = .ghostty, .version = "1.3.2-dev", .minimum_zig_version = "0.15.2" }\n' > "$TEST_REPO/build.zig.zon"
+printf '.{ .name = .ghostty, .version = "1.4.0", .minimum_zig_version = "0.17.0" }\n' > "$TEST_REPO/build.zig.zon"
 printf 'const answer = 42;\n' > "$TEST_REPO/src/core.zig"
 printf '#define GHOSTTY 1\n' > "$TEST_REPO/include/ghostty.h"
 printf 'fixture\n' > "$TEST_REPO/pkg/fixture.txt"
@@ -49,7 +50,7 @@ cat > "$FAKE_ZIG" <<'EOF'
 #!/bin/sh
 set -eu
 if [ "${1:-}" = "version" ]; then
-  printf '%s\n' "${FAKE_ZIG_VERSION:-0.15.2}"
+  printf '%s\n' "${FAKE_ZIG_VERSION:-0.17.0}"
   exit 0
 fi
 printf '%s\n' "$@" > "$FAKE_ZIG_LOG"
@@ -70,7 +71,7 @@ done
 [ -n "$core_version" ] || exit 70
 mkdir -p "$framework/macos-arm64_x86_64"
 printf '<plist version="1.0"></plist>\n' > "$framework/Info.plist"
-printf 'release-fast-fixture %s\n' "$core_version" > "$framework/macos-arm64_x86_64/libghostty.a"
+printf 'release-fast-fixture %s\n' "$core_version" > "$framework/macos-arm64_x86_64/ghostty-internal.a"
 for name in bat ghostty vim nvim locale fish man terminfo zsh bash-completion; do
   mkdir -p "$prefix/share/$name"
   printf '%s resource\n' "$name" > "$prefix/share/$name/fixture.txt"
@@ -97,9 +98,9 @@ RECEIPT="$TEST_REPO/macos/GhosttyKit.xcframework/.holy-ghostty-core"
 [ -f "$RECEIPT" ] || fail "build did not write its receipt"
 /usr/bin/grep -q '^schema=2$' "$RECEIPT" || fail "build did not write the complete-payload schema"
 /usr/bin/grep -q '^optimize=ReleaseFast$' "$RECEIPT" || fail "receipt did not record ReleaseFast"
-/usr/bin/grep -q '^zig_version=0.15.2$' "$RECEIPT" || fail "receipt did not record the pinned Zig version"
+/usr/bin/grep -q '^zig_version=0.17.0$' "$RECEIPT" || fail "receipt did not record the pinned Zig version"
 /usr/bin/grep -q '^resources_sha256=[0-9a-f][0-9a-f]*$' "$RECEIPT" || fail "receipt omitted generated resources"
-/usr/bin/grep -q '^core_version=1.3.2-dev+holy\.[0-9a-f][0-9a-f]*$' "$RECEIPT" || fail "core version did not embed the source fingerprint"
+/usr/bin/grep -q '^core_version=1.4.0+holy\.[0-9a-f][0-9a-f]*$' "$RECEIPT" || fail "core version did not embed the source fingerprint"
 /usr/bin/grep -q '^-Doptimize=ReleaseFast$' "$FAKE_ZIG_LOG" || fail "Zig build omitted ReleaseFast"
 /usr/bin/grep -q '^-Demit-macos-app=false$' "$FAKE_ZIG_LOG" || fail "Zig build did not disable the app-copy path"
 /usr/bin/grep -q '^-Dxcframework-target=universal$' "$FAKE_ZIG_LOG" || fail "Zig build did not require a universal framework"
@@ -107,7 +108,7 @@ RECEIPT="$TEST_REPO/macos/GhosttyKit.xcframework/.holy-ghostty-core"
 /usr/bin/grep -q '^--prefix$' "$FAKE_ZIG_LOG" || fail "Zig build did not stage generated resources"
 
 CORE_VERSION=$(/usr/bin/awk -F '=' '$1 == "core_version" { print $2; exit }' "$RECEIPT")
-/usr/bin/grep -a -F -q "$CORE_VERSION" "$TEST_REPO/macos/GhosttyKit.xcframework/macos-arm64_x86_64/libghostty.a" || fail "archive omitted the fingerprinted version"
+/usr/bin/grep -a -F -q "$CORE_VERSION" "$TEST_REPO/macos/GhosttyKit.xcframework/macos-arm64_x86_64/ghostty-internal.a" || fail "archive omitted the fingerprinted version"
 
 FAKE_APP="$TEMP_DIR/holy-ghostty"
 cat > "$FAKE_APP" <<EOF
@@ -118,19 +119,25 @@ Ghostty $CORE_VERSION
 Version
   - version: $CORE_VERSION
 Build Config
-  - Zig version   : 0.15.2
-  - build mode    : .ReleaseFast
+  - Zig version   : 0.17.0
+  - build mode    : .fast
 VERSION
 EOF
 /bin/chmod +x "$FAKE_APP"
 run_core_tool verify-app "$FAKE_APP" >/dev/null
 
-/usr/bin/sed 's/\.ReleaseFast/.Debug/' "$FAKE_APP" > "$TEMP_DIR/debug-app"
-/bin/chmod +x "$TEMP_DIR/debug-app"
-if run_core_tool verify-app "$TEMP_DIR/debug-app" >"$TEMP_DIR/debug.out" 2>&1; then
-  fail "app verification accepted a Debug core"
-fi
-/usr/bin/grep -q '.ReleaseFast is required' "$TEMP_DIR/debug.out" || fail "Debug-core failure was not actionable"
+/usr/bin/sed 's/\.fast/.ReleaseFast/' "$FAKE_APP" > "$TEMP_DIR/legacy-app"
+/bin/chmod +x "$TEMP_DIR/legacy-app"
+run_core_tool verify-app "$TEMP_DIR/legacy-app" >/dev/null || fail "app verification rejected legacy .ReleaseFast"
+
+for mode in .debug .Debug .safe .ReleaseSafe .small .ReleaseSmall .unknown ''; do
+  /usr/bin/sed "s/\.fast/$mode/" "$FAKE_APP" > "$TEMP_DIR/non-fast-app"
+  /bin/chmod +x "$TEMP_DIR/non-fast-app"
+  if run_core_tool verify-app "$TEMP_DIR/non-fast-app" >"$TEMP_DIR/non-fast.out" 2>&1; then
+    fail "app verification accepted core mode ${mode:-<missing>}"
+  fi
+  /usr/bin/grep -Fq "linked app core is ${mode:-<unknown>}; .fast or .ReleaseFast is required" "$TEMP_DIR/non-fast.out" || fail "core-mode failure was not actionable for ${mode:-<missing>}"
+done
 
 printf 'editor scratch\n' > "$TEST_REPO/src/editor.ignored"
 run_core_tool verify >/dev/null || fail "ignored editor debris changed the core fingerprint"
@@ -155,18 +162,47 @@ fi
 /usr/bin/grep -Eq 'generated resources do not match|resource directory is missing' "$TEMP_DIR/resources.out" || fail "resource failure was not actionable"
 
 run_core_tool build >/dev/null
-printf 'tampered\n' >> "$TEST_REPO/macos/GhosttyKit.xcframework/macos-arm64_x86_64/libghostty.a"
+printf 'tampered\n' >> "$TEST_REPO/macos/GhosttyKit.xcframework/macos-arm64_x86_64/ghostty-internal.a"
 if run_core_tool verify >"$TEMP_DIR/tamper.out" 2>&1; then
   fail "verification accepted a tampered framework"
 fi
 /usr/bin/grep -Eq 'payload does not match|archive does not match' "$TEMP_DIR/tamper.out" || fail "tamper failure was not actionable"
 
-run_core_tool build >/dev/null
-if FAKE_ZIG_VERSION=0.16.0 run_core_tool build >"$TEMP_DIR/version.out" 2>&1; then
-  fail "build accepted the wrong Zig version"
+# Compiler selection and receipt verification share the same compatibility rule.
+for version in 0.17.0 0.17.1; do
+  FAKE_ZIG_VERSION=$version run_core_tool build >/dev/null
+  run_core_tool verify >/dev/null
+  /usr/bin/grep -q "^zig_version=$version$" "$RECEIPT" || fail "receipt lost actual Zig version $version"
+done
+# The linked executable must report the actual compiler, not the minimum.
+PATCH_CORE_VERSION=$(/usr/bin/awk -F '=' '$1 == "core_version" { print $2; exit }' "$RECEIPT")
+cat > "$TEMP_DIR/patch-app" <<EOF
+#!/bin/sh
+printf '%s\n' 'Ghostty $PATCH_CORE_VERSION' '  - version: $PATCH_CORE_VERSION' '  - Zig version   : 0.17.1' '  - build mode    : .fast'
+EOF
+/bin/chmod +x "$TEMP_DIR/patch-app"
+run_core_tool verify-app "$TEMP_DIR/patch-app" >/dev/null
+/usr/bin/sed 's/0.17.1/0.17.0/' "$TEMP_DIR/patch-app" > "$TEMP_DIR/wrong-patch-app"
+/bin/chmod +x "$TEMP_DIR/wrong-patch-app"
+if run_core_tool verify-app "$TEMP_DIR/wrong-patch-app" >"$TEMP_DIR/patch-app.out" 2>&1; then
+  fail "app verification accepted the minimum instead of the recorded compiler"
 fi
-/usr/bin/grep -q 'exactly 0.15.2 is required' "$TEMP_DIR/version.out" || fail "wrong-version failure was not actionable"
+for version in 0.15.2 0.16.0 0.18.0 0.17.0-dev.1 invalid; do
+  if FAKE_ZIG_VERSION=$version run_core_tool build >"$TEMP_DIR/version.out" 2>&1; then
+    fail "build accepted incompatible Zig $version"
+  fi
+  /usr/bin/grep -q 'same major/minor series is required' "$TEMP_DIR/version.out" || fail "wrong-version failure was not actionable"
+done
+# A receipt from a different compiler series must also fail closed.
 unset FAKE_ZIG_VERSION
+/bin/cp "$RECEIPT" "$TEMP_DIR/good-receipt"
+/usr/bin/sed 's/^zig_version=.*/zig_version=0.18.0/' "$TEMP_DIR/good-receipt" > "$RECEIPT"
+if run_core_tool verify >"$TEMP_DIR/receipt-version.out" 2>&1; then
+  fail "verification accepted an incompatible receipt compiler"
+fi
+/usr/bin/grep -q 'core used Zig 0.18.0' "$TEMP_DIR/receipt-version.out" || fail "receipt-version failure was not actionable"
+/bin/cp "$TEMP_DIR/good-receipt" "$RECEIPT"
+run_core_tool build >/dev/null
 
 /bin/chmod 500 "$TEST_REPO/zig-out"
 if run_core_tool build >"$TEMP_DIR/publish.out" 2>&1; then
@@ -242,7 +278,7 @@ printf '%s\n' \
   printf "cat <<'VERSION'\n"
   printf 'Ghostty %s\n\n' "$core_version"
   printf 'Version\n  - version: %s\n' "$core_version"
-  printf 'Build Config\n  - Zig version   : 0.15.2\n  - build mode    : .ReleaseFast\n'
+  printf 'Build Config\n  - Zig version   : 0.17.0\n  - build mode    : .fast\n'
   printf 'VERSION\n'
 } > "$app/Contents/MacOS/holy-ghostty"
 chmod +x "$app/Contents/MacOS/holy-ghostty"

@@ -1,14 +1,7 @@
 import Foundation
 
-/// Where a restored session will run, and where that answer came from.
-///
-/// A row carries several recorded directories: the pane's last observed
-/// directory (discovery-inferred, which is how row 985BC829 came to claim
-/// a folder named after its pane title on 2026-09-26), the directory the
-/// session was launched in, the git worktree, the repository root. Any of
-/// them can vanish or be wrong. The resolution evaluates them in evidence
-/// order, restores into the first that exists, and names the source so a
-/// human can see when the obvious answer was not the one used.
+/// The recorded project and its provenance. Missing observed paths block;
+/// older launch, worktree and parent paths never silently replace the project.
 struct HolyRestoreWorkingDirectoryResolution: Equatable, Sendable {
     enum Source: String, Codable, Equatable, Sendable {
         /// The pane's working directory as last observed (resume metadata).
@@ -45,7 +38,9 @@ struct HolyRestoreWorkingDirectoryResolution: Equatable, Sendable {
     /// Every distinct recorded directory, evidence order, existence checked.
     let candidates: [Candidate]
 
-    var chosen: Candidate? { candidates.first(where: \.exists) }
+    // A missing project is not permission to launch in its umbrella or parent.
+    // Older recorded paths remain visible as provenance, never silent fallbacks.
+    var chosen: Candidate? { candidates.first.flatMap { $0.exists ? $0 : nil } }
     var path: String? { chosen?.path }
     var source: Source? { chosen?.source }
     /// The candidates that would have been preferred over the chosen one.
@@ -75,15 +70,16 @@ struct HolyRestoreWorkingDirectoryResolution: Equatable, Sendable {
         var seen: Set<String> = []
         var candidates: [Candidate] = []
         func append(_ raw: String?, _ source: Source) {
-            guard let path = normalized(raw), seen.insert(path).inserted else { return }
-            candidates.append(.init(path: path, source: source, exists: directoryExists(path)))
+            guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let path = normalized(raw) ?? raw
+            guard seen.insert(path).inserted else { return }
+            candidates.append(.init(path: path, source: source, exists: normalized(raw) != nil && directoryExists(path)))
         }
         for (raw, source) in recorded {
             append(raw, source)
         }
 
-        // Parents only when nothing recorded exists: they are the last
-        // known VALID directory, never a preference over a real record.
+        // Retain parent paths as evidence only. They cannot become chosen.
         if !candidates.contains(where: \.exists) {
             let parents: [(String?, Source)] = [
                 (lastKnownWorkingDirectory, .parentOfLastKnownDirectory),
@@ -102,7 +98,8 @@ struct HolyRestoreWorkingDirectoryResolution: Equatable, Sendable {
 
     private static func normalized(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
+              trimmed.hasPrefix("/"),
+              !trimmed.unicodeScalars.contains(where: { $0.value < 32 }) else {
             return nil
         }
         return URL(fileURLWithPath: trimmed).standardizedFileURL.path

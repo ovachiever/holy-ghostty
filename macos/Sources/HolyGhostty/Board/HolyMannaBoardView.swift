@@ -1,6 +1,35 @@
 import AppKit
 import SwiftUI
 
+/// Board and War Plan use one confirmation path. Only the topmost surface
+/// presents it, including when War Plan is open over a terminal or Library.
+struct HolyMannaMutationConfirmation: ViewModifier {
+    @ObservedObject var store: HolyMannaBoardModeStore
+    let isActive: Bool
+
+    var isPresented: Bool { isActive && store.pendingMutation != nil }
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            store.pendingMutation?.confirmationTitle ?? "Confirm Manna action",
+            isPresented: Binding(
+                get: { isPresented },
+                set: { if isActive && !$0 { store.pendingMutation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let mutation = store.pendingMutation {
+                Button(mutation.label, role: mutation.isDestructive ? .destructive : nil) {
+                    store.confirmPendingMutation()
+                }
+            }
+            Button("Cancel", role: .cancel) { store.pendingMutation = nil }
+        } message: {
+            Text(store.pendingMutationDetail ?? "")
+        }
+    }
+}
+
 private typealias Palette = HolyMannaBoardPalette
 private typealias Metrics = HolyMannaBoardMetrics
 private typealias Present = HolyMannaBoardPresentation
@@ -47,7 +76,10 @@ struct HolyMannaBoardView: View {
                         boardSurface(width: geometry.size.width)
                     }
                 }
-                toast
+                // The popup shows the store's toast while it is up.
+                if !store.isWarPlanPresented {
+                    toast
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -56,25 +88,7 @@ struct HolyMannaBoardView: View {
         .foregroundStyle(Palette.text)
         .textSelection(.enabled)
         .onExitCommand(perform: onDismiss)
-        .confirmationDialog(
-            store.pendingMutation?.confirmationTitle ?? "Confirm Manna action",
-            isPresented: Binding(
-                get: { store.pendingMutation != nil },
-                set: { if !$0 { store.pendingMutation = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let mutation = store.pendingMutation {
-                Button(mutation.label, role: mutation.isDestructive ? .destructive : nil) {
-                    store.confirmPendingMutation()
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                store.pendingMutation = nil
-            }
-        } message: {
-            Text(store.pendingMutation?.confirmationDetail ?? "")
-        }
+        .modifier(HolyMannaMutationConfirmation(store: store, isActive: !store.isWarPlanPresented))
         .confirmationDialog(
             "Claim & build", isPresented: Binding(
                 get: { store.pendingDispatch != nil },
@@ -99,7 +113,7 @@ struct HolyMannaBoardView: View {
     // MARK: - Layout arithmetic
 
     /// The page centers its cockpit at 1440px; Holy fills the pane column
-    /// edge to edge, like the terminal it stands in for (Erik, 2026-09-02).
+    /// edge to edge, like the terminal it stands in for.
     private func pagePadding(_ width: CGFloat) -> CGFloat {
         Metrics.s4
     }
@@ -118,7 +132,7 @@ struct HolyMannaBoardView: View {
         )
     }
 
-    private func mono(_ size: CGFloat = Metrics.bodySize, weight: Font.Weight = .regular) -> Font {
+    func mono(_ size: CGFloat = Metrics.bodySize, weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
     }
 
@@ -165,7 +179,8 @@ struct HolyMannaBoardView: View {
         let compact = width < Metrics.measure
         return HStack(spacing: Metrics.s4) {
             crumb
-            tabs.fixedSize()
+            tabs(compact: !HolyLedgerResponsiveLayout.showsSecondaryColumn(windowWidth: width)).fixedSize()
+            warPlanControl
             grepField(compact: compact)
             Spacer(minLength: 0)
             HStack(spacing: Metrics.s2) {
@@ -196,11 +211,11 @@ struct HolyMannaBoardView: View {
     /// `terminal › estate › board`: the outermost crumb is the way out. The
     /// page has no such link because a browser tab is its own exit.
     /// Nothing on this line hides at any width; the grep field's width is
-    /// the compression valve (Erik, 2026-09-10). The way out and `estate`
+    /// the compression valve. The way out and `estate`
     /// are fixed; the board name and host truncate in the middle before the
     /// grep field reaches its floor. A fixed-size crumb in a bar that could
     /// not hold it overflowed both ways and pushed "‹ terminal" off the left
-    /// edge (hosting-view probe at 1000 pt: x = −116; Erik, 2026-11-02).
+    /// edge (hosting-view probe at 1000 pt: x = −116).
     private var crumb: some View {
         HStack(spacing: 0) {
             HStack(spacing: 0) {
@@ -234,7 +249,27 @@ struct HolyMannaBoardView: View {
             .accessibilityLabel("Return to terminal")
     }
 
-    private var tabs: some View {
+    /// The Board's door to War Plan: the popup over the whole window, on
+    /// this board's plan. The label carries the key that opens it from
+    /// anywhere.
+    private var warPlanControl: some View {
+        Button {
+            store.presentWarPlan(context: store.context)
+        } label: {
+            Text(HolyWarPlanPresentation.launchControlTitle)
+                .foregroundStyle(Palette.blue)
+                .lineLimit(1)
+                .fixedSize()
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open War Plan: this board's items in launch waves (⌘W)")
+        .accessibilityLabel("Open War Plan")
+    }
+
+    /// Three tabs. In a narrow pane they close up and `coordination`
+    /// shortens, which leaves the War Plan control its room.
+    private func tabs(compact: Bool) -> some View {
         HStack(spacing: 0) {
             ForEach(HolyMannaBoardSheet.tabs) { sheet in
                 let active = store.selectedSheet == sheet
@@ -242,13 +277,15 @@ struct HolyMannaBoardView: View {
                     store.selectSheet(sheet)
                 } label: {
                     HStack(spacing: Metrics.s1) {
-                        Text(sheet.title)
+                        Text(sheet.tabTitle(compact: compact))
                         if let badge = badge(for: sheet) {
                             Text(badge).foregroundStyle(Palette.amber)
                         }
                     }
                     .foregroundStyle(active ? Palette.text : Palette.muted)
-                    .padding(.horizontal, Metrics.s3)
+                    .padding(.horizontal, compact ? Metrics.compactTabPadding : Metrics.s3)
+                    .help(sheet.title)
+                    .accessibilityLabel(sheet.title)
                     .frame(height: Metrics.topbarHeight)
                     .overlay(alignment: .bottom) {
                         Rectangle().fill(active ? Palette.text : Color.clear).frame(height: 2)
@@ -448,7 +485,8 @@ struct HolyMannaBoardView: View {
                 if section.items.isEmpty {
                     emptyLine(section.emptyText)
                 } else {
-                    LazyVStack(spacing: 0) {
+                    // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+                    VStack(spacing: 0) {
                         ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
                             itemRow(
                                 item,
@@ -460,6 +498,7 @@ struct HolyMannaBoardView: View {
                             )
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
         } else if let destination = store.linkDestination {
@@ -502,7 +541,7 @@ struct HolyMannaBoardView: View {
         .padding(.bottom, Metrics.s1)
     }
 
-    private func chipLabel(_ text: String, active: Bool) -> some View {
+    func chipLabel(_ text: String, active: Bool) -> some View {
         Text(text)
             .foregroundStyle(active ? Palette.text : Palette.muted)
             .padding(.horizontal, 9)
@@ -518,7 +557,7 @@ struct HolyMannaBoardView: View {
             .contentShape(Rectangle())
     }
 
-    private var trackPicker: some View {
+    var trackPicker: some View {
         let tracks = store.state?.tracks ?? []
         let selectedTitle = tracks.first { ($0.trackID ?? Present.untrackedFilter) == store.trackFilter }
             .map { Present.shortTrack($0.title) }
@@ -656,8 +695,7 @@ struct HolyMannaBoardView: View {
     /// Every cell clips. A selectable `Text` is backed by an AppKit
     /// `SelectionTextField` in a non-clipping overlay host, sized to the
     /// truncated width but holding the whole string; once the pointer is
-    /// over the row it draws that string straight through the next column
-    /// (Erik, 2026-11-02: "words bleed column to column"). `.clipped()`
+    /// over the row it draws that string straight through the next column. `.clipped()`
     /// wraps the platform view in a clipping `_NSGraphicsView` (hosting-view
     /// probe), and a ledger row is scanned and clicked, never selected, so
     /// selection is off here and stays on in the inspector.
@@ -700,12 +738,22 @@ struct HolyMannaBoardView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                if let feedback = store.dispatchFeedback(for: item.id) {
+                if let runtime = store.dispatchingRuntime(for: item.id) {
+                    HStack(spacing: Metrics.s1) {
+                        ProgressView().controlSize(.mini)
+                        Text("launching \(runtime.rawValue) worker…")
+                    }
+                    .font(mono(10))
+                    .foregroundStyle(Palette.blue)
+                    .padding(.horizontal, Metrics.s1)
+                    .background(Palette.blue.opacity(0.14))
+                    .fixedSize(horizontal: false, vertical: true)
+                } else if let feedback = store.dispatchFeedback(for: item.id) {
                     Text(feedback.message)
                         .font(mono(10))
                         .foregroundStyle(feedback.isWaiting ? Palette.blue : Palette.red)
                         .padding(.horizontal, Metrics.s1)
-                        .background(Palette.faint.opacity(0.12))
+                        .background(feedback.isWaiting ? Palette.blue.opacity(0.14) : Palette.faint.opacity(0.12))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -721,7 +769,27 @@ struct HolyMannaBoardView: View {
                     .help(item.trackTitle ?? "")
             }
             Group {
-                if selected || hovered {
+                if store.isDispatchingItem(item.id) {
+                    Text("launching…")
+                        .foregroundStyle(Palette.blue)
+                        .lineLimit(1)
+                } else if let feedback = store.dispatchFeedback(for: item.id), feedback.isWaiting {
+                    if selected || hovered {
+                        Button("[open worker]") {
+                            if onFocusWorker(feedback.sessionID) {
+                                onDismiss()
+                            } else {
+                                store.showToast("Worker session is no longer in this window.")
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Palette.blue)
+                    } else {
+                        Text("booting…")
+                            .foregroundStyle(Palette.blue)
+                            .lineLimit(1)
+                    }
+                } else if selected || hovered {
                     if item.status == "in_progress" {
                         Text(item.claimant?.label ?? item.claimedBy ?? "claimed")
                             .foregroundStyle(Palette.muted).lineLimit(1)
@@ -827,7 +895,7 @@ struct HolyMannaBoardView: View {
     }
 
     /// The state word in caps, tracked; blocker ids after " · " in their own case.
-    private func stateText(_ cell: HolyMannaStateCell) -> some View {
+    func stateText(_ cell: HolyMannaStateCell) -> some View {
         var text = Text(cell.word.uppercased()).tracking(Metrics.pillTracking)
         if let keepCase = cell.keepCase {
             text = text + Text(" · ") + Text(keepCase)
@@ -930,7 +998,7 @@ struct HolyMannaBoardView: View {
         .disabled(store.isMutating)
     }
 
-    private func pill(_ word: String, color: Color) -> some View {
+    func pill(_ word: String, color: Color) -> some View {
         Text(word.uppercased())
             .tracking(Metrics.pillTracking)
             .foregroundStyle(color)
@@ -941,7 +1009,7 @@ struct HolyMannaBoardView: View {
 
     @ViewBuilder
     private var coordinationSheet: some View {
-        if let state = store.state {
+        if let state = store.state, store.isCoordinationLoaded {
             let peers = state.peers.filter { Present.peerMatches($0, grep: store.grep) }
             let needs = peers.filter { $0.attention == "needs-user" || $0.attention == "failed" }
             let here = peers.filter { $0.attention != "gone" && !needs.contains($0) }
@@ -1251,25 +1319,14 @@ struct HolyMannaBoardView: View {
             }
             Divider()
         }
-        if let notice = store.dispatchNotice {
+        if let notice = store.dispatchNotice,
+           store.selectedItem == nil || !notice.hasPrefix("Worker not started:") {
             Text(notice).foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        if let item = store.selectedItem, let feedback = store.dispatchFeedback(for: item.id) {
-            Text(feedback.message)
-                .foregroundStyle(feedback.isWaiting ? Palette.blue : Palette.red)
-                .fixedSize(horizontal: false, vertical: true)
-            linkButton("open worker session") {
-                if onFocusWorker(feedback.sessionID) {
-                    onDismiss()
-                } else {
-                    store.showToast("Worker session is no longer in this window.")
-                }
-            }
-        }
     }
 
-    private func workerButton(_ item: HolyMannaBoardItem) -> some View {
+    func workerButton(_ item: HolyMannaBoardItem) -> some View {
         let refusal = store.workerRefusal(for: item)
         return Button("[claim & build]") { store.requestWorker(item) }
             .buttonStyle(.plain)
@@ -1344,22 +1401,64 @@ struct HolyMannaBoardView: View {
             HStack {
                 Text("worker").foregroundStyle(Palette.muted)
                 Picker("Runtime", selection: $store.workerRuntime) {
-                    Text("Codex").tag(HolySessionRuntime.codex)
-                    Text("Claude").tag(HolySessionRuntime.claude)
+                    ForEach(HolyMannaWorkerProfile.runtimes) { runtime in
+                        Text(runtime.displayName).tag(runtime)
+                    }
                 }.labelsHidden().frame(maxWidth: 110)
                 Text("level").foregroundStyle(Palette.muted)
                 Picker("Intelligence level", selection: $store.workerLevel) {
-                    ForEach(HolyMannaWorkerLevel.allCases) { level in
+                    ForEach(store.workerLevels) { level in
                         Text(level.rawValue).tag(level)
                     }
                 }.labelsHidden().frame(maxWidth: 80)
             }
             TextField("model override (optional)", text: $store.workerModel).textFieldStyle(.plain)
+            if let staffing = store.snappedStaffing {
+                // The pickers moved on their own: say whose choice they show.
+                Text("set from this ticket's dispatch: \(staffing.label)")
+                    .foregroundStyle(Palette.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help("A ticket with a Manna dispatch block sets the pickers. Change them for this launch; the change is not saved.")
+            }
         }
-        workerButton(item)
-        if let refusal = store.workerRefusal(for: item) {
-            Text(refusal).foregroundStyle(Palette.muted)
-                .fixedSize(horizontal: false, vertical: true)
+        if let runtime = store.dispatchingRuntime(for: item.id) {
+            HStack(spacing: Metrics.s2) {
+                ProgressView().controlSize(.small)
+                Text("Launching \(runtime.rawValue) worker… (safe to leave board)")
+                    .foregroundStyle(Palette.blue)
+                    .fontWeight(.medium)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, Metrics.s1)
+            .padding(.horizontal, Metrics.s2)
+            .background(Palette.blue.opacity(0.12))
+        } else if let feedback = store.dispatchFeedback(for: item.id) {
+            VStack(alignment: .leading, spacing: Metrics.s1) {
+                Text(feedback.message)
+                    .foregroundStyle(feedback.isWaiting ? Palette.blue : Palette.red)
+                    .fontWeight(.medium)
+                    .fixedSize(horizontal: false, vertical: true)
+                linkButton("open worker session") {
+                    if onFocusWorker(feedback.sessionID) {
+                        onDismiss()
+                    } else {
+                        store.showToast("Worker session is no longer in this window.")
+                    }
+                }
+            }
+            .padding(.vertical, Metrics.s1)
+            .padding(.horizontal, Metrics.s2)
+            .background(feedback.isWaiting ? Palette.blue.opacity(0.12) : Palette.red.opacity(0.10))
+        } else {
+            workerButton(item)
+            if let refusal = store.workerRefusal(for: item) {
+                Text(refusal).foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let notice = store.dispatchNotice, notice.hasPrefix("Worker not started:") {
+                Text(notice).foregroundStyle(Palette.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
 
         Spacer(minLength: 0)
@@ -1450,6 +1549,22 @@ struct HolyMannaBoardView: View {
             }
             metaRow("track") {
                 metaValue(Present.shortTrack(item.trackTitle).isEmpty ? "—" : Present.shortTrack(item.trackTitle))
+            }
+            if let steward = item.steward, !steward.isEmpty {
+                if let circuit = steward.circuitLabel ?? steward.circuit {
+                    metaRow("circuit") { metaValue(circuit) }
+                }
+                if !steward.touchPaths.isEmpty {
+                    metaRow("touches") { metaValue(steward.touchPaths.joined(separator: ", ")) }
+                }
+            }
+            if let dispatch = item.staffedDispatch {
+                metaRow("dispatch") {
+                    metaValue(HolyWarPlanPresentation.dispatchSummary(dispatch))
+                }
+                if let rationale = dispatch.rationale {
+                    metaRow("why") { metaValue(rationale) }
+                }
             }
             if let createdAt = item.createdAt {
                 metaRow("filed") {
@@ -1759,6 +1874,7 @@ struct HolyMannaBoardView: View {
                 }
                 .lineLimit(1)
                 .fixedSize()
+                warPlanControl
                 Spacer(minLength: 0)
                 topbarRight
             }
@@ -1838,6 +1954,23 @@ struct HolyMannaBoardView: View {
                 .foregroundStyle(Palette.faint)
                 .padding(.horizontal, Metrics.s2)
                 .padding(.bottom, Metrics.s2)
+        } else if let root = store.initializableBoardRoot {
+            VStack(alignment: .leading, spacing: Metrics.s2) {
+                Text("\(URL(fileURLWithPath: root).lastPathComponent) has no Manna board yet. A board is a small work list kept inside the repository, so you and your agents can see what needs doing, who is on it, and what is finished.")
+                    .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: Metrics.s3) {
+                    linkButton("[Initialize Board in \(URL(fileURLWithPath: root).lastPathComponent)]") { store.initializeBoard() }
+                        .disabled(store.isInitializingBoard)
+                        .help("Runs agent-do manna init in \(root)")
+                    if store.isInitializingBoard { Text("initializing…").foregroundStyle(Palette.muted) }
+                }
+                if let failure = store.boardInitFailure {
+                    Text(failure).foregroundStyle(Palette.amber).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, Metrics.s2)
+            .padding(.bottom, Metrics.s2)
         } else if let failure = store.boardFailure, store.state == nil {
             Text(failure)
                 .foregroundStyle(Palette.amber)
@@ -1954,7 +2087,7 @@ struct HolyMannaBoardView: View {
 
     // MARK: - Shared chrome
 
-    private var rule: some View {
+    var rule: some View {
         Rectangle().fill(Palette.line).frame(height: 1)
     }
 
@@ -1964,7 +2097,7 @@ struct HolyMannaBoardView: View {
             .padding(.horizontal, Metrics.s1)
     }
 
-    private func linkButton(_ title: String, action: @escaping () -> Void) -> some View {
+    func linkButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
                 .foregroundStyle(Palette.blue)
@@ -2005,14 +2138,14 @@ struct HolyMannaBoardView: View {
         .padding(.bottom, Metrics.s1)
     }
 
-    private func columnLabel(_ text: String) -> some View {
+    func columnLabel(_ text: String) -> some View {
         Text(text.uppercased())
             .tracking(Metrics.pillTracking)
             .foregroundStyle(Palette.faint)
             .lineLimit(1)
     }
 
-    private func emptyLine(_ text: String) -> some View {
+    func emptyLine(_ text: String) -> some View {
         Text(text)
             .foregroundStyle(Palette.faint)
             .padding(Metrics.s2)
@@ -2020,7 +2153,7 @@ struct HolyMannaBoardView: View {
     }
 
     /// Honest loading: a working line with a spinner and the seconds spent.
-    private func buildingLine(_ text: String, failed: Bool) -> some View {
+    func buildingLine(_ text: String, failed: Bool) -> some View {
         TimelineView(.periodic(from: .now, by: spinnerInterval)) { timeline in
             HStack(alignment: .firstTextBaseline, spacing: Metrics.s2) {
                 if failed {
@@ -2045,8 +2178,7 @@ struct HolyMannaBoardView: View {
     /// A Command-clicked id that is not on the board in front of the reader:
     /// what the search is reading and for how long, or how it ended. Without
     /// this line a search that reads every board on the host shows an empty,
-    /// filtered board for most of a minute and reads as "no results"
-    /// (mn-8993cd). The seconds count from the click, not from this view.
+    /// filtered board for most of a minute and reads as "no results". The seconds count from the click, not from this view.
     @ViewBuilder
     private func linkNoticeLine(_ notice: HolyMannaLinkNotice) -> some View {
         if notice.isSearching {
@@ -2103,19 +2235,19 @@ struct HolyMannaBoardView: View {
             + Text(goal.map { "\n\($0)" } ?? "").foregroundColor(Palette.faint)
     }
 
-    private func stripe(_ cls: String, alignment: Alignment = .leading) -> some View {
+    func stripe(_ cls: String, alignment: Alignment = .leading) -> some View {
         Rectangle()
             .fill(Palette.stripeColor(forClass: cls))
             .frame(width: Metrics.stripeWidth, height: Metrics.stripeHeight)
             .frame(width: Metrics.stripeColumnWidth, alignment: alignment)
     }
 
-    private func rowBackground(selected: Bool, hovered: Bool, even: Bool) -> Color {
+    func rowBackground(selected: Bool, hovered: Bool, even: Bool) -> Color {
         if selected || hovered { return Palette.raised }
         return even ? Palette.zebra : Color.clear
     }
 
-    private func setHover(_ id: String, _ hovering: Bool) {
+    func setHover(_ id: String, _ hovering: Bool) {
         if hovering {
             hoveredRowID = id
         } else if hoveredRowID == id {
@@ -2138,7 +2270,7 @@ struct HolyMannaBoardView: View {
         }
     }
 
-    private func focusPeer(_ identity: String) {
+    func focusPeer(_ identity: String) {
         if onFocusPeer(identity) {
             onDismiss()
         } else {
@@ -2152,7 +2284,8 @@ struct HolyMannaBoardView: View {
     private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard store.isPresented,
+            // The popup over this face has the keyboard while it is up.
+            guard store.isPresented, !store.isWarPlanPresented,
                   let window = event.window,
                   (window.windowController as? HolyWorkspaceWindowController)?.boardModeStore === store else {
                 return event

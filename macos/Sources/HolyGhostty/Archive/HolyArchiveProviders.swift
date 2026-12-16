@@ -9,9 +9,11 @@ struct HolyArchiveProviderRegistry: Sendable {
         providers = [
             HolyClaudeArchiveProvider(homeDirectory: homeDirectory),
             HolyCodexArchiveProvider(homeDirectory: homeDirectory),
+            HolyAntigravityArchiveProvider(homeDirectory: homeDirectory),
             HolyDroidArchiveProvider(homeDirectory: homeDirectory),
             HolyCursorArchiveProvider(homeDirectory: homeDirectory),
             HolyOpenCodeArchiveProvider(homeDirectory: homeDirectory),
+            HolyShoggothArchiveProvider(homeDirectory: homeDirectory),
         ]
     }
 
@@ -67,16 +69,149 @@ struct HolyArchiveProjectIdentity: Equatable, Sendable {
         let components = relative.split(separator: "/").map(String.init)
         guard let first = components.first else { return true }
         if first == ".codex" || first == ".claude" || first.hasPrefix(".claude-")
-            || first == ".factory" {
+            || first == ".factory" || first == ".gemini" {
             return true
         }
         if components.starts(with: [".cache", "opensession"])
             || components.starts(with: [".local", "share", "opencode"])
+            || components.starts(with: [".local", "share", "holy-shoggoth"])
             || components.starts(with: ["Library", "Application Support", "Cursor"])
             || components.starts(with: ["Documents", "Codex"]) {
             return true
         }
         return false
+    }
+}
+
+// MARK: - Holy Shoggoth
+
+struct HolyShoggothArchiveProvider: HolyArchiveProviding {
+    let harness = HolyArchiveHarness.shoggoth
+    let homeDirectory: URL
+
+    var sessionsDirectory: URL {
+        homeDirectory.appendingPathComponent(".local/share/holy-shoggoth/sessions", isDirectory: true)
+    }
+
+    func discoverSessionFiles() throws -> [URL] {
+        try HolyArchiveFiles.files(in: sessionsDirectory, extension: "jsonl").filter {
+            let values = try $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            return values.isRegularFile == true && values.isSymbolicLink != true
+        }.sorted { $0.path < $1.path }
+    }
+
+    func parseSession(at url: URL) throws -> (HolyArchiveSession, [HolyArchiveMessage])? {
+        // Do not silently discard a damaged head event and index the wrong branch.
+        let data = try Data(contentsOf: url)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let rows = try text.split(separator: "\n").map { line in
+            guard let row = HolyArchiveJSON.object(from: Data(line.utf8)) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return row
+        }
+        guard let header = rows.first,
+              header.string("schema") == "holy-shoggoth-session/1",
+              header.string("type") == "session_start",
+              let sessionID = header.string("session_id"), UUID(uuidString: sessionID) != nil,
+              url.deletingPathExtension().lastPathComponent == sessionID
+        else { return nil }
+        let turns = try activeTurns(rows)
+        let messages = turns.enumerated().map { index, turn in
+            HolyArchiveMessage(
+                id: "\(sessionID):\(turn.string("turn_id") ?? String(index))",
+                sessionID: sessionID,
+                role: turn.string("role") == "shoggoth" ? .assistant
+                    : turn.string("role") == "file" ? .tool : HolyArchiveJSON.role(turn.string("role")),
+                content: annotatedContent(turn, header: header),
+                timestamp: HolyArchiveDate.parse(turn["created_at"]),
+                sequence: index
+            )
+        }
+        let fileMTime = try modificationDate(for: url)
+        let project = HolyArchiveProjectIdentity(candidatePath: header.string("cwd"), homeDirectory: homeDirectory)
+        let prompts = turns.filter { $0.string("role") == "user" }.compactMap { $0.string("text") }
+        let firstPrompt = prompts.first ?? ""
+        let lastResponse = turns.last { $0.string("role") == "shoggoth" }?.string("text") ?? ""
+        let current = turns.last ?? header
+        let extra = ["frame", "backend", "model"].reduce(into: [String: String]()) { result, key in
+            result[key] = current.string(key) ?? header.string(key)
+        }
+        let session = HolyArchiveSession(
+            id: sessionID, harness: harness, rawPath: url.path,
+            projectPath: project.path, projectName: project.name,
+            title: firstPrompt.holyArchiveFirstLine.map { HolyArchiveText.preview($0, limit: 80) }
+                ?? "Holy Shoggoth Session",
+            firstPrompt: firstPrompt, lastPrompt: prompts.last ?? "", lastResponse: lastResponse,
+            createdAt: HolyArchiveDate.parse(header["created_at"]) ?? fileMTime,
+            modifiedAt: fileMTime, isChild: false, childType: nil, parentID: nil,
+            model: extra["model"], toolCalls: [], tokensUsed: nil, summary: nil,
+            contentHash: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+            extra: extra, resumeCommand: "holy-shoggoth --session \(sessionID)",
+            messageCount: messages.count, turnCount: prompts.count,
+            fileMTime: fileMTime, indexedAt: .now, autoTags: []
+        )
+        return (session, messages)
+    }
+
+    func resumeCommand(for session: HolyArchiveSession) -> String? {
+        guard UUID(uuidString: session.id) != nil else { return nil }
+        return "holy-shoggoth --session \(session.id)"
+    }
+
+    private func activeTurns(_ rows: [[String: Any]]) throws -> [[String: Any]] {
+        var turns: [String: [String: Any]] = [:]
+        var latest: String?
+        var head: String?
+        var hasHead = false
+        for row in rows.dropFirst() {
+            switch row.string("type") {
+            case "turn":
+                guard let id = row.string("turn_id"), turns[id] == nil,
+                      row.string("text") != nil else { throw CocoaError(.fileReadCorruptFile) }
+                turns[id] = row
+                latest = id
+            case "head":
+                guard row["active_turn_id"] is NSNull || row.string("active_turn_id") != nil else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                head = row.string("active_turn_id")
+                hasHead = true
+            default: break
+            }
+        }
+        var cursor = hasHead ? head : latest
+        var visited = Set<String>()
+        var path: [[String: Any]] = []
+        while let id = cursor {
+            guard visited.insert(id).inserted, let turn = turns[id] else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            path.append(turn)
+            cursor = turn.string("parent_turn_id")
+        }
+        return path.reversed()
+    }
+
+    /// Keep the annotation in the persisted message: FTS, remote transport,
+    /// transcript reading and copying must all retain the same Loom evidence.
+    private func annotatedContent(_ turn: [String: Any], header: [String: Any]) -> String {
+        var parts = [turn.string("text") ?? ""]
+        let labels = [("frame", "Reality Frame"), ("backend", "Backend"), ("model", "Model")]
+        let metadata = labels.compactMap { key, label -> String? in
+            (turn.string(key) ?? header.string(key)).map { "\(label): \($0)" }
+        }
+        if !metadata.isEmpty { parts.append(metadata.joined(separator: " · ")) }
+        if turn.string("role") == "shoggoth", let candidates = turn["candidates"] as? [String], candidates.count > 1 {
+            let selected = turn["selected_index"] as? Int ?? 0
+            parts.append("Loom branches — selected \(selected + 1) of \(candidates.count)")
+            for (index, candidate) in candidates.enumerated() where index != selected {
+                parts.append("Alternate Loom branch \(index + 1) (unchosen):\n\(candidate)")
+            }
+        }
+        return parts.joined(separator: "\n\n")
     }
 }
 
@@ -512,6 +647,415 @@ struct HolyCodexArchiveProvider: HolyArchiveProviding {
     }
 }
 
+// MARK: - Antigravity CLI
+
+/// Antigravity 1.5.18+: summary schema 3, conversation schema 1, and structured
+/// JSONL transcripts under `brain/<id>/.system_generated/logs/transcript.jsonl`
+/// (`transcript_full.jsonl` when fields are truncated). When the brain log is
+/// absent, keep the summary-only distinction visible instead of manufacturing a
+/// transcript from a preview.
+struct HolyAntigravityArchiveProvider: HolyArchiveProviding {
+    private struct ParsedTranscript {
+        let messages: [HolyArchiveMessage]
+        let model: String?
+        let toolCalls: [String]
+        let tokensUsed: Int?
+        let timestamps: [Date]
+    }
+
+    private struct RawTranscriptRow {
+        let stepIndex: Int
+        let role: HolyArchiveMessageRole
+        let content: String?
+        let timestamp: Date?
+    }
+
+    let harness = HolyArchiveHarness.antigravity
+    let homeDirectory: URL
+    static let pageSize = 256
+
+    var sessionsDirectory: URL {
+        homeDirectory.appendingPathComponent(".gemini/antigravity-cli/conversations", isDirectory: true)
+    }
+
+    var summariesURL: URL {
+        sessionsDirectory.deletingLastPathComponent().appendingPathComponent("conversation_summaries.db")
+    }
+
+    var brainDirectory: URL {
+        sessionsDirectory.deletingLastPathComponent().appendingPathComponent("brain", isDirectory: true)
+    }
+
+    func transcriptURL(for id: String) -> URL {
+        brainDirectory
+            .appendingPathComponent(id, isDirectory: true)
+            .appendingPathComponent(".system_generated/logs/transcript.jsonl")
+    }
+
+    func transcriptFullURL(for id: String) -> URL {
+        brainDirectory
+            .appendingPathComponent(id, isDirectory: true)
+            .appendingPathComponent(".system_generated/logs/transcript_full.jsonl")
+    }
+
+    var isAvailable: Bool { FileManager.default.fileExists(atPath: summariesURL.path) }
+
+    func discoverSessionFiles() throws -> [URL] {
+        try discoverSessionFiles(projectPath: nil)
+    }
+
+    func discoverSessionFiles(forProjectPath projectPath: String) throws -> [URL]? {
+        try discoverSessionFiles(projectPath: HolyArchiveFilePath.canonical(URL(fileURLWithPath: projectPath)))
+    }
+
+    private func discoverSessionFiles(projectPath: String?) throws -> [URL] {
+        guard isAvailable else { return [] }
+        return try withSummaries { database in
+            var result: [URL] = []
+            var after = ""
+            while true {
+                try Task.checkCancellation()
+                var rows: [(id: String, workspaces: String)] = []
+                try HolyArchiveForeignSQLite.query(database, sql: """
+                    SELECT conversation_id, substr(workspace_uris, 1, 16384) FROM conversation_summaries
+                    WHERE conversation_id > ? ORDER BY conversation_id LIMIT \(Self.pageSize);
+                    """, text: after) { row in
+                    if let id = HolyArchiveForeignSQLite.text(row, 0) {
+                        rows.append((id, HolyArchiveForeignSQLite.text(row, 1) ?? ""))
+                    }
+                }
+                for row in rows {
+                    guard Self.validID(row.id) else { continue }
+                    // Read only the summary index to narrow discovery. Native
+                    // conversation databases outside this workspace stay closed.
+                    if let projectPath, projectIdentity(row.workspaces).path != projectPath { continue }
+                    let file = sessionsDirectory.appendingPathComponent(row.id + ".db")
+                    if FileManager.default.fileExists(atPath: file.path) { result.append(file) }
+                }
+                guard rows.count == Self.pageSize, let last = rows.last else { break }
+                after = last.id
+            }
+            return result
+        }
+    }
+
+    func modificationDate(for url: URL) throws -> Date {
+        let id = url.deletingPathExtension().lastPathComponent
+        var files = [
+            url,
+            summariesURL,
+            URL(fileURLWithPath: url.path + "-wal"),
+            URL(fileURLWithPath: summariesURL.path + "-wal"),
+        ]
+        if Self.validID(id) {
+            files.append(transcriptURL(for: id))
+            files.append(transcriptFullURL(for: id))
+        }
+        return try files.filter { FileManager.default.fileExists(atPath: $0.path) }
+            .map { try $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast }
+            .max() ?? .distantPast
+    }
+
+    func needsTranscriptBackfill(for url: URL, existing: HolyArchiveIndexRow) -> Bool {
+        guard existing.messageCount == 0 else { return false }
+        let id = url.deletingPathExtension().lastPathComponent
+        guard Self.validID(id) else { return false }
+        let compactURL = transcriptURL(for: id)
+        guard FileManager.default.fileExists(atPath: compactURL.path),
+              let data = try? Data(contentsOf: compactURL, options: .mappedIfSafe)
+        else { return false }
+        return data.range(of: Data("\"USER_INPUT\"".utf8)) != nil
+            || data.range(of: Data("\"PLANNER_RESPONSE\"".utf8)) != nil
+    }
+
+    func parseSession(at url: URL) throws -> (HolyArchiveSession, [HolyArchiveMessage])? {
+        let id = url.deletingPathExtension().lastPathComponent
+        guard Self.validID(id), url.pathExtension == "db",
+              HolyArchiveFilePath.canonical(url.deletingLastPathComponent()) == HolyArchiveFilePath.canonical(sessionsDirectory),
+              HolyArchiveFilePath.canonical(url) == HolyArchiveFilePath.canonical(sessionsDirectory) + "/" + id + ".db",
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        // A summary title is never identity evidence. The backing native
+        // conversation must name exactly this cascade UUID, not a similar name.
+        try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: url) { database in
+            try Self.requireVersion(1, database: database)
+            var identities: [String] = []
+            try HolyArchiveForeignSQLite.query(database, sql: "SELECT cascade_id FROM trajectory_meta LIMIT 2;") { row in
+                if let value = HolyArchiveForeignSQLite.text(row, 0) { identities.append(value) }
+            }
+            guard identities == [id] else { throw NativeHistoryError.identityMismatch }
+        }
+        let transcript = parseTranscript(sessionID: id)
+        let messages = transcript?.messages ?? []
+        return try withSummaries { database in
+            var session: HolyArchiveSession?
+            try HolyArchiveForeignSQLite.query(database, sql: """
+                SELECT substr(title, 1, 1024), substr(preview, 1, 4096), last_modified_time,
+                       substr(workspace_uris, 1, 16384), parent_conversation_id, step_count
+                FROM conversation_summaries WHERE conversation_id = ? LIMIT 1;
+                """, text: id) { row in
+                let text: (Int32) -> String? = { HolyArchiveForeignSQLite.text(row, $0) }
+                guard let rawDate = text(2), let modified = Self.nativeDate(rawDate) else {
+                    throw NativeHistoryError.invalidSummary
+                }
+                let project = projectIdentity(text(3) ?? "")
+                let summaryTitle = text(0)?.holyArchiveNilIfBlank
+                let firstPrompt = messages.isEmpty ? "" : HolyArchiveText.firstRealPrompt(in: messages)
+                let lastPrompt = messages.isEmpty ? "" : HolyArchiveText.lastRealPrompt(in: messages)
+                let lastResponse = messages.isEmpty ? "" : HolyArchiveText.lastRealResponse(in: messages)
+                let title = summaryTitle
+                    ?? firstPrompt.holyArchiveFirstLine.map { HolyArchiveText.preview($0, limit: 80) }
+                    ?? "Antigravity \(id.prefix(8))"
+                let preview = text(1) ?? ""
+                // Even a malformed parent reference still identifies a child;
+                // dropping it must never promote a subagent into root restore.
+                let parent = text(4).flatMap { $0.isEmpty ? nil : $0 }
+                let mtime = try modificationDate(for: url)
+                let createdAt = transcript?.timestamps.min().map { min($0, modified) } ?? modified
+                let modifiedAt = transcript?.timestamps.max().map { max($0, modified) } ?? modified
+                var extra = [
+                    "holy.archive.native-format": messages.isEmpty
+                        ? "antigravity-summary/3-conversation/1"
+                        : "antigravity-summary/3-conversation/1-transcript/1",
+                    "native_preview": preview,
+                    "native_step_count": String(sqlite3_column_int64(row, 5)),
+                ]
+                if messages.isEmpty {
+                    extra["holy.archive.transcript-unavailable"] =
+                        "Native Antigravity summary only. Transcript unavailable; use explicit Resume to open the conversation in agy."
+                }
+                let hashPayload = messages.isEmpty
+                    ? "\(title)\n\(preview)\n\(rawDate)"
+                    : "\(title)\n\(preview)\n\(rawDate)\n\(firstPrompt)\n\(lastResponse)\n\(messages.count)"
+                session = HolyArchiveSession(
+                    id: id, harness: harness, rawPath: url.path,
+                    projectPath: project.path, projectName: project.name, title: title,
+                    firstPrompt: firstPrompt, lastPrompt: lastPrompt, lastResponse: lastResponse,
+                    createdAt: createdAt, modifiedAt: modifiedAt,
+                    isChild: parent != nil, childType: parent == nil ? nil : "subagent",
+                    parentID: parent, model: transcript?.model,
+                    toolCalls: transcript?.toolCalls ?? [],
+                    tokensUsed: transcript?.tokensUsed,
+                    summary: messages.isEmpty ? nil : summaryTitle,
+                    contentHash: SHA256.hash(data: Data(hashPayload.utf8))
+                        .map { String(format: "%02x", $0) }.joined(),
+                    extra: extra,
+                    resumeCommand: HolyRestoreCommandBuilder.renderedResumeCommand(runtime: .antigravity, providerSessionID: id),
+                    messageCount: messages.count,
+                    turnCount: messages.filter { $0.role == .user }.count,
+                    fileMTime: mtime, indexedAt: .now, autoTags: []
+                )
+            }
+            return session.map { ($0, messages) }
+        }
+    }
+
+    private func parseTranscript(sessionID id: String) -> ParsedTranscript? {
+        let compactURL = transcriptURL(for: id)
+        guard FileManager.default.fileExists(atPath: compactURL.path),
+              let compactData = try? Data(contentsOf: compactURL, options: .mappedIfSafe)
+        else { return nil }
+
+        guard let compactText = String(bytes: compactData, encoding: .utf8) else { return nil }
+        var rawRows: [RawTranscriptRow] = []
+        var truncatedSteps = Set<Int>()
+        var tools = Set<String>()
+        var model: String?
+        var totalTokens = 0
+        var hasTokens = false
+        var timestamps: [Date] = []
+        var fallbackStep = 0
+
+        for line in compactText.split(whereSeparator: \.isNewline) {
+            let isUser = line.contains("\"USER_INPUT\"")
+            let isPlanner = !isUser && line.contains("\"PLANNER_RESPONSE\"")
+            guard isUser || isPlanner,
+                  let row = HolyArchiveJSON.object(from: Data(line.utf8))
+            else {
+                fallbackStep += 1
+                continue
+            }
+            let rowType = row.string("type")
+            let stepIndex = (row["step_index"] as? Int) ?? fallbackStep
+            fallbackStep = max(fallbackStep + 1, stepIndex + 1)
+            let timestamp = HolyArchiveDate.parse(row["created_at"] ?? row["timestamp"])
+            if let timestamp { timestamps.append(timestamp) }
+
+            switch rowType {
+            case "USER_INPUT":
+                let truncated = (row["truncated_fields"] as? [String])?.contains("content") == true
+                if truncated { truncatedSteps.insert(stepIndex) }
+                rawRows.append(.init(
+                    stepIndex: stepIndex,
+                    role: .user,
+                    content: row.string("content"),
+                    timestamp: timestamp
+                ))
+            case "PLANNER_RESPONSE":
+                if let rowModel = row.string("model")?.holyArchiveNilIfBlank {
+                    model = rowModel
+                }
+                if let calls = row["tool_calls"] as? [[String: Any]] {
+                    for call in calls {
+                        if let name = call.string("name")?.holyArchiveNilIfBlank {
+                            tools.insert(name)
+                        }
+                    }
+                }
+                let inputTokens = (row["input_tokens"] as? Int) ?? 0
+                let outputTokens = (row["output_tokens"] as? Int) ?? 0
+                if inputTokens > 0 || outputTokens > 0 {
+                    totalTokens += inputTokens + outputTokens
+                    hasTokens = true
+                }
+                let content = row.string("content") ?? row.string("response")
+                let truncatedFields = row["truncated_fields"] as? [String] ?? []
+                if content != nil,
+                   truncatedFields.contains("content") || truncatedFields.contains("response") {
+                    truncatedSteps.insert(stepIndex)
+                }
+                rawRows.append(.init(
+                    stepIndex: stepIndex,
+                    role: .assistant,
+                    content: content,
+                    timestamp: timestamp
+                ))
+            default:
+                continue
+            }
+        }
+
+        var fullContentByStep: [Int: String] = [:]
+        if !truncatedSteps.isEmpty {
+            let fullURL = transcriptFullURL(for: id)
+            if FileManager.default.fileExists(atPath: fullURL.path),
+               let fullData = try? Data(contentsOf: fullURL, options: .mappedIfSafe),
+               let fullText = String(bytes: fullData, encoding: .utf8) {
+                for line in fullText.split(whereSeparator: \.isNewline) {
+                    guard line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\""),
+                          let row = HolyArchiveJSON.object(from: Data(line.utf8)),
+                          let stepIndex = row["step_index"] as? Int,
+                          truncatedSteps.contains(stepIndex),
+                          let full = row.string("content") ?? row.string("response")
+                    else { continue }
+                    fullContentByStep[stepIndex] = full
+                    if fullContentByStep.count == truncatedSteps.count { break }
+                }
+            }
+        }
+
+        var messages: [HolyArchiveMessage] = []
+        messages.reserveCapacity(rawRows.count)
+        for item in rawRows {
+            guard let rawContent = fullContentByStep[item.stepIndex] ?? item.content else { continue }
+            let cleaned: String?
+            switch item.role {
+            case .user:
+                cleaned = Self.extractUserRequest(from: rawContent)?.holyArchiveNilIfBlank
+            case .assistant:
+                cleaned = rawContent.holyArchiveNilIfBlank
+            default:
+                cleaned = nil
+            }
+            guard let cleaned else { continue }
+            messages.append(.init(
+                id: "step_\(item.stepIndex)",
+                sessionID: id,
+                role: item.role,
+                content: cleaned,
+                timestamp: item.timestamp,
+                sequence: messages.count
+            ))
+        }
+
+        return .init(
+            messages: messages,
+            model: model,
+            toolCalls: tools.sorted(),
+            tokensUsed: hasTokens && totalTokens > 0 ? totalTokens : nil,
+            timestamps: timestamps
+        )
+    }
+
+    static func extractUserRequest(from raw: String) -> String? {
+        let openTag = "<USER_REQUEST>"
+        let closeTag = "</USER_REQUEST>"
+        if let openRange = raw.range(of: openTag) {
+            let remainder = raw[openRange.upperBound...]
+            if let closeRange = remainder.range(of: closeTag, options: .backwards) {
+                return String(remainder[..<closeRange.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            var fallback = String(remainder)
+            for trailingTag in ["<ADDITIONAL_METADATA>", "<USER_SETTINGS_CHANGE>"] {
+                if let range = fallback.range(of: trailingTag) {
+                    fallback = String(fallback[..<range.lowerBound])
+                }
+            }
+            return fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func resumeCommand(for session: HolyArchiveSession) -> String? {
+        guard session.harness == harness, Self.validID(session.providerSessionID) else { return nil }
+        return HolyRestoreCommandBuilder.renderedResumeCommand(runtime: .antigravity, providerSessionID: session.providerSessionID)
+    }
+
+    private func projectIdentity(_ workspaceURIs: String) -> HolyArchiveProjectIdentity {
+        let workspaces = (try? JSONSerialization.jsonObject(with: Data(workspaceURIs.utf8))) as? [String] ?? []
+        let paths = workspaces.compactMap { raw -> String? in
+            guard let uri = URL(string: raw), uri.isFileURL,
+                  uri.host == nil || uri.host == "" || uri.host == "localhost" else { return nil }
+            return HolyArchiveFilePath.canonical(uri)
+        }
+        return HolyArchiveProjectIdentity(candidatePath: paths.first, homeDirectory: homeDirectory)
+    }
+
+    private func withSummaries<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: summariesURL) { database in
+            try Self.requireVersion(3, database: database)
+            return try body(database)
+        }
+    }
+
+    private static func requireVersion(_ expected: Int, database: OpaquePointer) throws {
+        sqlite3_busy_timeout(database, 100)
+        sqlite3_limit(database, SQLITE_LIMIT_LENGTH, 1_048_576)
+        var version = -1
+        try HolyArchiveForeignSQLite.query(database, sql: "PRAGMA user_version;") { row in
+            version = Int(sqlite3_column_int(row, 0))
+        }
+        guard version == expected else { throw NativeHistoryError.unsupportedSchema }
+    }
+
+    private static func validID(_ value: String) -> Bool {
+        UUID(uuidString: value)?.uuidString.lowercased() == value
+    }
+
+    private static func nativeDate(_ raw: String) -> Date? {
+        // SQLite's native Go timestamp uses a space before the time, while
+        // the rest of Archive consumes ISO 8601. Keep the timezone intact.
+        var normalized = raw
+        if normalized.count > 10 {
+            let separator = normalized.index(normalized.startIndex, offsetBy: 10)
+            if normalized[separator] == " " { normalized.replaceSubrange(separator...separator, with: "T") }
+        }
+        return HolyArchiveDate.parse(normalized)
+    }
+
+    private enum NativeHistoryError: LocalizedError {
+        case unsupportedSchema, identityMismatch, invalidSummary
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupportedSchema: "Antigravity history format is unsupported. No conversation was launched."
+            case .identityMismatch: "Antigravity history identity does not match its native conversation file."
+            case .invalidSummary: "Antigravity history has malformed summary metadata."
+            }
+        }
+    }
+}
+
 // MARK: - Factory Droid
 
 struct HolyDroidArchiveProvider: HolyArchiveProviding {
@@ -806,20 +1350,10 @@ struct HolyCursorArchiveProvider: HolyArchiveProviding {
 
 // MARK: - OpenCode
 
+/// OpenCode 2.x keeps every conversation in `opencode.db`: `session_v2`,
+/// `session_message` and `session_part`. The 1.x tables (`session`,
+/// `message`, `part`) and the `storage/` JSON tree are not read.
 struct HolyOpenCodeArchiveProvider: HolyArchiveProviding {
-    private struct SessionDraft {
-        let id: String
-        let url: URL
-        let messages: [HolyArchiveMessage]
-        let projectPath: String?
-        let model: String?
-        let agent: String?
-        let parentID: String?
-        let title: String?
-        let createdAt: Date
-        let modifiedAt: Date
-    }
-
     let harness = HolyArchiveHarness.opencode
     let homeDirectory: URL
 
@@ -828,273 +1362,184 @@ struct HolyOpenCodeArchiveProvider: HolyArchiveProviding {
     }
 
     private var databaseURL: URL { sessionsDirectory.appendingPathComponent("opencode.db") }
-    private var storageDirectory: URL { sessionsDirectory.appendingPathComponent("storage", isDirectory: true) }
-    private var messageDirectory: URL { storageDirectory.appendingPathComponent("message", isDirectory: true) }
-    private var partDirectory: URL { storageDirectory.appendingPathComponent("part", isDirectory: true) }
-    private var sessionMetadataDirectory: URL { storageDirectory.appendingPathComponent("session", isDirectory: true) }
-    private var virtualDirectory: URL { storageDirectory.appendingPathComponent("sessions", isDirectory: true) }
 
-    func discoverSessionFiles() throws -> [URL] {
-        var ids = Set<String>()
-        if FileManager.default.fileExists(atPath: databaseURL.path) {
-            ids.formUnion(try databaseSessionTimes().keys)
-        }
-        if FileManager.default.fileExists(atPath: messageDirectory.path) {
-            ids.formUnion(try HolyArchiveFiles.childDirectories(of: messageDirectory)
-                .map(\.lastPathComponent)
-                .filter { $0.hasPrefix("ses_") })
-        }
-        return ids.sorted().map { virtualDirectory.appendingPathComponent("\($0).opencode") }
+    /// Names rows, not files. The archive keys its existing OpenCode sessions
+    /// by this spelling, so changing it would re-index every one of them.
+    private func virtualURL(id: String) -> URL {
+        sessionsDirectory.appendingPathComponent("storage/sessions/\(id).opencode")
     }
 
-    /// The live database narrows by the session's working directory. The
-    /// legacy file tree cannot be narrowed without reading every file, so
-    /// without the database this provider reports that it cannot narrow.
+    func discoverSessionFiles() throws -> [URL] {
+        try withSessionStore { database in
+            try HolyArchiveForeignSQLite.strings(database, sql: "SELECT id FROM session_v2 ORDER BY id;")
+        }?.map(virtualURL) ?? []
+    }
+
+    /// The store narrows by the session's working directory. Without a store
+    /// there are no sessions, which is an empty answer, not an unknown one.
     func discoverSessionFiles(forProjectPath projectPath: String) throws -> [URL]? {
-        guard FileManager.default.fileExists(atPath: databaseURL.path) else { return nil }
-        let ids: [String]
-        do {
-            ids = try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: databaseURL) { database in
-                var result: [String] = []
-                try HolyArchiveForeignSQLite.query(
-                    database,
-                    sql: "SELECT id FROM session WHERE directory = ?;",
-                    text: projectPath
-                ) { statement in
-                    if let id = HolyArchiveForeignSQLite.text(statement, 0) { result.append(id) }
-                }
-                return result
+        try withSessionStore { database in
+            var ids: [String] = []
+            try HolyArchiveForeignSQLite.query(
+                database,
+                sql: "SELECT id FROM session_v2 WHERE directory = ? ORDER BY id;",
+                text: projectPath
+            ) { statement in
+                if let id = HolyArchiveForeignSQLite.text(statement, 0) { ids.append(id) }
             }
-        } catch {
-            return nil
-        }
-        return ids.sorted().map { virtualDirectory.appendingPathComponent("\($0).opencode") }
+            return ids
+        }?.map(virtualURL) ?? []
     }
 
     func modificationDate(for url: URL) throws -> Date {
-        let id = url.deletingPathExtension().lastPathComponent
-        if let milliseconds = databaseSessionTime(id: id) {
-            return Date(timeIntervalSince1970: milliseconds / 1_000)
+        let updated = try withSessionStore { database in
+            var result: Date?
+            try HolyArchiveForeignSQLite.query(
+                database,
+                sql: "SELECT time_updated FROM session_v2 WHERE id = ?;",
+                text: url.deletingPathExtension().lastPathComponent
+            ) { statement in
+                result = Self.date(statement, 0)
+            }
+            return result
         }
-        let directory = messageDirectory.appendingPathComponent(id, isDirectory: true)
-        return try HolyArchiveFiles.newestModificationDate(
-            for: HolyArchiveFiles.files(in: directory, extension: "json")
-        )
+        guard let updated = updated ?? nil else { throw CocoaError(.fileNoSuchFile) }
+        return updated
     }
 
     func parseSession(at url: URL) throws -> (HolyArchiveSession, [HolyArchiveMessage])? {
         let id = url.deletingPathExtension().lastPathComponent
-        if databaseSessionTime(id: id) != nil {
-            return try parseDatabaseSession(id: id, virtualURL: url)
-        }
-        return try parseLegacySession(id: id, virtualURL: url)
-    }
-
-    /// One row by primary key. `databaseSessionTimes()` reads the whole
-    /// session table (71,761 rows in the live store) and belongs to whole-
-    /// provider discovery only.
-    private func databaseSessionTime(id: String) -> Double? {
-        guard FileManager.default.fileExists(atPath: databaseURL.path) else { return nil }
-        do {
-            return try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: databaseURL) { database in
-                var result: Double?
-                try HolyArchiveForeignSQLite.query(
-                    database,
-                    sql: "SELECT time_updated FROM session WHERE id = ?;",
-                    text: id
-                ) { statement in
-                    result = sqlite3_column_double(statement, 0)
-                }
-                return result
+        let parsed = try withSessionStore { database -> (HolyArchiveSession, [HolyArchiveMessage])? in
+            let transcript = try transcript(id: id, in: database)
+            guard !transcript.messages.isEmpty else { return nil }
+            var session: HolyArchiveSession?
+            try HolyArchiveForeignSQLite.query(
+                database,
+                sql: """
+                SELECT parent_id, directory, title, model, agent, time_created, time_updated,
+                       tokens_input + tokens_output + tokens_reasoning
+                FROM session_v2 WHERE id = ?;
+                """,
+                text: id
+            ) { statement in
+                session = makeSession(id: id, url: url, transcript: transcript, row: statement)
             }
-        } catch {
-            // The legacy file tree remains useful while the live database is
-            // briefly locked or mid-migration.
-            return nil
+            return session.map { ($0, transcript.messages) }
         }
+        return parsed ?? nil
     }
 
+    /// `--standalone` keeps the conversation in the pane's own process; see
+    /// `HolyRestoreCommandBuilder.resumeArguments`.
     func resumeCommand(for session: HolyArchiveSession) -> String? {
-        "opencode --session \(session.id)"
+        "opencode --standalone --session \(session.id)"
     }
 
-    private func databaseSessionTimes() throws -> [String: Double] {
-        guard FileManager.default.fileExists(atPath: databaseURL.path) else { return [:] }
-        do {
-            return try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: databaseURL) { database in
-                var result: [String: Double] = [:]
-                try HolyArchiveForeignSQLite.query(database, sql: "SELECT id, time_updated FROM session;") { statement in
-                    guard let id = HolyArchiveForeignSQLite.text(statement, 0) else { return }
-                    result[id] = sqlite3_column_double(statement, 1)
-                }
-                return result
-            }
-        } catch {
-            // The legacy file tree remains useful while the live database is
-            // briefly locked or mid-migration.
-            return [:]
-        }
-    }
-
-    private func parseDatabaseSession(
-        id: String,
-        virtualURL: URL
-    ) throws -> (HolyArchiveSession, [HolyArchiveMessage])? {
-        try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: databaseURL) { database in
-            var metadata: [String: Any]?
-            try HolyArchiveForeignSQLite.query(
-                database,
-                sql: "SELECT parent_id, directory, title, model, agent, time_created, time_updated FROM session WHERE id = ?;",
-                text: id
-            ) { statement in
-                metadata = [
-                    "parent_id": HolyArchiveForeignSQLite.text(statement, 0) as Any,
-                    "directory": HolyArchiveForeignSQLite.text(statement, 1) as Any,
-                    "title": HolyArchiveForeignSQLite.text(statement, 2) as Any,
-                    "model": HolyArchiveForeignSQLite.text(statement, 3) as Any,
-                    "agent": HolyArchiveForeignSQLite.text(statement, 4) as Any,
-                    "time_created": sqlite3_column_double(statement, 5),
-                    "time_updated": sqlite3_column_double(statement, 6),
-                ]
-            }
-            guard let metadata else { return nil }
-            var partTexts: [String: [String]] = [:]
-            try HolyArchiveForeignSQLite.query(
-                database,
-                sql: "SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created, id;",
-                text: id
-            ) { statement in
-                guard let messageID = HolyArchiveForeignSQLite.text(statement, 0),
-                      let data = HolyArchiveForeignSQLite.text(statement, 1)?.data(using: .utf8),
-                      let part = HolyArchiveJSON.object(from: data),
-                      part.string("type") == "text",
-                      let text = part.string("text")?.holyArchiveNilIfBlank
-                else { return }
-                partTexts[messageID, default: []].append(text)
-            }
-            var messages: [HolyArchiveMessage] = []
-            var observedModel: String?
-            var observedAgent: String?
-            try HolyArchiveForeignSQLite.query(
-                database,
-                sql: "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created, id;",
-                text: id
-            ) { statement in
-                guard let messageID = HolyArchiveForeignSQLite.text(statement, 0),
-                      let raw = HolyArchiveForeignSQLite.text(statement, 2)?.data(using: .utf8),
-                      let message = HolyArchiveJSON.object(from: raw)
-                else { return }
-                let role = HolyArchiveJSON.role(message.string("role"))
-                if role == .assistant {
-                    observedModel = Self.modelID(message["model"]) ?? message.string("modelID") ?? observedModel
-                    observedAgent = message.string("agent") ?? observedAgent
-                }
-                let content = partTexts[messageID, default: []].joined(separator: "\n")
-                guard !content.isEmpty else { return }
-                messages.append(.init(
-                    id: messageID,
-                    sessionID: id,
-                    role: role,
-                    content: content,
-                    timestamp: HolyArchiveDate.parse(sqlite3_column_double(statement, 1)),
-                    sequence: messages.count
-                ))
-            }
-            guard !messages.isEmpty else { return nil }
-            let created = Date(timeIntervalSince1970: (metadata["time_created"] as? Double ?? 0) / 1_000)
-            let modified = Date(timeIntervalSince1970: (metadata["time_updated"] as? Double ?? 0) / 1_000)
-            return finish(.init(
-                id: id,
-                url: virtualURL,
-                messages: messages,
-                projectPath: metadata["directory"] as? String,
-                model: Self.modelID(metadata["model"]) ?? observedModel,
-                agent: metadata["agent"] as? String ?? observedAgent,
-                parentID: metadata["parent_id"] as? String,
-                title: metadata["title"] as? String,
-                createdAt: created,
-                modifiedAt: modified
-            ))
-        }
-    }
-
-    private func parseLegacySession(
-        id: String,
-        virtualURL: URL
-    ) throws -> (HolyArchiveSession, [HolyArchiveMessage])? {
-        let directory = messageDirectory.appendingPathComponent(id, isDirectory: true)
-        let files = try HolyArchiveFiles.files(in: directory, extension: "json").sorted { $0.lastPathComponent < $1.lastPathComponent }
-        guard !files.isEmpty else { return nil }
+    private struct Transcript {
         var messages: [HolyArchiveMessage] = []
-        var projectPath: String?
+        var tools = Set<String>()
         var model: String?
         var agent: String?
-        for file in files {
-            guard let row = try? HolyArchiveJSON.object(at: file),
-                  let messageID = row.string("id") else { continue }
-            let path = row.dictionary("path")
-            projectPath = path?.string("root") ?? path?.string("cwd") ?? projectPath
-            let role = HolyArchiveJSON.role(row.string("role"))
-            if role == .assistant {
-                model = row.string("modelID") ?? model
-                agent = row.string("agent") ?? agent
+    }
+
+    /// Nil when there is no database, or when it predates `session_v2`. Any
+    /// other failure is thrown, so an unreadable store is never mistaken for
+    /// an empty one.
+    private func withSessionStore<T>(_ body: (OpaquePointer) throws -> T) throws -> T? {
+        guard FileManager.default.fileExists(atPath: databaseURL.path) else { return nil }
+        return try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: databaseURL) { database in
+            guard try !HolyArchiveForeignSQLite.strings(
+                database,
+                sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_v2';"
+            ).isEmpty else { return nil }
+            return try body(database)
+        }
+    }
+
+    /// A user message carries its prompt in `session_message.data.text`. An
+    /// assistant message carries blocks of one shape in one of two places:
+    /// `session_part` rows for conversations held by 2.x, or inline in
+    /// `session_message.data.content` for the ones 2.x carried over from 1.x.
+    /// Measured on a live 2.5.1 store: 5,938 messages inline, 59 in parts,
+    /// none in both. `seq` is the conversation order; timestamps can tie or
+    /// run backwards.
+    private func transcript(id: String, in database: OpaquePointer) throws -> Transcript {
+        var partBlocks: [String: [[String: Any]]] = [:]
+        try HolyArchiveForeignSQLite.query(
+            database,
+            sql: """
+            SELECT message_id, data FROM session_part
+            WHERE session_id = ? AND type IN ('text', 'tool') ORDER BY message_id, ordinal;
+            """,
+            text: id
+        ) { statement in
+            guard let messageID = HolyArchiveForeignSQLite.text(statement, 0),
+                  let block = Self.object(statement, 1) else { return }
+            partBlocks[messageID, default: []].append(block)
+        }
+
+        var transcript = Transcript()
+        try HolyArchiveForeignSQLite.query(
+            database,
+            sql: """
+            SELECT id, type, time_created, data FROM session_message
+            WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq;
+            """,
+            text: id
+        ) { statement in
+            guard let messageID = HolyArchiveForeignSQLite.text(statement, 0),
+                  let data = Self.object(statement, 3) else { return }
+            let role = HolyArchiveJSON.role(HolyArchiveForeignSQLite.text(statement, 1))
+            let content: String
+            if role == .user {
+                content = data.string("text") ?? ""
+            } else {
+                transcript.model = data.dictionary("model")?.string("id") ?? transcript.model
+                transcript.agent = data.string("agent") ?? transcript.agent
+                let blocks = (data["content"] as? [[String: Any]] ?? []) + partBlocks[messageID, default: []]
+                transcript.tools.formUnion(
+                    blocks.filter { $0.string("type") == "tool" }.compactMap { $0.string("name") }
+                )
+                content = blocks.filter { $0.string("type") == "text" }
+                    .compactMap { $0.string("text")?.holyArchiveNilIfBlank }
+                    .joined(separator: "\n")
             }
-            let content = try legacyPartContent(messageID: messageID)
-            guard !content.isEmpty else { continue }
-            let time = row.dictionary("time")
-            messages.append(.init(
+            guard content.holyArchiveNilIfBlank != nil else { return }
+            transcript.messages.append(.init(
                 id: messageID,
                 sessionID: id,
                 role: role,
                 content: content,
-                timestamp: HolyArchiveDate.parse(time?["created"]),
-                sequence: messages.count
+                timestamp: Self.date(statement, 2),
+                sequence: transcript.messages.count
             ))
         }
-        guard !messages.isEmpty else { return nil }
-        let metadata = try legacyMetadata(sessionID: id)
-        projectPath = metadata?.string("directory") ?? projectPath
-        return finish(.init(
-            id: id,
-            url: virtualURL,
-            messages: messages,
-            projectPath: projectPath,
-            model: model,
-            agent: agent,
-            parentID: metadata?.string("parentID"),
-            title: metadata?.string("title"),
-            createdAt: messages.compactMap(\.timestamp).min() ?? .now,
-            modifiedAt: try modificationDate(for: virtualURL)
-        ))
+        return transcript
     }
 
-    private func finish(
-        _ draft: SessionDraft
-    ) -> (HolyArchiveSession, [HolyArchiveMessage]) {
-        let id = draft.id
-        let url = draft.url
-        let messages = draft.messages
-        let projectPath = draft.projectPath
-        let model = draft.model
-        let agent = draft.agent
-        let parentID = draft.parentID
-        let title = draft.title
-        let createdAt = draft.createdAt
-        let modifiedAt = draft.modifiedAt
+    private func makeSession(
+        id: String,
+        url: URL,
+        transcript: Transcript,
+        row: OpaquePointer
+    ) -> HolyArchiveSession {
+        let messages = transcript.messages
+        let parentID = HolyArchiveForeignSQLite.text(row, 0)?.holyArchiveNilIfBlank
+        let model = Self.object(row, 3)?.string("id") ?? transcript.model
+        let agent = HolyArchiveForeignSQLite.text(row, 4) ?? transcript.agent
+        let modifiedAt = Self.date(row, 6)
+        let tokens = Int(sqlite3_column_int64(row, 7))
         let firstPrompt = HolyArchiveText.firstRealPrompt(in: messages)
         let lastPrompt = HolyArchiveText.lastRealPrompt(in: messages)
         let lastResponse = HolyArchiveText.lastRealResponse(in: messages)
-        var isChild = parentID?.holyArchiveNilIfBlank != nil
-        var childType = isChild ? Self.childType(for: firstPrompt) : nil
-        if !isChild, let automated = HolyArchiveText.automatedSessionType(firstPrompt) {
-            isChild = true
-            childType = automated
-        }
+        let childType = parentID != nil
+            ? Self.childType(for: firstPrompt)
+            : HolyArchiveText.automatedSessionType(firstPrompt)
         let project = HolyArchiveProjectIdentity(
-            candidatePath: projectPath,
+            candidatePath: HolyArchiveForeignSQLite.text(row, 1),
             homeDirectory: homeDirectory
         )
-        let resolvedTitle = title?.holyArchiveNilIfBlank
+        let title = HolyArchiveForeignSQLite.text(row, 2)?.holyArchiveNilIfBlank
             ?? firstPrompt.split(separator: "\n").prefix(5)
                 .map(String.init)
                 .first(where: { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("<") })
@@ -1106,18 +1551,18 @@ struct HolyOpenCodeArchiveProvider: HolyArchiveProviding {
             rawPath: url.path,
             projectPath: project.path,
             projectName: project.name,
-            title: resolvedTitle,
+            title: title,
             firstPrompt: firstPrompt,
             lastPrompt: lastPrompt,
             lastResponse: lastResponse,
-            createdAt: createdAt,
+            createdAt: Self.date(row, 5),
             modifiedAt: modifiedAt,
-            isChild: isChild,
+            isChild: childType != nil,
             childType: childType,
             parentID: parentID,
             model: model,
-            toolCalls: [],
-            tokensUsed: nil,
+            toolCalls: transcript.tools.sorted(),
+            tokensUsed: tokens > 0 ? tokens : nil,
             summary: nil,
             contentHash: HolyArchiveContentHash.make(firstPrompt: firstPrompt, lastResponse: lastResponse),
             extra: ["agent": agent ?? ""],
@@ -1129,19 +1574,16 @@ struct HolyOpenCodeArchiveProvider: HolyArchiveProviding {
             autoTags: []
         )
         session.resumeCommand = resumeCommand(for: session)
-        return (session, messages)
+        return session
     }
 
-    private static func modelID(_ value: Any?) -> String? {
-        if let value = value as? String {
-            guard let data = value.data(using: .utf8),
-                  let object = HolyArchiveJSON.object(from: data) else { return value }
-            return object.string("id") ?? object.string("modelID")
-        }
-        if let object = value as? [String: Any] {
-            return object.string("id") ?? object.string("modelID")
-        }
-        return nil
+    /// Every `time_*` column is milliseconds since 1970.
+    private static func date(_ statement: OpaquePointer, _ index: Int32) -> Date {
+        Date(timeIntervalSince1970: sqlite3_column_double(statement, index) / 1_000)
+    }
+
+    private static func object(_ statement: OpaquePointer, _ index: Int32) -> [String: Any]? {
+        HolyArchiveForeignSQLite.text(statement, index).flatMap { HolyArchiveJSON.object(from: Data($0.utf8)) }
     }
 
     private static func childType(for prompt: String) -> String {
@@ -1151,26 +1593,6 @@ struct HolyOpenCodeArchiveProvider: HolyArchiveProviding {
         if upper.contains("OH-MY-OPENCODE") { return "oh-my-opencode" }
         if upper.contains("FILE-ANALYSIS") || prompt.hasPrefix("Analyze this file") { return "file-analysis" }
         return "worker"
-    }
-
-    private func legacyPartContent(messageID: String) throws -> String {
-        let directory = partDirectory.appendingPathComponent(messageID, isDirectory: true)
-        return try HolyArchiveFiles.files(in: directory, extension: "json")
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .compactMap { try? HolyArchiveJSON.object(at: $0) }
-            .filter { $0.string("type") == "text" }
-            .compactMap { $0.string("text") }
-            .joined(separator: "\n")
-    }
-
-    private func legacyMetadata(sessionID: String) throws -> [String: Any]? {
-        for directory in try HolyArchiveFiles.childDirectories(of: sessionMetadataDirectory) {
-            let candidate = directory.appendingPathComponent("\(sessionID).json")
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                return try? HolyArchiveJSON.object(at: candidate)
-            }
-        }
-        return nil
     }
 }
 
@@ -1338,15 +1760,81 @@ private enum HolyArchiveForeignSQLite {
         _ body: (OpaquePointer) throws -> T
     ) throws -> T {
         do {
-            return try withOpenDatabase(at: url, body)
+            return try withReadOnlyForeignStore(at: url, body)
         } catch {
             guard allowsCopyFallback else { throw error }
-            let copy = FileManager.default.temporaryDirectory
-                .appendingPathComponent("holy-archive-\(UUID().uuidString).vscdb")
-            try FileManager.default.copyItem(at: url, to: copy)
-            defer { try? FileManager.default.removeItem(at: copy) }
-            return try withOpenDatabase(at: copy, body)
+            return try withTemporaryCopy(of: url, includeWAL: true, body)
         }
+    }
+
+    private static func withReadOnlyForeignStore<T>(
+        at url: URL,
+        _ body: (OpaquePointer) throws -> T
+    ) throws -> T {
+        let shmURL = URL(fileURLWithPath: url.path + "-shm")
+        if FileManager.default.fileExists(atPath: shmURL.path) {
+            do {
+                return try withOpenDatabase(at: url, immutable: false, body)
+            } catch let error as NSError
+                where error.domain == "HolyArchiveSQLite" && error.code == Int(SQLITE_CANTOPEN) {
+                // Writer closed cleanly and unlinked -shm between the check and prepare.
+            }
+        }
+        let walURL = URL(fileURLWithPath: url.path + "-wal")
+        if hasNonEmptyFile(at: walURL) {
+            // Crashed writer left uncheckpointed WAL frames without -shm. Replay
+            // in a temporary directory with query_only=ON so the foreign store
+            // never receives sidecar files from Holy.
+            return try withTemporaryCopy(of: url, includeWAL: true, body)
+        }
+        return try withOpenDatabase(at: url, immutable: true, body)
+    }
+
+    private static func withTemporaryCopy<T>(
+        of url: URL,
+        includeWAL: Bool,
+        _ body: (OpaquePointer) throws -> T
+    ) throws -> T {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("holy-archive-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let copy = tempDir.appendingPathComponent(url.lastPathComponent)
+        try FileManager.default.copyItem(at: url, to: copy)
+        let walSource = URL(fileURLWithPath: url.path + "-wal")
+        let copiedWAL = includeWAL && hasNonEmptyFile(at: walSource)
+        if copiedWAL {
+            try FileManager.default.copyItem(
+                at: walSource,
+                to: URL(fileURLWithPath: copy.path + "-wal")
+            )
+            var database: OpaquePointer?
+            let result = sqlite3_open_v2(copy.path, &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+            guard result == SQLITE_OK, let database else {
+                if let database { sqlite3_close_v2(database) }
+                throw CocoaError(.fileReadUnknown)
+            }
+            defer { sqlite3_close_v2(database) }
+            guard sqlite3_exec(database, "PRAGMA query_only = ON;", nil, nil, nil) == SQLITE_OK else {
+                throw error(database)
+            }
+            return try body(database)
+        }
+        return try withOpenDatabase(at: copy, immutable: true, body)
+    }
+
+    private static func hasNonEmptyFile(at url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return size > 0
+    }
+
+    private static func sqliteImmutableURI(for url: URL) -> String {
+        let escaped = url.path
+            .replacingOccurrences(of: "%", with: "%25")
+            .replacingOccurrences(of: "?", with: "%3f")
+            .replacingOccurrences(of: "#", with: "%23")
+        return "file:\(escaped)?immutable=1"
     }
 
     static func query(
@@ -1402,10 +1890,15 @@ private enum HolyArchiveForeignSQLite {
 
     private static func withOpenDatabase<T>(
         at url: URL,
+        immutable: Bool,
         _ body: (OpaquePointer) throws -> T
     ) throws -> T {
         var database: OpaquePointer?
-        let result = sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
+        let target = immutable ? sqliteImmutableURI(for: url) : url.path
+        let flags = immutable
+            ? (SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX)
+            : (SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX)
+        let result = sqlite3_open_v2(target, &database, flags, nil)
         guard result == SQLITE_OK, let database else {
             if let database { sqlite3_close_v2(database) }
             throw CocoaError(.fileReadUnknown)

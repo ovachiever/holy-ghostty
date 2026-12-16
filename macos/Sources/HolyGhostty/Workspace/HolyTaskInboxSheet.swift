@@ -104,7 +104,8 @@ struct HolyTaskInboxSheet: View {
                 .frame(maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 1) {
+                    // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+                    VStack(spacing: 1) {
                         ForEach(filteredTasks) { task in
                             HolyTaskRow(
                                 task: task,
@@ -113,6 +114,7 @@ struct HolyTaskInboxSheet: View {
                             )
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 4)
                 }

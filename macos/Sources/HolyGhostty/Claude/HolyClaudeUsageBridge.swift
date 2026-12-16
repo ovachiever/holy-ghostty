@@ -21,6 +21,7 @@ struct HolyClaudeUsageBridgePaths: Equatable, Sendable {
     let probeURL: URL
     let guardURL: URL
     let usageDirectoryURL: URL
+    var antigravitySettingsURL: URL?
 
     var policyURL: URL { usageDirectoryURL.appendingPathComponent("policy.json", isDirectory: false) }
     var latestURL: URL { usageDirectoryURL.appendingPathComponent("latest.json", isDirectory: false) }
@@ -42,7 +43,8 @@ struct HolyClaudeUsageBridgePaths: Equatable, Sendable {
             settingsURL: settingsURL,
             probeURL: holyRoot.appendingPathComponent("claude-usage-probe.py", isDirectory: false),
             guardURL: holyRoot.appendingPathComponent("claude-usage-guard.py", isDirectory: false),
-            usageDirectoryURL: holyRoot.appendingPathComponent("usage", isDirectory: true)
+            usageDirectoryURL: holyRoot.appendingPathComponent("usage", isDirectory: true),
+            antigravitySettingsURL: homeDirectory.appendingPathComponent(".gemini/antigravity-cli/settings.json")
         )
     }
 }
@@ -118,7 +120,8 @@ enum HolyClaudeUsageBridge {
         let alreadyCurrent = try installationState(paths: paths, fileManager: fileManager) == .installed
             && (try? policyIsCurrent(paths: paths, policy: policy)) == true
         if alreadyCurrent {
-            return .alreadyInstalled
+            let updated = (try? updateAntigravityStatusLine(paths: paths, removing: false, fileManager: fileManager)) ?? false
+            return updated ? .installed : .alreadyInstalled
         }
 
         for directory in [paths.usageDirectoryURL, paths.sessionsDirectoryURL, paths.accountsDirectoryURL] {
@@ -142,6 +145,9 @@ enum HolyClaudeUsageBridge {
             )
         }
         try writeSettings(settings, to: paths.settingsURL, fileManager: fileManager)
+        // A malformed, foreign or unavailable Gemini configuration must not
+        // stop the already-installed Claude/Codex collection pipeline.
+        _ = try? updateAntigravityStatusLine(paths: paths, removing: false, fileManager: fileManager)
         return .installed
     }
 
@@ -162,6 +168,9 @@ enum HolyClaudeUsageBridge {
         if removedAnything {
             try writeSettings(settings, to: paths.settingsURL, fileManager: fileManager)
         }
+        removedAnything = ((try? updateAntigravityStatusLine(
+            paths: paths, removing: true, fileManager: fileManager
+        )) ?? false) || removedAnything
         for helper in [paths.probeURL, paths.guardURL] where fileManager.fileExists(atPath: helper.path) {
             if let contents = try? String(contentsOf: helper, encoding: .utf8), isOwnedHelper(contents) {
                 try fileManager.removeItem(at: helper)
@@ -200,6 +209,35 @@ enum HolyClaudeUsageBridge {
         return .needsRepair("Holy's usage guard files or hooks are out of date")
     }
 
+    @discardableResult
+    private static func updateAntigravityStatusLine(
+        paths: HolyClaudeUsageBridgePaths,
+        removing: Bool,
+        fileManager: FileManager
+    ) throws -> Bool {
+        guard let url = paths.antigravitySettingsURL,
+              fileManager.fileExists(atPath: url.deletingLastPathComponent().path) else { return false }
+        var settings = try loadSettings(at: url, fileManager: fileManager)
+        let command = "HOLY_USAGE_DIR=" + shellQuote(paths.usageDirectoryURL.path)
+            + " " + shellQuote(paths.probeURL.path) + " --antigravity-statusline"
+        let existing = settings["statusLine"] as? [String: Any]
+        let owned = existing?["command"] as? String == command
+        if removing {
+            guard owned else { return false }
+            settings.removeValue(forKey: "statusLine")
+        } else {
+            guard settings["statusLine"] == nil || owned else { return false }
+            let desired: [String: Any] = [
+                "type": "command", "command": command,
+                "enabled": true, "stack_with_default": true,
+            ]
+            if let existing, NSDictionary(dictionary: existing).isEqual(to: desired) { return false }
+            settings["statusLine"] = desired
+        }
+        try writeSettings(settings, to: url, fileManager: fileManager)
+        return true
+    }
+
     static func writePolicy(_ policy: HolyClaudeUsagePolicy, paths: HolyClaudeUsageBridgePaths) throws {
         try FileManager.default.createDirectory(at: paths.usageDirectoryURL, withIntermediateDirectories: true)
         try policy.policyFileJSON().write(to: paths.policyURL, options: .atomic)
@@ -227,7 +265,7 @@ enum HolyClaudeUsageBridge {
     }
 
     /// Asks every running Claude session to pause on its next tool call, for
-    /// the policy's lead window, regardless of the numbers. Used when Erik is
+    /// the policy's lead window, regardless of the numbers. Used when the operator is
     /// about to switch accounts and wants nothing in flight.
     static func requestWrapUp(
         paths: HolyClaudeUsageBridgePaths,
@@ -284,8 +322,11 @@ enum HolyClaudeUsageBridge {
     # usage guard hook both read. The token never leaves this process: it is read
     # from `security` over a pipe and sent only as a request header, never placed
     # in a command line.
+    import contextlib
+    import fcntl
     import glob
     import json
+    import math
     import os
     import re
     import subprocess
@@ -310,6 +351,10 @@ enum HolyClaudeUsageBridge {
     # A probe must finish inside one poll period so runs never pile up; the
     # keychain read gets a quarter of that period and the request the rest.
     KEYCHAIN_SHARE_OF_DEADLINE = 0.25
+    GEMINI_INPUT_LIMIT = 65536
+    GEMINI_MAX_AGE = 120
+    GEMINI_CLI_CACHE_SECONDS = 180
+    GEMINI_CREDITS_ACTIVE_CACHE_SECONDS = 60
 
 
     def usage_dir():
@@ -491,8 +536,819 @@ enum HolyClaudeUsageBridge {
         if isinstance(value, bool):
             return None
         if isinstance(value, (int, float)):
-            return float(value)
+            try:
+                value = float(value)
+                return value if math.isfinite(value) else None
+            except (OverflowError, ValueError):
+                return None
         return None
+
+
+    def provider_for(bucket):
+        key = str(bucket.get("key") or "")
+        if key.startswith("codex:"):
+            return "codex"
+        if key.startswith("gemini:"):
+            return "gemini"
+        if key in ("session", "weekly_all") or key.startswith("weekly_scoped:"):
+            return "claude"
+        return None
+
+
+    def _gemini_buckets_from_quota(quota, now):
+        buckets = []
+        for pool, entry in sorted(quota.items()):
+            # Antigravity's Claude/GPT pool is not a Gemini allowance and is
+            # not the independent Claude subscription displayed by Holy.
+            if not isinstance(pool, str) or not pool.startswith("gemini-") or len(pool) > 128:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            short = "wk" if pool == "gemini-weekly" else sanitize_plain(pool[7:])[:16] or "pool"
+            window_name = entry.get("window")
+            if pool == "gemini-weekly" or window_name == "weekly":
+                window_seconds = WEEKLY_WINDOW_SECONDS
+            elif pool == "gemini-5h" or window_name == "5h":
+                window_seconds = SESSION_WINDOW_SECONDS
+            else:
+                window_seconds = 0
+            bucket = {"key": "gemini:" + sanitize_plain(pool), "label": "Gemini " + short,
+                      "short": short, "percent": None, "resets_at": None,
+                      "window_seconds": window_seconds,
+                      "is_active": False, "status": "unavailable"}
+            if entry.get("disabled") is True:
+                bucket["status"] = "disabled"
+            else:
+                fraction = _number(entry.get("remaining_fraction"))
+                reset = parse_iso(entry.get("reset_time"))
+                relative = _number(entry.get("reset_in_seconds"))
+                if "reset_time" not in entry and relative is not None and relative >= 0:
+                    reset = now + relative
+                bucket["resets_at"] = reset
+                if fraction is not None and 0 <= fraction <= 1:
+                    bucket["percent"] = (1 - fraction) * 100
+                    bucket["is_active"] = True
+                    bucket["status"] = "current"
+                elif _number(entry.get("remaining_amount")) is not None and entry["remaining_amount"] >= 0:
+                    # The public contract does not specify this amount's unit.
+                    # Retain the reported amount, never invent tokens/requests.
+                    bucket["remaining_amount"] = _number(entry["remaining_amount"])
+                    bucket["status"] = "unit_unknown"
+            buckets.append(bucket)
+        return buckets
+
+
+    def normalize_gemini(payload, now):
+        """Official Antigravity statusLine JSON, not context_window or API
+        billing. remaining_fraction is headroom for ONE named pool; convert
+        it to used percent without combining pools or guessing a window.
+        Contract: https://antigravity.google/docs/cli/statusline/
+        """
+        result = {"source": "antigravity-statusline", "observed_at": now,
+                  "status": "unavailable", "buckets": []}
+        if not isinstance(payload, dict) or payload.get("product") != "antigravity":
+            return result
+        if payload.get("agent_state") in ("authenticating", "initializing", "error"):
+            return result
+        account_obj = payload.get("account")
+        email = payload.get("email") or (account_obj.get("email") if isinstance(account_obj, dict) else None)
+        if not isinstance(email, str) or not re.fullmatch(r"[^\s@]{1,128}@[^\s@]{1,128}", email):
+            result["status"] = "signed_out"
+            return result
+        result["account_email"] = email
+        result["cli_version"] = sanitize_plain(str(payload.get("version") or ""))[:32]
+        quota = payload.get("quota")
+        if not isinstance(quota, dict) or len(quota) > 64:
+            return result
+        result["buckets"] = _gemini_buckets_from_quota(quota, now)
+        result["status"] = "current" if result["buckets"] else "unsupported"
+        return result
+
+
+    def normalize_gemini_cli_usage(payload, now):
+        """Official `agy --settings '{"disableSlashCommands":false}' --output-format json -p /usage`
+        response: zero turns, zero tokens, structured `command.data.groups[].buckets[]`."""
+        result = {"source": "antigravity-cli", "observed_at": now,
+                  "status": "unavailable", "buckets": []}
+        if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+            return result
+        command = payload.get("command")
+        data = command.get("data") if isinstance(command, dict) and command.get("name") == "usage" else None
+        groups = data.get("groups") if isinstance(data, dict) else None
+        if not isinstance(groups, list) or len(groups) > 32:
+            return result
+        quota = {}
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            entries = group.get("buckets")
+            if not isinstance(entries, list) or len(entries) > 64:
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                pool = entry.get("id")
+                if isinstance(pool, str) and pool.startswith("gemini-") and len(pool) <= 128:
+                    quota[pool] = entry
+        result["buckets"] = _gemini_buckets_from_quota(quota, now)
+        result["status"] = "current" if result["buckets"] else "unsupported"
+        return result
+
+
+    def agy_binary():
+        override = os.environ.get("HOLY_AGY_BIN")
+        if override is not None:
+            return override if (override and os.access(override, os.X_OK)) else None
+        candidates = [
+            os.path.expanduser("~/.local/bin/agy"),
+            os.path.expanduser("~/.gemini/antigravity-cli/bin/agy"),
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ]
+        for candidate in candidates:
+            if candidate and os.access(candidate, os.X_OK):
+                return candidate
+        from shutil import which
+        return which("agy")
+
+
+    def read_authoritative_gemini_email(antigravity_home=None):
+        home = antigravity_home or os.environ.get("HOLY_ANTIGRAVITY_HOME", "~/.gemini/antigravity-cli")
+        path = os.path.join(os.path.expanduser(home), "antigravity-oauth-token-unified")
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(16384)
+            parsed = json.loads(data) if len(data) < 16384 else None
+            email = parsed.get("id_token_email") if isinstance(parsed, dict) else None
+            if isinstance(email, str) and re.fullmatch(r"[^\s@]{1,128}@[^\s@]{1,128}", email):
+                return email, "signed_in"
+        except FileNotFoundError:
+            return None, "missing"
+        except (OSError, ValueError):
+            pass
+        # Never expose credential contents or accept pane identity on a failed read.
+        return None, "unavailable"
+
+
+    def read_gemini_keychain_generation():
+        """Read login-generation metadata only; never request password data."""
+        override = os.environ.get("HOLY_GEMINI_KEYCHAIN_STATE")
+        if override is not None:
+            if override in ("missing", "signed_out"):
+                return None, "signed_out"
+            if override.startswith("cdat:") and re.fullmatch(r"[A-Za-z0-9:._-]{1,128}", override[5:]):
+                return override[5:], "signed_in"
+            return None, "unavailable"
+        if os.environ.get("HOLY_ANTIGRAVITY_HOME") or os.environ.get("XCTestConfigurationFilePath"):
+            return None, "disabled"
+        if not os.path.exists("/usr/bin/security"):
+            return None, "unavailable"
+        try:
+            probe = subprocess.run(
+                ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity-unified"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=2,
+            )
+            if probe.returncode == 44:
+                return None, "signed_out"
+            if probe.returncode != 0 or len(probe.stdout) > 16384:
+                return None, "unavailable"
+            attributes = {}
+            for line in probe.stdout.splitlines():
+                match = re.fullmatch(r'\s*"(cdat|mdat)"<timedate>=(?:0x[0-9A-Fa-f]+\s+)?"([A-Za-z0-9:._-]{1,64})"\s*', line)
+                if not match:
+                    match = re.fullmatch(r'\s*"(cdat|mdat)"<timedate>=(0x[0-9A-Fa-f]{1,62})\s*', line)
+                if match:
+                    attributes[match[1]] = match[2]
+            cdat, mdat = attributes.get("cdat"), attributes.get("mdat")
+            generation = (cdat + ":" + mdat) if cdat and mdat else cdat
+            if generation and len(generation) <= 128:
+                return generation, "signed_in"
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            pass
+        return None, "unavailable"
+
+
+    @contextlib.contextmanager
+    def gemini_account_lock(root):
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        with open(os.path.join(root, ".antigravity-account.lock"), "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+    def valid_gemini_panes(values):
+        if not isinstance(values, list):
+            return []
+        return list(dict.fromkeys(p for p in values if isinstance(p, str) and re.fullmatch(r"%[0-9]+", p)))[:64]
+
+
+    def read_gemini_account_state(root):
+        try:
+            with open(os.path.join(root, "antigravity-last-account.json"), "r", encoding="utf-8") as handle:
+                data = handle.read(16384)
+            parsed = json.loads(data) if len(data) < 16384 else None
+            if not isinstance(parsed, dict):
+                return {}
+            out = {"logout_armed": bool(parsed.get("logout_armed"))}
+            email = parsed.get("active_email") or parsed.get("account_email")
+            if isinstance(email, str) and re.fullmatch(r"[^\s@]{1,128}@[^\s@]{1,128}", email):
+                out["active_email"] = email
+            for key, pattern in (("keychain_gen", r"[A-Za-z0-9:._-]{1,128}"), ("logout_pane", r"%[0-9]+")):
+                value = parsed.get(key)
+                if isinstance(value, str) and re.fullmatch(pattern, value):
+                    out[key] = value
+            switched_at = _number(parsed.get("switched_at"))
+            if switched_at is not None:
+                out["switched_at"] = switched_at
+            out["pending_panes"] = valid_gemini_panes(parsed.get("pending_panes"))
+            attempts = parsed.get("last_straggler_attempt_at")
+            out["last_straggler_attempt_at"] = {
+                pane: _number(attempts.get(pane)) for pane in out["pending_panes"]
+                if isinstance(attempts, dict) and _number(attempts.get(pane)) is not None
+            }
+            return out
+        except (OSError, ValueError):
+            return {}
+
+
+    def write_gemini_account_state(root, record):
+        write_atomic(os.path.join(root, "antigravity-last-account.json"), json.dumps(record) + "\n")
+
+
+    def sync_authoritative_gemini_account(root, state, email, now):
+        changed = bool(state.get("active_email") and state["active_email"] != email)
+        if changed:
+            clear_gemini_caches(root)
+            state["switched_at"] = now
+            state["last_straggler_attempt_at"] = {}
+        state.update(active_email=email, account_email=email, logout_armed=False)
+        write_gemini_account_state(root, state)
+        if changed:
+            spawn_agy_rotate_reload()
+        return changed
+
+
+    def retry_gemini_stragglers(root, state, now, only_panes=None):
+        pending = valid_gemini_panes(state.get("pending_panes"))
+        attempts = state.get("last_straggler_attempt_at") or {}
+        due = [pane for pane in pending if (only_panes is None or pane in only_panes)
+               and (pane not in attempts or now - attempts[pane] >= 15)]
+        if due:
+            state["last_straggler_attempt_at"] = dict(attempts, **{pane: now for pane in due})
+            write_gemini_account_state(root, state)
+            spawn_agy_rotate_reload(due)
+
+
+    def capture_gemini_status(root, now):
+        """Bounded local observation; disk identity wins over cached pane identity."""
+        try:
+            data = sys.stdin.buffer.read(GEMINI_INPUT_LIMIT + 1)
+            payload = json.loads(data) if len(data) <= GEMINI_INPUT_LIMIT else None
+        except (OSError, ValueError):
+            payload = None
+        result = normalize_gemini(payload, now)
+        with gemini_account_lock(root) as locked:
+            if not locked:
+                return 0
+            auth_email, auth_status = read_authoritative_gemini_email()
+            if auth_status == "unavailable":
+                return 0
+            state = read_gemini_account_state(root)
+            new_email = result.get("account_email")
+            status_path = os.path.join(root, "antigravity-status.json")
+            if auth_email:
+                # Observe a real switch even if the first callback is a straggler.
+                sync_authoritative_gemini_account(root, state, auth_email, now)
+                if new_email and new_email != auth_email:
+                    pane = os.environ.get("TMUX_PANE", "")
+                    state["pending_panes"] = valid_gemini_panes(state.get("pending_panes", []) + [pane])
+                    write_gemini_account_state(root, state)
+                    retry_gemini_stragglers(root, state, now, [pane])
+                    return 0
+                if new_email != auth_email:
+                    return 0
+                write_atomic(status_path, json.dumps(result) + "\n")
+                return 0
+
+            # Keychain metadata proves login generations, never account email.
+            # Pair it with the callback identity without letting stale RAM
+            # consume the logout latch during browser OAuth.
+            kc_gen, kc_status = read_gemini_keychain_generation()
+            pane = os.environ.get("TMUX_PANE", "")
+            caller_pane = pane if re.fullmatch(r"%[0-9]+", pane) else None
+            previous = read_gemini_status(root)
+            active_email = state.get("active_email")
+            logout_armed = bool(state.get("logout_armed"))
+            bound_gen = state.get("keychain_gen")
+            if kc_status == "signed_out" and result.get("status") != "signed_out":
+                return 0
+            if result.get("status") == "signed_out":
+                if kc_status == "signed_in" and bound_gen and kc_gen == bound_gen:
+                    return 0
+                clear_gemini_caches(root)
+                write_atomic(status_path, json.dumps(result) + "\n")
+                state.update(active_email=previous.get("account_email") or active_email, logout_armed=True)
+                if caller_pane:
+                    state["logout_pane"] = caller_pane
+                else:
+                    state.pop("logout_pane", None)
+                write_gemini_account_state(root, state)
+                return 0
+            generation_changed = bool(kc_status == "signed_in" and kc_gen and bound_gen and kc_gen != bound_gen)
+            if generation_changed and new_email:
+                if new_email != active_email or (caller_pane and caller_pane == state.get("logout_pane")):
+                    state["keychain_gen"] = kc_gen
+                    state.pop("logout_pane", None)
+                    changed = sync_authoritative_gemini_account(root, state, new_email, now)
+                    write_atomic(status_path, json.dumps(result) + "\n")
+                    if not changed:
+                        spawn_agy_rotate_reload()
+                    return 0
+                if logout_armed:
+                    return 0
+                # An unchanged account can refresh mdat without a fleet reload.
+                state["keychain_gen"] = kc_gen
+            if (logout_armed and state.get("logout_pane") and caller_pane
+                    and caller_pane != state["logout_pane"]
+                    and (kc_status != "signed_in" or kc_gen == bound_gen)):
+                return 0
+            if kc_status == "signed_in" and not bound_gen and not logout_armed:
+                state["keychain_gen"] = kc_gen
+            if active_email and not logout_armed and new_email and new_email != active_email:
+                state["pending_panes"] = valid_gemini_panes(state.get("pending_panes", []) + [caller_pane])
+                write_gemini_account_state(root, state)
+                retry_gemini_stragglers(root, state, now, [caller_pane])
+                return 0
+            old_email = previous.get("account_email") or active_email
+            email_changed = bool(old_email and new_email and old_email != new_email)
+            if email_changed:
+                clear_gemini_caches(root)
+            write_atomic(status_path, json.dumps(result) + "\n")
+            if new_email:
+                state.update(active_email=new_email, account_email=new_email, logout_armed=False)
+                state.pop("logout_pane", None)
+                if kc_status == "signed_in":
+                    state["keychain_gen"] = kc_gen
+                if logout_armed and email_changed:
+                    state["switched_at"] = now
+                    state["last_straggler_attempt_at"] = {}
+                write_gemini_account_state(root, state)
+            if logout_armed and email_changed:
+                spawn_agy_rotate_reload()
+        return 0
+
+
+    def agy_rotate_binary():
+        override = os.environ.get("HOLY_AGY_ROTATE_BIN")
+        if override is not None:
+            return override if (override and os.access(override, os.X_OK)) else None
+        if os.environ.get("HOLY_ANTIGRAVITY_HOME") or os.environ.get("XCTestConfigurationFilePath"):
+            return None
+        candidate = os.path.expanduser("~/.local/bin/agy-rotate")
+        return candidate if os.access(candidate, os.X_OK) else None
+
+
+    def spawn_agy_rotate_reload(only_panes=()):
+        rotator = agy_rotate_binary()
+        if not rotator:
+            return
+        cmd = [rotator, "reload"]
+        env = dict(os.environ)
+        if only_panes:
+            cmd.append("--no-notify")
+            for pane in only_panes:
+                cmd.extend(["--only-pane", pane])
+            # A statusLine retry targets its own now-idle pane. The rotator
+            # still independently enforces visibility, draft and work holds.
+            env.pop("TMUX_PANE", None)
+        caller_pane = (os.environ.get("TMUX_PANE") or "").strip()
+        if caller_pane and not only_panes:
+            cmd.extend(["--exclude-pane", caller_pane])
+        try:
+            subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
+
+    def read_gemini_status(root):
+        try:
+            with open(os.path.join(root, "antigravity-status.json"), "r", encoding="utf-8") as handle:
+                data = handle.read(GEMINI_INPUT_LIMIT + 1)
+            result = json.loads(data) if len(data) <= GEMINI_INPUT_LIMIT else None
+            if isinstance(result, dict) and result.get("source") == "antigravity-statusline":
+                return result
+        except (OSError, ValueError):
+            pass
+        return {}
+
+
+    def clear_gemini_caches(root):
+        for name in ("antigravity-cli.json", "antigravity-credits.json"):
+            try:
+                os.unlink(os.path.join(root, name))
+            except FileNotFoundError:
+                pass
+
+
+    def _validate_gemini_reading(result, expected_source, max_age, now):
+        unavailable = {"source": expected_source, "status": "unavailable", "buckets": []}
+        if not isinstance(result, dict) or result.get("source") != expected_source:
+            return unavailable, False
+        observed = _number(result.get("observed_at"))
+        if observed is None or observed > now + 5 or now - observed > max_age:
+            return dict(unavailable, status="stale", observed_at=observed), False
+        if result.get("status") not in ("current", "signed_out", "unsupported", "unavailable"):
+            return unavailable, False
+        buckets = result.get("buckets")
+        if not isinstance(buckets, list) or len(buckets) > 64:
+            return unavailable, False
+        cleaned_buckets = []
+        for bucket in buckets:
+            if not isinstance(bucket, dict) or provider_for(bucket) != "gemini":
+                return unavailable, False
+            copy = dict(bucket)
+            reset = _number(copy.get("resets_at"))
+            if reset is not None and reset <= now:
+                copy["percent"] = None
+                copy.pop("remaining_amount", None)
+                copy["status"] = "stale"
+            cleaned_buckets.append(copy)
+        out = {k: v for k, v in result.items() if k != "token_fp"}
+        out["buckets"] = cleaned_buckets
+        return out, True
+
+
+    def collect_gemini_cli(root, now, deadline_seconds, account_email=None, force=False):
+        """Poll `agy --output-format json -p /usage` (0 turns, 0 tokens) when no
+        fresh statusLine callback exists. `agy` stores credentials in macOS
+        Keychain unless SSH_* variables force file-only mode, and `agy models`
+        provides a fast non-interactive auth check that never opens OAuth."""
+        antigravity_home = os.path.expanduser(
+            os.environ.get("HOLY_ANTIGRAVITY_HOME", "~/.gemini/antigravity-cli")
+        )
+        if not os.path.isdir(antigravity_home) and os.environ.get("HOLY_AGY_BIN") is None:
+            return None
+        binary = agy_binary()
+        if not binary:
+            return None
+        cache_path = os.path.join(root, "antigravity-cli.json")
+
+        cached = None
+        try:
+            with open(cache_path, "r", encoding="utf-8") as handle:
+                raw_cached = handle.read(GEMINI_INPUT_LIMIT + 1)
+            if len(raw_cached) <= GEMINI_INPUT_LIMIT:
+                parsed_cached = json.loads(raw_cached)
+                if isinstance(parsed_cached, dict):
+                    cached = parsed_cached
+        except (OSError, ValueError):
+            cached = None
+
+        if cached and account_email and cached.get("account_email") != account_email:
+            # Untagged legacy caches cannot prove ownership either.
+            cached = None
+            try:
+                os.unlink(cache_path)
+            except FileNotFoundError:
+                pass
+
+        if cached and not force:
+            validated, fresh = _validate_gemini_reading(cached, "antigravity-cli", GEMINI_CLI_CACHE_SECONDS, now)
+            if fresh and validated.get("status") == "current" and all(
+                b.get("status") != "stale" for b in validated.get("buckets") or []
+            ):
+                return validated
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+        env["PATH"] = env.get("PATH", "/usr/bin:/bin") + os.pathsep + os.path.dirname(binary)
+        # Antigravity switches from macOS Keychain to file-only token storage
+        # when SSH_* variables are inherited (e.g. from a tmux server started
+        # over SSH). Clear them on macOS so Keychain login resolves cleanly.
+        if sys.platform == "darwin":
+            for ssh_var in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"):
+                env.pop(ssh_var, None)
+
+        budget = max(8.0, float(deadline_seconds))
+        try:
+            models_proc = subprocess.run(
+                [binary, "models"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=min(6.0, budget * 0.45),
+                check=False,
+                env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            models_proc = None
+
+        if models_proc is None:
+            if cached:
+                observed = _number(cached.get("observed_at"))
+                if observed is not None and 0 <= now - observed <= SESSION_WINDOW_SECONDS:
+                    return {"source": "antigravity-cli", "observed_at": observed, "status": "stale", "buckets": []}
+            return None
+
+        if models_proc.returncode != 0:
+            models_text = ((models_proc.stdout or "") + "\n" + (models_proc.stderr or "")).lower()
+            if "sign in" in models_text or "not logged" in models_text or "unauthenticated" in models_text:
+                try:
+                    os.remove(cache_path)
+                except OSError:
+                    pass
+                return {"source": "antigravity-cli", "observed_at": now, "status": "signed_out", "buckets": []}
+            if cached:
+                observed = _number(cached.get("observed_at"))
+                if observed is not None and 0 <= now - observed <= SESSION_WINDOW_SECONDS:
+                    return {"source": "antigravity-cli", "observed_at": observed, "status": "stale", "buckets": []}
+            return None
+
+        try:
+            proc = subprocess.run(
+                [binary, "--settings", '{"disableSlashCommands":false}', "--output-format", "json", "-p", "/usage"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=min(12.0, max(6.0, budget * 0.65)),
+                check=False,
+                env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            proc = None
+
+        if proc is not None:
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
+            if proc.returncode != 0 and ("sign in" in combined or "unauthenticated" in combined or "not logged" in combined):
+                try:
+                    os.remove(cache_path)
+                except OSError:
+                    pass
+                return {"source": "antigravity-cli", "observed_at": now, "status": "signed_out", "buckets": []}
+            if proc.returncode == 0 and len(proc.stdout or "") <= GEMINI_INPUT_LIMIT:
+                try:
+                    payload = json.loads(proc.stdout)
+                except ValueError:
+                    payload = None
+                reading = normalize_gemini_cli_usage(payload, now)
+                if reading.get("status") in ("current", "unsupported"):
+                    if account_email:
+                        reading["account_email"] = account_email
+                    os.makedirs(root, mode=0o700, exist_ok=True)
+                    write_atomic(cache_path, json.dumps(reading) + "\n")
+                    return reading
+
+        if cached:
+            observed = _number(cached.get("observed_at"))
+            if observed is not None and 0 <= now - observed <= SESSION_WINDOW_SECONDS:
+                return {"source": "antigravity-cli", "observed_at": observed, "status": "stale", "buckets": []}
+        return None
+
+
+    def normalize_gemini_cli_credits(payload):
+        """Official `agy --settings '{"disableSlashCommands":false}' --output-format json -p /credits`
+        response: zero turns, zero tokens, structured `command.data.remaining_credits`."""
+        if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+            return None
+        command = payload.get("command")
+        data = command.get("data") if isinstance(command, dict) and command.get("name") == "credits" else None
+        if not isinstance(data, dict):
+            return None
+        remaining = _decimal(data.get("remaining_credits"))
+        if remaining is None or remaining < 0:
+            return None
+        return remaining
+
+
+    def read_gemini_overage_enabled(antigravity_home=None):
+        home = antigravity_home or os.path.expanduser(
+            os.environ.get("HOLY_ANTIGRAVITY_HOME", "~/.gemini/antigravity-cli")
+        )
+        try:
+            with open(os.path.join(home, "settings.json"), "r", encoding="utf-8") as handle:
+                raw = handle.read(GEMINI_INPUT_LIMIT + 1)
+            if len(raw) <= GEMINI_INPUT_LIMIT:
+                settings = json.loads(raw)
+                if isinstance(settings, dict) and isinstance(settings.get("useG1Credits"), bool):
+                    return settings["useG1Credits"]
+        except (OSError, ValueError):
+            pass
+        return False
+
+
+    def gemini_credits_meta(remaining_credits, overage_enabled, buckets):
+        """Gemini AI Premium credit balance beside the plan windows, and whether
+        Antigravity is actively drawing on it right now (`useG1Credits: true`
+        with a funded balance and any active Gemini quota window at 100%)."""
+        balance = _decimal(remaining_credits)
+        if balance is None or balance < 0:
+            return None
+        has = balance > 0
+        enabled = True if overage_enabled is None else bool(overage_enabled)
+        spent = any(
+            b.get("status") == "current"
+            and isinstance(b.get("percent"), (int, float))
+            and b["percent"] >= 100
+            for b in (buckets or [])
+        )
+        return {
+            "balance": balance,
+            "has": has,
+            "unlimited": False,
+            "overage_enabled": enabled,
+            "on_credits": bool(has and enabled and spent),
+        }
+
+
+    def collect_gemini_credits(root, now, deadline_seconds, account_email=None, spending=False, force=False):
+        """Poll `agy --output-format json -p /credits` (0 turns, 0 tokens).
+        Cached for 3m while plan windows pay, and 60s once any Gemini window hits
+        100% so active credit consumption ticks down promptly."""
+        antigravity_home = os.path.expanduser(
+            os.environ.get("HOLY_ANTIGRAVITY_HOME", "~/.gemini/antigravity-cli")
+        )
+        if not os.path.isdir(antigravity_home) and os.environ.get("HOLY_AGY_BIN") is None:
+            return None
+        binary = agy_binary()
+        if not binary:
+            return None
+        cache_path = os.path.join(root, "antigravity-credits.json")
+        ttl = GEMINI_CREDITS_ACTIVE_CACHE_SECONDS if spending else GEMINI_CLI_CACHE_SECONDS
+
+        cached = None
+        try:
+            with open(cache_path, "r", encoding="utf-8") as handle:
+                raw_cached = handle.read(GEMINI_INPUT_LIMIT + 1)
+            if len(raw_cached) <= GEMINI_INPUT_LIMIT:
+                parsed = json.loads(raw_cached)
+                if isinstance(parsed, dict):
+                    cached = parsed
+        except (OSError, ValueError):
+            cached = None
+
+        if cached is not None:
+            cached_email = cached.get("account_email")
+            if account_email and account_email != cached_email:
+                cached = None
+                try:
+                    os.remove(cache_path)
+                except OSError:
+                    pass
+
+        if cached is not None and not force:
+            observed = _number(cached.get("observed_at"))
+            remaining = _decimal(cached.get("remaining_credits"))
+            if observed is not None and remaining is not None and remaining >= 0 and -5 <= now - observed <= ttl:
+                return remaining
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+        env["PATH"] = env.get("PATH", "/usr/bin:/bin") + os.pathsep + os.path.dirname(binary)
+        if sys.platform == "darwin":
+            for ssh_var in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"):
+                env.pop(ssh_var, None)
+
+        budget = max(6.0, float(deadline_seconds))
+        try:
+            proc = subprocess.run(
+                [binary, "--settings", '{"disableSlashCommands":false}', "--output-format", "json", "-p", "/credits"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=min(10.0, max(5.0, budget * 0.5)),
+                check=False,
+                env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            proc = None
+
+        if proc is not None:
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
+            if proc.returncode != 0 and ("sign in" in combined or "unauthenticated" in combined or "not logged" in combined):
+                try:
+                    os.remove(cache_path)
+                except OSError:
+                    pass
+                return None
+            if proc.returncode == 0 and len(proc.stdout or "") <= GEMINI_INPUT_LIMIT:
+                try:
+                    payload = json.loads(proc.stdout)
+                except ValueError:
+                    payload = None
+                remaining = normalize_gemini_cli_credits(payload)
+                if remaining is not None:
+                    record = {"observed_at": now, "remaining_credits": remaining}
+                    if account_email:
+                        record["account_email"] = account_email
+                    os.makedirs(root, mode=0o700, exist_ok=True)
+                    write_atomic(cache_path, json.dumps(record) + "\n")
+                    return remaining
+
+        if cached is not None:
+            observed = _number(cached.get("observed_at"))
+            remaining = _decimal(cached.get("remaining_credits"))
+            if observed is not None and remaining is not None and remaining >= 0 and 0 <= now - observed <= SESSION_WINDOW_SECONDS:
+                return remaining
+        return None
+
+
+    def _attach_gemini_credits(root, result, now, deadline_seconds, force=False):
+        if not isinstance(result, dict):
+            return result
+        if result.get("status") == "signed_out":
+            try:
+                os.remove(os.path.join(root, "antigravity-credits.json"))
+            except OSError:
+                pass
+            out = dict(result)
+            out.pop("credits", None)
+            return out
+        if result.get("status") != "current" or not deadline_seconds or deadline_seconds <= 0:
+            return result
+        buckets = result.get("buckets") or []
+        overage_enabled = read_gemini_overage_enabled()
+        spending = any(
+            b.get("status") == "current"
+            and isinstance(b.get("percent"), (int, float))
+            and b["percent"] >= 100
+            for b in buckets
+        )
+        remaining = collect_gemini_credits(
+            root, now, deadline_seconds,
+            account_email=result.get("account_email"),
+            spending=spending, force=force,
+        )
+        meta = gemini_credits_meta(remaining, overage_enabled, buckets)
+        if meta is None:
+            return result
+        out = dict(result)
+        out["credits"] = meta
+        return out
+
+
+    def collect_gemini(root, now, deadline_seconds=0, force=False):
+        """Read a fresh statusLine callback first (`0 ms`); when absent or stale
+        during an active probe cycle (`deadline_seconds > 0`), fall back to the
+        read-only `agy -p /usage` query so existing/idle sessions and shells
+        always display live Gemini headroom.
+        """
+        unavailable = {"source": "antigravity-statusline", "status": "unavailable", "buckets": []}
+        auth_email, auth_status = read_authoritative_gemini_email()
+        if auth_status == "unavailable":
+            return unavailable
+        if deadline_seconds and deadline_seconds > 0:
+            with gemini_account_lock(root) as locked:
+                if locked:
+                    state = read_gemini_account_state(root)
+                    if auth_email:
+                        sync_authoritative_gemini_account(root, state, auth_email, now)
+                    retry_gemini_stragglers(root, state, now)
+        raw_status = read_gemini_status(root)
+        if auth_email and raw_status.get("account_email") != auth_email:
+            raw_status = dict(unavailable, account_email=auth_email)
+        statusline_result, fresh = _validate_gemini_reading(
+            raw_status, "antigravity-statusline", GEMINI_MAX_AGE, now
+        )
+        signed_out = raw_status.get("status") == "signed_out"
+        account_email = auth_email or (None if signed_out else raw_status.get("account_email"))
+        if not isinstance(account_email, str) or not re.fullmatch(r"[^\s@]{1,128}@[^\s@]{1,128}", account_email):
+            account_email = None
+        if signed_out:
+            # Logout is an identity boundary, even after the callback ages out.
+            # Only an explicitly forced, successful CLI query can cross it.
+            clear_gemini_caches(root)
+            statusline_result = dict(unavailable, status="signed_out", observed_at=raw_status.get("observed_at"))
+            if not force:
+                return statusline_result
+        # Idle TUIs can redraw quotas whose reset time has already passed.
+        elif fresh and not force and (
+            statusline_result.get("status") != "current"
+            or all(b.get("status") != "stale" for b in statusline_result.get("buckets") or [])
+        ):
+            return _attach_gemini_credits(root, statusline_result, now, deadline_seconds)
+
+        if deadline_seconds and deadline_seconds > 0:
+            cli_result = collect_gemini_cli(root, now, deadline_seconds, account_email=account_email, force=force)
+            if signed_out and (cli_result or {}).get("status") not in ("current", "unsupported"):
+                return statusline_result
+            if cli_result is not None:
+                if not signed_out and statusline_result.get("cli_version") and not cli_result.get("cli_version"):
+                    cli_result = dict(cli_result, cli_version=statusline_result["cli_version"])
+                return _attach_gemini_credits(root, cli_result, now, deadline_seconds, force=force)
+        return statusline_result
 
 
     def _decimal(value):
@@ -827,8 +1683,9 @@ enum HolyClaudeUsageBridge {
 
     def credits_chip(credits):
         """`credits 58,242` dim while the plan pays; a yellow
-        `on credits 58,242` chip once it does not (Erik, 2026-11-02: "add
-        credit balance too so we know when that occurs")."""
+        `on credits 58,242` chip once it does not. When a provider
+        gates credit fallback behind a setting that is currently off, tag it
+        `(off)` so a funded balance never implies automatic spillover."""
         if not isinstance(credits, dict) or not credits.get("has"):
             return None
         if credits.get("unlimited"):
@@ -840,26 +1697,36 @@ enum HolyClaudeUsageBridge {
             amount = "{:,}".format(int(balance))
         if credits.get("on_credits"):
             return "#[fg=black,bg=yellow,bold] on credits %s #[default]" % amount
+        if credits.get("overage_enabled") is False:
+            return "#[dim]credits %s (off)#[nodim]" % amount
         return "#[dim]credits %s#[nodim]" % amount
 
 
     def compose_segment(buckets, policy, now, stale_seconds=None, wrap_up=False, codex_resets=None,
-                        codex_credits=None):
+                        codex_credits=None, gemini=None, compact=False):
         """The green-bar segment, one ⌁-prefixed group per vendor. Styled for
         tmux's stock black-on-green bar: calm windows stay plain, a warn
         window becomes a yellow chip, critical/capped a red one. The identical
         value in every session marks it as machine-global, not this session's."""
         def chips_for(group):
             chips = []
+            omitted = 0
+            if compact and len(group) > 1:
+                omitted = len(group) - 1
+                group = sorted(group, key=lambda b: _number(b.get("percent")) or 0, reverse=True)[:1]
             for bucket in group:
-                percent = bucket.get("percent")
-                if not isinstance(percent, (int, float)):
+                percent = _number(bucket.get("percent"))
+                if percent is None:
                     continue
                 # tmux strftimes the fully expanded status line, so a literal
                 # percent sign must arrive doubled or it is eaten as a (bad)
                 # conversion. The sanitized label alphabet excludes %.
-                short = bucket.get("short") or short_label(bucket.get("key") or "?")
-                text = "%s %d%%%%" % (short, int(round(percent)))
+                short = sanitize_plain(bucket.get("short") or short_label(bucket.get("key") or "?"))
+                if compact:
+                    short = short if len(short) <= 4 else short[:3] + "~"
+                text = ("%s%d%%%%" if compact else "%s %d%%%%") % (short, int(round(percent)))
+                if omitted:
+                    text += "+%d" % omitted
                 level = bucket_level(bucket, policy, now)
                 if level in ("critical", "capped"):
                     chips.append("#[fg=white,bg=red,bold] %s #[default]" % text)
@@ -868,16 +1735,21 @@ enum HolyClaudeUsageBridge {
                 else:
                     chips.append(text)
             return chips
-        is_codex = lambda b: (b.get("key") or "").startswith("codex:")
         parts = []
-        claude_chips = chips_for([b for b in buckets if not is_codex(b)])
+        prefix = "" if compact else "⌁ "
+        claude_chips = chips_for([b for b in buckets if provider_for(b) == "claude"])
         if claude_chips:
-            parts.append("#[dim]⌁ claude#[nodim] " + " · ".join(claude_chips))
-        codex_chips = chips_for([b for b in buckets if is_codex(b) and b.get("bar", True)])
+            group = "#[dim]" + prefix + "claude#[nodim] " + " · ".join(claude_chips)
+            if isinstance(stale_seconds, (int, float)) and stale_seconds > 0:
+                group += " #[dim](stale %dm)#[nodim]" % max(1, int(stale_seconds / 60))
+            parts.append(group)
+        codex_chips = chips_for([b for b in buckets if provider_for(b) == "codex" and b.get("bar", True)])
         if codex_chips:
-            group = "#[dim]⌁ codex#[nodim] " + " · ".join(codex_chips)
+            group = "#[dim]" + prefix + "codex#[nodim] " + " · ".join(codex_chips)
             chip = credits_chip(codex_credits)
             if chip:
+                if compact:
+                    chip = chip.replace("credits ", "cr ")
                 group += " " + chip
             # The reset-credit counter: how many free window refills are
             # banked. Rendered whenever the RPC reports a number, so a spent
@@ -885,13 +1757,40 @@ enum HolyClaudeUsageBridge {
             if isinstance(codex_resets, (int, float)) and not isinstance(codex_resets, bool):
                 group += " #[dim]↻%d#[nodim]" % int(codex_resets)
             parts.append(group)
+        if gemini is not None:
+            status = gemini.get("status")
+            gemini_chips = []
+            if status == "current":
+                for bucket in gemini.get("buckets") or []:
+                    if bucket.get("status") == "current":
+                        gemini_chips.extend(chips_for([bucket]))
+                    else:
+                        label = sanitize_plain(bucket.get("short"))[:16] or "pool"
+                        state = {"disabled": "disabled", "stale": "stale", "unit_unknown": "unit?"}.get(
+                            bucket.get("status"), "unavailable")
+                        gemini_chips.append(label + " " + state)
+            if compact and len(gemini_chips) > 1:
+                # Name the actual most-used pool, never aggregate unlike pools.
+                ordered = sorted(gemini.get("buckets") or [],
+                                 key=lambda b: _number(b.get("percent")) or 0, reverse=True)
+                if ordered and ordered[0].get("status") == "current":
+                    gemini_chips = chips_for(ordered)
+            text = " · ".join(gemini_chips) or {
+                "signed_out": "signed out", "stale": "stale", "unsupported": "unsupported",
+            }.get(status, "unavailable")
+            group = "#[dim]" + prefix + "gemini#[nodim] " + text
+            if status == "current":
+                chip = credits_chip(gemini.get("credits"))
+                if chip:
+                    if compact:
+                        chip = chip.replace("credits ", "cr ")
+                    group += " " + chip
+            parts.append(group)
         if not parts:
             return ""
-        segment = "  ".join(parts)
+        segment = (" " if compact else "  ").join(parts)
         if wrap_up:
             segment = "#[fg=white,bg=red,bold] ⏸ WRAP UP #[default] " + segment
-        if isinstance(stale_seconds, (int, float)) and stale_seconds > 0:
-            segment += " #[dim](stale %dm)#[nodim]" % max(1, int(stale_seconds / 60))
         return segment
 
 
@@ -913,16 +1812,34 @@ enum HolyClaudeUsageBridge {
         stale_since = snapshot.get("stale_since")
         stale_seconds = (now - stale_since) if isinstance(stale_since, (int, float)) else None
         wrap = read_wrap_up(root, snapshot, now)
-        segment = compose_segment(
-            snapshot.get("buckets") or [], policy, now,
-            stale_seconds=stale_seconds, wrap_up=wrap,
-            codex_resets=(snapshot.get("codex") or {}).get("reset_credits"),
-            codex_credits=(snapshot.get("codex") or {}).get("credits"),
-        )
+        def segment(compact):
+            return compose_segment(
+                snapshot.get("buckets") or [], policy, now,
+                stale_seconds=stale_seconds, wrap_up=wrap,
+                codex_resets=(snapshot.get("codex") or {}).get("reset_credits"),
+                codex_credits=(snapshot.get("codex") or {}).get("credits"),
+                gemini=snapshot.get("gemini"), compact=compact,
+            )
+        full, compact = segment(False), segment(True)
+        def columns(text):
+            return len(re.sub(r"#\[[^]]*\]", "", text).replace("%%", "%"))
+        # Clock + separators + eight columns reserved for window navigation.
+        values = {"@holy_usage_v1": full, "@holy_usage_compact_v1": compact,
+                  "@holy_usage_full_width_v1": str(columns(full) + 26),
+                  "@holy_usage_compact_width_v1": str(columns(compact) + 16)}
+        # At widths too small for honest labeled numbers, retain all provider
+        # names and explicitly elide detail instead of clipping off Gemini.
+        values["@holy_usage_tiny_v1"] = " ".join(
+            name + "…" for name in ("claude", "codex", "gemini") if name in full)
         socket = os.environ.get("HOLY_TMUX_SOCKET", "holy")
         try:
+            commands = []
+            for name, value in values.items():
+                if commands:
+                    commands.append(";")
+                commands += ["set-option", "-g", name, value]
             subprocess.run(
-                [tmux, "-L", socket, "set-option", "-g", "@holy_usage_v1", segment],
+                [tmux, "-L", socket] + commands,
                 capture_output=True,
                 timeout=deadline_seconds,
                 check=False,
@@ -964,7 +1881,7 @@ enum HolyClaudeUsageBridge {
 
     def write_atomic(path, data):
         tmp = path + ".tmp.%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as handle:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as handle:
             handle.write(data)
         os.replace(tmp, path)
 
@@ -973,6 +1890,8 @@ enum HolyClaudeUsageBridge {
         started = time.time()
         now = int(started)
         root = usage_dir()
+        if "--antigravity-statusline" in sys.argv:
+            return capture_gemini_status(root, now)
         accounts_dir = os.path.join(root, "accounts")
         os.makedirs(accounts_dir, mode=0o700, exist_ok=True)
         latest_path = os.path.join(root, "latest.json")
@@ -996,13 +1915,16 @@ enum HolyClaudeUsageBridge {
         # A 429 from the endpoint set a backoff; honor it by serving the last
         # snapshot instead of knocking again. --force (the app's manual
         # Refresh) and an account change break through.
+        force = "--force" in sys.argv
         backoff = (previous or {}).get("backoff_until")
         if (
             isinstance(backoff, (int, float))
             and backoff > now
-            and "--force" not in sys.argv
+            and not force
             and not account_changed
         ):
+            previous["gemini"] = collect_gemini(root, now, max(14.0, deadline * 0.5), force=force)
+            write_atomic(latest_path, json.dumps(previous, indent=1) + "\n")
             publish_tmux(root, previous, policy, now, deadline * KEYCHAIN_SHARE_OF_DEADLINE)
             if "--print" in sys.argv:
                 sys.stdout.write(json.dumps(previous, indent=1) + "\n")
@@ -1015,7 +1937,22 @@ enum HolyClaudeUsageBridge {
             "buckets": [],
             "extra_usage": None,
             "error": None,
+            "gemini": {"source": "antigravity-statusline", "status": "unavailable", "buckets": []},
         }
+
+        codex_holder = [([], None)]
+        gemini_holder = [snapshot["gemini"]]
+
+        def run_codex():
+            codex_holder[0] = collect_codex(now, max(5.0, deadline * KEYCHAIN_SHARE_OF_DEADLINE))
+
+        def run_gemini():
+            gemini_holder[0] = collect_gemini(root, now, max(14.0, deadline * 0.5), force=force)
+
+        codex_thread = threading.Thread(target=run_codex, daemon=True)
+        gemini_thread = threading.Thread(target=run_gemini, daemon=True)
+        codex_thread.start()
+        gemini_thread.start()
 
         token, meta = read_keychain_token(deadline * KEYCHAIN_SHARE_OF_DEADLINE)
         if token is None:
@@ -1031,12 +1968,16 @@ enum HolyClaudeUsageBridge {
                 snapshot["buckets"] = buckets
                 snapshot["extra_usage"] = extra
 
+        codex_thread.join(timeout=max(5.5, deadline * KEYCHAIN_SHARE_OF_DEADLINE + 0.5))
+        gemini_thread.join(timeout=max(14.5, deadline * 0.5 + 0.5))
+        snapshot["gemini"] = gemini_holder[0]
+
         # Codex rides the same snapshot but is a different vendor: its fetch
         # is independent of the Anthropic account and of Claude's errors.
-        codex_buckets, codex_meta = collect_codex(now, max(5.0, deadline * KEYCHAIN_SHARE_OF_DEADLINE))
+        codex_buckets, codex_meta = codex_holder[0]
         if codex_buckets:
             snapshot["buckets"] = [
-                b for b in snapshot["buckets"] if not (b.get("key") or "").startswith("codex:")
+                b for b in snapshot["buckets"] if provider_for(b) == "claude"
             ] + codex_buckets
         if codex_meta is not None:
             snapshot["codex"] = codex_meta
@@ -1057,7 +1998,7 @@ enum HolyClaudeUsageBridge {
                 ]
                 carried = [
                     b for b in previous.get("buckets", [])
-                    if not (b.get("key") or "").startswith("codex:")
+                    if provider_for(b) == "claude"
                 ]
                 snapshot["buckets"] = carried + fresh_codex
                 snapshot["extra_usage"] = previous.get("extra_usage")
@@ -1241,9 +2182,9 @@ enum HolyClaudeUsageBridge {
             key = bucket.get("key") or ""
             if key in own_keys:
                 continue
-            if key.startswith("codex:"):
-                # Codex headroom is another vendor's meter: it must never
-                # pause a Claude session or deny its subagent spawns.
+            if key not in ("session", "weekly_all") and not key.startswith("weekly_scoped:"):
+                # Only named Claude windows can drive this guard. Gemini,
+                # Codex and future providers must never restrain Claude.
                 continue
             resets_at = bucket.get("resets_at")
             if isinstance(resets_at, (int, float)) and resets_at <= now:
@@ -1591,7 +2532,10 @@ enum HolyClaudeUsageBridge {
         socketName: String = HolySessionTmuxSpec.defaultSocketName
     ) -> Bool {
         let script = "unset TMUX TMUX_PANE TMUX_TMPDIR; "
-            + "tmux -L \(shellQuote(socketName)) set-option -gu @holy_usage_v1"
+            + "tmux -L \(shellQuote(socketName)) "
+            + ["@holy_usage_v1", "@holy_usage_compact_v1", "@holy_usage_tiny_v1",
+               "@holy_usage_full_width_v1", "@holy_usage_compact_width_v1"]
+                .map { "set-option -gu \($0)" }.joined(separator: " \\; ")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
         process.arguments = ["-lc", script]

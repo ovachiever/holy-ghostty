@@ -1,0 +1,1144 @@
+"""Isolated membership, policy and CLI integration. No operator sessions or state."""
+
+import base64
+import contextlib
+import io
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import uuid
+
+from private_home import BASE
+from test_agent import AgentProcess, TmuxFixture, agent, helper_source, reap_program
+from test_operations import operation_result
+
+ROOT = Path(__file__).resolve().parents[3]
+spec = importlib.util.spec_from_file_location(
+    "holy_roster_cli", ROOT / "scripts/holy-roster.py"
+)
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+roster = cli.roster
+
+
+def document(label="MacBook", revision=1):
+    return dict(
+        schema="holy-roster-membership/1",
+        viewer_instance_id=str(uuid.uuid4()),
+        viewer_host_label=label,
+        revision=revision,
+        rows=[
+            dict(
+                session_uuid=str(uuid.uuid4()),
+                tmux_socket="holy",
+                tmux_session_name="worker",
+                runtime="codex",
+                title="Worker",
+                note="Claim and build mn-123abc",
+                is_lead=False,
+                today_pinned=False,
+            )
+        ],
+    )
+
+
+def pane():
+    return {
+        "socket_id": "holy",
+        "session_name": "worker",
+        "session_id": "$3",
+        "pane_pid": "123",
+        "@holy_runtime": "codex",
+        "@holy_agent_state_owner_v1": "holy",
+        "@holy_agent_state_v1": "v1|codex|finished|100|turn1|conversation1|stop",
+        "@holy_note_v1": "bW4tMTIzYWJj",
+        "@holy_lead_v1": "0",
+        "@holy_today_pin_v1": "0",
+        "pane_current_command": "codex",
+        "pane_current_path": "/fixture",
+        "pane_dead": "0",
+        "pid": "10",
+        "start_time": "20",
+        "@holy_hook_owner_v1": "v1|codex|10|20|123|123|" + "a" * 24 + "|conversation1",
+        "@holy_harness_metadata_v1": base64.b64encode(
+            json.dumps(
+                {
+                    "version": 1,
+                    "owner": "v1|codex|10|20|123|123|" + "a" * 24 + "|conversation1",
+                    "conversation": "conversation1",
+                }
+            ).encode()
+        ).decode(),
+    }
+
+
+class RosterTests(unittest.TestCase):
+    def test_manna_worker_without_note_is_linked_on_both_sockets_and_retains_guards(self):
+        for socket in ("default", "holy"):
+            row = dict(pane(), socket_id=socket, session_name="manna-worker-mn-123abc-12345678",
+                       pane_current_path="/board/.dev/worktrees/manna-mn-123abc")
+            for option in ("@holy_runtime", "@holy_agent_state_owner_v1", "@holy_note_v1"):
+                row.pop(option)
+            items = {"mn-123abc": [dict(id="mn-123abc", board="/board", status="done")]}
+            with patch.object(cli, "git_evidence", return_value=(True, True)):
+                result = cli.join_rows([row], [], items, {"/board": []}, {123: (1, "codex", "a" * 24)})
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0]["reap_verdict"], "keep_unknown")
+                row["@holy_agent_state_owner_v1"] = "holy"
+                result = cli.join_rows([row], [], items, {"/board": []}, {123: (1, "codex", "a" * 24)})
+                self.assertEqual(result[0]["reap_verdict"], "safe_to_close_done_worker")
+                items["mn-123abc"][0]["status"] = "in_progress"
+                result = cli.join_rows([row], [], items, {"/board": []}, {123: (1, "codex", "a" * 24)})
+                self.assertEqual(result[0]["reap_verdict"], "keep_ticket_active")
+
+    def test_clear_preserves_other_viewer_and_stale_retry_cannot_resurrect(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            a, b = document("local"), document()
+            roster.roster_replace(a, folder, 100)
+            roster.roster_replace(b, folder, 100)
+            self.assertEqual(len(roster.roster_read(folder, 101)[0]), 2)
+            empty = dict(a, revision=2, rows=[])
+            roster.roster_replace(empty, folder, 200)
+            self.assertEqual(
+                roster.roster_replace(a, folder, 300)["status"], "superseded"
+            )
+            members, errors = roster.roster_read(folder, 201)
+            self.assertFalse(errors)
+            self.assertEqual([m["viewer_host_label"] for m in members], ["MacBook"])
+            self.assertEqual(
+                roster.roster_reconcile(empty, folder)["status"], "applied"
+            )
+            self.assertEqual(roster.roster_reconcile(a, folder)["status"], "superseded")
+
+    def test_expiry_preserves_uncertainty_and_read_does_not_write(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            roster.roster_replace(document(), folder, 100)
+            before = {
+                p.name: (p.stat().st_mtime_ns, p.read_bytes())
+                for p in Path(folder).iterdir()
+            }
+            members, errors = roster.roster_read(
+                folder, 100 + roster.ROSTER_LEASE_MS + 1
+            )
+            self.assertFalse(members[0]["fresh"])
+            self.assertFalse(errors)
+            self.assertEqual(
+                before,
+                {
+                    p.name: (p.stat().st_mtime_ns, p.read_bytes())
+                    for p in Path(folder).iterdir()
+                },
+            )
+            missing = Path(folder) / "missing"
+            self.assertEqual(roster.roster_read(missing), ([], []))
+            self.assertFalse(missing.exists())
+
+    def test_invalid_roster_and_symlink_refused(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            value = document()
+            for bad in (
+                dict(value, revision=True),
+                dict(value, viewer_instance_id="../other"),
+                dict(value, rows=[{}]),
+            ):
+                with self.assertRaises((ValueError, KeyError)):
+                    roster.roster_replace(bad, folder)
+            outside = Path(folder) / "outside"
+            outside.write_text("untouched")
+            target = Path(folder) / (value["viewer_instance_id"] + ".json")
+            target.symlink_to(outside)
+            with self.assertRaises(OSError):
+                roster.roster_replace(value, folder)
+            self.assertEqual(outside.read_text(), "untouched")
+
+    def test_real_hostlink_upload_replace_clear_and_reconcile(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder))
+            try:
+                value = document()
+                result = operation_result(
+                    helper,
+                    1,
+                    "roster.replace",
+                    {},
+                    operation_id=str(uuid.uuid4()),
+                    order=1,
+                    body=json.dumps(value).encode(),
+                )
+                self.assertEqual(result["status"], "applied")
+                root = Path(folder) / ".holy-host-link/roster"
+                self.assertEqual(len(roster.roster_read(root)[0]), 1)
+                result = operation_result(
+                    helper,
+                    2,
+                    "mutation.reconcile",
+                    {
+                        "original_op": "roster.replace",
+                        "original_operation_id": str(uuid.uuid4()),
+                    },
+                    body=json.dumps(value).encode(),
+                )
+                self.assertEqual(result["status"], "applied")
+                value.update(revision=2, rows=[])
+                result = operation_result(
+                    helper,
+                    3,
+                    "roster.replace",
+                    {},
+                    operation_id=str(uuid.uuid4()),
+                    order=2,
+                    body=json.dumps(value).encode(),
+                )
+                self.assertEqual(result["status"], "applied")
+                self.assertEqual(roster.roster_read(root)[0], [])
+            finally:
+                helper.close()
+
+    def test_local_hibernated_remote_and_detached_are_independent_of_clients(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            a, b = document("local"), document("MacBook")
+            b["rows"][0]["tmux_session_name"] = "remote-cold"
+            roster.roster_replace(a, folder)
+            roster.roster_replace(b, folder)
+            members, _ = roster.roster_read(folder)
+            panes = [
+                pane(),
+                dict(
+                    pane(),
+                    session_name="remote-cold",
+                    session_id="$4",
+                    session_attached="0",
+                ),
+                dict(pane(), session_name="orphan", session_id="$5"),
+            ]
+            with patch.object(cli, "git_evidence", return_value=(True, True)):
+                rows = cli.join_rows(
+                    panes,
+                    members,
+                    {
+                        "mn-123abc": [
+                            dict(id="mn-123abc", board="/board", status="done")
+                        ]
+                    },
+                    {"/board": []},
+                    {123: (1, "codex", "a" * 24)},
+                )
+            states = {r["tmux_session_name"]: r["roster_state"] for r in rows}
+            self.assertEqual(
+                states,
+                {
+                    "worker": "in_left_menu",
+                    "remote-cold": "in_left_menu",
+                    "orphan": "detached_tmux_only",
+                },
+            )
+            self.assertTrue(
+                all(r["reap_verdict"] == "safe_to_close_done_worker" for r in rows)
+            )
+
+    def test_every_policy_guard_and_missing_fact_refuses(self):
+        facts = {g["fact"]: True for g in cli.POLICY["guards"]}
+        self.assertEqual(
+            cli.evaluate(facts)["reap_verdict"], "safe_to_close_done_worker"
+        )
+        for guard in cli.POLICY["guards"]:
+            with self.subTest(guard=guard):
+                self.assertEqual(
+                    cli.evaluate(dict(facts, **{guard["fact"]: False}))["reap_verdict"],
+                    guard["verdict"],
+                )
+                missing = dict(facts)
+                del missing[guard["fact"]]
+                self.assertNotEqual(
+                    cli.evaluate(missing)["reap_verdict"], "safe_to_close_done_worker"
+                )
+
+    def test_join_refuses_each_negative_guard_and_missing_evidence(self):
+        baseline = pane()
+        items = {
+            "mn-123abc": [
+                dict(
+                    id="mn-123abc",
+                    board="/board",
+                    status="done",
+                    claimed_by="worker-id",
+                )
+            ]
+        }
+        cases = [
+            ({"@holy_lead_v1": "1"}, "keep_lead"),
+            ({"@holy_today_pin_v1": "1"}, "keep_today_pinned"),
+            (
+                {
+                    "@holy_agent_state_v1": baseline["@holy_agent_state_v1"].replace(
+                        "finished", "working"
+                    )
+                },
+                "keep_working",
+            ),
+            (
+                {
+                    "@holy_agent_state_v1": baseline["@holy_agent_state_v1"].replace(
+                        "finished", "needs-user"
+                    )
+                },
+                "keep_needs_user",
+            ),
+            ({"@holy_note_v1": ""}, "keep_unlinked_manual_session"),
+        ]
+        with patch.object(cli, "git_evidence", return_value=(True, True)):
+            for delta, verdict in cases:
+                row = cli.join_rows(
+                    [dict(baseline, **delta)],
+                    [],
+                    items,
+                    {"/board": []},
+                    {123: (1, "codex", "a" * 24)},
+                )[0]
+                self.assertEqual(row["reap_verdict"], verdict)
+            for status in ("open", "in_progress", "blocked"):
+                changed = copy.deepcopy(items)
+                changed["mn-123abc"][0]["status"] = status
+                self.assertEqual(
+                    cli.join_rows(
+                        [baseline],
+                        [],
+                        changed,
+                        {"/board": []},
+                        {123: (1, "codex", "a" * 24)},
+                    )[0]["reap_verdict"],
+                    "keep_ticket_active",
+                )
+            for addressed in ({"for_item": {"id": "mn-123abc"}}, {"for": "worker-id"}):
+                drops = {"/board": [dict(kind="action", status="open", **addressed)]}
+                self.assertEqual(
+                    cli.join_rows(
+                        [baseline], [], items, drops, {123: (1, "codex", "a" * 24)}
+                    )[0]["reap_verdict"],
+                    "keep_unresolved_drops",
+                )
+            self.assertNotEqual(
+                cli.join_rows([baseline], [], items, {}, None)[0]["reap_verdict"],
+                "safe_to_close_done_worker",
+            )
+        for evidence, verdict in (
+            ((False, True), "keep_uncommitted_changes"),
+            ((True, False), "keep_unmerged_commits"),
+        ):
+            with patch.object(cli, "git_evidence", return_value=evidence):
+                self.assertEqual(
+                    cli.join_rows(
+                        [baseline],
+                        [],
+                        items,
+                        {"/board": []},
+                        {123: (1, "codex", "a" * 24)},
+                    )[0]["reap_verdict"],
+                    verdict,
+                )
+
+    def test_git_clean_dirty_unmerged_and_patch_equivalent(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", folder, *args], stderr=subprocess.STDOUT
+                )
+
+            git("init", "-b", "main")
+            git("config", "user.email", "fixture@example.invalid")
+            git("config", "user.name", "Fixture")
+            path = Path(folder) / "file"
+            path.write_text("one\n")
+            git("add", "file")
+            git("commit", "-m", "base")
+            self.assertEqual(cli.git_evidence(folder), (True, True))
+            git("checkout", "-b", "worker")
+            path.write_text("two\n")
+            self.assertEqual(cli.git_evidence(folder), (False, True))
+            git("commit", "-am", "worker")
+            worker = git("rev-parse", "HEAD").decode().strip()
+            self.assertEqual(cli.git_evidence(folder), (True, False))
+            git("checkout", "main")
+            git("cherry-pick", worker)
+            git("checkout", "worker")
+            self.assertEqual(cli.git_evidence(folder), (True, True))
+
+    def test_real_private_tmux_read_inventory(self):
+        fixture = TmuxFixture()
+        try:
+            rows = cli.collect(fixture.name)
+            self.assertTrue(rows)
+            self.assertEqual({r["socket_id"] for r in rows}, {fixture.name})
+        finally:
+            fixture.close()
+
+    def test_coord_ledger_read_never_registers_caller(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            root = Path(folder) / "agent-do/coord"
+            root.mkdir(parents=True)
+            path = root / "drops.json"
+            path.write_text(
+                json.dumps(
+                    {"drops": [{"id": "d1", "kind": "action", "status": "open"}]}
+                )
+            )
+            before = path.stat().st_mtime_ns
+            contract = {
+                "success": True,
+                "contract": "coord-project/1",
+                "migration": {"phase": "legacy"},
+                "checkout": {"id": folder},
+            }
+            with patch.object(cli, "command", return_value=json.dumps(contract)) as run:
+                self.assertEqual(cli.read_drops("/board")[0]["id"], "d1")
+                run.assert_called_once_with(
+                    ["agent-do", "coord", "project", "inspect", "--json"], cwd="/board"
+                )
+            self.assertEqual(path.stat().st_mtime_ns, before)
+            contract["migration"]["phase"] = "migrating"
+            with patch.object(cli, "command", return_value=json.dumps(contract)):
+                with self.assertRaises(ValueError):
+                    cli.read_drops("/board")
+
+    def test_cli_json_filter_and_failure_are_explicit(self):
+        item = dict(id="mn-123abc", board="/board", status="done")
+        peers = json.dumps({"success": True, "peers": []})
+        with (
+            patch.object(cli, "collect", return_value=[pane()]),
+            patch.object(roster, "roster_read", return_value=([], [])),
+            patch.object(cli, "read_boards", return_value=({"mn-123abc": [item]}, [])),
+            patch.object(
+                cli, "process_evidence", return_value={123: (1, "codex", "a" * 24)}
+            ),
+            patch.object(cli, "git_evidence", return_value=(True, True)),
+            patch.object(cli, "command", return_value=peers),
+            patch.object(cli, "read_drops", return_value=[]),
+        ):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(cli.main(["--json", "--reapable-only"]), 0)
+            payload = json.loads(output.getvalue())
+            self.assertEqual(payload["schema"], "holy-roster/1")
+            self.assertEqual(len(payload["sessions"]), 1)
+            self.assertNotIn("prompt", output.getvalue())
+            with patch.object(
+                cli, "process_evidence", side_effect=OSError("unavailable")
+            ):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(cli.main(["--json", "--reapable-only"]), 1)
+                self.assertEqual(json.loads(output.getvalue())["sessions"], [])
+
+    def test_multiple_tickets_panes_child_agents_and_stale_membership_refuse(self):
+        items = {"mn-123abc": [dict(id="mn-123abc", board="/board", status="done")]}
+        member = dict(
+            document()["rows"][0],
+            viewer_instance_id=str(uuid.uuid4()),
+            viewer_host_label="MacBook",
+            updated_at_ms=1,
+            fresh=False,
+        )
+        with patch.object(cli, "git_evidence", return_value=(True, True)):
+            self.assertNotEqual(
+                cli.join_rows(
+                    [pane()],
+                    [member],
+                    items,
+                    {"/board": []},
+                    {123: (1, "codex", "a" * 24)},
+                )[0]["reap_verdict"],
+                "safe_to_close_done_worker",
+            )
+            self.assertEqual(
+                cli.join_rows(
+                    [pane()],
+                    [],
+                    items,
+                    {"/board": []},
+                    {123: (1, "codex", "a" * 24), 124: (123, "claude", "b" * 24)},
+                )[0]["reap_verdict"],
+                "keep_working",
+            )
+            working = dict(
+                pane(),
+                **{
+                    "@holy_agent_state_v1": pane()["@holy_agent_state_v1"].replace(
+                        "finished", "working"
+                    )
+                },
+            )
+            self.assertEqual(
+                cli.join_rows(
+                    [pane(), working],
+                    [],
+                    items,
+                    {"/board": []},
+                    {123: (1, "codex", "a" * 24)},
+                )[0]["reap_verdict"],
+                "keep_working",
+            )
+            member.update(fresh=True, note="mn-123abc mn-deadbeef")
+            self.assertEqual(
+                cli.join_rows(
+                    [pane()],
+                    [member],
+                    items,
+                    {"/board": []},
+                    {123: (1, "codex", "a" * 24)},
+                )[0]["reap_verdict"],
+                "keep_ticket_active",
+            )
+
+    def test_previous_process_hook_cannot_authorize_new_runtime(self):
+        self.assertIsNone(cli.children_clear([pane()], {123: (1, "codex", "b" * 24)}))
+        changed = dict(pane(), **{"@holy_hook_owner_v1": ""})
+        self.assertIsNone(cli.children_clear([changed], {123: (1, "codex", "a" * 24)}))
+
+    def test_unrelated_missing_board_does_not_poison_healthy_board_rows(self):
+        # Studio estate: a federated repo moved away (fritsch-food, the-orient) fails its board read.
+        items = {"mn-123abc": [dict(id="mn-123abc", board="/board", status="done")]}
+        processes = {123: (1, "codex", "a" * 24)}
+        with patch.object(cli, "git_evidence", return_value=(True, True)):
+            row = cli.join_rows(
+                [pane()],
+                [],
+                items,
+                {"/board": []},
+                processes,
+                boards_unavailable=["/gone/fritsch-food"],
+            )[0]
+            self.assertEqual(row["reap_verdict"], "safe_to_close_done_worker")
+            self.assertTrue(row["facts"]["evidence_complete"])
+            # A row working inside the failed root, or naming an item no loaded board holds, stays unknown.
+            inside = dict(pane(), pane_current_path="/gone/fritsch-food/lane")
+            self.assertEqual(
+                cli.join_rows(
+                    [inside],
+                    [],
+                    items,
+                    {"/board": []},
+                    processes,
+                    boards_unavailable=["/gone/fritsch-food"],
+                )[0]["reap_verdict"],
+                "keep_unknown",
+            )
+            orphan = dict(
+                pane(),
+                **{"@holy_note_v1": base64.b64encode(b"mn-123abc mn-fedcba").decode()},
+            )
+            row = cli.join_rows(
+                [orphan],
+                [],
+                items,
+                {"/board": []},
+                processes,
+                boards_unavailable=["/gone/fritsch-food"],
+            )[0]
+            self.assertEqual(row["reap_verdict"], "keep_ticket_active")
+            self.assertFalse(row["facts"]["tickets_done"])
+            self.assertFalse(row["facts"]["evidence_complete"])
+            # Coord failures are scoped the same way: another board's failure is not this row's.
+            self.assertEqual(
+                cli.join_rows(
+                    [pane()],
+                    [],
+                    items,
+                    {"/board": []},
+                    processes,
+                    coord_unavailable=["/other"],
+                )[0]["reap_verdict"],
+                "safe_to_close_done_worker",
+            )
+            self.assertFalse(
+                cli.join_rows(
+                    [pane()],
+                    [],
+                    items,
+                    {"/board": []},
+                    processes,
+                    coord_unavailable=["/board"],
+                )[0]["facts"]["evidence_complete"]
+            )
+            # Host-wide evidence still refuses every row.
+            self.assertEqual(
+                cli.join_rows([pane()], [], items, {"/board": []}, processes, False)[0][
+                    "reap_verdict"
+                ],
+                "keep_unknown",
+            )
+
+    def test_cli_scopes_board_failure_and_keeps_host_failures_global(self):
+        item = dict(id="mn-123abc", board="/board", status="done")
+        peers = json.dumps({"success": True, "peers": []})
+
+        def run(board_errors, roster_errors=()):
+            with (
+                patch.object(cli, "collect", return_value=[pane()]),
+                patch.object(
+                    roster, "roster_read", return_value=([], list(roster_errors))
+                ),
+                patch.object(
+                    cli,
+                    "read_boards",
+                    return_value=({"mn-123abc": [item]}, board_errors),
+                ),
+                patch.object(
+                    cli, "process_evidence", return_value={123: (1, "codex", "a" * 24)}
+                ),
+                patch.object(cli, "git_evidence", return_value=(True, True)),
+                patch.object(cli, "command", return_value=peers),
+                patch.object(cli, "read_drops", return_value=[]),
+            ):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = cli.main(["--json"])
+            return code, json.loads(output.getvalue())
+
+        code, payload = run(
+            ["board_unavailable:/Users/x/fritsch-food:FileNotFoundError"]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            payload["errors"],
+            ["board_unavailable:/Users/x/fritsch-food:FileNotFoundError"],
+        )
+        self.assertEqual(
+            payload["sessions"][0]["reap_verdict"], "safe_to_close_done_worker"
+        )
+        code, payload = run(["board_unavailable:/fixture:FileNotFoundError"])
+        self.assertEqual(payload["sessions"][0]["reap_verdict"], "keep_unknown")
+        code, payload = run([], ["ValueError:viewer.json"])
+        self.assertEqual(
+            payload["errors"], ["roster_unavailable:ValueError:viewer.json"]
+        )
+        self.assertEqual(payload["sessions"][0]["reap_verdict"], "keep_unknown")
+
+    def test_repo_wide_broadcast_drop_does_not_block_finished_worker(self):
+        items = {
+            "mn-123abc": [
+                dict(
+                    id="mn-123abc",
+                    board="/board",
+                    status="done",
+                    claimed_by="worker-id",
+                )
+            ]
+        }
+        processes = {123: (1, "codex", "a" * 24)}
+        with patch.object(cli, "git_evidence", return_value=(True, True)):
+            for broadcast in ("any", "overseer"):
+                drops = {
+                    "/board": [dict(kind="action", status="open", **{"for": broadcast})]
+                }
+                self.assertEqual(
+                    cli.join_rows([pane()], [], items, drops, processes)[0][
+                        "reap_verdict"
+                    ],
+                    "safe_to_close_done_worker",
+                )
+            for addressed in (
+                {"for_agent_id": "worker-id"},
+                {"for": "worker-id"},
+                {"for_item": {"id": "mn-123abc"}},
+            ):
+                drops = {
+                    "/board": [
+                        dict(kind="action", status="open", **{"for": "any"}),
+                        dict(kind="action", status="open", **addressed),
+                    ]
+                }
+                self.assertEqual(
+                    cli.join_rows([pane()], [], items, drops, processes)[0][
+                        "reap_verdict"
+                    ],
+                    "keep_unresolved_drops",
+                )
+            resolved = {
+                "/board": [
+                    dict(kind="action", status="resolved", for_agent_id="worker-id")
+                ]
+            }
+            self.assertEqual(
+                cli.join_rows([pane()], [], items, resolved, processes)[0][
+                    "reap_verdict"
+                ],
+                "safe_to_close_done_worker",
+            )
+
+    def test_unset_legacy_flags_read_as_off_but_leads_and_malformed_values_stay_guarded(
+        self,
+    ):
+        items = {"mn-123abc": [dict(id="mn-123abc", board="/board", status="done")]}
+        processes = {123: (1, "codex", "a" * 24)}
+        legacy = dict(pane(), **{"@holy_lead_v1": "", "@holy_today_pin_v1": ""})
+        with patch.object(cli, "git_evidence", return_value=(True, True)):
+            row = cli.join_rows([legacy], [], items, {"/board": []}, processes)[0]
+            self.assertEqual(row["roster_state"], "detached_tmux_only")
+            self.assertEqual(row["reap_verdict"], "safe_to_close_done_worker")
+            for field in ("@holy_lead_v1", "@holy_today_pin_v1"):
+                for malformed in ("yes", "2", " "):
+                    with self.subTest(field=field, value=malformed):
+                        self.assertEqual(
+                            cli.join_rows(
+                                [dict(legacy, **{field: malformed})],
+                                [],
+                                items,
+                                {"/board": []},
+                                processes,
+                            )[0]["reap_verdict"],
+                            "keep_unknown",
+                        )
+                missing = dict(legacy)
+                del missing[field]
+                self.assertEqual(
+                    cli.join_rows([missing], [], items, {"/board": []}, processes)[0][
+                        "reap_verdict"
+                    ],
+                    "keep_unknown",
+                )
+            lead_name = dict(legacy, session_name="holy-lead-0d7b6c")
+            self.assertEqual(
+                cli.join_rows([lead_name], [], items, {"/board": []}, processes)[0][
+                    "reap_verdict"
+                ],
+                "keep_lead",
+            )
+            for note in (
+                "Lead: wave mn-123abc",
+                "lead mn-123abc",
+                "LEAD \u00b7 mn-123abc",
+                "lead - mn-123abc",
+            ):
+                with self.subTest(note=note):
+                    lead_note = dict(
+                        legacy,
+                        **{"@holy_note_v1": base64.b64encode(note.encode()).decode()},
+                    )
+                    self.assertEqual(
+                        cli.join_rows(
+                            [lead_note], [], items, {"/board": []}, processes
+                        )[0]["reap_verdict"],
+                        "keep_lead",
+                    )
+            worker_note = dict(
+                legacy,
+                **{"@holy_note_v1": base64.b64encode(b"Leading mn-123abc").decode()},
+            )
+            self.assertEqual(
+                cli.join_rows([worker_note], [], items, {"/board": []}, processes)[0][
+                    "reap_verdict"
+                ],
+                "safe_to_close_done_worker",
+            )
+
+    def test_native_claude_runtime_foreground_is_a_known_runtime(self):
+        # Studio estate 2026-12-03: every Claude worker pane reported `claude.exe` (ps shows the `bin/claude` link).
+        processes = {123: (1, "claude", "a" * 24)}
+        claude = dict(pane(), pane_current_command="claude.exe")
+        self.assertTrue(cli.children_clear([claude], processes))
+        for foreground in ("node", "vim", "claude.exe.bak", ""):
+            self.assertIsNone(
+                cli.children_clear(
+                    [dict(claude, pane_current_command=foreground)], processes
+                ),
+                foreground,
+            )
+
+    def test_one_ticket_on_two_boards_needs_every_copy_done(self):
+        processes = {123: (1, "codex", "a" * 24)}
+        copies = {
+            "mn-123abc": [
+                dict(id="mn-123abc", board="/board", status="done"),
+                dict(id="mn-123abc", board="/board-wt", status="done"),
+            ]
+        }
+        with patch.object(cli, "git_evidence", return_value=(True, True)):
+            drops = {"/board": [], "/board-wt": []}
+            self.assertEqual(
+                cli.join_rows([pane()], [], copies, drops, processes)[0][
+                    "reap_verdict"
+                ],
+                "safe_to_close_done_worker",
+            )
+            copies["mn-123abc"][1]["status"] = "in_progress"
+            self.assertEqual(
+                cli.join_rows([pane()], [], copies, drops, processes)[0][
+                    "reap_verdict"
+                ],
+                "keep_ticket_active",
+            )
+
+    def test_helper_roster_reap_runs_embedded_policy_over_its_own_census(self):
+        fixture = TmuxFixture()
+        try:
+            fixture.run("set-option", "-p", "-t", "test", "@holy_runtime", "codex")
+            fixture.run(
+                "set-option",
+                "-p",
+                "-t",
+                "test",
+                "@holy_note_v1",
+                base64.b64encode(b"Claim and build mn-123abc").decode(),
+            )
+            before = fixture.run(
+                "list-panes", "-a", "-F", "#{session_id}#{pane_id}#{pane_pid}"
+            )
+            with tempfile.TemporaryDirectory(dir=BASE) as folder:
+                # No agent-do is reachable: the estate is unavailable, so nothing can be safe.
+                path = ":".join(
+                    sorted(
+                        {
+                            str(Path(shutil.which("tmux")).parent),
+                            str(Path(shutil.which("git")).parent),
+                            "/usr/bin",
+                            "/bin",
+                        }
+                    )
+                )
+                helper = AgentProcess(
+                    environment=dict(os.environ, HOME=folder, ZDOTDIR=folder, PATH=path)
+                )
+
+                def files():
+                    # Apple's system python caches stdlib bytecode under HOME on its own.
+                    cache = Path(folder) / "Library/Caches/com.apple.python"
+                    return {
+                        str(p): p.stat().st_mtime_ns
+                        for p in Path(folder).rglob("*")
+                        if p.is_file() and cache not in p.parents
+                    }
+
+                try:
+                    before_files = files()
+                    result = operation_result(
+                        helper, 1, "roster.reap", {"socket": fixture.name}, budget=60000
+                    )
+                    with self.assertRaises(agent.LinkError):
+                        operation_result(
+                            helper, 2, "roster.reap", {"socket": "../escape"}
+                        )
+                    self.assertEqual(
+                        before_files, files(), "roster.reap wrote under HOME"
+                    )
+                finally:
+                    helper.close()
+            self.assertEqual(result["exit_code"], "1")
+            payload = json.loads(result["roster"])
+            self.assertEqual(payload["schema"], "holy-roster/1")
+            self.assertTrue(
+                any(
+                    error.startswith("estate_unavailable:")
+                    for error in payload["errors"]
+                )
+            )
+            self.assertEqual(
+                [row["tmux_session_name"] for row in payload["sessions"]], ["test"]
+            )
+            self.assertEqual(
+                payload["sessions"][0]["reap_verdict"], "keep_ticket_active"
+            )
+            self.assertEqual(
+                before,
+                fixture.run(
+                    "list-panes", "-a", "-F", "#{session_id}#{pane_id}#{pane_pid}"
+                ),
+            )
+        finally:
+            fixture.close()
+
+    def test_no_terminal_mutation_api_or_transcript_reader_in_cli(self):
+        for path in (
+            ROOT / "scripts/holy-roster.py",
+            ROOT / "macos/Sources/HolyGhostty/Remote/HostLink/holy_host_reap.py",
+        ):
+            text = path.read_text()
+            for token in (
+                "send-keys",
+                "kill-session",
+                "new-session",
+                "capture-pane",
+                "transcript_file",
+            ):
+                self.assertNotIn(token, text, str(path))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class WorkerWorktreeTests(unittest.TestCase):
+    """Real agent-do + Git lifecycle in owned repositories; no live tmux sessions."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(dir=BASE)
+        self.addCleanup(self.folder.cleanup)
+        self.home = Path(self.folder.name).resolve()
+        self.root = self.home / "board 'literal $(not-a-command)"
+        self.root.mkdir()
+        self.item = "mn-123abc"
+        self.token = str(uuid.uuid4())
+        self.path = self.root / ".dev/worktrees/manna-mn-123abc"
+        binary = shutil.which("agent-do")
+        if binary is None:
+            self.skipTest("agent-do CLI not installed on this runner")
+        self.env = patch.dict(
+            os.environ,
+            AGENT_DO_HOME=str(self.home / "agent-do"),
+            HOLY_REAP_AGENT_DO=binary,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Worktree fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        (self.root / ".gitignore").write_text(".manna/\n.zpc/\n")
+        (self.root / ".manna").mkdir()
+        (self.root / ".zpc").mkdir()
+        self.ticket("open")
+        self.git("add", ".gitignore")
+        self.git("commit", "-m", "fixture")
+
+    def git(self, *args, cwd=None):
+        return subprocess.check_output(
+            ["git", "-C", str(cwd or self.root), *args],
+            stderr=subprocess.PIPE,
+            text=True,
+        ).strip()
+
+    def ticket(self, status):
+        (self.root / ".manna/issues.jsonl").write_text(
+            json.dumps(dict(id=self.item, status=status)) + "\n"
+        )
+
+    def run_action(self, action, rows=None, token=None):
+        return cli.worker_worktree(
+            str(self.root), self.item, action, token or self.token, lambda: rows or []
+        )
+
+    def test_real_provision_reuse_binding_repair_and_prune(self):
+        prepared = self.run_action("prepare")
+        self.assertEqual(prepared["created"], "true")
+        self.assertEqual(prepared["path"], str(self.path))
+        self.assertEqual(
+            self.git("branch", "--show-current", cwd=self.path), "manna/" + self.item
+        )
+        bindings = self.home / "agent-do/zpc/worktree-bindings.tsv"
+        self.assertIn(
+            str(self.path) + "\t" + str(self.root / ".zpc"), bindings.read_text()
+        )
+        bindings.write_text("")
+        self.assertEqual(self.run_action("prepare")["created"], "false")
+        self.assertIn(str(self.root / ".zpc"), bindings.read_text())
+        self.ticket("done")
+        self.assertEqual(self.run_action("prune")["removed"], "true")
+        self.assertFalse(self.path.exists())
+        self.assertNotIn(str(self.path), bindings.read_text())
+
+    def test_dirty_occupied_unmerged_active_and_primary_are_preserved(self):
+        self.run_action("prepare")
+        (self.path / "unfinished").write_text("keep")
+        for action in ("prepare", "prune", "rollback"):
+            with self.assertRaisesRegex(ValueError, "uncommitted"):
+                self.run_action(action)
+        self.git("add", "unfinished", cwd=self.path)
+        self.git("commit", "-m", "unmerged work", cwd=self.path)
+        self.ticket("done")
+        with self.assertRaisesRegex(ValueError, "merged"):
+            self.run_action("prune")
+        self.git("merge", "--ff-only", "manna/" + self.item)
+        for key in ("@holy_working_directory", "pane_current_path"):
+            with self.assertRaisesRegex(ValueError, "in_use"):
+                self.run_action("prune", [{key: str(self.path)}])
+        self.ticket("open")
+        with self.assertRaisesRegex(ValueError, "not_done"):
+            self.run_action("prune")
+        with self.assertRaisesRegex(ValueError, "canonical_board_root"):
+            cli.worker_worktree(
+                str(self.path), self.item, "prune", self.token, lambda: []
+            )
+        self.assertTrue((self.path / "unfinished").exists())
+        self.assertTrue((self.root / ".git").is_dir())
+
+    def test_rollback_is_owned_and_does_not_require_ticket_done(self):
+        self.run_action("prepare")
+        with self.assertRaisesRegex(ValueError, "changed_since_creation"):
+            self.run_action("rollback", token=str(uuid.uuid4()))
+        self.assertTrue(self.path.exists())
+        self.run_action("rollback")
+        self.assertFalse(self.path.exists())
+
+    def test_failed_binding_rolls_back_created_checkout(self):
+        with patch.object(
+            cli, "worktree_binding", side_effect=ValueError("binding unavailable")
+        ):
+            with self.assertRaisesRegex(ValueError, "binding unavailable"):
+                self.run_action("prepare")
+        self.assertFalse(self.path.exists())
+
+    def test_invalid_identifier_and_symlink_are_refused_before_agent_do(self):
+        for item in ("mn-123abc/../main", "mn-123abc;touch bad", "mn-123abcd"):
+            with self.assertRaises(ValueError):
+                cli.worker_worktree(
+                    str(self.root), item, "prepare", self.token, lambda: []
+                )
+        (self.root / ".dev").symlink_to(self.home)
+        with self.assertRaisesRegex(ValueError, "symlinked"):
+            self.run_action("prepare")
+
+    def test_structured_host_link_provisions_and_prunes_without_shell_interpolation(
+        self,
+    ):
+        tmux = TmuxFixture()
+        self.addCleanup(tmux.close)
+        # Inspect only this test-owned server. The embedded canonical collector,
+        # wire, mutation subprocess, Git and agent-do run their production paths.
+        program = reap_program().replace(
+            "for entry in directory.iterdir():",
+            "for entry in directory.iterdir():\n            if entry.name != "
+            + repr(tmux.name)
+            + ":\n                continue",
+        )
+        with patch("test_agent.reap_program", return_value=program):
+            source = helper_source()
+        helper = AgentProcess(
+            environment=dict(os.environ, HOME=str(self.home), ZDOTDIR=str(self.home)),
+            source=source,
+        )
+        self.addCleanup(helper.close)
+        args = dict(
+            directory=str(self.root), item=self.item, action="prepare", token=self.token
+        )
+        first = operation_result(
+            helper,
+            1,
+            "worker.worktree",
+            args,
+            budget=30000,
+            operation_id=str(uuid.uuid4()),
+            order=1,
+        )
+        self.assertEqual(first["exit_code"], "0", first.get("stderr"))
+        self.assertEqual(json.loads(first["stdout"])["path"], str(self.path))
+        tmux.run("set-option", "-t", "test", "@holy_working_directory", str(self.path))
+        occupied = operation_result(
+            helper,
+            2,
+            "worker.worktree",
+            args,
+            budget=30000,
+            operation_id=str(uuid.uuid4()),
+            order=2,
+        )
+        self.assertNotEqual(occupied["exit_code"], "0")
+        self.assertIn("worktree_in_use_by_live_session", occupied["stderr"])
+        tmux.run("set-option", "-u", "-t", "test", "@holy_working_directory")
+        self.ticket("done")
+        removed = operation_result(
+            helper,
+            3,
+            "worker.worktree",
+            dict(args, action="prune"),
+            budget=30000,
+            operation_id=str(uuid.uuid4()),
+            order=3,
+        )
+        self.assertEqual(removed["exit_code"], "0", removed.get("stderr"))
+        self.assertFalse(self.path.exists())
+
+    def test_prune_rechecks_occupancy_after_git_checks(self):
+        self.run_action("prepare")
+        self.ticket("done")
+        reads = []
+
+        def inventory():
+            reads.append(True)
+            return [] if len(reads) == 1 else [{"pane_current_path": str(self.path)}]
+
+        with self.assertRaisesRegex(ValueError, "in_use"):
+            cli.worker_worktree(
+                str(self.root), self.item, "prune", self.token, inventory
+            )
+        self.assertEqual(len(reads), 2)
+        self.assertTrue(self.path.exists())
+
+    def test_worktree_inventory_skips_dead_unix_sockets_before_tmux_census(self):
+        import socket
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp_tmux_root:
+            sock_dir = Path(tmp_tmux_root) / ("tmux-" + str(os.getuid()))
+            sock_dir.mkdir(mode=0o700)
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(sock_dir)
+                for idx in range(120):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as dead:
+                        dead.bind(f"dead-{idx}")
+            finally:
+                os.chdir(old_cwd)
+            calls = []
+
+            def fake_collect(name, collector=None):
+                calls.append(name)
+                return []
+
+            with (
+                patch.dict(os.environ, {"TMUX_TMPDIR": tmp_tmux_root}),
+                patch.object(cli, "collect", side_effect=fake_collect),
+            ):
+                rows = cli.worktree_inventory()
+            self.assertEqual(rows, [])
+            self.assertEqual(calls, [])
+
+    def test_host_link_reconciles_unapplied_and_applied_worktree_mutations(self):
+        helper = AgentProcess(
+            environment=dict(os.environ, HOME=str(self.home), ZDOTDIR=str(self.home)),
+            source=helper_source(),
+        )
+        self.addCleanup(helper.close)
+        reconcile_args = dict(
+            original_op="worker.worktree",
+            directory=str(self.root),
+            item=self.item,
+            action="prepare",
+            token=self.token,
+        )
+        # Before prepare runs (e.g. timed out during inventory), disk proves not_applied.
+        unapplied = operation_result(
+            helper, 1, "mutation.reconcile", reconcile_args, budget=15000
+        )
+        self.assertEqual(unapplied, {"status": "not_applied"})
+        self.assertFalse((self.root / ".git/holy-worker-worktrees.lock").exists())
+
+        # Once prepare applies, reconcile reports applied with the receipt for matching token.
+        self.run_action("prepare")
+        applied = operation_result(
+            helper, 2, "mutation.reconcile", reconcile_args, budget=15000
+        )
+        self.assertEqual(applied["status"], "applied")
+        self.assertEqual(applied["exit_code"], "0")
+        self.assertEqual(json.loads(applied["stdout"])["created"], "true")
+
+        # A subsequent retry with a fresh token sees the clean existing worktree as not_applied for its token.
+        other = dict(reconcile_args, token=str(uuid.uuid4()))
+        other_res = operation_result(
+            helper, 3, "mutation.reconcile", other, budget=15000
+        )
+        self.assertEqual(other_res, {"status": "not_applied"})
+
+        # Corrupt half-written receipt without worktree fails closed as unknown.
+        self.run_action("rollback")
+        (self.root / ".git" / f"holy-worker-created-{self.item}.json").write_text(
+            '{"token":"bad"}'
+        )
+        ambiguous = operation_result(
+            helper, 4, "mutation.reconcile", reconcile_args, budget=15000
+        )
+        self.assertEqual(ambiguous, {"status": "unknown"})

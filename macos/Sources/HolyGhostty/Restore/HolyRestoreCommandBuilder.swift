@@ -39,7 +39,7 @@ enum HolyRestoreCommandBuilder {
     /// form is used because `-c` is Claude's `--continue` and the builder's
     /// forbidden-flag rule keeps `-c` out of every resume command; `--config`
     /// is a global option and precedes the subcommand. User-started sessions (templates, the New
-    /// Session sheet) keep Codex's default so Erik still sees updates.
+    /// Session sheet) keep Codex's default so the operator still sees updates.
     ///
     /// `--no-daemon` ("Run without the shared background server, even if it
     /// is already running") keeps the session in the pane's own process.
@@ -71,8 +71,18 @@ enum HolyRestoreCommandBuilder {
             return [executablePath ?? "claude", "--resume", providerSessionID]
         case .codex:
             return [executablePath ?? "codex"] + codexUnattendedLaunchOverrides + ["resume", providerSessionID]
+        case .antigravity:
+            guard UUID(uuidString: providerSessionID) != nil else { return nil }
+            return [executablePath ?? "agy", "--conversation", providerSessionID]
+        case .shoggoth:
+            return [executablePath ?? "holy-shoggoth", "--session", providerSessionID]
         case .opencode:
-            return [executablePath ?? "opencode", "--session", providerSessionID]
+            // "Run with a private server instead of the background service"
+            // (2.5.1 `--help`). Bare `--session` attaches to the shared
+            // `opencode service`, which holds neither this pane's TMUX_PANE
+            // nor its process: the Codex daemon hazard described above, and
+            // native recovery could never be confirmed for the pane.
+            return [executablePath ?? "opencode", "--standalone", "--session", providerSessionID]
         }
     }
 
@@ -105,5 +115,29 @@ enum HolyRestoreCommandBuilder {
 
         let escaped = value.replacingOccurrences(of: "'", with: "'\"'\"'")
         return "'\(escaped)'"
+    }
+
+    /// Start with a fresh identity: archive titles, notes, pins, task ownership,
+    /// initial input and recovery evidence belong only to the primary.
+    static func siblingLaunchSpec(
+        primary: HolySessionLaunchSpec,
+        providerSessionID: String,
+        workingDirectory: String,
+        executablePath: String? = nil
+    ) -> HolySessionLaunchSpec? {
+        guard let command = renderedResumeCommand(runtime: primary.runtime,
+            providerSessionID: providerSessionID, executablePath: executablePath) else { return nil }
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(
+            title: "\(primary.runtime.displayName) · \(providerSessionID.prefix(8))"
+        )
+        spec.runtime = primary.runtime
+        spec.transport = primary.transport
+        spec.tmux?.socketName = primary.tmux?.socketName
+        spec.workingDirectory = workingDirectory
+        spec.command = command
+        spec.providerSessionID = providerSessionID
+        spec.environment = primary.environment
+        spec.waitAfterCommand = primary.waitAfterCommand
+        return spec
     }
 }

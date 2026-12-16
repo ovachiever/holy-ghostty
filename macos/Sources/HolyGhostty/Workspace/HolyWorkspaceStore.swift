@@ -12,10 +12,15 @@ enum HolySessionCycleDirection {
 }
 
 enum HolyConvergeReason: String {
-    case manual
+    case launch
     case wake
     case paneExit
     case periodic
+    case observation
+}
+
+enum HolyRestoreSectionTarget: Equatable {
+    case history
 }
 
 private struct PaneLayoutMemoKey: Equatable {
@@ -36,9 +41,76 @@ private struct HolyAgentStateConflictEvidence: Equatable {
     let paneIDs: [String]
 }
 
+/// Only inputs that can move a row or change its Lead owner. Worker activity
+/// and terminal titles deliberately do not participate in roster invalidation.
+private struct HolyRosterGroupingKey: Equatable {
+    let isLeadSession: Bool
+    let assignedMannaItemID: String?
+    let isFocused: Bool
+    let displayRuntime: HolySessionRuntime
+    let host: String
+    let canonicalRepoRoot: String?
+    let orderingKey: HolyRosterSortKey
+    let leadActivityAt: Date?
+    let parentLead: String?
+    let leadIdentity: String?
+
+    @MainActor
+    init(_ session: HolySession) {
+        isLeadSession = session.isLeadSession
+        assignedMannaItemID = session.assignedMannaItemID
+        isFocused = session.isFocused
+        displayRuntime = session.displayRuntime
+        host = session.record.launchSpec.transport.normalized.sshDestination ?? "local"
+        canonicalRepoRoot = HolyRosterSections.canonicalRepoRoot(session.gitSnapshot?.repositoryRoot ?? session.workingDirectory)
+        orderingKey = HolySessionRosterOrdering.orderingKey(for: session)
+        leadActivityAt = session.isLeadSession ? HolyLeadParentage.lastActivity(of: session) : nil
+        parentLead = session.parentLead
+        leadIdentity = session.isLeadSession ? session.harnessSessionID : nil
+    }
+}
+
 @MainActor
 final class HolyWorkspaceStore: ObservableObject {
-    @Published private(set) var sessions: [HolySession] = []
+    @Published private(set) var sessions: [HolySession] = [] {
+        didSet {
+            synchronizeSessionObservations()
+            workerDrawers.observe(Set(sessions.map(\.id)), at: .now)
+            scheduleWorkerPeekExpiry()
+        }
+    }
+    @Published private(set) var rosterGroupingRevision: UInt64 = 0
+    private var rosterGroupingKeys: [UUID: HolyRosterGroupingKey] = [:]
+    @Published private(set) var workerDrawers = HolyLeadWorkerDrawerState()
+    @Published var sessionIssueDismissals = HolySessionIssueDismissals()
+    private var workerPeekExpiryTask: Task<Void, Never>?
+
+    func toggleWorkerDrawer(_ drawer: HolyLeadWorkerDrawer) {
+        workerDrawers.toggle(drawer.leadID, isOpen: drawer.isOpen, at: .now)
+    }
+
+    /// Moves a worker under a Lead, or to no Lead with
+    /// `HolyLeadParentage.unassignedToken`. The worker peeks in its new drawer
+    /// as a fresh launch does, so the move is visible where it landed.
+    func setParentLead(_ token: String, for sessionID: UUID) {
+        guard let session = sessions.first(where: { $0.id == sessionID }) else { return }
+        session.setParentLead(token)
+        workerDrawers.peek(sessionID, at: .now)
+        scheduleWorkerPeekExpiry()
+        persist()
+    }
+
+    private func scheduleWorkerPeekExpiry() {
+        workerPeekExpiryTask?.cancel()
+        let now = Date.now
+        guard let expiry = workerDrawers.nextExpiry(after: now) else { return }
+        workerPeekExpiryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(expiry.timeIntervalSince(now))) } catch { return }
+            guard let self else { return }
+            self.attentionClock = .now
+            self.scheduleWorkerPeekExpiry()
+        }
+    }
     @Published private(set) var savedTemplates: [HolySessionTemplate] = []
     @Published private(set) var archivedSessions: [HolyArchivedSession] = []
     @Published private(set) var externalTasks: [HolyExternalTaskRecord] = []
@@ -96,17 +168,27 @@ final class HolyWorkspaceStore: ObservableObject {
     @Published var claudeUsageAssessment: HolyClaudeUsageAssessment = .init(level: .normal, decidingBucket: nil, reason: nil)
     @Published var claudeUsageGuardInstalled: Bool = false
     @Published var claudeUsagePresented: Bool = false
+    /// Session ▸ Sweep Done Workers…
+    @Published var workerSweepPresented: Bool = false
+    /// Where the sweep sheet reads `holy-roster/1` facts; fixtures replace it.
+    var workerSweepFetch: HolyWorkerSweep.Fetch = HolyWorkerSweep.productionFetch
+    var workerWorktrees: HolyMannaWorkerWorktrees = .live
     var claudeUsagePolicy: HolyClaudeUsagePolicy = .default
     let claudeUsageMonitor = HolyClaudeUsageMonitor()
     var claudeUsageAnnouncedLevelByBucket: [String: HolyClaudeUsageLevel] = [:]
-    /// mn-81331d: one contradiction log per session per launch.
+    /// One contradiction log per session per launch.
     private var attentionContradictionLoggedSessionIDs: Set<UUID> = []
     static let attentionDebugLogger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "com.mitchellh.ghostty",
         category: "HolyAttentionDebug"
     )
-    @Published private(set) var isConverging = false
+    private(set) var isConverging = false
+    private var localTmuxServerIncarnations = HolyLocalTmuxServerIncarnationTracker()
+    private var localConvergeFailure: String?
     private var lastConvergeStartedAt: Date?
+    private(set) var observedConvergeTask: Task<Void, Never>?
+    private var observedConvergePending = false
+    private var observedWorkerGate = HolyObservedWorkerConvergeGate()
     private var remoteCreationsInFlight = Set<UUID>()
     private var remoteCreationsAttempted = Set<UUID>()
     /// Existing inspection deadline: remote rich discovery uses it per socket;
@@ -149,49 +231,59 @@ final class HolyWorkspaceStore: ObservableObject {
     @Published var selectedTaskID: UUID?
     @Published var selectedRemoteHostID: UUID?
     @Published var commandPaletteIsShowing: Bool = false
-    @Published var composerPresented: Bool = false
+    @Published var launchSheetPresented: Bool = false
+    @Published var launchSheetDraft: HolyHarnessLaunchDraft = .init(
+        mode: .shell,
+        selectedProfileID: nil,
+        workingDirectory: ""
+    )
+    @Published var launchSheetErrorMessage: String?
+    @Published private(set) var launchSheetChecking = false
     @Published var composerBusy: Bool = false
     @Published var composerErrorMessage: String?
     @Published var tmuxSessionTerminationError: String?
     @Published var rosterCommandHeld = false
     @Published private(set) var rosterKillErrors: [UUID: String] = [:]
     @Published private(set) var pendingRosterKills: Set<UUID> = []
+    /// The last pointer kill, for the collapse guard.
+    private var lastRosterKillClick: HolyRosterKillClick?
     @Published var historyPresented: Bool = false
     /// Which pane the single right-hand region hosts (nil = hidden). Inbox
     /// today; the archive surface adds its case, never a second panel.
     @Published var rightPanelSelection: HolyWorkspaceRightPanel?
     @Published var restorePresented: Bool = false
+    @Published private(set) var restoreScrollTarget: HolyRestoreSectionTarget?
+    @Published private(set) var restoreScrollRevision: Int = 0
     @Published var restoreBannerDismissed: Bool = false
     @Published var tasksPresented: Bool = false
     @Published var remoteHostsPresented: Bool = false
+    @Published var manageHostsPresented: Bool = false
     @Published var draft: HolySessionDraft = .init()
-    @Published var keepAwakeWhileRemoteAttached: Bool = UserDefaults.standard.object(
-        forKey: HolyWorkspaceStore.keepAwakeDefaultsKey
-    ) as? Bool ?? true {
+    @Published var keepAwakeWhileRemoteAttached: Bool {
         didSet {
-            UserDefaults.standard.set(keepAwakeWhileRemoteAttached, forKey: Self.keepAwakeDefaultsKey)
+            keepAwakeDefaults.set(keepAwakeWhileRemoteAttached, forKey: Self.keepAwakeDefaultsKey)
             updatePowerAssertion()
         }
     }
 
+    private let keepAwakeDefaults: UserDefaults
+
     private let sessionSupervisor: HolySessionSupervisor
     private let tmuxSessionKiller: (HolyTmuxLiveIdentity) async -> Result<HolyTmuxKillOutcome, HolyTmuxLifecycleFailure>
+    private let restoreBatchResolver: any HolyRestoreBatchResolving
+    private let restoreTmuxController: any HolyRestoreTmuxControlling
+    private let restoreEnvironmentProbe: any HolyRestoreEnvironmentProbing
     private(set) lazy var restoreEngine = HolyRestoreEngine(
-        batchResolver: HolyArchiveRestoreResolver(),
-        tmux: HolyRestoreTmuxService(),
-        environment: HolyRestoreEnvironmentProbe(),
+        batchResolver: restoreBatchResolver,
+        tmux: restoreTmuxController,
+        environment: restoreEnvironmentProbe,
         adapter: HolyWorkspaceRestoreAdapter(store: self)
     )
     private let inboxRepoSlugResolver = HolyGitHubRepoSlugResolver()
 
-    /// The focused session's GitHub slug for the dock's project-scoped tab.
-    ///
-    /// Ownership can be missing on adopted/restored sessions (mn-938022:
-    /// the 2026-08-12 restore left ownership_json NULL on every row, which
-    /// silently emptied the project tab's GitHub section for every
-    /// session). The working directory is the honest fallback — `git -C`
-    /// resolves the repo from any subdirectory. A remote session's root is
-    /// a path on ITS host, so the query rides the SSH rail (mn-7fbb07).
+    /// Adopted or restored sessions can lack ownership metadata. Resolve the repository from
+    /// the working directory using git -C; for remote sessions, execute that lookup on the
+    /// owning host.
     func focusedRepoSlug() async -> String? {
         guard let session = selectedSession else { return nil }
         let root = session.ownership.repositoryRoot ?? session.workingDirectory
@@ -238,6 +330,8 @@ final class HolyWorkspaceStore: ObservableObject {
         )
     }()
     private let agentStateMonitor: HolyTmuxAgentStateMonitor
+    /// Header fog readings and Fresh Lead warm-ups.
+    let freshLead = HolyFreshLeadCoordinator()
     /// Holy as a coord-wake/1 host adapter: one durable consumer identity per
     /// Holy database (minted at the first ledger call and kept beside the send
     /// journal), Holy's own pid as the liveness anchor, every board its
@@ -263,10 +357,15 @@ final class HolyWorkspaceStore: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var repairBackoff = HolyRepairBackoff()
     private var repairTasks: [UUID: Task<Void, Never>] = [:]
+    nonisolated static let warmRemoteViewerLimit = 8
+    nonisolated static let coldRemoteViewerGraceInterval: TimeInterval = 20
+    private var remotePresentationMRU: [UUID] = []
+    private var remoteHibernationsInFlight: Set<UUID> = []
     private var activeTmuxMetadataRefreshCancellable: AnyCancellable?
     private var localTmuxMetadataRefreshCancellable: AnyCancellable?
+    private var remoteWarmCacheSweepCancellable: AnyCancellable?
     private var attentionClockCancellable: AnyCancellable?
-    private var monitoredAgentStateEndpoints: Set<HolyTmuxAgentStateEndpoint> = []
+    private(set) var monitoredAgentStateEndpoints: Set<HolyTmuxAgentStateEndpoint> = []
     private var agentStateMonitorConfigurationGeneration: UInt64 = 0
     /// Latest producer-process evidence per session from the tmux monitor.
     /// Absent means unknown, which the indicator policy treats as lease-only.
@@ -277,7 +376,7 @@ final class HolyWorkspaceStore: ObservableObject {
     /// Equal-authority lifecycle values are uncertainty, not work. Preserve
     /// the first observed time so the static conflict glyph carries an age.
     private var agentStateConflictBySessionID: [UUID: HolyAgentStateConflictEvidence] = [:]
-    /// Armed /loop wakeup fire times per session (mn-f4d77b), from the
+    /// Armed /loop wakeup fire times per session, from the
     /// @holy_watcher_v1 register. Feeds the static watcher eye only; never
     /// touches the indicator policy.
     private var watcherFireAtBySessionID: [UUID: Date] = [:]
@@ -291,13 +390,31 @@ final class HolyWorkspaceStore: ObservableObject {
     private var agentNotificationRetryAttempts: [UUID: Int] = [:]
     private var agentNotificationRetryNotBefore: [UUID: Date] = [:]
     private var agentNotificationRetryTasks: [UUID: Task<Void, Never>] = [:]
-    /// mn-3aeeef: agent-alert retractions reach Notification Center only for
+    /// Agent-alert retractions reach Notification Center only for
     /// identifiers this ledger knows may be pending or delivered.
     let agentNotificationLedger: HolyAgentNotificationLedger
     private var suppressAutomaticSelectionPersistence = false
-    private static let keepAwakeDefaultsKey = "HolyKeepAwakeWhileRemoteAttached"
+    static let keepAwakeDefaultsKey = "HolyKeepAwakeWhileRemoteAttached"
+
+    nonisolated static func readKeepAwakePreference(from defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: keepAwakeDefaultsKey) as? Bool ?? true
+    }
     typealias LocalDiscovery = @Sendable (HolyRemoteHostRecord, @escaping HolyRemoteTmuxDiscoveryService.HostsProgress) async throws -> [HolyDiscoveredTmuxSession]
     private let localDiscovery: LocalDiscovery
+    private let hostsSourceDefaults: UserDefaults
+    private static let localSourceDefaultsKey = "HolyConnectionsLocalTmuxSource"
+    var localTmuxSourceOverride: String? {
+        hostsSourceDefaults.string(forKey: Self.localSourceDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+    }
+
+    @discardableResult
+    func setLocalTmuxSourceOverride(_ value: String) -> Bool {
+        let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard source.isEmpty || HolyTmuxSource.isValid(source), !localTmuxDiscoveryBusy else { return false }
+        hostsSourceDefaults.set(source.isEmpty ? nil : source, forKey: Self.localSourceDefaultsKey)
+        forgetHostsRestoreState(of: hosts.removeScope(.local))
+        return true
+    }
     /// The Hosts read of one SSH connection. Production asks Host Link.
     typealias RemoteDiscovery = LocalDiscovery
     private let remoteDiscovery: RemoteDiscovery
@@ -320,6 +437,7 @@ final class HolyWorkspaceStore: ObservableObject {
         }
     }
     private let repositories: Repositories
+    private var rosterMembershipPublisher: HolyRosterMembershipPublisher?
 
     /// An explicitly supplied supervisor allows isolated lifecycle tests to
     /// exercise real roster mutations without restoring or polling live hosts.
@@ -329,6 +447,9 @@ final class HolyWorkspaceStore: ObservableObject {
             await HolyTmuxLifecycleService.killVerified($0)
         },
         restoreStateDirectory: URL = HolyDatabasePaths.containerDirectory,
+        detachedLivenessProbe: @escaping ([HolyRestoreLivenessLedger.LiveSession]) -> Set<UUID> = {
+            HolyRestoreDetachedLiveness.stillRunningSourceIDs(of: $0)
+        },
         agentNotificationLedger: HolyAgentNotificationLedger? = nil,
         localDiscovery: @escaping LocalDiscovery = { host, progress in
             try await HolyRemoteTmuxDiscoveryService.shared.discoverHostsSessions(
@@ -342,16 +463,28 @@ final class HolyWorkspaceStore: ObservableObject {
         },
         agentStateMonitor: HolyTmuxAgentStateMonitor = HolyTmuxAgentStateMonitor(),
         hostsRestore: HolyHostsRestoreDependencies = .production,
+        restoreBatchResolver: any HolyRestoreBatchResolving = HolyArchiveRestoreResolver(),
+        restoreTmuxController: any HolyRestoreTmuxControlling = HolyRestoreTmuxService(),
+        restoreEnvironmentProbe: any HolyRestoreEnvironmentProbing = HolyRestoreEnvironmentProbe(),
+        keepAwakeDefaults: UserDefaults = .standard,
+        hostsSourceDefaults: UserDefaults = .standard,
         repositories: Repositories = .appDatabase
     ) {
         self.sessionSupervisor = sessionSupervisor
         self.tmuxSessionKiller = tmuxSessionKiller
         self.restoreStateDirectory = restoreStateDirectory
+        self.detachedLivenessProbe = detachedLivenessProbe
         self.agentNotificationLedger = agentNotificationLedger ?? HolyAgentNotificationLedger()
         self.localDiscovery = localDiscovery
+        self.hostsSourceDefaults = hostsSourceDefaults
         self.remoteDiscovery = remoteDiscovery
         self.agentStateMonitor = agentStateMonitor
         self.hostsRestore = hostsRestore
+        self.restoreBatchResolver = restoreBatchResolver
+        self.restoreTmuxController = restoreTmuxController
+        self.restoreEnvironmentProbe = restoreEnvironmentProbe
+        self.keepAwakeDefaults = keepAwakeDefaults
+        self.keepAwakeWhileRemoteAttached = Self.readKeepAwakePreference(from: keepAwakeDefaults)
         self.repositories = repositories
         for notification in [
             NSApplication.didResignActiveNotification,
@@ -373,6 +506,7 @@ final class HolyWorkspaceStore: ObservableObject {
         // session can still retract a banner the previous run posted.
         let ledger = agentNotificationLedger
         Task { @MainActor in await ledger.seedFromCenter() }
+        rosterMembershipPublisher = .production()
         restore()
         let coordinator = HolySessionRefreshCoordinator { [weak self] in
             self?.sessions ?? []
@@ -380,6 +514,7 @@ final class HolyWorkspaceStore: ObservableObject {
         self.refreshCoordinator = coordinator
         coordinator.start()
         coordWakeConsumer.start()
+        freshLead.track($sessions)
 
         NotificationCenter.default.publisher(for: .holyRemoteSessionPaneDied)
             .compactMap { $0.userInfo?["sessionID"] as? UUID }
@@ -396,6 +531,7 @@ final class HolyWorkspaceStore: ObservableObject {
                     // the same first responder while the app was backgrounded.
                     self.scheduleSelectedSessionSeenMark()
                     self.retryPendingAgentNotificationsAfterActivation()
+                    self.scheduleObservedConverge()
                 }
             }
             .store(in: &cancellables)
@@ -520,12 +656,8 @@ final class HolyWorkspaceStore: ObservableObject {
         HolyLocalMachineIdentity.current.displayName
     }
 
-    var builtInTemplates: [HolySessionTemplate] {
-        HolySessionTemplateCatalog.builtIns
-    }
-
-    var availableTemplates: [HolySessionTemplate] {
-        builtInTemplates + savedTemplates
+    var supportedHarnesses: [HolyHarnessDescriptor] {
+        HolyHarnessCatalog.all
     }
 
     var sessionCountText: String {
@@ -535,11 +667,6 @@ final class HolyWorkspaceStore: ObservableObject {
     var conflictCountText: String {
         let count = coordinationBySessionID.values.filter(\.hasBlockingConflict).count
         return count == 1 ? "1 collision" : "\(count) collisions"
-    }
-
-    var templateCountText: String {
-        let count = availableTemplates.count
-        return count == 1 ? "1 template" : "\(count) templates"
     }
 
     var archiveCountText: String {
@@ -583,6 +710,7 @@ final class HolyWorkspaceStore: ObservableObject {
     /// screen text and no selection state cross this boundary.
     func coordWakeFacts() -> [HolyCoordWakeSessionFacts] {
         sessions.compactMap { session in
+            guard session.displayRuntime != .shell else { return nil }
             let launchSpec = session.record.launchSpec
             guard launchSpec.tmux?.normalized.sessionName?.isEmpty == false else { return nil }
             let envelope = session.agentStateEnvelope
@@ -598,12 +726,15 @@ final class HolyWorkspaceStore: ObservableObject {
                 paneIDs: agentStatePaneIDsBySessionID[session.id] ?? [],
                 transportIssue: launchSpec.transport.normalized.isRemote ? session.remoteAttachmentIssue : nil
             )
+            let boardRoot = session.ownership.repositoryRoot
+                ?? launchSpec.workspace?.repositoryRoot
+                ?? session.workingDirectory
             return HolyCoordWakeSessionFacts(sessionID: session.id, launchSpec: launchSpec, evidence: evidence,
-                                             boardRoot: session.ownership.repositoryRoot ?? session.workingDirectory)
+                                             boardRoot: boardRoot)
         }
     }
 
-    /// When this session's armed /loop wakeup will fire, if any (mn-f4d77b).
+    /// When this session's armed /loop wakeup will fire, if any.
     func watcherFireAt(for session: HolySession) -> Date? {
         watcherFireAtBySessionID[session.id]
     }
@@ -632,6 +763,10 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     func handleRosterSelect(_ sessionID: UUID) {
+        if let clicked = session(withID: sessionID), clicked.paneAttachmentQueued {
+            clicked.markForegroundPaneLaunch()
+            Task { await clicked.promotePaneLaunch() }
+        }
         selectSession(sessionID)
 
         let layout = normalizedPaneLayout
@@ -813,7 +948,7 @@ final class HolyWorkspaceStore: ObservableObject {
         let launchStartedAt = Date()
         let restoration = sessionSupervisor.restoreWorkspace()
         applySessionStoreState(restoration.state)
-        // Freshness keyed on reality (mn-3c4b23): what the previous run last
+        // Freshness keyed on reality: what the previous run last
         // saw live, against the kernel's boot identity, corrects whatever
         // the sweep could not see. Persisted by the launch persist below.
         reconcileRestoreFreshnessAtLaunch(launchStartedAt: launchStartedAt)
@@ -825,7 +960,7 @@ final class HolyWorkspaceStore: ObservableObject {
         startActiveTmuxMetadataRefresh()
         startAttentionClock()
         persist(pendingEvents: restoration.pendingEvents)
-        convergeRoster(reason: .periodic)
+        convergeRoster(reason: .launch)
     }
 
     @discardableResult
@@ -848,7 +983,8 @@ final class HolyWorkspaceStore: ObservableObject {
             in: currentSessionStoreState,
             origin: origin,
             sourceTemplateID: sourceTemplateID,
-            relaunchedFrom: archivedSession
+            relaunchedFrom: archivedSession,
+            userAction: origin == .directLaunch
         ) else {
             return nil
         }
@@ -861,23 +997,29 @@ final class HolyWorkspaceStore: ObservableObject {
         }
         composerBusy = false
         composerErrorMessage = nil
-        composerPresented = false
+        launchSheetPresented = false
+        launchSheetErrorMessage = nil
         draftLaunchGuardrail = .clear
         draftOwnershipPreview = nil
         draft = .init()
         var pendingEvents = result.pendingEvents
         pendingEvents.append(contentsOf: selectionEvents(from: previousSelectedSessionID, to: result.sessionID))
         persist(pendingEvents: pendingEvents)
-        refreshDraftLaunchGuardrail()
         return sessions.first(where: { $0.id == result.sessionID })
     }
 
     @discardableResult
     func createSession(from baseConfig: Ghostty.SurfaceConfiguration?) -> HolySession? {
-        let launchSpec = if let baseConfig {
-            HolySessionLaunchSpec(config: baseConfig)
+        let launchSpec: HolySessionLaunchSpec
+        if let baseConfig {
+            var spec = HolySessionLaunchSpec(config: baseConfig, fallbackTitle: nextShellTitle())
+            spec.tmux = .holyManagedDefault
+            if spec.workingDirectory == nil {
+                spec.workingDirectory = contextualWorkingDirectory
+            }
+            launchSpec = spec
         } else {
-            newDefaultLaunchProfileSpec()
+            launchSpec = newDefaultLaunchProfileSpec()
         }
 
         return createSession(
@@ -886,8 +1028,10 @@ final class HolyWorkspaceStore: ObservableObject {
         )
     }
 
+    /// Detach: the row leaves the window and tmux keeps running the session.
     func close(_ session: HolySession) {
-        archive(session)
+        recordDetachedWhileLive([session])
+        archive(session, selecting: rosterSuccessorIfSelected(session.id), waitForDisk: false)
     }
 
     func detachAllSessions() {
@@ -895,6 +1039,7 @@ final class HolyWorkspaceStore: ObservableObject {
         Self.attentionDebugLogger.error(
             "lifecycle: detachAllSessions (Clear) archiving \(self.sessions.count) sessions"
         )
+        recordDetachedWhileLive(sessions)
 
         let previousSelectedSessionID = selectedSessionID
         var nextState = currentSessionStoreState
@@ -911,7 +1056,6 @@ final class HolyWorkspaceStore: ObservableObject {
         Self.attentionDebugLogger.error("lifecycle: detachAllSessions (Clear) applied empty roster")
         pendingEvents.append(contentsOf: selectionEvents(from: previousSelectedSessionID, to: selectedSessionID))
         persist(pendingEvents: pendingEvents)
-        refreshDraftLaunchGuardrail()
     }
 
     func canReattachSession(_ session: HolySession) -> Bool {
@@ -948,7 +1092,8 @@ final class HolyWorkspaceStore: ObservableObject {
             return sessions.first(where: { $0.id == sessionID })?.awaitsRemoteObservation == false
         }
         if session.awaitsRemoteObservation, remoteEvidence == nil {
-            convergeRoster(reason: .manual)
+            repairBackoff.resetAll()
+            convergeRoster(reason: .wake)
             return false
         }
         if session.record.launchSpec.transport.isRemote {
@@ -960,7 +1105,7 @@ final class HolyWorkspaceStore: ObservableObject {
             }
         }
         let intendedSpec = session.record.launchSpec
-        if !session.awaitsRemoteObservation, intendedSpec.transport.isRemote {
+        if !session.awaitsRemoteObservation, !session.isRemoteViewerHibernated, intendedSpec.transport.isRemote {
             do {
                 // A planned zombie repair can become unnecessary while Sync
                 // awaits another row. Recheck this viewer, not fleet metadata.
@@ -987,24 +1132,31 @@ final class HolyWorkspaceStore: ObservableObject {
         if let remoteEvidence {
             guard await HolyHostLinkHostsAdapter.routes.isCurrent(remoteEvidence, scope: session.record.launchSpec.tmux?.socketName ?? "default") else { return false }
         }
+        let presentedIDs = currentPresentedSessionIDs()
+        let isForeground = presentedIDs.contains(sessionID)
+        let shouldHibernate = !userAction
+            && session.awaitsRemoteObservation
+            && intendedSpec.transport.isRemote
+            && intendedSpec.tmux != nil
+            && !isForeground
+            && !warmEligibleRemoteSessionIDs(presentedIDs: presentedIDs).contains(sessionID)
         guard let currentSession = sessions.first(where: { $0.id == sessionID }),
               currentSession.record.launchSpec.transport == intendedSpec.transport,
               currentSession.record.launchSpec.tmux == intendedSpec.tmux,
               let result = sessionSupervisor.reattach(
-                currentSession, in: currentSessionStoreState, userAction: userAction
+                currentSession,
+                in: currentSessionStoreState,
+                userAction: userAction,
+                hibernateRemoteViewer: shouldHibernate,
+                foreground: isForeground || userAction
               ),
               let replacement = result.state.sessions.first(where: { $0.id == sessionID }),
-              replacement.paneAttachmentQueued || replacement.surfaceView.surface != nil else {
+              replacement.isRemoteViewerHibernated || replacement.paneAttachmentQueued || replacement.surfaceView.surface != nil else {
             return false
         }
         applySessionStoreState(result.state)
         persist(pendingEvents: result.pendingEvents)
-        refreshActiveRemoteTmuxSessionMetadata()
         return true
-    }
-
-    func reattachAllSessions() {
-        convergeRoster(reason: .manual)
     }
 
     private func scheduleRepair(sessionID: UUID) {
@@ -1015,6 +1167,7 @@ final class HolyWorkspaceStore: ObservableObject {
             guard let self else { return }
             self.repairTasks[sessionID] = nil
             guard let session = self.sessions.first(where: { $0.id == sessionID }),
+                  !session.isRemoteViewerHibernated,
                   session.surfaceView.processExited, self.canReattachSession(session) else { return }
             _ = await self.repairAttachment(sessionID: sessionID)
         }
@@ -1032,14 +1185,53 @@ final class HolyWorkspaceStore: ObservableObject {
         reason: HolyConvergeReason
     ) -> Bool {
         if isRunning { return false }
-        if reason == .manual { return true }
+        if reason == .launch || reason == .observation { return true }
         guard let lastStartedAt else { return true }
         return now.timeIntervalSince(lastStartedAt) >= 10
     }
 
-    func convergeRoster(reason: HolyConvergeReason) {
-        if reason == .manual { repairBackoff.resetAll() }
+    /// Coalesce a dispatch burst or repeated activation into one existing
+    /// converge pass. An in-flight pass retains one follow-up, never overlaps.
+    private func scheduleObservedConverge() {
+        guard observedConvergeTask == nil else { return }
+        observedConvergeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            self.observedConvergeTask = nil
+            if self.isConverging {
+                self.observedConvergePending = true
+            } else {
+                self.convergeRoster(reason: .observation)
+            }
+        }
+    }
 
+    /// Admit a local inventory only while its previous kernel owner is gone
+    /// or still owns the socket. The warning also gates reachability/publication.
+    nonisolated static func localConvergeWarning(
+        socketName: String?, observedPID: Int32?, tracker: inout HolyLocalTmuxServerIncarnationTracker,
+        roster: [UUID: HolySessionLaunchSpec], protectedSessionIDs: inout Set<UUID>
+    ) -> String? {
+        let observation = tracker.observe(socketName: socketName, observedPID: observedPID)
+        guard let warning = observation.warning(socketName: socketName) else { return nil }
+        protectedSessionIDs.formUnion(roster.compactMap { id, spec in
+            guard !spec.transport.isRemote, let tmux = spec.tmux,
+                  (tmux.normalized.socketName ?? "default") == (socketName ?? "default") else { return nil }
+            return id
+        })
+        return warning
+    }
+
+    func updateLocalConvergeFailure(_ failure: String?) {
+        // Hosts may retain its own progress/error. Clear only the failure this
+        // converge path owns, even when publication leaves that inventory alone.
+        if failure != nil || hosts.activity(for: .local).error == localConvergeFailure {
+            hosts.updateActivity(for: .local) { $0.error = failure }
+        }
+        localConvergeFailure = failure
+    }
+
+    func convergeRoster(reason: HolyConvergeReason) {
         guard Self.shouldStartConverge(
             now: Date(),
             lastStartedAt: lastConvergeStartedAt,
@@ -1049,6 +1241,11 @@ final class HolyWorkspaceStore: ObservableObject {
 
         isConverging = true
         lastConvergeStartedAt = Date()
+        // This sweep answers every observation made so far, including one
+        // still waiting out its debounce. Only a later one earns a follow-up.
+        observedConvergeTask?.cancel()
+        observedConvergeTask = nil
+        observedWorkerGate.beginSweep(reconsideringSettled: reason != .observation)
 
         // Keep incomplete legacy specs intact until the live inventory exists.
         // Building identity here would re-realize a missing name and recreate
@@ -1060,6 +1257,7 @@ final class HolyWorkspaceStore: ObservableObject {
                 launchSpec: session.record.launchSpec,
                 title: session.title,
                 localProcessExited: session.awaitsRemoteObservation || (!session.paneAttachmentQueued
+                    && !session.isRemoteViewerHibernated
                     && session.remoteAttachmentIssue == nil && session.surfaceView.processExited)
             )
         }
@@ -1075,6 +1273,16 @@ final class HolyWorkspaceStore: ObservableObject {
                 socketName: normalized.tmuxSocketName?.nilIfBlank
             )
             if hostsByKey[key] == nil { hostsByKey[key] = host }
+        }
+        // A roster attached only to -L holy still has workers on default.
+        // This is another scope on the same owned Host Link, not another SSH.
+        for host in activeRemoteTmuxDiscoveryHosts() {
+            let normalized = host.normalized()
+            let key = Self.convergeHostKey(destination: normalized.sshDestination, socketName: nil)
+            if hostsByKey[key] == nil {
+                hostsByKey[key] = remoteDiscoveryHost(destination: normalized.sshDestination,
+                    label: normalized.label, socketName: nil)
+            }
         }
         for archived in archivedSnapshots {
             let spec = archived.record.launchSpec
@@ -1105,6 +1313,8 @@ final class HolyWorkspaceStore: ObservableObject {
             var unreachableHosts: [String] = []
             var remoteFailures: [UUID: String] = [:]
             var remoteEvidence: [String: HolyHostLinkEvidence] = [:]
+            var protectedSessionIDs: Set<UUID> = []
+            var localFailures: [String] = []
 
             do {
                 try await HolyHostLinkHostsAdapter.shared.retainEvidence(for: Array(remoteSweep.values))
@@ -1154,6 +1364,19 @@ final class HolyWorkspaceStore: ObservableObject {
 
                 for await (host, result, evidence, error, probedSockets) in group {
                     if let host, let error { remoteFailures[host.id] = error }
+                    if host == nil, let self {
+                        let socket = probedSockets.first ?? nil
+                        if let warning = Self.localConvergeWarning(
+                            socketName: socket, observedPID: result?.first?.serverPID, tracker: &self.localTmuxServerIncarnations,
+                            roster: Dictionary(uniqueKeysWithValues: rosterSnapshots.map { ($0.sessionID, $0.launchSpec) }),
+                            protectedSessionIDs: &protectedSessionIDs
+                        ) {
+                            localFailures.append(warning)
+                            unreachableHosts.append(warning)
+                            continue
+                        }
+                        if let error { localFailures.append("This Mac (\(socket ?? "default")): \(error)") }
+                    }
                     guard let sessions = result else {
                         unreachableHosts.append("\(host?.displayTitle ?? "This Mac"): \(error ?? "Discovery unavailable")")
                         continue
@@ -1239,7 +1462,6 @@ final class HolyWorkspaceStore: ObservableObject {
             // Positive membership and absence have different proof requirements.
             // Saved legacy names can bind to a unique live session, but cannot
             // authorize removal until an exact incarnation has been observed.
-            var protectedSessionIDs: Set<UUID> = []
             for stored in rosterSnapshots where stored.launchSpec.transport.isRemote {
                 guard let tmux = stored.launchSpec.tmux,
                       let route = stored.launchSpec.transport.normalized.sshDestination else {
@@ -1293,7 +1515,10 @@ final class HolyWorkspaceStore: ObservableObject {
                     sessionName: discovered.sessionName
                 )
                 protectedArchiveIDs.insert(archived.id)
-                guard !activeMatchKeys.contains(matchKey) else { continue }
+                // Clear is durable membership intent. A background sweep may
+                // discover a worker, but only explicit Attach reopens history.
+                guard !activeMatchKeys.contains(matchKey),
+                      !HolyDiscoveredTmuxSession.isHolyManagedWorkerSession(discovered.sessionName) else { continue }
                 archivedCandidatesByMatchKey[matchKey, default: []].append((archived, discovered))
             }
 
@@ -1331,7 +1556,7 @@ final class HolyWorkspaceStore: ObservableObject {
                 roster: rosterEntries,
                 discovered: discoveredEntries,
                 reachableHostKeys: reachable,
-                adoptableMatchKeys: Set(archivedSessionIDByMatchKey.keys),
+                adoptableMatchKeys: reason == .observation ? [] : Set(archivedSessionIDByMatchKey.keys),
                 discoveredAdoptionMatchKeys: discoveredAdoptionMatchKeys,
                 protectedSessionIDs: protectedSessionIDs
             )
@@ -1354,6 +1579,7 @@ final class HolyWorkspaceStore: ObservableObject {
                     successfulRemoteHostIDs: successfulRemoteHostIDs,
                     completedRemoteScopes: completedRemoteScopes
                 )
+                self.updateLocalConvergeFailure(localFailures.isEmpty ? nil : localFailures.joined(separator: "; "))
                 for (hostID, failure) in remoteFailures {
                     self.hosts.updateActivity(for: .remote(hostID)) { $0.error = failure }
                 }
@@ -1372,7 +1598,6 @@ final class HolyWorkspaceStore: ObservableObject {
                        session.record.launchSpec.tmux == expected.tmux,
                        !protectedSessionIDs.contains(sessionID) {
                         identityChanged = session.applyDiscoveredTmuxIdentity(discovered) || identityChanged
-                        guard discovered.isMetadataComplete else { continue }
                         let discoveredSpec: HolySessionLaunchSpec
                         if session.record.launchSpec.transport.isRemote,
                            let host = discoveredByMatchKey.values.first(where: {
@@ -1382,10 +1607,8 @@ final class HolyWorkspaceStore: ObservableObject {
                         } else {
                             discoveredSpec = self.localTmuxLaunchSpec(for: discovered)
                         }
-                        identityChanged = session.applyDiscoveredLaunchMetadata(
-                            from: discoveredSpec,
-                            synchronizedMetadata: discovered.synchronizedMetadata,
-                            refreshGitSnapshot: false
+                        identityChanged = self.applyDiscoveredSessionMetadata(
+                            discovered, launchSpec: discoveredSpec, to: session
                         ) || identityChanged
                     }
                 }
@@ -1414,6 +1637,14 @@ final class HolyWorkspaceStore: ObservableObject {
                 }
                 AppDelegate.logger.notice("\(report.details, privacy: .public)")
                 self.isConverging = false
+                self.observedWorkerGate.finishSweep(at: Date()) { worker in
+                    guard case .skipped = report.entries[Self.convergeMatchKey(for: worker)]?.outcome else { return false }
+                    return true
+                }
+                if self.observedConvergePending {
+                    self.observedConvergePending = false
+                    self.scheduleObservedConverge()
+                }
             }
         }
     }
@@ -1609,6 +1840,7 @@ final class HolyWorkspaceStore: ObservableObject {
         }
 
         archivedSessions = retained
+        dropSettledDetachedSessions()
         if let selectedArchivedSessionID,
            !retained.contains(where: { $0.id == selectedArchivedSessionID }) {
             self.selectedArchivedSessionID = retained.first?.id
@@ -1678,6 +1910,17 @@ final class HolyWorkspaceStore: ObservableObject {
 
     nonisolated private static func convergeMatchKey(hostKey: String, sessionName: String) -> String {
         "\(hostKey)|\(sessionName)"
+    }
+
+    nonisolated private static func convergeMatchKey(for worker: HolyObservedWorker) -> String {
+        let destination = switch worker.endpoint.location {
+        case .local: "local"
+        case let .remote(sshDestination): sshDestination
+        }
+        return convergeMatchKey(
+            hostKey: convergeHostKey(destination: destination, socketName: worker.endpoint.socketName),
+            sessionName: worker.sessionName
+        )
     }
 
     /// Builds a roster entry from a session's own identity. Any session that
@@ -1800,10 +2043,13 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     /// Both rapid-cull gestures enter here without selecting the target first.
-    /// A pending target stays visible until the existing kill verifies absence.
-    func killSessionFromRoster(_ session: HolySession) {
+    /// A tmux target leaves the rendered roster at once and returns to its own
+    /// position if the kill fails. `click` is the pointer event
+    /// that asked, when one did; Command-Delete and accessibility pass none.
+    func killSessionFromRoster(_ session: HolySession, click: HolyRosterKillClick? = nil) {
         guard sessions.contains(where: { $0.id == session.id }),
               !pendingRosterKills.contains(session.id) else { return }
+        if let click, !admitRosterKillClick(click) { return }
         rosterKillErrors[session.id] = nil
         if session.record.launchSpec.tmux == nil {
             guard !session.record.launchSpec.transport.isRemote else {
@@ -1812,15 +2058,37 @@ final class HolyWorkspaceStore: ObservableObject {
             }
             // Plain terminals own their child process through the surface;
             // the existing close path releases it and preserves the archive.
-            archive(session, selecting: rosterSuccessor(after: session.id))
+            archive(session, selecting: rosterSuccessorIfSelected(session.id), waitForDisk: false)
         } else {
             killTmuxSession(session, inline: true)
         }
     }
 
+    /// A pointer kill collapses its row, and the row below slides up under a
+    /// pointer that has not moved. A second kill at the same point inside the
+    /// cooldown is the same gesture repeated (a double-click, or a click
+    /// sent again because the first looked lost), never a request for the
+    /// neighbor. Moving the pointer, or waiting the cooldown out, kills again.
+    private func admitRosterKillClick(_ click: HolyRosterKillClick) -> Bool {
+        defer { lastRosterKillClick = click }
+        guard let last = lastRosterKillClick else { return true }
+        return !click.repeatsCollapsedKill(last)
+    }
+
+    /// Navigation follows a close only when the closed row is the one the
+    /// operator is reading; a background row never moves selection, panes,
+    /// or terminal focus.
+    private func rosterSuccessorIfSelected(_ sessionID: UUID) -> UUID? {
+        guard selectedSessionID == sessionID else { return nil }
+        return rosterSuccessor(after: sessionID)
+    }
+
     private func rosterSuccessor(after sessionID: UUID) -> UUID? {
         let layout = HolyRosterLayout(rawValue: UserDefaults.standard.string(forKey: HolyRosterLayout.defaultsKey) ?? "") ?? .classic
-        let orderedIDs = HolyRosterSections(store: self, layout: layout).sections.flatMap { $0.sessions.map(\.id) }
+        // The closing row may already be hidden as a pending kill; measure
+        // from its place, and never hand selection to another vanishing row.
+        let orderedIDs = HolyRosterSections(store: self, layout: layout, revealing: sessionID)
+            .sections.flatMap { $0.sessions.map(\.id) }
         guard let index = orderedIDs.firstIndex(of: sessionID) else { return nil }
         return orderedIDs.dropFirst(index + 1).first ?? orderedIDs.prefix(index).last
     }
@@ -1829,6 +2097,8 @@ final class HolyWorkspaceStore: ObservableObject {
         let sessionID = session.id
         let sessionTitle = session.displayTitle
         let launchSpec = session.record.launchSpec
+        // Inserting hides the row now; the deferred removal below either
+        // follows the archive or brings the row back beside its error.
         guard pendingRosterKills.insert(sessionID).inserted else { return }
         if !inline { tmuxSessionTerminationError = nil }
         let reportError: (String) -> Void = { [weak self] message in
@@ -1843,6 +2113,10 @@ final class HolyWorkspaceStore: ObservableObject {
             guard let self else { return }
             defer { self.pendingRosterKills.remove(sessionID) }
 
+            // Closing itself remains the operator's choice. Automatic pruning
+            // additionally requires the complete reap policy while the session
+            // is still observable, including Lead/pin and unresolved-drop guards.
+            let reapVerified = await self.workerWorktreeReapEligible(session)
             let identity: HolyTmuxLiveIdentity
             if let exactIdentity = HolyTmuxLiveIdentity(exactLaunchSpec: launchSpec) {
                 identity = exactIdentity
@@ -1883,7 +2157,7 @@ final class HolyWorkspaceStore: ObservableObject {
                     among: discoveredSessions
                 )
                 guard activeMatches[sessionID] == discoveredSession else {
-                    reportError("Holy Ghostty did not kill \(sessionTitle) because another roster record resolves to the same live tmux session. Resolve the duplicate in Hosts before killing it.")
+                    reportError("Holy Ghostty did not kill \(sessionTitle) because another roster record resolves to the same live tmux session. Resolve the duplicate in Attach before killing it.")
                     return
                 }
 
@@ -1898,7 +2172,7 @@ final class HolyWorkspaceStore: ObservableObject {
 
                 if let currentSession = self.sessions.first(where: { $0.id == sessionID }),
                    currentSession.applyDiscoveredTmuxIdentity(discoveredSession) {
-                    self.persist()
+                    self.persist(waitForDisk: false)
                 }
             }
 
@@ -1915,14 +2189,62 @@ final class HolyWorkspaceStore: ObservableObject {
                         "Holy Ghostty archived \(sessionTitle, privacy: .public): its exact tmux identity was already gone before the kill ran"
                     )
                 }
+                // Clear may have detached this row while the kill ran.
+                self.forgetDetachedSession(killed: identity)
             }
 
+            do {
+                if reapVerified {
+                    try await self.pruneFinishedWorkerWorktree(launchSpec, closedSessionID: sessionID)
+                }
+            } catch {
+                // The session is closed, but the checkout is preserved and the
+                // cleanup failure remains visible. Never force through a guard.
+                self.tmuxSessionTerminationError = "Worker closed; worktree retained: \(error.localizedDescription)"
+            }
             guard let currentSession = self.sessions.first(where: { $0.id == sessionID }) else {
                 return
             }
 
-            self.archive(currentSession, selecting: inline ? self.rosterSuccessor(after: sessionID) : nil)
+            // Measured now, not at the click: the operator may have moved on
+            // while the kill ran, and then selection stays where they went.
+            self.archive(
+                currentSession,
+                selecting: self.rosterSuccessorIfSelected(sessionID),
+                waitForDisk: false
+            )
         }
+    }
+
+    private func workerWorktreeReapEligible(_ session: HolySession) async -> Bool {
+        let spec = session.record.launchSpec
+        guard let path = spec.workingDirectory, HolyMannaWorkerWorktrees.coordinates(path) != nil,
+              !session.isLeadSession, spec.isFocused != true, let tmux = spec.tmux?.normalized,
+              let name = tmux.sessionName else { return false }
+        do {
+            let target = HolyWorkerSweep.Target(route: spec.transport.normalized.sshDestination ?? "",
+                                                socket: tmux.socketName ?? "default")
+            let report = try HolyWorkerSweep.parse(await workerSweepFetch(target))
+            let policy = try HolyWorkerReapPolicy.bundledPolicy()
+            let matches = report.rows.filter { $0.sessionName == name }
+            guard matches.count == 1, let row = matches.first,
+                  tmux.observedIdentity == nil || row.sessionID == tmux.observedIdentity?.sessionID else { return false }
+            return row.hostVerdict == policy.safe_verdict
+                && HolyWorkerReapPolicy.evaluate(row.facts, policy: policy).reapVerdict == policy.safe_verdict
+        } catch {
+            return false
+        }
+    }
+
+    func pruneFinishedWorkerWorktree(_ spec: HolySessionLaunchSpec, closedSessionID: UUID) async throws {
+        guard let directory = spec.workingDirectory,
+              let coordinates = HolyMannaWorkerWorktrees.coordinates(directory) else { return }
+        let host = spec.transport.normalized.sshDestination
+        guard !sessions.contains(where: {
+            $0.id != closedSessionID && $0.record.launchSpec.workingDirectory == directory
+                && $0.record.launchSpec.transport.normalized.sshDestination == host
+        }) else { return }
+        _ = try await workerWorktrees.run("prune", coordinates.root, coordinates.item, host, UUID().uuidString.lowercased())
     }
 
     private func discoverLiveTmuxSessions(
@@ -1995,6 +2317,7 @@ final class HolyWorkspaceStore: ObservableObject {
         Task {
             switch await HolyTmuxLifecycleService.killVerified(identity) {
             case .success:
+                forgetDetachedSession(killed: identity)
                 onCompletion()
             case let .failure(failure):
                 AppDelegate.logger.error(
@@ -2012,8 +2335,10 @@ final class HolyWorkspaceStore: ObservableObject {
             return
         }
 
-        let session = sessions.remove(at: sourceIndex)
-        sessions.insert(session, at: min(targetIndex, sessions.count))
+        var reordered = sessions
+        let session = reordered.remove(at: sourceIndex)
+        reordered.insert(session, at: min(targetIndex, reordered.count))
+        sessions = reordered
     }
 
     func moveSessionToEnd(_ sessionID: UUID) {
@@ -2022,8 +2347,10 @@ final class HolyWorkspaceStore: ObservableObject {
             return
         }
 
-        let session = sessions.remove(at: sourceIndex)
-        sessions.append(session)
+        var reordered = sessions
+        let session = reordered.remove(at: sourceIndex)
+        reordered.append(session)
+        sessions = reordered
     }
 
     func persistSessionOrder() {
@@ -2033,8 +2360,12 @@ final class HolyWorkspaceStore: ObservableObject {
         persist()
     }
 
-    func archive(_ session: HolySession, selecting successorID: UUID? = nil) {
+    /// `waitForDisk: false` schedules the save off the click;
+    /// callers that must be on disk before returning keep the default.
+    func archive(_ session: HolySession, selecting successorID: UUID? = nil, waitForDisk: Bool = true) {
         let previousSelectedSessionID = selectedSessionID
+        let previousSoloSessionID = soloSessionID
+        let previousFocusedPaneSlot = focusedPaneSlot
         let result = sessionSupervisor.archive(session, in: currentSessionStoreState)
         var state = result.state
         if previousSelectedSessionID == session.id,
@@ -2043,10 +2374,26 @@ final class HolyWorkspaceStore: ObservableObject {
         }
         rosterKillErrors[session.id] = nil
         applySessionStoreState(state)
+        if previousSelectedSessionID != session.id {
+            preservePaneFocus(solo: previousSoloSessionID, focusedSlot: previousFocusedPaneSlot, removing: session.id)
+        }
         var pendingEvents = result.pendingEvents
         pendingEvents.append(contentsOf: selectionEvents(from: previousSelectedSessionID, to: selectedSessionID))
-        persist(pendingEvents: pendingEvents)
-        refreshDraftLaunchGuardrail()
+        persist(pendingEvents: pendingEvents, waitForDisk: waitForDisk)
+    }
+
+    /// Applying a store state resets zoom and recomputes the focused pane.
+    /// Archiving a row the operator is not reading must leave both alone,
+    /// unless the archived row was itself the zoomed or focused pane.
+    private func preservePaneFocus(solo: UUID?, focusedSlot: Int?, removing sessionID: UUID) {
+        if let solo, solo != sessionID, sessions.contains(where: { $0.id == solo }) {
+            soloSessionID = solo
+            focusedPaneSlot = nil
+        } else if solo == nil, let focusedSlot,
+                  let occupant = normalizedPaneLayout.sessionID(atSlot: focusedSlot),
+                  occupant != sessionID {
+            focusedPaneSlot = focusedSlot
+        }
     }
 
     func rename(_ session: HolySession, to newTitle: String) {
@@ -2073,7 +2420,14 @@ final class HolyWorkspaceStore: ObservableObject {
     func duplicate(_ session: HolySession) {
         var launchSpec = session.record.launchSpec
         launchSpec.title = "\(session.title) Copy"
-        launchSpec.tmux?.sessionName = nil
+        if launchSpec.tmux == nil {
+            launchSpec.tmux = .holyManagedDefault
+        } else {
+            launchSpec.tmux?.sessionName = nil
+            launchSpec.tmux?.observedIdentity = nil
+            launchSpec.tmux?.pendingCreateID = nil
+            launchSpec.tmux?.createIfMissing = true
+        }
         // A duplicate is a new pane, not the same conversation. Its own hooks
         // stamp the real id on first event; inheriting the original's would
         // let a crash restore resume one conversation into two rows.
@@ -2097,10 +2451,6 @@ final class HolyWorkspaceStore: ObservableObject {
     func duplicate(_ sessionID: UUID) {
         guard let session = sessions.first(where: { $0.id == sessionID }) else { return }
         duplicate(session)
-    }
-
-    func presentComposer() {
-        presentComposer(with: draftForNewSession())
     }
 
     @discardableResult
@@ -2141,30 +2491,186 @@ final class HolyWorkspaceStore: ObservableObject {
         persistLaunchProfiles()
     }
 
-    func presentComposer(using template: HolySessionTemplate) {
-        presentComposer(with: makeDraft(from: template.launchSpec))
+    func defaultDirectory(for profile: HolyLaunchProfile) -> String {
+        profile.launchSpec.workingDirectory?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfBlank
+            ?? HolyLocalTmuxDefaults.workingDirectory
     }
 
-    func presentComposer(using archivedSession: HolyArchivedSession) {
-        presentComposer(with: makeDraft(from: archivedSession.record.launchSpec))
-    }
-
-    func presentComposer(using task: HolyExternalTaskRecord) {
-        presentComposer(with: makeDraft(from: task))
-    }
-
-    func applyTemplateToDraft(_ template: HolySessionTemplate) {
-        draft = makeDraft(from: template.launchSpec)
-        composerErrorMessage = nil
-        refreshDraftLaunchGuardrail()
-    }
-
-    func launchTemplate(_ template: HolySessionTemplate) {
-        attemptLaunch(
-            using: makeDraft(from: template.launchSpec),
-            origin: .templateLaunch,
-            sourceTemplateID: template.id
+    func presentShellFolderLaunchSheet() {
+        let profile = defaultLaunchProfile ?? HolyLaunchProfile.localDefault()
+        launchSheetDraft = .init(
+            mode: .shell,
+            selectedProfileID: profile.id,
+            workingDirectory: defaultDirectory(for: profile)
         )
+        launchSheetErrorMessage = nil
+        launchSheetPresented = true
+    }
+
+    func presentHarnessLaunchSheet(_ kind: HolyHarnessKind) {
+        let profile = defaultLaunchProfile ?? HolyLaunchProfile.localDefault()
+        launchSheetDraft = .init(
+            mode: .harness(kind),
+            selectedProfileID: profile.id,
+            workingDirectory: defaultDirectory(for: profile)
+        )
+        launchSheetErrorMessage = nil
+        launchSheetPresented = true
+    }
+
+    func selectLaunchSheetHost(profileID: UUID) {
+        let previousProfile = launchSheetDraft.selectedProfileID.flatMap { id in
+            launchProfiles.first(where: { $0.id == id })
+        } ?? defaultLaunchProfile ?? HolyLaunchProfile.localDefault()
+        guard let nextProfile = launchProfiles.first(where: { $0.id == profileID }) else { return }
+
+        let previousDefaultDir = defaultDirectory(for: previousProfile)
+        let currentTrimmed = launchSheetDraft.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        launchSheetDraft.selectedProfileID = nextProfile.id
+        if currentTrimmed.isEmpty || currentTrimmed == previousDefaultDir {
+            launchSheetDraft.workingDirectory = defaultDirectory(for: nextProfile)
+        }
+        launchSheetErrorMessage = nil
+    }
+
+    func recentDirectories(for profile: HolyLaunchProfile) -> [String] {
+        let targetDestination = profile.launchSpec.transport.normalized.sshDestination
+        var seen = Set<String>()
+        var result: [String] = []
+
+        func appendIfValid(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  trimmed.hasPrefix("/"),
+                  seen.insert(trimmed).inserted else {
+                return
+            }
+            result.append(trimmed)
+        }
+
+        appendIfValid(defaultDirectory(for: profile))
+
+        for session in sessions {
+            let transport = session.record.launchSpec.transport.normalized
+            if profile.isRemote {
+                guard transport.isRemote, transport.sshDestination == targetDestination else { continue }
+            } else {
+                guard !transport.isRemote else { continue }
+            }
+            appendIfValid(session.workingDirectory ?? session.record.launchSpec.workingDirectory)
+        }
+
+        for archived in archivedSessions {
+            let transport = archived.record.launchSpec.transport.normalized
+            if profile.isRemote {
+                guard transport.isRemote, transport.sshDestination == targetDestination else { continue }
+            } else {
+                guard !transport.isRemote else { continue }
+            }
+            appendIfValid(archived.record.launchSpec.workingDirectory)
+        }
+
+        return result
+    }
+
+    func dismissLaunchSheet() {
+        launchSheetPresented = false
+        launchSheetErrorMessage = nil
+    }
+
+    @discardableResult
+    func launchFromSheetDraft() -> HolySession? {
+        guard !launchSheetChecking else { return nil }
+        if launchSheetDraft.hasNewlineInOptions {
+            launchSheetErrorMessage = "Flags must fit on a single line."
+            return nil
+        }
+
+        let profile = launchSheetDraft.selectedProfileID.flatMap { id in
+            launchProfiles.first(where: { $0.id == id })
+        } ?? defaultLaunchProfile ?? HolyLaunchProfile.localDefault()
+
+        let rawDirectory = launchSheetDraft.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawDirectory.isEmpty else {
+            launchSheetErrorMessage = "Enter a starting directory."
+            return nil
+        }
+
+        let resolvedDirectory: String
+        if profile.isRemote {
+            if rawDirectory == "~" || rawDirectory.hasPrefix("~/") {
+                if let remoteHome = inferredRemoteHomeDirectory(for: profile) {
+                    let suffix = rawDirectory == "~" ? "" : String(rawDirectory.dropFirst(1))
+                    resolvedDirectory = remoteHome + suffix
+                } else {
+                    launchSheetErrorMessage = "Enter an absolute path starting with / on remote hosts."
+                    return nil
+                }
+            } else if rawDirectory.hasPrefix("/") {
+                resolvedDirectory = rawDirectory
+            } else {
+                launchSheetErrorMessage = "Enter an absolute path starting with / on remote hosts."
+                return nil
+            }
+        } else {
+            let expanded = (rawDirectory as NSString).expandingTildeInPath
+            guard expanded.hasPrefix("/") else {
+                launchSheetErrorMessage = "Enter an absolute path or ~/ path."
+                return nil
+            }
+            resolvedDirectory = expanded
+        }
+
+        let folderTitle = URL(fileURLWithPath: resolvedDirectory).lastPathComponent.nilIfBlank ?? nextShellTitle()
+        let spec = launchSheetDraft.launchSpec(profile: profile, directory: resolvedDirectory, title: folderTitle)
+
+        if spec.runtime == .antigravity {
+            launchSheetChecking = true
+            launchSheetErrorMessage = nil
+            let capturedDraft = launchSheetDraft
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.launchSheetChecking = false }
+                do {
+                    try await HolyAntigravityLaunch.requireReady(command: spec.command ?? "agy",
+                        directory: resolvedDirectory, remoteHost: spec.transport.isRemote ? spec.transport.normalized.sshDestination : nil,
+                        environment: spec.environment, socketName: spec.tmux?.socketName)
+                    // Editing or dismissing while readiness is in flight revokes
+                    // this launch intent; never launch a stale project/profile.
+                    guard self.launchSheetPresented, self.launchSheetDraft == capturedDraft else { return }
+                    _ = self.finishSheetLaunch(spec)
+                } catch {
+                    if self.launchSheetPresented, self.launchSheetDraft == capturedDraft {
+                        self.launchSheetErrorMessage = error.localizedDescription
+                    }
+                }
+            }
+            return nil
+        }
+        return finishSheetLaunch(spec)
+    }
+
+    private func finishSheetLaunch(_ spec: HolySessionLaunchSpec) -> HolySession? {
+        guard let session = createSession(with: spec, origin: .directLaunch) else {
+            launchSheetErrorMessage = "Couldn’t start session."
+            return nil
+        }
+        revealAndFocusNewSession(session)
+        launchSheetPresented = false
+        launchSheetErrorMessage = nil
+        return session
+    }
+
+    private func inferredRemoteHomeDirectory(for profile: HolyLaunchProfile) -> String? {
+        for candidate in recentDirectories(for: profile) {
+            let parts = candidate.split(separator: "/", omittingEmptySubsequences: true)
+            if parts.count >= 2, ["Users", "home"].contains(String(parts[0])) {
+                return "/\(parts[0])/\(parts[1])"
+            }
+        }
+        return nil
     }
 
     func relaunch(_ archivedSession: HolyArchivedSession) {
@@ -2179,14 +2685,15 @@ final class HolyWorkspaceStore: ObservableObject {
         }
 
         var relaunchDraft = makeDraft(from: archivedSession.record.launchSpec)
-        if relaunchDraft.transportKind == .ssh, relaunchDraft.useTmuxBacking {
+        relaunchDraft.useTmuxBacking = true
+        if relaunchDraft.transportKind == .ssh {
             // Relaunch is an explicit new hosted execution. Existing archived
             // sessions are re-adopted by Hosts/Sync using their exact identity.
             relaunchDraft.tmuxCreateIfMissing = true
             relaunchDraft.tmuxSessionName = ""
         }
-        attemptLaunch(
-            using: relaunchDraft,
+        resolveAndCreateSession(
+            with: relaunchDraft.launchSpec,
             origin: .archiveRelaunch,
             relaunchedFrom: archivedSession
         )
@@ -2262,7 +2769,7 @@ final class HolyWorkspaceStore: ObservableObject {
         Self.crashRestoreBatch(from: archivedSessions, freshBatchID: lastShutdown?.interruptionBatchID)
     }
 
-    // MARK: - Crash restore: freshness keyed on reality (mn-3c4b23)
+    // MARK: - Crash restore: freshness keyed on reality
 
     /// The last shutdown as reconciled at launch. Nil until a previous run
     /// of this build left a liveness ledger behind.
@@ -2284,9 +2791,21 @@ final class HolyWorkspaceStore: ObservableObject {
     /// live at any point since launch was not interrupted by the last
     /// shutdown, whatever happens to it later.
     private var sessionsObservedLiveThisRun: Set<UUID> = []
-    /// The live set the ledger on disk currently names, to skip rewrites
+    /// Local tmux sessions detached from the window while tmux kept running
+    /// them, keyed by Holy id. Killing, re-attaching or deleting one settles
+    /// its record; everything else here is lost if the tmux server dies.
+    private var detachedLiveSessionsBySourceID: [UUID: HolyRestoreLivenessLedger.LiveSession] = [:]
+    /// The previous run's detached sessions that tmux still ran at launch.
+    private var stillRunningDetachedSourceIDs: Set<UUID> = []
+    private let detachedLivenessProbe: ([HolyRestoreLivenessLedger.LiveSession]) -> Set<UUID>
+    /// The sessions the ledger on disk currently names, to skip rewrites
     /// (each write is an F_FULLFSYNC) when membership did not change.
-    private var restoreLedgerWrittenLiveIDs: Set<UUID>?
+    private var restoreLedgerWrittenMembership: RestoreLedgerMembership?
+
+    private struct RestoreLedgerMembership: Equatable {
+        let liveIDs: Set<UUID>
+        let detached: [HolyRestoreLivenessLedger.LiveSession]
+    }
 
     static let restoreFreshnessLogger = Logger(
         subsystem: "org.holyghostty.app",
@@ -2301,13 +2820,15 @@ final class HolyWorkspaceStore: ObservableObject {
         HolyRestoreRunLogStore.url(in: restoreStateDirectory)
     }
 
-    /// Launch-time reconciliation: reads the previous run's ledger once,
-    /// renews the interruption record of every session it saw live that is
-    /// archived now, loads the run history, writes this boot's ledger, and
-    /// keeps the ledger current from then on. The caller persists.
+    /// Launch-time reconciliation: reads the previous run's ledger once, asks
+    /// tmux which of its detached sessions still run, renews the interruption
+    /// record of every session it saw live that is archived now, loads the run
+    /// history, writes this boot's ledger, and keeps the ledger current from
+    /// then on. The caller persists.
     func reconcileRestoreFreshnessAtLaunch(launchStartedAt: Date, now: Date = .now) {
         restoreLaunchStartedAt = launchStartedAt
         restoreLedgerAtLaunch = HolyRestoreLivenessLedgerStore.load(from: restoreLivenessLedgerURL)
+        adoptDetachedSessionsFromPreviousRun()
         sessionsObservedLiveThisRun = Set(sessions.map(\.id))
         reconcileRestoreFreshness(now: now)
         restoreRuns = HolyRestoreRunLogStore.load(from: restoreRunLogURL)
@@ -2327,6 +2848,7 @@ final class HolyWorkspaceStore: ObservableObject {
         let reconciliation = HolyRestoreFreshness.reconcile(
             archivedSessions: archivedSessions,
             liveSessionIDs: sessionsObservedLiveThisRun,
+            stillRunningDetachedSourceIDs: stillRunningDetachedSourceIDs,
             ledger: restoreLedgerAtLaunch,
             currentBoot: currentBoot,
             launchStartedAt: launchStartedAt,
@@ -2347,31 +2869,109 @@ final class HolyWorkspaceStore: ObservableObject {
         return true
     }
 
+    /// Sessions that survived detached stay on record, across any number of
+    /// clean relaunches, until a reboot or a server death takes them. A
+    /// reboot needs no probe: no local tmux server outlives it.
+    private func adoptDetachedSessionsFromPreviousRun() {
+        guard let ledger = restoreLedgerAtLaunch, !ledger.detachedLiveSessions.isEmpty,
+              ledger.shutdownKind(currentBoot: currentBoot) != .reboot else { return }
+        let detached = ledger.detachedLiveSessions
+        stillRunningDetachedSourceIDs = detachedLivenessProbe(detached)
+        for entry in detached where stillRunningDetachedSourceIDs.contains(entry.sourceSessionID) {
+            detachedLiveSessionsBySourceID[entry.sourceSessionID] = entry
+        }
+        Self.restoreFreshnessLogger.error(
+            "detached: previous=\(detached.count) stillRunning=\(self.stillRunningDetachedSourceIDs.count)"
+        )
+    }
+
+    /// Called before the rows leave the roster, so the write that records the
+    /// new roster records these with it. A surface that never started is
+    /// unknown, not exited; the next launch asks tmux either way.
+    private func recordDetachedWhileLive(_ detaching: [HolySession]) {
+        for session in detaching where !session.surfaceView.processProvablyExited {
+            let entry = Self.restoreLedgerEntry(for: session)
+            guard entry.localTmuxTarget != nil else { continue }
+            detachedLiveSessionsBySourceID[session.id] = entry
+        }
+    }
+
+    /// A killed session was ended on purpose and is never offered back.
+    private func forgetDetachedSession(killed identity: HolyTmuxLiveIdentity) {
+        guard !identity.transport.isRemote else { return }
+        let target = HolyRestoreDetachedLiveness.Target(
+            socketName: identity.socketName, sessionName: identity.sessionName
+        )
+        setDetachedLiveSessions(detachedLiveSessionsBySourceID.filter { $0.value.localTmuxTarget != target })
+    }
+
+    /// Runs after every roster or archive change: re-attached, restored and
+    /// deleted sessions stop being detached ones.
+    private func dropSettledDetachedSessions() {
+        guard !detachedLiveSessionsBySourceID.isEmpty else { return }
+        setDetachedLiveSessions(HolyRestoreDetachedLiveness.standing(
+            detachedLiveSessionsBySourceID,
+            attached: sessions.map(Self.restoreLedgerEntry),
+            archivedSourceIDs: Set(archivedSessions.map(\.sourceSessionID))
+        ))
+    }
+
+    private func setDetachedLiveSessions(_ detached: [UUID: HolyRestoreLivenessLedger.LiveSession]) {
+        guard detached != detachedLiveSessionsBySourceID else { return }
+        detachedLiveSessionsBySourceID = detached
+        writeRestoreLivenessLedgerIfChanged(sessions: sessions)
+    }
+
+    private static func restoreLedgerEntry(for session: HolySession) -> HolyRestoreLivenessLedger.LiveSession {
+        let spec = session.record.launchSpec
+        return .init(
+            sourceSessionID: session.id,
+            title: session.title,
+            isLocal: spec.transport.kind == .local,
+            tmuxSocketName: spec.tmux?.normalized.socketName,
+            tmuxSessionName: spec.tmux?.normalized.sessionName
+        )
+    }
+
+    /// Nothing is written before launch has read the previous run's ledger.
+    private func writeRestoreLivenessLedgerIfChanged(sessions liveSessions: [HolySession]) {
+        guard restoreLaunchStartedAt != nil else { return }
+        let entries = liveSessions.map(Self.restoreLedgerEntry)
+        guard restoreLedgerWrittenMembership != restoreLedgerMembership(entries) else { return }
+        writeRestoreLivenessLedger(sessions: liveSessions)
+    }
+
+    private func restoreLedgerMembership(
+        _ entries: [HolyRestoreLivenessLedger.LiveSession]
+    ) -> RestoreLedgerMembership {
+        .init(
+            liveIDs: Set(entries.map(\.sourceSessionID)),
+            detached: HolyRestoreDetachedLiveness.ordered(
+                HolyRestoreDetachedLiveness.standing(detachedLiveSessionsBySourceID, attached: entries)
+            )
+        )
+    }
+
     /// The store's own record of what is live right now, under this boot.
     /// Built from the sessions handed in (the `@Published` stream delivers
     /// the NEW value before the property changes, so the property itself
     /// must not be read there).
     private func writeRestoreLivenessLedger(sessions liveSessions: [HolySession], cleanExitAt: Date? = nil) {
-        let entries = liveSessions.map { session -> HolyRestoreLivenessLedger.LiveSession in
-            let spec = session.record.launchSpec
-            return .init(
-                sourceSessionID: session.id,
-                title: session.title,
-                isLocal: spec.transport.kind == .local,
-                tmuxSocketName: spec.tmux?.normalized.socketName,
-                tmuxSessionName: spec.tmux?.normalized.sessionName
-            )
-        }
+        let entries = liveSessions.map(Self.restoreLedgerEntry)
+        let membership = restoreLedgerMembership(entries)
         let ledger = HolyRestoreLivenessLedger(
             boot: currentBoot,
             recordedAt: .now,
             liveSessions: entries,
+            detachedLiveSessions: membership.detached,
             cleanExitAt: cleanExitAt,
-            lastInterruptionBatchID: lastShutdown?.interruptionBatchID
+            lastInterruptionBatchID: lastShutdown?.interruptionBatchID,
+            lastInterruptionKind: lastShutdown?.kind,
+            lastInterruptionBoot: lastShutdown?.currentBoot
         )
         do {
             try HolyRestoreLivenessLedgerStore.save(ledger, to: restoreLivenessLedgerURL)
-            restoreLedgerWrittenLiveIDs = Set(entries.map(\.sourceSessionID))
+            restoreLedgerWrittenMembership = membership
         } catch {
             Self.restoreFreshnessLogger.error(
                 "ledger: write failed: \(error.localizedDescription, privacy: .public)"
@@ -2385,10 +2985,8 @@ final class HolyWorkspaceStore: ObservableObject {
             .dropFirst()
             .sink { [weak self] liveSessions in
                 guard let self else { return }
-                let ids = Set(liveSessions.map(\.id))
-                self.sessionsObservedLiveThisRun.formUnion(ids)
-                guard self.restoreLedgerWrittenLiveIDs != ids else { return }
-                self.writeRestoreLivenessLedger(sessions: liveSessions)
+                self.sessionsObservedLiveThisRun.formUnion(liveSessions.map(\.id))
+                self.writeRestoreLivenessLedgerIfChanged(sessions: liveSessions)
             }
             .store(in: &cancellables)
 
@@ -2404,15 +3002,11 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     /// Appends one restore pass to the durable run log and publishes it.
-    func recordRestoreRun(_ run: HolyRestoreRunRecord) {
-        restoreRuns.insert(run, at: 0)
-        do {
-            try HolyRestoreRunLogStore.save(restoreRuns, to: restoreRunLogURL)
-        } catch {
-            Self.restoreFreshnessLogger.error(
-                "run log: write failed: \(error.localizedDescription, privacy: .public)"
-            )
-        }
+    func recordRestoreRun(_ run: HolyRestoreRunRecord) throws {
+        var next = restoreRuns.filter { $0.id != run.id }
+        next.insert(run, at: 0)
+        try HolyRestoreRunLogStore.save(next, to: restoreRunLogURL)
+        restoreRuns = next
         HolyGitHubInboxSource.logger.error(
             "lifecycle: restore run \(run.trigger.rawValue, privacy: .public) requested=\(run.requestedCount) restored=\(run.restoredCount) failed=\(run.failedCount) skipped=\(run.skippedCount)"
         )
@@ -2442,12 +3036,9 @@ final class HolyWorkspaceStore: ObservableObject {
         !bannerDismissed && !restorePresented && freshParentCount > 0
     }
 
-    /// A stable name for the CURRENT fresh batch, so a dismissal can outlive
-    /// relaunches (Erik 2026-08-12: the same "2 sessions interrupted" banner
-    /// haunted four days of daily installs — X only silenced one launch).
-    /// Batch-stamped rows use their boot id; legacy rows use the newest
-    /// archive timestamp. A NEW crash produces a new fingerprint, so the
-    /// banner correctly returns for it.
+    /// Fingerprint the current crash batch so banner dismissal survives relaunches. Use the
+    /// boot ID for stamped rows and the newest archive timestamp for legacy rows. A new crash
+    /// produces a new fingerprint and therefore a new banner.
     nonisolated static func crashRestoreBatchFingerprint(
         _ batch: HolyCrashRestoreBatch
     ) -> String? {
@@ -2473,12 +3064,22 @@ final class HolyWorkspaceStore: ObservableObject {
         )
     }
 
-    func presentRestore() {
+    var nonCrashArchivedSessions: [HolyArchivedSession] {
+        let batch = crashRestoreBatch
+        let candidateIDs = Set((batch.fresh + batch.older).map(\.id))
+        return archivedSessions
+            .filter { !candidateIDs.contains($0.id) }
+            .sorted { $0.archivedAt > $1.archivedAt }
+    }
+
+    func presentRestore(scrollTo target: HolyRestoreSectionTarget? = nil) {
         // Archives that appeared after launch for sessions the ledger saw
         // live join the fresh batch before the plan is built from it.
         if reconcileRestoreFreshness() {
             persist()
         }
+        restoreScrollTarget = target
+        restoreScrollRevision &+= 1
         restoreEngine.buildPlan()
         restorePresented = true
         Task { [weak self] in
@@ -2512,6 +3113,24 @@ final class HolyWorkspaceStore: ObservableObject {
         persist()
     }
 
+    func persistRecoveryLaunchSpec(archiveID: UUID, launchSpec: HolySessionLaunchSpec) throws {
+        guard let archived = archivedSessions.first(where: { $0.id == archiveID }) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        updateArchivedSessionLaunchSpecForRestore(archiveID: archiveID, launchSpec: launchSpec)
+        var record = archived.record
+        record.launchSpec = launchSpec
+        do {
+            try HolyHostLinkOperationsAdapter.requirePersisted(record, includingArchived: true)
+        } catch {
+            if let index = archivedSessions.firstIndex(where: { $0.id == archiveID }) {
+                archivedSessions[index].record = archived.record
+                persist()
+            }
+            throw error
+        }
+    }
+
     /// Adopts a verified-live restored session into the roster through the
     /// supervisor's readopt path, preserving the Holy UUID, note, title,
     /// and Today pin, and retiring the archive row.
@@ -2530,7 +3149,6 @@ final class HolyWorkspaceStore: ObservableObject {
 
         applySessionStoreState(result.state)
         persist(pendingEvents: result.pendingEvents)
-        refreshDraftLaunchGuardrail()
         return true
     }
 
@@ -2538,7 +3156,6 @@ final class HolyWorkspaceStore: ObservableObject {
         let result = sessionSupervisor.deleteArchive(archivedSession, in: currentSessionStoreState)
         applySessionStoreState(result.state)
         persist()
-        refreshDraftLaunchGuardrail()
     }
 
     /// Bulk archive removal for "Clear older interruptions". Folds the exact
@@ -2560,12 +3177,18 @@ final class HolyWorkspaceStore: ObservableObject {
 
         applySessionStoreState(state)
         persist()
-        refreshDraftLaunchGuardrail()
     }
 
     func presentHistory() {
-        selectedArchivedSessionID = selectedArchivedSession?.id ?? archivedSessions.first?.id
-        historyPresented = true
+        historyPresented = false
+        let historyOnly = nonCrashArchivedSessions
+        if let selectedID = selectedArchivedSessionID,
+           historyOnly.contains(where: { $0.id == selectedID }) {
+            // Keep existing selection inside History.
+        } else {
+            selectedArchivedSessionID = historyOnly.first?.id ?? archivedSessions.first?.id
+        }
+        presentRestore(scrollTo: .history)
     }
 
     func toggleInboxPanel() {
@@ -2578,6 +3201,7 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     func presentRemoteHosts() {
+        manageHostsPresented = false
         selectedRemoteHostID = selectedRemoteHost?.id ?? remoteHosts.first?.id
         // Opening the list is the moment it may be put in order. After that a
         // row keeps its place while discovery fills in around it.
@@ -2585,6 +3209,26 @@ final class HolyWorkspaceStore: ObservableObject {
         remoteHostsPresented = true
         refreshHostsRowStatuses()
         refreshConnectionOverview()
+    }
+
+    func presentManageHosts(selecting hostID: UUID? = nil) {
+        remoteHostsPresented = false
+        selectedRemoteHostID = hostID ?? selectedRemoteHost?.id ?? remoteHosts.first?.id
+        manageHostsPresented = true
+    }
+
+    func createAndPresentManageHosts() {
+        createRemoteHost()
+        presentManageHosts(selecting: selectedRemoteHostID)
+    }
+
+    nonisolated static func isHostConfigurationError(_ error: String) -> Bool {
+        let lowercased = error.lowercased()
+        return lowercased.contains("ssh destination")
+            || lowercased.contains("cleanup blocks")
+            || lowercased.contains("cleanup-blocked")
+            || lowercased.contains("manage hosts")
+            || lowercased.contains("host alias")
     }
 
     func createTask() {
@@ -2678,6 +3322,10 @@ final class HolyWorkspaceStore: ObservableObject {
         )
 
         if let index = remoteHosts.firstIndex(where: { $0.id == normalizedHost.id }) {
+            let previous = remoteHosts[index].normalized()
+            if previous.sshDestination != normalizedHost.sshDestination || previous.tmuxSocketName != normalizedHost.tmuxSocketName {
+                forgetHostsRestoreState(of: hosts.removeScope(.remote(host.id)))
+            }
             remoteHosts[index] = normalizedHost
         } else {
             remoteHosts.insert(normalizedHost, at: 0)
@@ -2710,7 +3358,7 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     func launchTask(_ task: HolyExternalTaskRecord) {
-        attemptLaunch(using: makeDraft(from: task), origin: .directLaunch)
+        resolveAndCreateSession(with: makeDraft(from: task).launchSpec, origin: .directLaunch)
     }
 
     func remoteSessions(for host: HolyRemoteHostRecord) -> [HolyDiscoveredTmuxSession] {
@@ -2732,19 +3380,19 @@ final class HolyWorkspaceStore: ObservableObject {
         hosts.updateActivity(for: .local) {
             $0.isBusy = true
             $0.error = nil
-            $0.progress = .init(
-                socketCount: HolyRemoteTmuxDiscoveryService.shared.localProbedSocketNames.count
-            )
+            $0.progress = .init(socketCount: 0)
         }
         let discover = localDiscovery
 
         Task { [weak self] in
             do {
-                let host = HolyRemoteHostRecord(
+                var host = HolyRemoteHostRecord(
                     id: HolyLocalMachineIdentity.localHostID,
                     label: HolyLocalMachineIdentity.current.displayName,
-                    sshDestination: "localhost"
+                    sshDestination: "localhost",
+                    tmuxSocketName: self?.localTmuxSourceOverride
                 )
+                host.knownTmuxSources = self?.knownHostsSources(for: .local, destination: nil) ?? []
                 let sessions = try await discover(host) { [weak self] sessions, progress in
                     guard let self else { return }
                     // The list changes only where a row would be drawn
@@ -2764,7 +3412,7 @@ final class HolyWorkspaceStore: ObservableObject {
                     // never a remembered row and never a census row whose
                     // inspection failed: a census reports the directory a
                     // session was created in, not the one it is in now.
-                    if self.applyDiscoveredLocalSessionMetadata(sessions.filter(\.isMetadataComplete)) {
+                    if self.applyDiscoveredLocalSessionMetadata(sessions) {
                         self.persist()
                     }
                     self.hosts.updateActivity(for: .local) {
@@ -2781,6 +3429,7 @@ final class HolyWorkspaceStore: ObservableObject {
                         $0.isBusy = false
                         $0.error = error.localizedDescription
                     }
+                    self.markHostsRowsStale(in: .local)
                 }
             }
         }
@@ -2789,23 +3438,23 @@ final class HolyWorkspaceStore: ObservableObject {
     func refreshRemoteSessions(for host: HolyRemoteHostRecord) {
         let scope = HolyHostsScope.remote(host.id)
         guard !hosts.activity(for: scope).isBusy else { return }
+        var host = host
+        host.knownTmuxSources = knownHostsSources(for: scope, destination: host.normalized().sshDestination)
 
         let startedAt = Date()
         // A failed observation cannot erase the last known remote fleet.
         hosts.updateActivity(for: scope) {
             $0.isBusy = true
             $0.error = nil
-            $0.progress = .init(
-                socketCount: HolyRemoteTmuxDiscoveryService.shared.probedSocketNames(for: host).count
-            )
+            $0.progress = .init(socketCount: 0)
         }
 
         let discover = remoteDiscovery
         Task { [weak self] in
             do {
                 let sessions = try await discover(host) { [weak self] sessions, progress in
-                    guard let self, self.hosts.activity(for: scope).progress != nil else { return }
-                    self.publishHostsSessions(self.retainingKnownDetails(sessions, in: scope), for: scope)
+                    guard let self, self.matchesRemoteHostsConfiguration(host), self.hosts.activity(for: scope).progress != nil else { return }
+                    self.publishHostsSessions(progress.merging(sessions, retaining: self.hosts.sessions(for: scope)), for: scope)
                     self.hosts.updateActivity(for: scope) {
                         $0.progress = progress
                         if let failure = progress.failure {
@@ -2817,8 +3466,8 @@ final class HolyWorkspaceStore: ObservableObject {
                     self.refreshHostsRowStatusesIfShown()
                 }
                 await MainActor.run {
-                    guard let self, self.hosts.activity(for: scope).progress != nil else { return }
-                    self.publishHostsSessions(self.retainingKnownDetails(sessions, in: scope), for: scope)
+                    guard let self, self.matchesRemoteHostsConfiguration(host), self.hosts.activity(for: scope).progress != nil else { return }
+                    self.publishHostsSessions(self.hosts.activity(for: scope).progress?.merging(sessions, retaining: self.hosts.sessions(for: scope)) ?? sessions, for: scope)
                     self.hosts.updateActivity(for: scope) {
                         $0.isBusy = false
                         $0.error = nil
@@ -2841,29 +3490,41 @@ final class HolyWorkspaceStore: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
-                    guard let self, self.hosts.activity(for: scope).progress != nil else { return }
+                    guard let self, self.matchesRemoteHostsConfiguration(host), self.hosts.activity(for: scope).progress != nil else { return }
                     self.hosts.updateActivity(for: scope) {
                         $0.isBusy = false
                         $0.error = error.localizedDescription
                     }
+                    self.markHostsRowsStale(in: scope)
                 }
             }
         }
     }
 
-    /// A remote census row keeps what the last inspection of the same
-    /// incarnation found until this refresh inspects it again.
-    private func retainingKnownDetails(
-        _ sessions: [HolyDiscoveredTmuxSession],
-        in scope: HolyHostsScope
-    ) -> [HolyDiscoveredTmuxSession] {
-        let known = Dictionary(
-            hosts.sessions(for: scope).map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        return sessions.map { row in
-            known[row.id].map(row.inheritingKnownDetails(from:)) ?? row
+    private func markHostsRowsStale(in scope: HolyHostsScope) {
+        publishHostsSessions(hosts.sessions(for: scope).map { session in
+            var session = session
+            session.isStale = true
+            return session
+        }, for: scope)
+    }
+
+    private func matchesRemoteHostsConfiguration(_ host: HolyRemoteHostRecord) -> Bool {
+        remoteHosts.contains {
+            $0.id == host.id && $0.normalized().sshDestination == host.normalized().sshDestination
+                && $0.normalized().tmuxSocketName == host.normalized().tmuxSocketName
         }
+    }
+
+    private func knownHostsSources(for scope: HolyHostsScope, destination: String?) -> Set<String> {
+        var sources = Set(hosts.sessions(for: scope).map { $0.tmuxSocketName ?? "default" })
+        for session in sessions {
+            let spec = session.record.launchSpec
+            guard let tmux = spec.tmux,
+                  spec.transport.normalized.sshDestination == destination else { continue }
+            sources.insert(tmux.normalized.socketName ?? "default")
+        }
+        return sources
     }
 
     /// The one way an inventory reaches the Hosts list. A row that leaves the
@@ -2922,11 +3583,29 @@ final class HolyWorkspaceStore: ObservableObject {
         _ entries: [(rowID: String, viewerID: UUID, identity: HolyHostLinkSessionIdentity)],
         route: String
     ) async {
-        for entry in entries {
-            let status = try? await hostsRestore.remoteViewerStatus(route, entry.identity, entry.viewerID)
+        guard !entries.isEmpty else {
+            refreshHostsRowStatusesIfShown()
+            return
+        }
+        let restore = hostsRestore
+        let statuses = await withTaskGroup(of: (String, UUID, String?).self) { group in
+            for entry in entries {
+                group.addTask {
+                    let status = try? await restore.remoteViewerStatus(route, entry.identity, entry.viewerID)
+                    return (entry.rowID, entry.viewerID, status)
+                }
+            }
+            var collected: [(String, UUID, String?)] = []
+            collected.reserveCapacity(entries.count)
+            for await item in group {
+                collected.append(item)
+            }
+            return collected
+        }
+        for (rowID, viewerID, status) in statuses {
             // A restore may have proven a newer viewer while the host was asked.
-            guard hostsConfirmedViewers[entry.rowID]?.viewerID == entry.viewerID else { continue }
-            hostsConfirmedViewers[entry.rowID] = status == "attached" ? (entry.viewerID, .now) : nil
+            guard hostsConfirmedViewers[rowID]?.viewerID == viewerID else { continue }
+            hostsConfirmedViewers[rowID] = status == "attached" ? (viewerID, .now) : nil
         }
         refreshHostsRowStatusesIfShown()
     }
@@ -3350,7 +4029,7 @@ final class HolyWorkspaceStore: ObservableObject {
         // not why this one was declined.
         let issue = sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue
         return .reconnectRefused(
-            (issue != issueBefore ? issue : nil) ?? "Holy could not reconnect this terminal. Run Sync, then try again."
+            (issue != issueBefore ? issue : nil) ?? "Holy could not reconnect this terminal. Open Attach, then try again."
         )
     }
 
@@ -3589,20 +4268,6 @@ final class HolyWorkspaceStore: ObservableObject {
         refreshHostsRowStatuses()
     }
 
-    func saveDraftAsTemplate() {
-        let result = sessionSupervisor.saveTemplate(from: draft, in: currentSessionStoreState)
-        applySessionStoreState(result.state)
-        persist()
-    }
-
-    func createFromDraft() {
-        attemptLaunch(using: draft, origin: .directLaunch)
-    }
-
-    func refreshDraftLaunchGuardrail() {
-        refreshDraftLaunchGuardrail(for: draft)
-    }
-
     func resolveAndCreateSession(
         with launchSpec: HolySessionLaunchSpec,
         origin: HolySessionEventOrigin = .directLaunch,
@@ -3630,93 +4295,6 @@ final class HolyWorkspaceStore: ObservableObject {
                     self?.composerBusy = false
                     self?.composerErrorMessage = error.localizedDescription
                 }
-            }
-        }
-    }
-
-    private func attemptLaunch(
-        using draft: HolySessionDraft,
-        origin: HolySessionEventOrigin,
-        sourceTemplateID: UUID? = nil,
-        relaunchedFrom archivedSession: HolyArchivedSession? = nil
-    ) {
-        guard !composerBusy else { return }
-
-        draftLaunchGuardrailTask?.cancel()
-        draftLaunchGuardrailRefreshing = false
-        composerBusy = true
-        composerErrorMessage = nil
-
-        Task { [weak self] in
-            guard let self else { return }
-            let assessment = await self.evaluateLaunchAssessment(for: draft)
-
-            await MainActor.run {
-                self.draftLaunchGuardrail = assessment.guardrail
-                self.draftOwnershipPreview = assessment.ownershipPreview
-            }
-
-            guard assessment.guardrail.allowsLaunch(allowOverride: draft.allowOwnershipCollision) else {
-                await MainActor.run {
-                    self.draft = draft
-                    self.composerBusy = false
-                    self.composerPresented = true
-                }
-                return
-            }
-
-            do {
-                let resolved = try await HolyWorktreeManager.shared.prepareLaunchSpec(draft.launchSpec)
-                await MainActor.run {
-                    _ = self.createSession(
-                        with: resolved,
-                        origin: origin,
-                        sourceTemplateID: sourceTemplateID,
-                        relaunchedFrom: archivedSession
-                    )
-                }
-            } catch {
-                await MainActor.run {
-                    self.draft = draft
-                    self.composerBusy = false
-                    self.composerPresented = true
-                    self.composerErrorMessage = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private func refreshDraftLaunchGuardrail(for draft: HolySessionDraft) {
-        guard composerPresented else {
-            draftLaunchGuardrailTask?.cancel()
-            draftLaunchGuardrailRefreshing = false
-            draftLaunchGuardrail = .clear
-            draftOwnershipPreview = nil
-            return
-        }
-
-        draftLaunchGuardrailTask?.cancel()
-        draftLaunchGuardrailRefreshing = true
-
-        draftLaunchGuardrailTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            guard let self else { return }
-            let assessment = await self.evaluateLaunchAssessment(for: draft)
-            guard !Task.isCancelled else { return }
-
-            await MainActor.run {
-                guard self.composerPresented else {
-                    self.draftLaunchGuardrailRefreshing = false
-                    self.draftLaunchGuardrail = .clear
-                    self.draftOwnershipPreview = nil
-                    return
-                }
-
-                if self.draft == draft {
-                    self.draftLaunchGuardrail = assessment.guardrail
-                    self.draftOwnershipPreview = assessment.ownershipPreview
-                }
-                self.draftLaunchGuardrailRefreshing = false
             }
         }
     }
@@ -3803,7 +4381,7 @@ final class HolyWorkspaceStore: ObservableObject {
         persist(pendingEvents: events, waitForDisk: waitForDisk)
     }
 
-    private func persist(pendingEvents: [HolySessionEventDraft] = [], waitForDisk: Bool = true) {
+    func persist(pendingEvents: [HolySessionEventDraft] = [], waitForDisk: Bool = true) {
         if persistenceBatchDepth > 0 {
             persistenceBatchRequested = true
             persistenceBatchEvents.append(contentsOf: pendingEvents)
@@ -3816,6 +4394,7 @@ final class HolyWorkspaceStore: ObservableObject {
             pendingEvents: pendingEvents,
             waitForDisk: waitForDisk
         )
+        rosterMembershipPublisher?.publish(sessions)
     }
 
     private var currentSessionStoreState: HolySessionStoreState {
@@ -3831,9 +4410,9 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func attentionMetadataForPersistence() -> [HolySessionAttentionMetadata] {
-        let activeIDs = Set(sessions.map(\.id))
+        let retainedIDs = Set(sessions.map(\.id)).union(archivedSessions.map(\.sourceSessionID))
         return attentionMetadataBySessionID.values
-            .filter { activeIDs.contains($0.sessionID) }
+            .filter { retainedIDs.contains($0.sessionID) }
             .sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
     }
 
@@ -3987,8 +4566,10 @@ final class HolyWorkspaceStore: ObservableObject {
         migratePersistedRows: Bool = false,
         at date: Date = .init()
     ) {
-        let activeIDs = Set(sessions.map(\.id))
-        var next = attentionMetadataBySessionID.filter { activeIDs.contains($0.key) }
+        // Clear changes roster membership, not the stable session identity.
+        // Keep the cache until neither an active nor an archived record owns it.
+        let retainedIDs = Set(sessions.map(\.id)).union(archivedSessions.map(\.sourceSessionID))
+        var next = attentionMetadataBySessionID.filter { retainedIDs.contains($0.key) }
         var changed = next.count != attentionMetadataBySessionID.count
 
         for session in sessions {
@@ -4146,10 +4727,8 @@ final class HolyWorkspaceStore: ObservableObject {
             ))
         }
 
-        // mn-81331d instrumentation: a working envelope that does not render
-        // a working orb is the exact contradiction Erik reported, with every
-        // layer outside the app already exonerated. Log the policy inputs
-        // once per session per launch so the guilty one names itself.
+        // A working envelope must render a working orb. Log the policy inputs once per
+        // session per launch when those states disagree.
         if envelope?.lifecycle == .working, kind != .working,
            attentionContradictionLoggedSessionIDs.insert(session.id).inserted {
             let envelopeAge = lifecycleOccurredAt.map { attentionClock.timeIntervalSince($0) } ?? -1
@@ -4258,6 +4837,7 @@ final class HolyWorkspaceStore: ObservableObject {
         reconcileExternalTasks()
         scheduleSelectedSessionSeenMark()
         updatePowerAssertion()
+        dropSettledDetachedSessions()
         for session in sessions where session.record.launchSpec.transport.isRemote {
             guard let pendingID = session.record.launchSpec.tmux?.pendingCreateID,
                   remoteCreationsAttempted.insert(pendingID).inserted else { continue }
@@ -4287,7 +4867,7 @@ final class HolyWorkspaceStore: ObservableObject {
             guard case .present = evidence.presence(scope: identity.socket, name: current.record.launchSpec.tmux?.sessionName, expected: identity) else {
                 throw HolyHostLinkFailure(code: "created_session_not_observed", stage: "attachment")
             }
-            _ = await repairAttachment(sessionID: sessionID, remoteEvidence: evidence)
+            _ = await repairAttachment(sessionID: sessionID, remoteEvidence: evidence, userAction: true)
             if result.values["journal_issue"]?.isEmpty == false {
                 sessions.first(where: { $0.id == sessionID })?.remoteAttachmentIssue = "Session created; the host journal could not be restored."
             }
@@ -4296,15 +4876,76 @@ final class HolyWorkspaceStore: ObservableObject {
         }
     }
 
-    private func refreshSessionPresentationState() {
+    private func currentPresentedSessionIDs() -> Set<UUID> {
         var presentedIDs = Set(visiblePaneSessions.map(\.id))
         if presentedIDs.isEmpty, let selectedSessionID = selectedSession?.id {
             presentedIDs.insert(selectedSessionID)
+        }
+        return presentedIDs
+    }
+
+    func warmEligibleRemoteSessionIDs(presentedIDs: Set<UUID>? = nil) -> Set<UUID> {
+        let activePresented = presentedIDs ?? currentPresentedSessionIDs()
+        var eligible = activePresented.union(normalizedPaneLayout.sessionIDs)
+        if let selectedID = selectedSession?.id {
+            eligible.insert(selectedID)
+        }
+        var nonPresentedCount = 0
+        for id in remotePresentationMRU where !eligible.contains(id) {
+            guard nonPresentedCount < Self.warmRemoteViewerLimit else { break }
+            eligible.insert(id)
+            nonPresentedCount += 1
+        }
+        return eligible
+    }
+
+    private func refreshSessionPresentationState() {
+        let presentedIDs = currentPresentedSessionIDs()
+        let liveIDs = Set(sessions.map(\.id))
+        remotePresentationMRU.removeAll { !liveIDs.contains($0) }
+        for session in visiblePaneSessions where session.record.launchSpec.transport.isRemote {
+            remotePresentationMRU.removeAll { $0 == session.id }
+            remotePresentationMRU.insert(session.id, at: 0)
+        }
+        if let selected = selectedSession,
+           selected.record.launchSpec.transport.isRemote,
+           presentedIDs.contains(selected.id) {
+            remotePresentationMRU.removeAll { $0 == selected.id }
+            remotePresentationMRU.insert(selected.id, at: 0)
         }
 
         for session in sessions {
             session.setPresentedInWorkspace(presentedIDs.contains(session.id))
         }
+    }
+
+    private func createSplitSession(
+        from sourceSessionID: UUID?,
+        cloneConfig: Ghostty.SurfaceConfiguration
+    ) -> HolySession? {
+        let source = sourceSessionID.flatMap { id in sessions.first(where: { $0.id == id }) } ?? selectedSession
+        if let source, source.record.launchSpec.transport.isRemote {
+            let socketName = source.record.launchSpec.tmux?.normalized.socketName ?? HolySessionTmuxSpec.defaultSocketName
+            let spec = HolySessionLaunchSpec(
+                runtime: .shell,
+                title: nextShellTitle(),
+                objective: nil,
+                transport: source.record.launchSpec.transport,
+                tmux: .init(socketName: socketName, sessionName: nil, createIfMissing: true),
+                workingDirectory: source.workingDirectory,
+                command: nil,
+                initialInput: nil,
+                waitAfterCommand: false,
+                environment: [:],
+                workspace: nil
+            )
+            return createSession(with: spec, origin: .surfaceClone)
+        }
+        var adjustedConfig = cloneConfig
+        if adjustedConfig.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            adjustedConfig.workingDirectory = source?.workingDirectory ?? contextualWorkingDirectory
+        }
+        return createSession(from: adjustedConfig)
     }
 
     private func applyPaneLayout(
@@ -4316,7 +4957,7 @@ final class HolyWorkspaceStore: ObservableObject {
 
         if let cloneConfig,
            kind.maxPaneCount > 1,
-           let session = createSession(from: cloneConfig) {
+           let session = createSplitSession(from: sourceSessionID, cloneConfig: cloneConfig) {
             let targetSlot = sourceSessionID.flatMap { layout.slot(for: $0).map { min($0 + 1, kind.maxPaneCount) } }
                 ?? min(max(layout.highestOccupiedSlot ?? 0, 1) + 1, kind.maxPaneCount)
             layout = layout.assigning(session.id, toSlot: targetSlot)
@@ -4357,7 +4998,8 @@ final class HolyWorkspaceStore: ObservableObject {
             selectedSessionID = reusableSession.id
             composerBusy = false
             composerErrorMessage = nil
-            composerPresented = false
+            launchSheetPresented = false
+            launchSheetErrorMessage = nil
             remoteHostsPresented = false
             return reusableSession
         }
@@ -4373,7 +5015,16 @@ final class HolyWorkspaceStore: ObservableObject {
     /// of exact tmux servers changes. One grouped query serves every session on
     /// a host/socket; duplicate roster identities never receive an event.
     private func refreshAgentStateMonitorIfNeeded() {
-        let endpoints = Set(sessions.compactMap { agentStateEndpoint(for: $0) })
+        var endpoints = Set(sessions.compactMap { agentStateEndpoint(for: $0) })
+        endpoints.insert(.init(hostID: HolyLocalMachineIdentity.localHostID, hostLabel: "This Mac",
+                               location: .local, socketName: HolySessionTmuxSpec.defaultSocketName))
+        let discoverySockets: [String?] = [nil, HolySessionTmuxSpec.defaultSocketName]
+        for endpoint in Array(endpoints) {
+            for socket in discoverySockets {
+                endpoints.insert(.init(hostID: endpoint.hostID, hostLabel: endpoint.hostLabel,
+                                       location: endpoint.location, socketName: socket))
+            }
+        }
         guard endpoints != monitoredAgentStateEndpoints else { return }
         monitoredAgentStateEndpoints = endpoints
         agentStateMonitorConfigurationGeneration &+= 1
@@ -4397,7 +5048,8 @@ final class HolyWorkspaceStore: ObservableObject {
             return nil
         }
 
-        let socketName = tmux.socketName?.holyTerminatorTrimmed.nilIfEmpty
+        let recordedSocket = tmux.socketName?.holyTerminatorTrimmed.nilIfEmpty
+        let socketName = recordedSocket == "default" ? nil : recordedSocket
         switch launchSpec.transport.normalized.kind {
         case .local:
             return .init(
@@ -4435,14 +5087,30 @@ final class HolyWorkspaceStore: ObservableObject {
         }
         guard snapshot.failure == nil else { return }
 
+        observedWorkerGate.retain(
+            sessionNames: Set(snapshot.observations.keys.map(\.sessionName)), on: snapshot.endpoint
+        )
         var attentionEvidenceChanged = false
         for observation in snapshot.observations.values {
             let matchingSessions = sessions.filter { session in
                 sessionMatches(
-                    session,
+                    session.record.launchSpec,
                     endpoint: snapshot.endpoint,
                     sessionName: observation.key.sessionName
                 )
+            }
+            let worker = HolyObservedWorker(endpoint: snapshot.endpoint, sessionName: observation.key.sessionName)
+            if matchingSessions.isEmpty,
+               HolyDiscoveredTmuxSession.isHolyManagedWorkerSession(worker.sessionName),
+               !archivedSessions.contains(where: {
+                   sessionMatches($0.record.launchSpec, endpoint: snapshot.endpoint,
+                                  sessionName: worker.sessionName)
+               }) {
+                if observedWorkerGate.shouldRequestConverge(for: worker, at: Date()) {
+                    scheduleObservedConverge()
+                }
+            } else {
+                observedWorkerGate.forget(worker)
             }
             guard matchingSessions.count == 1, let session = matchingSessions.first else {
                 // A duplicated or incomplete roster identity is not a license
@@ -4512,6 +5180,9 @@ final class HolyWorkspaceStore: ObservableObject {
                    for: session,
                    observedAt: observation.observedAt
                ) {
+                attentionEvidenceChanged = true
+            }
+            if session.applyNativeHarnessMetadata(observation.harnessMetadata) {
                 attentionEvidenceChanged = true
             }
             if let identity = observation.harnessIdentityEnvelope,
@@ -4666,14 +5337,13 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     private func sessionMatches(
-        _ session: HolySession,
+        _ launchSpec: HolySessionLaunchSpec,
         endpoint: HolyTmuxAgentStateEndpoint,
         sessionName: String
     ) -> Bool {
-        let launchSpec = session.record.launchSpec
         guard let tmux = launchSpec.tmux?.normalized,
               tmux.sessionName?.holyTerminatorTrimmed.nilIfEmpty == sessionName,
-              tmux.socketName?.holyTerminatorTrimmed.nilIfEmpty == endpoint.socketName else {
+              (tmux.socketName?.holyTerminatorTrimmed.nilIfEmpty ?? "default") == (endpoint.socketName ?? "default") else {
             return false
         }
 
@@ -4698,10 +5368,8 @@ final class HolyWorkspaceStore: ObservableObject {
             .autoconnect()
             .sink { [weak self] _ in
                 self?.convergeRoster(reason: .periodic)
-                // Converge reconciles identity; it does NOT re-read attached
-                // sessions' synced metadata. Without this call the remote-ward
-                // direction of note/pin sync only ever ran from manual Hosts
-                // refresh (observed live during mn-2b3a11 acceptance).
+                // Rich inspection still refreshes fields outside the fast
+                // Host Link census, such as git details.
                 self?.refreshActiveTmuxSessionMetadata()
             }
 
@@ -4715,6 +5383,108 @@ final class HolyWorkspaceStore: ObservableObject {
                 guard let self, self.hasActiveLocalTmuxSessions else { return }
                 self.refreshLocalTmuxSessions()
             }
+
+        remoteWarmCacheSweepCancellable = Timer.publish(every: 10, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.rosterMembershipPublisher?.publish(self.sessions)
+                Task { await self.evictColdRemoteViewersIfNeeded() }
+            }
+    }
+
+    func evictColdRemoteViewersIfNeeded(
+        now: Date = .now,
+        graceInterval: TimeInterval = HolyWorkspaceStore.coldRemoteViewerGraceInterval,
+        detachRemoteViewer: (@Sendable (HolySessionLaunchSpec, UUID) async throws -> Void)? = nil
+    ) async {
+        guard !remoteHostsPresented, hostsRestoreTasks.isEmpty, !isConverging else { return }
+
+        let presentedIDs = currentPresentedSessionIDs()
+        var keepWarm = warmEligibleRemoteSessionIDs(presentedIDs: presentedIDs)
+        let warmNonPresentedCount = keepWarm.subtracting(presentedIDs).count
+        if warmNonPresentedCount < Self.warmRemoteViewerLimit {
+            let extraSlots = Self.warmRemoteViewerLimit - warmNonPresentedCount
+            let recentRunningRemotes = sessions
+                .filter {
+                    $0.record.launchSpec.transport.isRemote
+                        && !keepWarm.contains($0.id)
+                        && $0.viewerState == .running
+                }
+                .sorted { $0.lastRemoteViewerActiveAt > $1.lastRemoteViewerActiveAt }
+                .prefix(extraSlots)
+            for session in recentRunningRemotes {
+                keepWarm.insert(session.id)
+            }
+        }
+
+        let candidates = sessions
+            .filter { session in
+                session.record.launchSpec.transport.isRemote
+                    && session.record.launchSpec.tmux?.observedIdentity != nil
+                    && session.record.launchSpec.tmux?.pendingCreateID == nil
+                    && !session.awaitsRemoteObservation
+                    && !session.isRemoteViewerHibernated
+                    && !session.paneAttachmentQueued
+                    && !keepWarm.contains(session.id)
+                    && !remoteHibernationsInFlight.contains(session.id)
+                    && session.viewerState == .running
+                    && now.timeIntervalSince(session.lastRemoteViewerActiveAt) >= graceInterval
+            }
+            .sorted { $0.lastRemoteViewerActiveAt < $1.lastRemoteViewerActiveAt }
+            .prefix(4)
+
+        for candidate in candidates {
+            await hibernateColdRemoteSession(candidate.id, detachRemoteViewer: detachRemoteViewer)
+        }
+    }
+
+    private func hibernateColdRemoteSession(
+        _ sessionID: UUID,
+        detachRemoteViewer: (@Sendable (HolySessionLaunchSpec, UUID) async throws -> Void)? = nil
+    ) async {
+        guard let session = sessions.first(where: { $0.id == sessionID }),
+              !session.isRemoteViewerHibernated,
+              !session.awaitsRemoteObservation,
+              !session.paneAttachmentQueued,
+              session.viewerState == .running,
+              remoteHibernationsInFlight.insert(sessionID).inserted else { return }
+        defer { remoteHibernationsInFlight.remove(sessionID) }
+
+        let intendedSpec = session.record.launchSpec
+        let viewerID = session.viewerID
+        do {
+            if let detachRemoteViewer {
+                try await detachRemoteViewer(intendedSpec, viewerID)
+            } else {
+                let (route, target) = try await HolyHostLinkOperationsAdapter.target(intendedSpec)
+                var arguments = target
+                arguments["viewer_id"] = viewerID.uuidString
+                _ = try await HolyHostLinkOperationsAdapter.mutate(
+                    route: route,
+                    operation: .init(kind: .viewerDetach, arguments: arguments, budgetMilliseconds: 8_000),
+                    key: "host_link_viewer_" + viewerID.uuidString
+                )
+            }
+        } catch {
+            return
+        }
+
+        guard let currentSession = sessions.first(where: { $0.id == sessionID }),
+              currentSession.viewerID == viewerID,
+              currentSession.record.launchSpec.transport == intendedSpec.transport,
+              currentSession.record.launchSpec.tmux == intendedSpec.tmux else { return }
+
+        let presentedNow = currentPresentedSessionIDs()
+        let becameForeground = presentedNow.contains(sessionID)
+        guard let result = sessionSupervisor.reattach(
+            currentSession,
+            in: currentSessionStoreState,
+            userAction: becameForeground,
+            hibernateRemoteViewer: !becameForeground,
+            foreground: becameForeground
+        ) else { return }
+        applySessionStoreState(result.state)
     }
 
     private func refreshActiveTmuxSessionMetadata() {
@@ -4904,7 +5674,7 @@ final class HolyWorkspaceStore: ObservableObject {
         )
     }
 
-    private func discoveredTmuxLaunchSpec(
+    func discoveredTmuxLaunchSpec(
         _ launchSpec: HolySessionLaunchSpec,
         synchronizedMetadata: HolyTmuxSessionMetadataSnapshot
     ) -> HolySessionLaunchSpec {
@@ -4928,6 +5698,38 @@ final class HolyWorkspaceStore: ObservableObject {
             launchSpec.isFocused = todayPin.value ? true : nil
             launchSpec.todayPinUpdatedAtMilliseconds = updatedAtMilliseconds
         }
+        if let lead = synchronizedMetadata.lead,
+           lead.isValid,
+           let updatedAtMilliseconds = lead.updatedAtMilliseconds {
+            launchSpec.isLead = lead.value
+            launchSpec.leadUpdatedAtMilliseconds = updatedAtMilliseconds
+        }
+        if let parentLead = synchronizedMetadata.parentLead,
+           parentLead.isValid,
+           let updatedAtMilliseconds = parentLead.updatedAtMilliseconds {
+            launchSpec.parentLead = parentLead.value
+            launchSpec.parentLeadUpdatedAtMilliseconds = updatedAtMilliseconds
+        }
+        if let directory = launchSpec.workingDirectory,
+           let (root, item) = HolyMannaWorkerWorktrees.coordinates(directory) {
+            let title = launchSpec.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let explicitTitle = synchronizedMetadata.title.map {
+                $0.isValid && !HolyTmuxSessionTitle.isGenerated($0.value) && $0.updatedAtMilliseconds != nil
+            } ?? false
+            if !explicitTitle && !HolyTmuxSessionTitle.isUserAuthored(in: launchSpec),
+               HolyTmuxSessionTitle.isMannaWorkerPlaceholder(title) {
+                let name = URL(fileURLWithPath: root).lastPathComponent
+                launchSpec.title = HolyDiscoveredTmuxSession.displayName(fromPathComponent: name) ?? name
+            }
+            if synchronizedMetadata.note == nil,
+               launchSpec.noteUpdatedAtMilliseconds == nil,
+               launchSpec.note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                launchSpec.note = item
+            }
+            if launchSpec.objective?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                launchSpec.objective = "Claim and build \(item)"
+            }
+        }
         return launchSpec
     }
 
@@ -4936,6 +5738,46 @@ final class HolyWorkspaceStore: ObservableObject {
         from synchronizedMetadata: HolyTmuxSessionMetadataSnapshot
     ) -> HolySessionLaunchSpec {
         HolyTmuxSessionMetadataMerge.resolve(launchSpec, from: synchronizedMetadata).launchSpec
+    }
+
+    /// A fast census carries synchronized registers, not a rich inspection.
+    /// Feed only those registers and generated worker repairs into the same
+    /// session merge used by rich discovery; preserve every uninspected field.
+    @discardableResult
+    func applyDiscoveredSessionMetadata(
+        _ discovered: HolyDiscoveredTmuxSession,
+        launchSpec: HolySessionLaunchSpec,
+        to session: HolySession,
+        refreshGitSnapshot: Bool = false
+    ) -> Bool {
+        guard !discovered.isStale else { return false }
+        var metadataSpec = discovered.isMetadataComplete ? launchSpec : session.record.launchSpec
+        if !discovered.isMetadataComplete {
+            metadataSpec.workingDirectory = session.workingDirectory
+        }
+        if !discovered.isMetadataComplete,
+           HolyMannaWorkerWorktrees.coordinates(discovered.workingDirectory ?? "") != nil,
+           !HolyTmuxSessionTitle.isUserAuthored(in: metadataSpec),
+           HolyTmuxSessionTitle.isMannaWorkerPlaceholder(metadataSpec.title) {
+            metadataSpec.title = launchSpec.title
+        }
+        let synchronized = discovered.isMetadataComplete || discovered.hasHolySessionOptions
+            || discovered.synchronizedMetadata != .empty
+        var changed = session.applyDiscoveredLaunchMetadata(
+            from: metadataSpec,
+            synchronizedMetadata: synchronized ? discovered.synchronizedMetadata : nil,
+            refreshGitSnapshot: refreshGitSnapshot && discovered.isMetadataComplete
+        )
+        // Apply host tombstones first. A deliberate empty note is never a
+        // missing note, even when its value option was unset on another Mac.
+        if discovered.synchronizedMetadata.note == nil,
+           session.record.launchSpec.noteUpdatedAtMilliseconds == nil,
+           session.record.launchSpec.note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+           let note = launchSpec.note {
+            session.setNote(note)
+            changed = true
+        }
+        return changed
     }
 
     private func applyDiscoveredLocalSessionMetadata(_ discoveredSessions: [HolyDiscoveredTmuxSession]) -> Bool {
@@ -4949,11 +5791,7 @@ final class HolyWorkspaceStore: ObservableObject {
 
             let launchSpec = localTmuxLaunchSpec(for: discoveredSession)
             changed = session.applyDiscoveredTmuxIdentity(discoveredSession) || changed
-            changed = session.applyDiscoveredLaunchMetadata(
-                from: launchSpec,
-                synchronizedMetadata: discoveredSession.synchronizedMetadata,
-                refreshGitSnapshot: false
-            ) || changed
+            changed = applyDiscoveredSessionMetadata(discoveredSession, launchSpec: launchSpec, to: session) || changed
         }
 
         if changed { refreshAgentStateMonitorIfNeeded() }
@@ -4974,10 +5812,8 @@ final class HolyWorkspaceStore: ObservableObject {
 
             let launchSpec = remoteTmuxLaunchSpec(for: discoveredSession, on: host)
             changed = session.applyDiscoveredTmuxIdentity(discoveredSession) || changed
-            changed = session.applyDiscoveredLaunchMetadata(
-                from: launchSpec,
-                synchronizedMetadata: discoveredSession.synchronizedMetadata
-            ) || changed
+            changed = applyDiscoveredSessionMetadata(discoveredSession, launchSpec: launchSpec, to: session,
+                                                      refreshGitSnapshot: true) || changed
         }
 
         if changed { refreshAgentStateMonitorIfNeeded() }
@@ -5050,6 +5886,7 @@ final class HolyWorkspaceStore: ObservableObject {
             objective: task.summary.nilIfBlank,
             task: task.reference,
             budget: nil,
+            tmux: .holyManagedDefault,
             workingDirectory: workingDirectory,
             command: task.preferredCommand,
             initialInput: task.preferredInitialInput,
@@ -5063,16 +5900,6 @@ final class HolyWorkspaceStore: ObservableObject {
             contextualWorkingDirectory: contextualWorkingDirectory,
             contextualRepositoryRoot: contextualRepositoryRoot
         )
-    }
-
-    private func presentComposer(with draft: HolySessionDraft) {
-        self.draft = draft
-        composerBusy = false
-        composerErrorMessage = nil
-        draftLaunchGuardrail = .clear
-        draftOwnershipPreview = nil
-        composerPresented = true
-        refreshDraftLaunchGuardrail(for: draft)
     }
 
     private func loadTasks() {
@@ -5528,9 +6355,10 @@ final class HolyWorkspaceStore: ObservableObject {
         }
     }
 
-    private func bindSessions(migratePersistedAttention: Bool = false) {
+    private func synchronizeSessionObservations() {
         sessionObservationCancellables.removeAll()
         sessionMutationBatch.reset()
+        rosterGroupingKeys = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, HolyRosterGroupingKey($0)) })
 
         for session in sessions {
             session.objectWillChange
@@ -5542,7 +6370,9 @@ final class HolyWorkspaceStore: ObservableObject {
                 }
                 .store(in: &sessionObservationCancellables)
         }
+    }
 
+    private func bindSessions(migratePersistedAttention: Bool = false) {
         recomputeCoordination()
         reconcileAttentionMetadata(
             markSelectedSeen: false,
@@ -5557,6 +6387,14 @@ final class HolyWorkspaceStore: ObservableObject {
         let changedIDs = Set(ids)
         let changedSessions = sessions.filter { changedIDs.contains($0.id) }
         guard !changedSessions.isEmpty else { return }
+        // Published emits before assignment. The existing main-queue batch
+        // reads completed mutations, including a lone git/cwd/activity update.
+        for session in changedSessions {
+            let key = HolyRosterGroupingKey(session)
+            guard rosterGroupingKeys[session.id] != key else { continue }
+            rosterGroupingKeys[session.id] = key
+            rosterGroupingRevision &+= 1
+        }
         reconcileAttentionMetadata(markSelectedSeen: false)
         for session in changedSessions {
             scheduleAuthoritativeAgentNotificationIfNeeded(for: session)
@@ -5893,6 +6731,29 @@ final class HolyWorkspaceStore: ObservableObject {
         )
     }
 
+    private struct PreparedDirtySet {
+        let files: [HolyGitFileChange]
+        let paths: [String]
+        let set: Set<String>
+        let sorted: [String]
+    }
+
+    private struct DirtySetWorktreeKey: Hashable {
+        let namespace: String?
+        let worktreePath: String
+    }
+
+    private struct PreparedCoordinationSession {
+        let session: HolySession
+        let namespace: String?
+        let repositoryRoot: String?
+        let worktreePath: String?
+        let branchName: String?
+        let snapshotRepositoryRoot: String?
+        let dirtySet: PreparedDirtySet?
+        let title: String
+    }
+
     private func recomputeCoordination() {
         let signature = sessions.map { coordinationInputSignature(for: $0) }
         if let lastCoordinationInputSignature,
@@ -5901,9 +6762,62 @@ final class HolyWorkspaceStore: ObservableObject {
         }
         lastCoordinationInputSignature = signature
 
+        var dirtySetsByWorktree: [DirtySetWorktreeKey: [PreparedDirtySet]] = [:]
+        var titlesByID: [UUID: String] = [:]
+        titlesByID.reserveCapacity(sessions.count)
+
+        let prepared: [PreparedCoordinationSession] = sessions.map { session in
+            let sessionTitle = title(forSessionID: session.id)
+            titlesByID[session.id] = sessionTitle
+            let namespace = filesystemNamespaceKey(for: session)
+            let ownership = session.ownership
+            let repoRoot = normalizedPath(ownership.repositoryRoot)
+            let worktree = normalizedPath(ownership.worktreePath)
+            let snapshot = session.gitSnapshot
+            let snapshotRepoRoot = normalizedPath(snapshot?.repositoryRoot)
+
+            let dirtySet: PreparedDirtySet?
+            if let snapshot {
+                let key = DirtySetWorktreeKey(
+                    namespace: namespace,
+                    worktreePath: normalizedPath(snapshot.worktreePath) ?? snapshot.worktreePath
+                )
+                if let existing = dirtySetsByWorktree[key]?.first(where: { $0.files == snapshot.changedFiles }) {
+                    dirtySet = existing
+                } else {
+                    // CoW-shared [String] buffer lets Swift Array == short-circuit
+                    // in O(1) across sessions sharing the same worktree snapshot.
+                    let paths = snapshot.changedFiles.map(\.path)
+                    let pathSet = Set(paths)
+                    let built = PreparedDirtySet(
+                        files: snapshot.changedFiles,
+                        paths: paths,
+                        set: pathSet,
+                        sorted: pathSet.sorted()
+                    )
+                    dirtySetsByWorktree[key, default: []].append(built)
+                    dirtySet = built
+                }
+            } else {
+                dirtySet = nil
+            }
+
+            return PreparedCoordinationSession(
+                session: session,
+                namespace: namespace,
+                repositoryRoot: repoRoot,
+                worktreePath: worktree,
+                branchName: ownership.branchName,
+                snapshotRepositoryRoot: snapshotRepoRoot,
+                dirtySet: dirtySet,
+                title: sessionTitle
+            )
+        }
+
         var next: [UUID: HolySessionCoordination] = [:]
-        for session in sessions {
-            next[session.id] = makeCoordination(for: session)
+        next.reserveCapacity(prepared.count)
+        for entry in prepared {
+            next[entry.session.id] = makeCoordination(for: entry, allPrepared: prepared, titlesByID: titlesByID)
         }
 
         sessionSupervisor.reconcileAlerts(
@@ -5916,16 +6830,20 @@ final class HolyWorkspaceStore: ObservableObject {
         }
     }
 
-    private func makeCoordination(for session: HolySession) -> HolySessionCoordination {
+    private func makeCoordination(
+        for entry: PreparedCoordinationSession,
+        allPrepared: [PreparedCoordinationSession],
+        titlesByID: [UUID: String]
+    ) -> HolySessionCoordination {
+        let session = entry.session
         if session.displayRuntime == .shell {
             return coordinationWithoutOwnershipConflict(for: session)
         }
 
-        let ownership = session.ownership
-        let sessionRepositoryRoot = normalizedPath(ownership.repositoryRoot)
-        let sessionWorktreePath = normalizedPath(ownership.worktreePath)
-        let sessionBranchName = ownership.branchName
-        let sessionNamespaceKey = filesystemNamespaceKey(for: session)
+        let sessionRepositoryRoot = entry.repositoryRoot
+        let sessionWorktreePath = entry.worktreePath
+        let sessionBranchName = entry.branchName
+        let sessionNamespaceKey = entry.namespace
 
         if sessionRepositoryRoot == nil,
            sessionWorktreePath == nil,
@@ -5937,47 +6855,42 @@ final class HolyWorkspaceStore: ObservableObject {
         var sharedBranchSessionIDs: Set<UUID> = []
         var attributionPeers: [HolyCoordinationFileAttribution.Peer] = []
 
-        let sessionFiles = Set(session.gitSnapshot?.changedFiles.map(\.path) ?? [])
+        let sessionFiles = entry.dirtySet?.set ?? []
 
-        for other in sessions where other.id != session.id {
+        for other in allPrepared where other.session.id != session.id {
             guard let sessionNamespaceKey,
-                  filesystemNamespaceKey(for: other) == sessionNamespaceKey else {
+                  other.namespace == sessionNamespaceKey else {
                 continue
             }
 
-            let otherOwnership = other.ownership
-            let otherRepositoryRoot = normalizedPath(otherOwnership.repositoryRoot)
-            let otherWorktreePath = normalizedPath(otherOwnership.worktreePath)
-            let otherBranchName = otherOwnership.branchName
-
             var sharesWorktree = false
             if let sessionWorktreePath,
-               let otherWorktreePath,
+               let otherWorktreePath = other.worktreePath,
                otherWorktreePath == sessionWorktreePath {
-                sharedWorktreeSessionIDs.insert(other.id)
+                sharedWorktreeSessionIDs.insert(other.session.id)
                 sharesWorktree = true
             }
 
             if let sessionRepositoryRoot,
-               let otherRepositoryRoot,
+               let otherRepositoryRoot = other.repositoryRoot,
                sessionRepositoryRoot == otherRepositoryRoot,
                let sessionBranchName,
-               let otherBranchName,
+               let otherBranchName = other.branchName,
                sessionBranchName == otherBranchName {
-                sharedBranchSessionIDs.insert(other.id)
+                sharedBranchSessionIDs.insert(other.session.id)
             }
 
             var comparableFiles: [String]?
-            if let otherSnapshot = other.gitSnapshot,
+            if let otherDirty = other.dirtySet,
                let sessionRepositoryRoot,
-               normalizedPath(otherSnapshot.repositoryRoot) == sessionRepositoryRoot {
-                comparableFiles = otherSnapshot.changedFiles.map(\.path)
+               other.snapshotRepositoryRoot == sessionRepositoryRoot {
+                comparableFiles = otherDirty.paths
             }
 
             guard sharesWorktree || comparableFiles != nil else { continue }
 
             attributionPeers.append(.init(
-                id: other.id,
+                id: other.session.id,
                 sharesWorktree: sharesWorktree,
                 changedFiles: comparableFiles
             ))
@@ -5990,17 +6903,27 @@ final class HolyWorkspaceStore: ObservableObject {
         let overlappingSessionIDs = attribution.overlappingSessionIDs
         let overlappingFiles = attribution.overlappingFiles
 
+        let titleLookup: (UUID) -> String = { titlesByID[$0] ?? self.title(forSessionID: $0) }
         let orderedSharedWorktreeIDs = sharedWorktreeSessionIDs.sorted { lhs, rhs in
-            title(forSessionID: lhs) < title(forSessionID: rhs)
+            titleLookup(lhs) < titleLookup(rhs)
         }
         let orderedSharedBranchIDs = sharedBranchSessionIDs.sorted { lhs, rhs in
-            title(forSessionID: lhs) < title(forSessionID: rhs)
+            titleLookup(lhs) < titleLookup(rhs)
         }
         let orderedOverlapIDs = overlappingSessionIDs.sorted { lhs, rhs in
-            title(forSessionID: lhs) < title(forSessionID: rhs)
+            titleLookup(lhs) < titleLookup(rhs)
         }
         let orderedOverlapFiles = overlappingFiles.sorted()
-        let orderedSharedWorktreeFiles = attribution.sharedWorktreeChangedFiles.sorted()
+        let orderedSharedWorktreeFiles: [String]
+        if attribution.sharedWorktreeChangedFiles.isEmpty {
+            orderedSharedWorktreeFiles = []
+        } else if let ownDirty = entry.dirtySet,
+                  attribution.sharedWorktreeChangedFiles.count == ownDirty.set.count,
+                  attribution.sharedWorktreeChangedFiles == ownDirty.set {
+            orderedSharedWorktreeFiles = ownDirty.sorted
+        } else {
+            orderedSharedWorktreeFiles = attribution.sharedWorktreeChangedFiles.sorted()
+        }
 
         return .init(
             attention: attention(
@@ -6024,12 +6947,12 @@ final class HolyWorkspaceStore: ObservableObject {
                 )
             ),
             sharedWorktreeSessionIDs: orderedSharedWorktreeIDs,
-            sharedWorktreeSessionTitles: orderedSharedWorktreeIDs.map(title(forSessionID:)),
+            sharedWorktreeSessionTitles: orderedSharedWorktreeIDs.map(titleLookup),
             sharedWorktreeChangedFiles: orderedSharedWorktreeFiles,
             sharedBranchSessionIDs: orderedSharedBranchIDs,
-            sharedBranchSessionTitles: orderedSharedBranchIDs.map(title(forSessionID:)),
+            sharedBranchSessionTitles: orderedSharedBranchIDs.map(titleLookup),
             overlappingSessionIDs: orderedOverlapIDs,
-            overlappingSessionTitles: orderedOverlapIDs.map(title(forSessionID:)),
+            overlappingSessionTitles: orderedOverlapIDs.map(titleLookup),
             overlappingFiles: orderedOverlapFiles
         )
     }
@@ -6413,6 +7336,11 @@ extension HolyWorkspaceStore {
     /// connection that exists nowhere else.
     func setRemoteHostsForTesting(_ hosts: [HolyRemoteHostRecord]) {
         remoteHosts = hosts
+    }
+
+    func setLaunchProfilesForTesting(_ profiles: [HolyLaunchProfile], defaultProfileID: UUID? = nil) {
+        launchProfiles = profiles
+        defaultLaunchProfileID = defaultProfileID ?? profiles.first?.id
     }
 
     /// Restores still in flight. Zero once every request has an outcome.

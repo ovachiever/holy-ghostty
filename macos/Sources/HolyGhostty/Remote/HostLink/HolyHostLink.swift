@@ -145,25 +145,39 @@ actor HolyHostLink {
         }
     }
 
+    private func startFreshProcess(id: UUID) async throws {
+        generation += 1
+        state = .connecting
+        await publish()
+        try checkOperation(id)
+        let identity = try HolyHostLinkIdentity(connectionID: UUID().uuidString, generation: String(generation))
+        let child = try HolyHostLinkProcess(launch: launch, identity: identity, policy: policy)
+        process = child
+        state = .negotiating
+        await publish()
+        try checkOperation(id)
+        try await child.start(onJournal: { [weak self] status in
+            Task { await self?.updateJournal(status, generation: identity.generation) }
+        }, onLoss: { [weak self] error in
+            Task { await self?.lost(error, generation: identity.generation) }
+        })
+    }
+
     private func collect(id: UUID) async throws -> HolyHostLinkSnapshot {
         if retirement != nil { await retireProcess() }
         try checkOperation(id)
         if process == nil {
-            generation += 1
-            state = .connecting
-            await publish()
-            try checkOperation(id)
-            let identity = try HolyHostLinkIdentity(connectionID: UUID().uuidString, generation: String(generation))
-            let child = try HolyHostLinkProcess(launch: launch, identity: identity, policy: policy)
-            process = child
-            state = .negotiating
-            await publish()
-            try checkOperation(id)
-            try await child.start(onJournal: { [weak self] status in
-                Task { await self?.updateJournal(status, generation: identity.generation) }
-            }, onLoss: { [weak self] error in
-                Task { await self?.lost(error, generation: identity.generation) }
-            })
+            do {
+                try await startFreshProcess(id: id)
+            } catch let failure as HolyHostLinkFailure where failure.code == "helper_cache_miss" {
+                if let cacheDestination = launch.cacheDestination {
+                    HolyHostLinkRemoteHelperCache.invalidate(destination: cacheDestination)
+                }
+                generation += 1
+                await retireProcess()
+                try checkOperation(id)
+                try await startFreshProcess(id: id)
+            }
         }
         try checkOperation(id)
         guard let process else { throw HolyHostLinkFailure(code: "generation_retired", stage: "transport") }

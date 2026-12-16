@@ -40,7 +40,7 @@ struct HolyInboxPanelStateTests {
     @Test func projectTabNameComesFromTheOwnershipRepositoryRoot() {
         #expect(
             HolyInboxPanelView.projectName(
-                repositoryRoot: "/Users/erik/Custom-Coding/holy-ghostty"
+                repositoryRoot: "/Users/operator/Custom-Coding/holy-ghostty"
             ) == "holy-ghostty"
         )
         #expect(HolyInboxPanelView.projectName(repositoryRoot: nil) == nil)

@@ -32,7 +32,9 @@ class SourceOwnershipTests(unittest.TestCase):
     def test_remote_create_is_durable_and_foreground_retry_has_no_bootstrap(self):
         adapter = (REMOTE / "HolyHostLinkOperationsAdapter.swift").read_text()
         create = adapter.split("    static func create(", 1)[1].split("    /// Workspace", 1)[0]
-        self.assertLess(create.index("try requirePersisted(record)"), create.index("return try await mutate("))
+        self.assertIn("restoringArchive: Bool = false", create)
+        self.assertLess(create.index("try requirePersisted(record, includingArchived: restoringArchive)"),
+                        create.index("return try await mutate("))
         attach = (REMOTE / "HostLink/holy_host_attach.py").read_text()
         for forbidden in ("new-session", "set-option", "journal_main", "send-keys"):
             self.assertNotIn(forbidden, attach)

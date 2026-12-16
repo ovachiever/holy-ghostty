@@ -1,6 +1,7 @@
 """P5 real lightweight attachments, never app surfaces or user SSH/tmux."""
 import asyncio
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -38,6 +39,12 @@ async def until(predicate, timeout=15):
 
 class Terminal:
     async def start(self, owner, request):
+        await self.start_command([sys.executable, '-u', '-c', PROGRAM, 'pane',
+            json.dumps(dict(socket=str(owner.folder / 'pool.sock'), request=request))])
+        self.viewer = request['viewer']
+        return self
+
+    async def start_command(self, argv):
         self.fd, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
         self.output = bytearray()
@@ -50,12 +57,30 @@ class Terminal:
             except OSError:
                 self.loop.remove_reader(self.fd)
         self.loop.add_reader(self.fd, read)
-        self.process = await asyncio.create_subprocess_exec(sys.executable, '-u', '-c', PROGRAM, 'pane',
-            json.dumps(dict(socket=str(owner.folder / 'pool.sock'), request=request)),
+        self.process = await asyncio.create_subprocess_exec(*argv,
             stdin=slave, stdout=slave, stderr=slave, env=dict(os.environ, TERM='xterm-256color'))
         os.close(slave)
-        self.viewer = request['viewer']
         return self
+
+    async def write_exact(self, data, chunk_size):
+        """Exercise writable drain, never pacing or a single unchecked write."""
+        os.set_blocking(self.fd, False)
+        offset = 0
+        digest = hashlib.sha256()
+        while offset < len(data):
+            try:
+                count = os.write(self.fd, data[offset:offset + chunk_size])
+                if count == 0: raise RuntimeError('PTY write made no progress')
+            except BlockingIOError:
+                ready = self.loop.create_future()
+                self.loop.add_writer(self.fd, lambda: None if ready.done() else ready.set_result(None))
+                try: await asyncio.wait_for(ready, 10)
+                finally: self.loop.remove_writer(self.fd)
+                continue
+            digest.update(data[offset:offset + count])
+            offset += count
+            await asyncio.sleep(0)
+        return dict(bytes=offset, sha256=digest.hexdigest())
 
     async def detach(self):
         os.write(self.fd, b'\x02d')
@@ -124,6 +149,65 @@ class Lab:
 
 
 class PanePoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_large_bracketed_pastes_are_byte_exact_local_tmux_and_ssh(self):
+        # A receiver-owned digest is independent of PTY write completion. No
+        # desktop app, model, production SSH identity or production tmux socket.
+        payload = ('first line π 雪 🪐\n' + 'x' * 129 + '\n').encode() * 4096
+        frame = b'\x1b[200~' + payload + b'\x1b[201~'
+        expected = dict(bytes=len(frame), sha256=hashlib.sha256(frame).hexdigest())
+        receiver = r'''
+import hashlib, json, os, pathlib, sys, termios, time, tty
+root=pathlib.Path(sys.argv[1]); size=int(sys.argv[2])
+tty.setraw(0, when=termios.TCSANOW)
+os.write(1, b'\x1b[?2004h')
+(root/'ready').write_text('ready')
+data=bytearray()
+while len(data)<size:
+    block=os.read(0, min(4096, size-len(data)))
+    if not block: raise RuntimeError('input closed before complete paste')
+    data.extend(block)
+    os.write(1, b'\r\nreceiver output while input is in flight\r\n')
+    if len(data)%65536<4096: time.sleep(.002)
+(root/'received.bin').write_bytes(data)
+(root/'receipt.json').write_text(json.dumps(dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())))
+time.sleep(60)
+'''
+        base = ROOT / '.dev/mn-c3b48a'
+        base.mkdir(parents=True, exist_ok=True)
+        run = Path(tempfile.mkdtemp(prefix='paste-', dir=base))
+        receipts = []
+        for route in ('local', 'tmux', 'ssh'):
+            with self.subTest(route=route):
+                folder = run / route; folder.mkdir()
+                argv = [sys.executable, '-u', '-c', receiver, str(folder), str(len(frame))]
+                lab = None; terminal = None
+                try:
+                    if route == 'local':
+                        terminal = await Terminal().start_command(argv)
+                    else:
+                        lab = await Lab().start(3)
+                        lab.tmux('respawn-pane', '-k', '-t', '$0:', shlex.join(argv))
+                        if route == 'tmux':
+                            terminal = await Terminal().start_command([
+                                '/opt/homebrew/bin/tmux', '-u', '-L', lab.info['socket'], 'attach-session', '-t', '$0'])
+                        else:
+                            terminal = await lab.terminal()
+                            await until(lambda: lab.owner.counts['attached'] == 1)
+                    await until(lambda: (folder / 'ready').exists())
+                    # Observe tmux forwarding bracketed mode before sending.
+                    await until(lambda: b'\x1b[?2004h' in terminal.output)
+                    written = await asyncio.wait_for(terminal.write_exact(frame, 4096), 30)
+                    await until(lambda: (folder / 'receipt.json').exists(), timeout=30)
+                    received = json.loads((folder / 'receipt.json').read_text())
+                    self.assertEqual(written, expected)
+                    self.assertEqual(received, expected)
+                    self.assertEqual((folder / 'received.bin').read_bytes(), frame)
+                    receipts.append(dict(route=route, source=expected, pty_accepted=written, receiver=received))
+                finally:
+                    if terminal and route != 'ssh': await terminal.close()
+                    if lab: await lab.close()
+        (run / 'receipts.json').write_text(json.dumps(receipts, indent=2) + '\n')
+
     async def test_ssh_lab_owns_remote_home_and_startup_environment(self):
         lab = await Lab().start(3)
         try:
@@ -361,10 +445,61 @@ class PanePoolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             scheduler.cancel(); await asyncio.gather(scheduler,return_exceptions=True)
 
+    async def test_foreground_lane_isolates_visible_panes_from_shared_masters(self):
+        lab = await Lab().start(10)
+        try:
+            shared = await Terminal().start(lab.owner, lab.request(priority='batch'))
+            lab.terminals.append(shared)
+            await until(lambda: lab.owner.counts['attached'] == 1)
+
+            fg_requests = []
+            for _ in range(5):
+                req = lab.request(priority='user')
+                req['lane'] = 'foreground'
+                fg_requests.append(req)
+            fg_terminals = await asyncio.gather(*(Terminal().start(lab.owner, req) for req in fg_requests))
+            lab.terminals.extend(fg_terminals)
+            await until(lambda: lab.owner.counts['attached'] == 6)
+
+            lanes = [m.lane for m in lab.owner.masters]
+            self.assertEqual(lanes.count('shared'), 1)
+            self.assertEqual(lanes.count('foreground'), 2)  # 5 foreground panes > FOREGROUND_MASTER_CAP (4)
+            fg_counts = sorted(len(m.leases) for m in lab.owner.masters if m.lane == 'foreground')
+            self.assertEqual(fg_counts, [1, 4])
+
+            for terminal in reversed([shared] + list(fg_terminals)):
+                self.assertEqual(await terminal.detach(), 0)
+            await until(lambda: not lab.owner.masters)
+        finally:
+            await lab.close()
+
+    async def test_draining_owner_reclaims_master_after_abrupt_passenger_kill(self):
+        lab = await Lab().start(4)
+        try:
+            terminal = await lab.terminal()
+            await until(lambda: lab.owner.counts['attached'] == 1)
+            ssh_pid = lab.owner.masters[0].leases[terminal.viewer]['pid']
+            # Simulate app exit tearing down the PTY (SIGHUP to ssh, abrupt loss of passenger IPC).
+            terminal.process.kill()
+            await terminal.process.wait()
+            os.kill(ssh_pid, signal.SIGHUP)
+            await until(lambda: lab.owner.counts['uncertain'] == 1)
+            await asyncio.wait_for(lab.owner.drain(), 8)
+            self.assertEqual(lab.owner.masters, [])
+            self.assertEqual(lab.owner.counts['masters_reaped'], 1)
+        finally:
+            await lab.close()
+
 
 class FeedbackTests(unittest.TestCase):
     def test_established_pane_keepalive_contract_is_preserved(self):
         self.assertEqual((pool.ALIVE_INTERVAL, pool.ALIVE_COUNT, pool.CONNECT_SECONDS), (15, 4, 8))
+
+    def test_transport_options_enable_compression_and_expedited_qos(self):
+        owner = pool.Pool(Path('/tmp'), lambda _: {})
+        opts = owner.options('/tmp/m123')
+        self.assertIn('Compression=yes', opts)
+        self.assertIn('IPQoS=ef', opts)
 
 
     def test_only_exact_supported_feedback_can_authorize_retry(self):
@@ -376,3 +511,17 @@ class FeedbackTests(unittest.TestCase):
         with self.assertRaises(pool.PoolError): feedback.line('debug1: mux_client_request_session: master session id: 2')
         for raw in ('', 'The following connections are open:\n  unknown', 'The following connections are open:\n  #2 forwarded-tcpip (t4 [session] arbitrary)'):
             with self.assertRaises(pool.PoolError): pool.parse_channels(raw)
+
+    def test_openssh_versions_and_channel_xtypes_across_releases(self):
+        for banner in ('OpenSSH_9.8p1, LibreSSL 3.3.6', 'OpenSSH_10.3p1, LibreSSL 3.3.6', 'OpenSSH_10.5p1, LibreSSL 3.3.6', 'OpenSSH_11.2p1, OpenSSL 3.4.0'):
+            self.assertTrue(pool.supported_openssh_version(banner), banner)
+        for banner in ('', 'Dropbear_2025.86', 'OpenSSH_9.7p1, LibreSSL 3.3.6', 'OpenSSH_8.9p1 Ubuntu'):
+            self.assertFalse(pool.supported_openssh_version(banner), banner)
+        raw = '\n'.join([
+            'The following connections are open:',
+            '  #1 mux-control (t16 [mux-control] nr0 m0 i0/0 o0/0 fd 5/5/-1)',
+            '  #2 client-session (t4 [session] r0 nm0 i3/0 o0/0 fd -1/7/8)',
+            '  #3 client-session (t4 [session:command] r0 nm0 i3/0 o0/0 fd -1/9/10)',
+            '  #4 mux-control (t20 [mux-control] nr0 m0 i0/0 o0/0 fd 6/6/-1)',
+        ])
+        self.assertEqual(pool.parse_channels(raw), ({2, 3}, 2))

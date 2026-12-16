@@ -50,7 +50,7 @@ struct HolyMannaBoardRenderSmokeTests {
                 exitCode: 0
             )
         }
-        let store = HolyMannaBoardModeStore(client: client, digestService: RenderDigestStub())
+        let store = HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, digestService: RenderDigestStub())
         store.present(context: .init(boardRoot: "/srv/render", remoteHost: "render@example.com"))
         for _ in 0 ..< 400 where store.state == nil {
             try await Task.sleep(nanoseconds: 5_000_000)
@@ -135,7 +135,7 @@ private actor RenderDigestStub: HolyMannaBoardDigesting {
             .init(
                 itemID: item.id,
                 digest: item.digest ?? "Render \(item.titlePlain)",
-                summary: item.summary ?? "We're rebuilding the native board so it reads like the web cockpit: one ledger, an inspector, the estate table. Done means Erik's side-by-side pass finds no delta that matters.",
+                summary: item.summary ?? "We're rebuilding the native board so it reads like the web cockpit: one ledger, an inspector, the estate table. Done means the operator's side-by-side pass finds no delta that matters.",
                 contentHash: HolyMannaBoardDigestService.contentHash(for: item),
                 model: "render-stub",
                 wasCached: true
@@ -197,7 +197,7 @@ private enum RenderFixtures {
         {"name": "fritsch-food", "root": "/srv/fritsch-food", "exists": false, "total": 0, "status_counts": {}, "dreams": 0, "decisions": 0, "drift_count": 0, "drift_generated_at": null, "latest_update": null, "coord": {"attention": {}, "needs_you": 0, "working": 0, "here": 7, "gone": 0}, "slug": "fritsch-food", "url": "/fritsch-food"}
       ],
       "count": 4,
-      "registry": "/Users/erik/.agent-do/manna/serve/boards.json",
+      "registry": "/Users/operator/.agent-do/manna/serve/boards.json",
       "totals": {"needs_you": 2, "working": 1, "here": 41},
       "building": 0
     }
@@ -229,7 +229,7 @@ private enum RenderFixtures {
           "created_at": "2026-08-22T19:26:00Z", "updated_at": "2026-08-22T19:42:00Z",
           "track": "mn-track01", "track_title": "TRACK: Agentic Work OS",
           "prompt": ".handoff/mn-cbaf37-research-audit-landed-stage-0.md", "handoff_digest": null, "handoff_exists": true,
-          "source": "Erik conversation 2026-08-22; supersedes the unexecuted pre-Stage-0 research prompt"
+          "source": "the operator conversation 2026-08-22; supersedes the unexecuted pre-Stage-0 research prompt"
         }
         """
     }

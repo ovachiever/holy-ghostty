@@ -14,7 +14,7 @@ final class HolyCoordWakeLedgerFixture: HolyCoordWakeLedger, @unchecked Sendable
     let canonical: String
     private let lock = NSLock()
     var listings: [HolyCoordWakeDemandList] = []
-    var hostName: String? = "Eriks-Mac-Studio.local"
+    var hostName: String? = "Alpha-Mac-Studio.local"
     var listError: (any Error)?
     /// nil omits the listing's `consumer` record altogether.
     var listedConsumer: String?
@@ -145,7 +145,7 @@ final class HolyCoordWakeTransportFixture: HolyCoordWakeTransport, @unchecked Se
 struct HolyCoordWakeConsumerTests {
     nonisolated static let harnessID = "fb3764c3-3308-4e1c-ae86-b69bb5d41cc6"
     nonisolated static let now = Date(timeIntervalSince1970: 1_800_000_000)
-    nonisolated static let board = "/Users/erik/Custom-Coding/holy-ghostty"
+    nonisolated static let board = "/Users/operator/Custom-Coding/holy-ghostty"
     nonisolated static let mine = HolyCoordWakeLedgerFixture.canonical
 
     /// The real `demands-wanted` payload re-addressed to the roster session under test.
@@ -189,7 +189,7 @@ struct HolyCoordWakeConsumerTests {
 
     static func consumer(ledger: HolyCoordWakeLedgerFixture, transport: HolyCoordWakeTransportFixture,
                          journal: HolyCoordWakeMemoryJournal = .init(), facts: HolyCoordWakeSessionFacts) -> HolyCoordWakeConsumer {
-        .init(ledger: ledger, transport: transport, journal: journal, deliveryHostNames: ["Eriks-Mac-Studio.local"],
+        .init(ledger: ledger, transport: transport, journal: journal, deliveryHostNames: ["Alpha-Mac-Studio.local"],
               now: { now }, facts: { [facts] })
     }
 
@@ -240,7 +240,7 @@ struct HolyCoordWakeConsumerTests {
         let status = try #require(consumer.status(for: facts.sessionID))
         #expect(status.phase == .submitted && status.requestID == "wrq-1" && status.assignmentID == "mn-13754c")
         // A socket write is all that is claimed: nothing says the runtime or the agent read it.
-        #expect(status.reason == "written to the worker's inbox; awaiting the worker's own acknowledgment")
+        #expect(status.reason == "submitted to the worker's runtime; awaiting the worker's own acknowledgment")
         #expect(!Mirror(reflecting: status).children.contains { $0.label?.lowercased().contains("delivered") == true })
 
         // The ledger now shows the request submitted. Nothing else is sent or
@@ -271,7 +271,7 @@ struct HolyCoordWakeConsumerTests {
         var facts = Self.facts(lifecycle: .working, age: 30, reason: "tool-complete")
         let factsBox = HolyCoordWakeFactsBox(facts)
         let consumer = HolyCoordWakeConsumer(ledger: ledger, transport: transport, journal: HolyCoordWakeMemoryJournal(),
-                                             deliveryHostNames: ["Eriks-Mac-Studio.local"], now: { Self.now },
+                                             deliveryHostNames: ["Alpha-Mac-Studio.local"], now: { Self.now },
                                              facts: { [factsBox.value] })
         await consumer.pollOnce()
         #expect(ledger.verbs == ["list", "role", "request", "waiting"])
@@ -563,7 +563,7 @@ struct HolyCoordWakeConsumerTests {
 
     @Test func aRequestMadeUnderAnEarlierIdentityStaysFencedUntilEvidenceSettlesIt() async throws {
         let facts = Self.facts()
-        let legacy = "session-holyeriksmac"  // what Coord made of `holy:<hostname>` on both machines
+        let legacy = "session-holyalphamac"  // what Coord made of `holy:<hostname>` on both machines
         let journal = HolyCoordWakeMemoryJournal(entries: [try Self.entry(.dispatchRecorded, consumer: legacy)])
         // While the earlier identity still reads active, its request is not this consumer's to touch.
         let live = HolyCoordWakeLedgerFixture()

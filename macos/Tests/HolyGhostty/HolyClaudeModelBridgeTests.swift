@@ -248,147 +248,47 @@ struct HolyClaudeModelBridgeTests {
     }
 
     @Test func generatedHelperPublishesPaneScopedTmuxLabel() throws {
-        guard let tmuxPath = loginShellOutput("command -v tmux"), !tmuxPath.isEmpty else {
-            return
-        }
+        let fixture = try HolyHostStateTestFixture(runtime: "claude")
+        defer { fixture.stop() }
+        try fixture.create()
+        let settingsURL = fixture.root.appendingPathComponent(".claude/settings.json")
+        let helperURL = fixture.root.appendingPathComponent("Holy/claude-model-statusline.sh")
+        let lateHelperURL = fixture.root.appendingPathComponent("late-statusline.sh")
+        _ = try HolyClaudeModelBridge.installIfSafe(settingsURL: settingsURL, helperURL: helperURL)
+        try Data(HolyClaudeModelBridge.helperScript.utf8).write(to: lateHelperURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lateHelperURL.path)
+        #expect(HolyClaudeModelBridge.setTmuxPublishingEnabled(true, socketName: fixture.socket))
+        let model = #"{"session_id":"fixture-conversation","model":{"display_name":"Opus 4.8"},"effort":{"level":"max"}}"#
+        try fixture.nativeHelper(helperURL, json: model)
+        #expect(try fixture.option("@holy_model_label") == "Opus 4.8 · max")
+        #expect(try fixture.option("@holy_model_source") == "claude")
 
-        let root = temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let settingsURL = root.appendingPathComponent(".claude/settings.json")
-        let helperURL = root.appendingPathComponent("Holy/claude-model-statusline.sh")
-        let lateHelperURL = root.appendingPathComponent("late-claude-model-statusline.sh")
-        _ = try HolyClaudeModelBridge.installIfSafe(
-            settingsURL: settingsURL,
-            helperURL: helperURL
-        )
-        try Data(HolyClaudeModelBridge.helperScript.utf8).write(
-            to: lateHelperURL,
-            options: .atomic
-        )
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o700],
-            ofItemAtPath: lateHelperURL.path
-        )
-
-        let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let socketName = "holy-claude-model-\(suffix)"
-        let sessionName = "claude-\(suffix)"
-        #expect(runLoginShell("tmux -L \(socketName) new-session -d -s \(sessionName)") == 0)
-        defer {
-            _ = runLoginShell("tmux -L \(socketName) kill-server >/dev/null 2>&1 || true")
-        }
-        let paneID = try #require(
-            loginShellOutput("tmux -L \(socketName) display-message -p -t \(sessionName) '#{pane_id}'")
-        )
-        let socketPath = try #require(
-            loginShellOutput("tmux -L \(socketName) display-message -p -t \(sessionName) '#{socket_path}'")
-        )
+        // An external process borrowing a real pane cannot repaint its label.
         var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = URL(fileURLWithPath: tmuxPath).deletingLastPathComponent().path
-            + ":/usr/bin:/bin"
-        environment["TMUX"] = "\(socketPath),0,0"
-        environment["TMUX_PANE"] = paneID
-        #expect(
-            HolyClaudeModelBridge.setTmuxPublishingEnabled(
-                true,
-                socketName: socketName
-            )
-        )
+        environment["TMUX"] = try fixture.tmux(["display-message", "-p", "-t", "fixture", "#{socket_path},#{pid},0"])
+        environment["TMUX_PANE"] = try fixture.option("pane_id")
+        _ = try runHelper(helperURL, json: model.replacingOccurrences(of: "Opus 4.8", with: "FOREIGN"), environment: environment)
+        #expect(try fixture.option("@holy_model_label") == "Opus 4.8 · max")
 
-        _ = try runHelper(
-            helperURL,
-            json: #"{"model":{"display_name":"Opus 4.8"},"effort":{"level":"max"}}"#,
-            environment: environment
-        )
-
-        #expect(
-            loginShellOutput(
-                "tmux -L \(socketName) show-options -pqv -t \(sessionName) @holy_model_label"
-            ) == "Opus 4.8 · max"
-        )
-
-        _ = try runHelper(
-            helperURL,
-            json: #"{"hook_event_name":"SessionEnd","reason":"prompt_input_exit"}"#,
-            environment: environment
-        )
-        #expect(
-            loginShellOutput(
-                "tmux -L \(socketName) display-message -p -t \(sessionName) '#{@holy_model_label}|#{@holy_model_source}'"
-            ) == "|"
-        )
-        #expect(
-            loginShellOutput(
-                "tmux -L \(socketName) show-options -gqv @holy_claude_model_enabled"
-            ) == "on"
-        )
-
-        // Republish so Disable still exercises owned-label cleanup in the
-        // same integration test after the normal Claude-exit path.
-        _ = try runHelper(
-            helperURL,
-            json: #"{"model":{"display_name":"Opus 4.8"},"effort":{"level":"max"}}"#,
-            environment: environment
-        )
-        #expect(
-            loginShellOutput(
-                "tmux -L \(socketName) show-options -pqv -t \(sessionName) @holy_model_label"
-            ) == "Opus 4.8 · max"
-        )
-        #expect(
-            loginShellOutput(
-                "tmux -L \(socketName) show-options -pqv -t \(sessionName) @holy_model_source"
-            ) == "claude"
-        )
-
-        var launchSpec = HolySessionLaunchSpec.interactiveTmuxShell()
-        launchSpec.tmux = .init(
-            socketName: socketName,
-            sessionName: sessionName,
-            createIfMissing: false
-        )
-        let appYield = try #require(
-            HolyTmuxModelLabelUpdateCommand.command(for: launchSpec, label: nil)
-        )
+        let appYield = try #require(HolyTmuxModelLabelUpdateCommand.command(for: fixture.spec, label: nil))
         #expect(appYield.run())
-        #expect(
-            loginShellOutput(
-                "tmux -L \(socketName) show-options -pqv -t \(sessionName) @holy_model_label"
-            ) == "Opus 4.8 · max"
-        )
-
-        #expect(
-            try HolyClaudeModelBridge.deactivateIfOwned(
-                settingsURL: settingsURL,
-                helperURL: helperURL,
-                socketName: socketName
-            ) == .removed
-        )
-        #expect(
-            loginShellOutput(
-                "tmux -L \(socketName) display-message -p -t \(sessionName) '#{@holy_model_label}|#{@holy_model_source}'"
-            ) == "|"
-        )
-        #expect(
-            loginShellOutput(
-                "tmux -L \(socketName) show-options -gqv @holy_claude_model_enabled"
-            ) == "off"
-        )
+        let appWrite = try #require(HolyTmuxModelLabelUpdateCommand.command(for: fixture.spec, label: "STALE FOOTER"))
+        #expect(appWrite.run())
+        #expect(try fixture.option("@holy_model_label") == "Opus 4.8 · max")
+        try fixture.nativeHelper(helperURL, json: #"{"session_id":"fixture-conversation","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}"#)
+        #expect(try fixture.option("@holy_model_label").isEmpty)
+        #expect(try fixture.option("@holy_model_source").isEmpty)
+        try fixture.nativeHelper(helperURL, json: model)
+        #expect(try fixture.option("@holy_model_label") == "Opus 4.8 · max")
+        #expect(try HolyClaudeModelBridge.deactivateIfOwned(settingsURL: settingsURL,
+            helperURL: helperURL, socketName: fixture.socket) == .removed)
+        #expect(try fixture.option("@holy_model_label").isEmpty)
         #expect((try readJSON(at: settingsURL))["statusLine"] == nil)
         #expect(!FileManager.default.fileExists(atPath: helperURL.path))
-
-        // A helper invocation that reaches tmux after Disable's cleanup must
-        // observe the server-side gate and remain unable to restore its label.
-        _ = try runHelper(
-            lateHelperURL,
-            json: #"{"model":{"display_name":"Opus 4.8"},"effort":{"level":"max"}}"#,
-            environment: environment
-        )
-        #expect(
-            loginShellOutput(
-                "tmux -L \(socketName) display-message -p -t \(sessionName) '#{@holy_model_label}|#{@holy_model_source}'"
-            ) == "|"
-        )
+        // A delayed helper must respect the server-side Disable gate.
+        try fixture.nativeHelper(lateHelperURL, json: model)
+        #expect(try fixture.option("@holy_model_label").isEmpty)
+        #expect(try fixture.option("@holy_model_source").isEmpty)
     }
 
     private func temporaryDirectory() -> URL {

@@ -1,9 +1,33 @@
 import Darwin
 import Foundation
 
+/// How the previous run of the app ended, decided from the liveness ledger
+/// and the kernel — never from what an archive row happens to say.
+enum HolyRestoreShutdownKind: String, Codable, Equatable, Sendable {
+    /// The boot identity changed: a kernel panic, a power loss, or a
+    /// deliberate restart. Every local tmux session died with the machine.
+    case reboot
+    /// Same boot, and the app recorded its own orderly exit. tmux survived
+    /// the app; sessions still there are live, not interrupted.
+    case cleanQuit
+    /// Same boot, no orderly exit on record: the installer's kill, an app
+    /// crash, or a force quit. tmux normally survived; anything missing now
+    /// was lost somewhere the app could not watch.
+    case appRelaunch
+
+    var displayName: String {
+        switch self {
+        case .reboot: return "rebooted"
+        case .cleanQuit: return "quit cleanly"
+        case .appRelaunch: return "app relaunched without a clean quit"
+        }
+    }
+}
+
 /// What the app last knew to be live, and under which boot. Written whenever
-/// the roster's membership changes and again at an orderly quit; read once
-/// at the next launch to decide what the last shutdown interrupted.
+/// the roster's membership or the detached set changes and again at an
+/// orderly quit; read once at the next launch to decide what the last
+/// shutdown interrupted.
 ///
 /// This is the record that the 2026-09-26 panic showed the archive rows
 /// cannot be: a row's `recoveryBootBatchID` says which sweep last archived
@@ -26,7 +50,13 @@ struct HolyRestoreLivenessLedger: Codable, Equatable, Sendable {
     /// The boot the app was running under when this ledger was written.
     var boot: HolyBootIdentity
     var recordedAt: Date
+    /// Sessions attached to the roster.
     var liveSessions: [LiveSession]
+    /// Local tmux sessions the user detached from the window (Clear, Detach)
+    /// while tmux kept running them. Never a session that was killed. Without
+    /// these, a server that died after Clear left no record of what it took
+    /// down (2026-12-15: 64 sessions).
+    var detachedLiveSessions: [LiveSession]
     /// Set only by an orderly quit (`applicationWillTerminate`). An installer
     /// kill, a crash, or a panic leaves it nil.
     var cleanExitAt: Date?
@@ -34,19 +64,27 @@ struct HolyRestoreLivenessLedger: Codable, Equatable, Sendable {
     /// across relaunches inside one boot so a clean quit never promotes an
     /// older group to "interrupted by the last shutdown".
     var lastInterruptionBatchID: UUID?
+    var lastInterruptionKind: HolyRestoreShutdownKind?
+    var lastInterruptionBoot: HolyBootIdentity?
 
     init(
         boot: HolyBootIdentity,
         recordedAt: Date,
         liveSessions: [LiveSession],
+        detachedLiveSessions: [LiveSession] = [],
         cleanExitAt: Date? = nil,
-        lastInterruptionBatchID: UUID? = nil
+        lastInterruptionBatchID: UUID? = nil,
+        lastInterruptionKind: HolyRestoreShutdownKind? = nil,
+        lastInterruptionBoot: HolyBootIdentity? = nil
     ) {
         self.boot = boot
         self.recordedAt = recordedAt
         self.liveSessions = liveSessions
+        self.detachedLiveSessions = detachedLiveSessions
         self.cleanExitAt = cleanExitAt
         self.lastInterruptionBatchID = lastInterruptionBatchID
+        self.lastInterruptionKind = lastInterruptionKind
+        self.lastInterruptionBoot = lastInterruptionBoot
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -54,8 +92,11 @@ struct HolyRestoreLivenessLedger: Codable, Equatable, Sendable {
         case boot
         case recordedAt
         case liveSessions
+        case detachedLiveSessions
         case cleanExitAt
         case lastInterruptionBatchID
+        case lastInterruptionKind
+        case lastInterruptionBoot
     }
 
     init(from decoder: Decoder) throws {
@@ -64,8 +105,24 @@ struct HolyRestoreLivenessLedger: Codable, Equatable, Sendable {
         boot = try container.decode(HolyBootIdentity.self, forKey: .boot)
         recordedAt = try container.decode(Date.self, forKey: .recordedAt)
         liveSessions = try container.decodeIfPresent([LiveSession].self, forKey: .liveSessions) ?? []
+        detachedLiveSessions = try container.decodeIfPresent([LiveSession].self, forKey: .detachedLiveSessions) ?? []
         cleanExitAt = try container.decodeIfPresent(Date.self, forKey: .cleanExitAt)
         lastInterruptionBatchID = try container.decodeIfPresent(UUID.self, forKey: .lastInterruptionBatchID)
+        lastInterruptionKind = try container.decodeIfPresent(HolyRestoreShutdownKind.self, forKey: .lastInterruptionKind)
+        lastInterruptionBoot = try container.decodeIfPresent(HolyBootIdentity.self, forKey: .lastInterruptionBoot)
+    }
+
+    /// How the run that wrote this ledger ended, seen from `currentBoot`.
+    func shutdownKind(currentBoot: HolyBootIdentity) -> HolyRestoreShutdownKind {
+        if boot.isKnown, currentBoot.isKnown, !currentBoot.isSameBoot(as: boot) { return .reboot }
+        return cleanExitAt != nil ? .cleanQuit : .appRelaunch
+    }
+
+    /// Every session that was running on this Mac's tmux when the ledger was
+    /// written: the roster's rows first, then the detached ones, each once.
+    var localSessionsLiveAtExit: [LiveSession] {
+        var seen: Set<UUID> = []
+        return (liveSessions + detachedLiveSessions).filter { $0.isLocal && seen.insert($0.sourceSessionID).inserted }
     }
 }
 

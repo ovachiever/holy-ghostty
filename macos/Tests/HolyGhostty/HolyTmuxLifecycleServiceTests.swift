@@ -57,7 +57,8 @@ private struct IsolatedTmuxServer {
     }
 
     func destroy() {
-        runLifecycleTestShell("tmux -L \(socketName) kill-server >/dev/null 2>&1 || true")
+        // tmux leaves the socket file behind.
+        runLifecycleTestShell("tmux -L \(socketName) kill-server >/dev/null 2>&1; rm -f /tmp/tmux-$(id -u)/\(socketName)")
     }
 
     func identity(for sessionName: String) throws -> HolyTmuxLiveIdentity {
@@ -159,9 +160,24 @@ struct HolyTmuxLifecycleServiceTests {
         #expect(posix.contains("Resource temporarily unavailable"))
     }
 
+    /// The launchd-hosted server starts with `-D`, so it is alive and empty
+    /// until its first session. A concurrent Restore row probing then must
+    /// read absence, not uncertainty.
+    @Test(.enabled(if: tmuxAvailableForLifecycleServiceTests))
+    func liveServerWithNoSessionsProvesAbsence() async throws {
+        let server = IsolatedTmuxServer()
+        defer { server.destroy() }
+        try #require(server.createSession("lane"))
+        try #require(runLifecycleTestShell("tmux -L \(server.socketName) set-option -s exit-empty off") == 0)
+        server.killSessionOutOfBand("lane")
+        try #require(runLifecycleTestShell("tmux -L \(server.socketName) list-sessions") == 0)
+        let identity = try server.identity(for: "lane")
+        #expect(await HolyTmuxLifecycleService.verifyLiveIdentity(identity) == .absent)
+    }
+
     @Test func remoteLifecycleCannotUseTheLegacyShellRenderer() throws {
         let identity = try #require(HolyTmuxLiveIdentity(
-            transport: .init(kind: .ssh, hostLabel: "Remote", sshDestination: "erik@example-host"),
+            transport: .init(kind: .ssh, hostLabel: "Remote", sshDestination: "operator@example-host"),
             socketName: "holy",
             sessionName: "demo"
         ))

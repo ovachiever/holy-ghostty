@@ -8,7 +8,7 @@ import Testing
 // mn-8993cd. Two Command-clicks, one failure.
 //
 // 2026-11-03: `mn-9b4359`, cited in an agent-do conversation, opened the
-// Board on `Custom-Coding via eriks-mac-studio-1` with "Storage not
+// Board on `Custom-Coding via alpha-mac-studio-1` with "Storage not
 // initialized". The session had been created at the umbrella and moved into
 // agent-do; Host Link's census reported the creation register in place of
 // the live pane path, so the link started from a directory with no board.
@@ -288,7 +288,7 @@ private func isBoardRead(_ invocation: HolyMannaProcessInvocation) -> Bool {
     client: HolyMannaBoardClient,
     launcher: (@MainActor (HolySessionLaunchSpec) throws -> UUID)? = nil
 ) -> HolyMannaBoardModeStore {
-    HolyMannaBoardModeStore(client: client, workerLauncher: launcher,
+    HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, workerLauncher: launcher,
                            workerExecutableResolver: .init { _, _ in "/synthetic/codex" },
                            workerDirectoryProbe: .init { _, _ in true }, prewarmer: RoutingPrewarmer())
 }
@@ -714,18 +714,23 @@ struct HolyMannaBoardLinkDestinationTests {
         let registry = directory.appendingPathComponent("registry/manna/serve")
         try FileManager.default.createDirectory(at: registry, withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: ["boards": boards]).write(to: registry.appendingPathComponent("boards.json"))
-        let client = HolyMannaBoardClient(identityStore: .init(fileURL: directory.appendingPathComponent("actor.json"))) { invocation, timeout in
-            let isolated = HolyMannaProcessInvocation(
-                executablePath: invocation.executablePath, arguments: invocation.arguments,
-                currentDirectoryPath: invocation.currentDirectoryPath,
-                environment: invocation.environment.merging(["AGENT_DO_HOME": directory.appendingPathComponent("registry").path]) { _, new in new },
-                stdin: invocation.stdin, displayCommand: invocation.displayCommand
-            )
-            let began = ContinuousClock.now
-            let reply = try await HolyMannaProcessRunner.run(isolated, timeout)
-            print("MN705D1F real command \(invocation.displayCommand) elapsed=\(began.duration(to: .now)) exit=\(reply.exitCode)")
-            return reply
-        }
+        // This runner executes the command, so it asks for the real agent-do.
+        let client = HolyMannaBoardClient(
+            identityStore: .init(fileURL: directory.appendingPathComponent("actor.json")),
+            locateBinary: { await HolyBoardExecutableResolver.agentDo.binaryPath() },
+            runner: { invocation, timeout in
+                let isolated = HolyMannaProcessInvocation(
+                    executablePath: invocation.executablePath, arguments: invocation.arguments,
+                    currentDirectoryPath: invocation.currentDirectoryPath,
+                    environment: invocation.environment.merging(["AGENT_DO_HOME": directory.appendingPathComponent("registry").path]) { _, new in new },
+                    stdin: invocation.stdin, displayCommand: invocation.displayCommand
+                )
+                let began = ContinuousClock.now
+                let reply = try await HolyMannaProcessRunner.run(isolated, timeout)
+                print("MN705D1F real command \(invocation.displayCommand) elapsed=\(began.duration(to: .now)) exit=\(reply.exitCode)")
+                return reply
+            }
+        )
         let store = routingStore(client: client)
         defer { store.dismiss() }
         let start = ContinuousClock.now
@@ -759,8 +764,118 @@ struct HolyMannaBoardLinkDestinationTests {
         #expect(store.context.boardRoot != origin && store.selectedItemID == id && title?.isEmpty == false)
         for _ in 0..<3_000 where store.isResolvingItemLink { try await Task.sleep(for: .milliseconds(5)) }
         try #require(!store.isResolvingItemLink)
+        let fullDetailElapsed = start.duration(to: .now)
         #expect(store.selectedItem?.id == id)
-        print("MN705D1F LIVE full-detail load: \(start.duration(to: .now))")
+        print("MN705D1F LIVE full-detail load: \(fullDetailElapsed)")
+        #expect(fullDetailElapsed < .seconds(2))
+
+        let warmStart = ContinuousClock.now
+        store.openItemLink(id, from: .init(boardRoot: origin, remoteHost: nil))
+        try await eventually("warm cached board renders item immediately") { store.selectedItem?.id == id }
+        let warmElapsed = warmStart.duration(to: .now)
+        print("MN962CC2 LIVE warm cached item render: \(warmElapsed)")
+        #expect(warmElapsed < .milliseconds(250))
+        for _ in 0..<1_000 where store.isResolvingItemLink { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(!store.isResolvingItemLink)
+    }
+
+    @Test(arguments: [Optional<String>.none, "builder@example.com"]) @MainActor
+    func commandClickUsesFastModeAndRendersWarmCacheImmediately(remoteHost: String?) async throws {
+        let secondID = "mn-feedbe"
+        let estate = LinkHost([ownerRoot: .board(ids: [citedID, secondID])])
+        let store = routingStore(client: estate.client)
+        defer { store.dismiss() }
+
+        store.openItemLink(citedID, from: .init(boardRoot: wrongRoot, remoteHost: remoteHost))
+        try await settled(store)
+        #expect(store.selectedItem?.id == citedID)
+        #expect(!store.isCoordinationLoaded)
+
+        let firstCalls = await estate.calls
+        let firstStateCall = try #require(firstCalls.last)
+        if remoteHost == nil {
+            #expect(firstStateCall.environment["MANNA_STATE_LIVE_DRIFT"] == "0")
+            #expect(firstStateCall.environment["MANNA_STATE_AGENT_DO"] == "none")
+        } else {
+            #expect(firstStateCall.remoteOperation?.kind == .boardState)
+            #expect(firstStateCall.remoteOperation?.arguments == ["directory": ownerRoot, "mode": "fast"])
+        }
+
+        let holdRefresh = await estate.holdStateRead(2, of: ownerRoot)
+        defer { holdRefresh.open() }
+        store.openItemLink(secondID, from: .init(boardRoot: wrongRoot, remoteHost: remoteHost))
+        try await eventually("warm cache renders full item while background refresh is held") {
+            store.state?.root == ownerRoot && store.selectedItem?.id == secondID
+        }
+        #expect(store.linkDestination == nil)
+        holdRefresh.open()
+        try await settled(store)
+        #expect(store.selectedItem?.id == secondID)
+    }
+
+    @Test @MainActor func coordinationTabHydratesFullStateAndFastHopPreservesWarmPeers() async throws {
+        let secondID = "mn-feedbe"
+        actor ModeAwareRunner {
+            var invocations: [HolyMannaProcessInvocation] = []
+            func record(_ invocation: HolyMannaProcessInvocation) -> Int {
+                invocations.append(invocation)
+                return invocations.count
+            }
+        }
+        let recorder = ModeAwareRunner()
+        let identity = HolyMannaActorIdentityStore(fileURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("holy-fast-coord-\(UUID()).json"))
+        let client = HolyMannaBoardClient(identityStore: identity) { invocation, _ in
+            _ = await recorder.record(invocation)
+            if invocation.arguments.prefix(2) == ["manna", "locate"] {
+                let id = invocation.arguments[2]
+                return .init(stdout: try linkJSON([
+                    "success": true, "id": id, "examined": 1, "unreadable": [], "absent": [],
+                    "matches": [["name": "owner", "slug": "owner", "root": ownerRoot,
+                                 "type": "item", "status": "open", "title": "work " + id]]
+                ]), stderr: "", exitCode: 0)
+            }
+            let isFast = invocation.environment["MANNA_STATE_AGENT_DO"] == "none"
+            let items: [[String: Any]] = [citedID, secondID].map { id in
+                ["id": id, "title": "work \(id)", "title_plain": "work \(id)", "status": "open",
+                 "effective": "ready", "kind": "item", "decision": false,
+                 "blocked_by": [], "blockers": [], "dependents": [], "commits": [],
+                 "prompt": ".handoff/\(id).md", "handoff_digest": "sha256:synthetic", "handoff_exists": true]
+            }
+            let peers: [[String: Any]] = isFast ? [] : [[
+                "agent_id": "session-live-1", "status": "active", "attention": "working",
+                "goal": "building", "paths": [], "holding": []
+            ]]
+            return .init(stdout: try linkJSON([
+                "success": true, "generated_at": "now", "name": "owner", "root": ownerRoot,
+                "total": 2, "counts": [:], "status_counts": [:],
+                "now": [], "next": items, "dreams": [], "waves": [], "decisions": [], "tracks": [],
+                "peers": peers, "attention": isFast ? [:] : ["working": 1], "coord": [:], "board": [:], "all": items,
+                "drift": ["present": false, "count": 0, "kinds": [:], "findings": []],
+                "git": ["dirty_paths": 0, "is_repo": true]
+            ]), stderr: "", exitCode: 0)
+        }
+        let store = routingStore(client: client)
+        defer { store.dismiss() }
+
+        store.openItemLink(citedID, from: .init(boardRoot: wrongRoot, remoteHost: nil))
+        try await settled(store)
+        #expect(!store.isCoordinationLoaded)
+        #expect(store.state?.peers.isEmpty == true)
+
+        store.selectSheet(.coordination)
+        try await eventually("coordination sheet hydrates full state") {
+            store.isCoordinationLoaded && store.state?.peers.count == 1
+        }
+        let fullCall = try #require(await recorder.invocations.last)
+        #expect(fullCall.environment["MANNA_STATE_LIVE_DRIFT"] == "0")
+        #expect(fullCall.environment["MANNA_STATE_AGENT_DO"] == nil)
+
+        store.openItemLink(secondID, from: .init(boardRoot: wrongRoot, remoteHost: nil))
+        try await settled(store)
+        #expect(store.selectedItem?.id == secondID)
+        #expect(store.isCoordinationLoaded)
+        #expect(store.state?.peers.map(\.agentID) == ["session-live-1"])
     }
 
 }

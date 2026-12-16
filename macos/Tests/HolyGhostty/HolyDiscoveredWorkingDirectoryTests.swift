@@ -3,7 +3,7 @@ import Testing
 @testable import Ghostty
 
 // mn-a7baaa. Receipt: session_events 985BC829 seq 167 recorded
-// "/Users/erik/Custom-Coding/⠸ Research Comprehensive App Security | Custom-Coding"
+// "/Users/operator/Custom-Coding/⠸ Research Comprehensive App Security | Custom-Coding"
 // as a session's working directory: discovery appended a Codex window title to
 // a generic pane directory, and HolySession wrote it into the launch spec.
 

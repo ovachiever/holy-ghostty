@@ -100,6 +100,12 @@ enum HolyRestoreExecutableSearch {
             "/opt/homebrew/bin/\(name)",        // homebrew (Apple Silicon)
             "/usr/local/bin/\(name)",           // homebrew (Intel) / manual
         ]
+        if name == "holy-shoggoth" {
+            if let resources = Bundle.main.resourceURL {
+                candidates.append(resources.appendingPathComponent("holy-shoggoth.py").path)
+            }
+            candidates.append("/Applications/Holy Ghostty.app/Contents/Resources/holy-shoggoth.py")
+        }
         return candidates
     }
 

@@ -3,12 +3,29 @@ import Testing
 @testable import Ghostty
 
 struct HolyConvergePlannerTests {
-    private let host = "ssh|erik@studio|holy"
+    @Test func mannaWorkersAreAdoptedWithoutHolyOptions() {
+        for socket in ["default", "holy"] {
+            let session = discovered("manna-worker-mn-a1b2c3-12345678")
+            #expect(session.hasHolyProvenance)
+            #expect(HolyConvergePlanner.canAdoptDiscovered(session, knownLaunchSpecs: []))
+            let host = "local|\(socket)"
+            let key = host + "|" + session.sessionName
+            #expect(HolyConvergePlanner.plan(roster: [], discovered: [.init(matchKey: key, hostKey: host, attachedClientCount: 0)],
+                reachableHostKeys: [host], discoveredAdoptionMatchKeys: [key]) == [.adoptDiscovered(matchKey: key)])
+        }
+        #expect(HolyDiscoveredTmuxSession.isMannaWorkerSessionName("  MANNA-WORKER-MN-A1B2C3  "))
+        for name in ["worker", "manna-worker-mn-a1b2c", "manna-worker-mn-a1b2c3-nothex", "manna-worker-mn-a1b2c3\nother"] {
+            #expect(!HolyDiscoveredTmuxSession.isMannaWorkerSessionName(name))
+            #expect(!HolyConvergePlanner.canAdoptDiscovered(discovered(name), knownLaunchSpecs: []))
+        }
+    }
+
+    private let host = "ssh|operator@studio|holy"
 
     private func roster(
         _ id: UUID,
         key: String?,
-        hostKey: String? = "ssh|erik@studio|holy",
+        hostKey: String? = "ssh|operator@studio|holy",
         exited: Bool = false
     ) -> HolyConvergeRosterEntry {
         HolyConvergeRosterEntry(sessionID: id, matchKey: key, hostKey: hostKey, localProcessExited: exited)
@@ -65,7 +82,7 @@ struct HolyConvergePlannerTests {
         let holy = discovered("holy-research")
         #expect(HolyConvergePlanner.canAdoptDiscovered(holy, knownLaunchSpecs: []))
         var known = HolySessionLaunchSpec.interactiveTmuxShell(title: "Research")
-        known.transport = .init(kind: .ssh, hostLabel: "Studio", sshDestination: "erik@studio")
+        known.transport = .init(kind: .ssh, hostLabel: "Studio", sshDestination: "operator@studio")
         known.tmux = .init(socketName: "holy", sessionName: nil, createIfMissing: false)
         #expect(!HolyConvergePlanner.canAdoptDiscovered(holy, knownLaunchSpecs: [known]))
         known.tmux?.sessionName = "different"
@@ -92,7 +109,7 @@ struct HolyConvergePlannerTests {
 
     private func discovered(_ name: String) -> HolyDiscoveredTmuxSession {
         .init(
-            hostID: UUID(), hostLabel: "Studio", hostDestination: "erik@studio", tmuxSocketName: "holy",
+            hostID: UUID(), hostLabel: "Studio", hostDestination: "operator@studio", tmuxSocketName: "holy",
             sessionName: name, title: "Research", runtimeRawValue: "codex", objective: nil,
             workingDirectory: "/work/research", bootstrapCommand: nil, taskTitle: nil, taskSource: nil,
             gitSummary: nil, attachedClientCount: 1, windowCount: 1, discoveredAt: .now

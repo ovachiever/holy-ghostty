@@ -70,6 +70,10 @@ struct HolyHostLinkFrameDecoder {
     init(limits: HolyHostLinkWireLimits) { self.limits = limits }
 
     mutating func consume(_ bytes: Data, onFrame: (Data) throws -> Void) throws {
+        try consumeDecoded(bytes) { raw, _ in try onFrame(raw) }
+    }
+
+    mutating func consumeDecoded(_ bytes: Data, onFrame: (Data, [String: Any]) throws -> Void) throws {
         guard !failed else { throw HolyHostLinkWireError.failedDecoder }
         do {
             var start = bytes.startIndex
@@ -82,8 +86,8 @@ struct HolyHostLinkFrameDecoder {
                 }
                 pending.append(contentsOf: bytes[start..<end])
                 guard let newline else { break }
-                _ = try Self.object(pending, limits: limits)
-                try onFrame(pending)
+                let parsed = try Self.object(pending, limits: limits)
+                try onFrame(pending, parsed)
                 pending.removeAll(keepingCapacity: true)
                 start = bytes.index(after: newline)
             }
@@ -230,12 +234,18 @@ struct HolyHostLinkSnapshotAssembler {
         let session: String
         let pane: String
     }
+    private struct DeltaBase {
+        let snapshotID: String
+        let scopes: [String: (epoch: String, rows: [(key: RowKey, data: Data)])]
+    }
     private struct Pending {
         let id: String
         let scopes: Set<String>
         let startedAt: String
-        var rows: [Data] = []
+        let isDelta: Bool
+        var rows: [(key: RowKey, data: Data)] = []
         var keys = Set<RowKey>()
+        var removedKeys = Set<RowKey>()
         var epochs: [String: String] = [:]
         var chunks = 0
         var hash = SHA256()
@@ -245,9 +255,13 @@ struct HolyHostLinkSnapshotAssembler {
     private let identity: HolyHostLinkIdentity
     private let limits: HolyHostLinkWireLimits
     private var pending: Pending?
+    private var deltaBase: DeltaBase?
     private(set) var committed: HolyHostLinkSnapshot?
     private(set) var latestObservation: HolyHostLinkSnapshot?
+    private(set) var latestReceivedRows: [Data] = []
     private(set) var isStale = true
+
+    var deltaBaseSnapshotID: String? { deltaBase?.snapshotID }
 
     init(identity: HolyHostLinkIdentity, limits: HolyHostLinkWireLimits) {
         self.identity = identity
@@ -265,19 +279,34 @@ struct HolyHostLinkSnapshotAssembler {
     mutating func interrupted() {
         pending = nil
         latestObservation = nil
+        latestReceivedRows = []
         isStale = true
     }
 
-    mutating func consume(_ raw: Data) throws {
-        do { try apply(raw) } catch { interrupted(); throw error }
+    mutating func consume(_ raw: Data, parsed: [String: Any]? = nil) throws {
+        do { try apply(raw, parsed: parsed) } catch { interrupted(); throw error }
     }
 
-    private mutating func apply(_ raw: Data) throws {
-        let frame = try HolyHostLinkFrameDecoder.object(raw, limits: limits)
+    private mutating func apply(_ raw: Data, parsed: [String: Any]? = nil) throws {
+        let frame = try parsed ?? HolyHostLinkFrameDecoder.object(raw, limits: limits)
         try identity.validate(frame)
         let id = try text(frame, "snapshot_id")
         switch frame["kind"] as? String {
         case "snapshot_begin":
+            let mode = frame["mode"] as? String
+            let isDelta: Bool
+            if mode == nil || mode == "full" {
+                guard frame["base_snapshot_id"] == nil else { throw HolyHostLinkWireError.invalidSnapshot }
+                isDelta = false
+            } else if mode == "delta" {
+                guard let baseID = frame["base_snapshot_id"] as? String, !baseID.isEmpty,
+                      deltaBase?.snapshotID == baseID else {
+                    throw HolyHostLinkWireError.invalidSnapshot
+                }
+                isDelta = true
+            } else {
+                throw HolyHostLinkWireError.invalidSnapshot
+            }
             guard pending == nil, frame["component"] as? String == "inventory",
                   frame["schema"] as? String == "inventory.v1",
                   let startedAt = frame["started_at_ns"] as? String,
@@ -286,8 +315,9 @@ struct HolyHostLinkSnapshotAssembler {
                   scopes.allSatisfy({ !$0.isEmpty }), Set(scopes).count == scopes.count else {
                 throw HolyHostLinkWireError.invalidSnapshot
             }
-            pending = Pending(id: id, scopes: Set(scopes), startedAt: startedAt)
+            pending = Pending(id: id, scopes: Set(scopes), startedAt: startedAt, isDelta: isDelta)
             latestObservation = nil
+            latestReceivedRows = []
             isStale = true
         case "snapshot_chunk", "snapshot_row_part":
             guard var current = pending, current.id == id,
@@ -331,12 +361,38 @@ struct HolyHostLinkSnapshotAssembler {
                 let epoch = try text(row, "server_epoch")
                 let key = RowKey(socket: socket, epoch: epoch,
                                  session: try text(row, "session_id"), pane: try text(row, "pane_id"))
-                guard current.scopes.contains(socket), current.keys.insert(key).inserted,
+                guard current.scopes.contains(socket), !current.removedKeys.contains(key),
+                      current.keys.insert(key).inserted,
                       current.epochs[socket] == nil || current.epochs[socket] == epoch else {
                     throw HolyHostLinkWireError.invalidSnapshot
                 }
                 current.epochs[socket] = epoch
-                current.rows.append(try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]))
+                current.rows.append((key: key, data: try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])))
+            }
+            current.hash.update(data: raw)
+            current.hash.update(data: Data([10]))
+            current.chunks += 1
+            pending = current
+        case "snapshot_removed":
+            guard var current = pending, current.id == id, current.isDelta, current.nextPart == 0,
+                  frame["index"] as? String == String(current.chunks),
+                  let items = frame["removed"] as? [String], !items.isEmpty else {
+                throw HolyHostLinkWireError.invalidSnapshot
+            }
+            pending = nil
+            for item in items {
+                let parts = item.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                guard parts.count == 4, parts.allSatisfy({ !$0.isEmpty }) else {
+                    throw HolyHostLinkWireError.invalidSnapshot
+                }
+                let socket = parts[0], epoch = parts[1], session = parts[2], pane = parts[3]
+                let key = RowKey(socket: socket, epoch: epoch, session: session, pane: pane)
+                guard current.scopes.contains(socket), !current.keys.contains(key),
+                      current.removedKeys.insert(key).inserted,
+                      current.epochs[socket] == nil || current.epochs[socket] == epoch else {
+                    throw HolyHostLinkWireError.invalidSnapshot
+                }
+                current.epochs[socket] = epoch
             }
             current.hash.update(data: raw)
             current.hash.update(data: Data([10]))
@@ -350,6 +406,8 @@ struct HolyHostLinkSnapshotAssembler {
                     || (finishedAt.count == current.startedAt.count && finishedAt >= current.startedAt),
                   frame["chunks"] as? String == String(current.chunks),
                   frame["rows"] as? String == String(current.rows.count),
+                  (!current.isDelta && frame["removed"] == nil)
+                    || (current.isDelta && frame["removed"] as? String == String(current.removedKeys.count)),
                   frame["sha256"] as? String == current.hash.finalize().map({ String(format: "%02x", $0) }).joined(),
                   let coverageRows = frame["coverage"] as? [[String: Any]] else {
                 throw HolyHostLinkWireError.invalidSnapshot
@@ -371,10 +429,59 @@ struct HolyHostLinkSnapshotAssembler {
                 coverage[socket] = .init(serverEpoch: epoch, status: status, reason: reason)
             }
             guard Set(coverage.keys) == current.scopes else { throw HolyHostLinkWireError.invalidSnapshot }
+            var byScope: [String: [(key: RowKey, data: Data)]] = [:]
+            for entry in current.rows { byScope[entry.key.socket, default: []].append(entry) }
+            let resolvedByScope: [String: [(key: RowKey, data: Data)]]
+            if current.isDelta {
+                guard let base = deltaBase else { throw HolyHostLinkWireError.invalidSnapshot }
+                for removed in current.removedKeys {
+                    guard let cov = coverage[removed.socket], cov.isComplete,
+                          cov.serverEpoch == removed.epoch,
+                          base.scopes[removed.socket]?.epoch == removed.epoch else {
+                        throw HolyHostLinkWireError.invalidSnapshot
+                    }
+                }
+                var merged: [String: [(key: RowKey, data: Data)]] = [:]
+                for scope in current.scopes {
+                    let incoming = byScope[scope] ?? []
+                    if let cov = coverage[scope], cov.isComplete,
+                       let baseScope = base.scopes[scope], baseScope.epoch == cov.serverEpoch {
+                        let incomingMap = Dictionary(uniqueKeysWithValues: incoming.map { ($0.key, $0.data) })
+                        var baseKeys = Set<RowKey>()
+                        var rowsForScope: [(key: RowKey, data: Data)] = []
+                        rowsForScope.reserveCapacity(baseScope.rows.count + incoming.count)
+                        for item in baseScope.rows {
+                            baseKeys.insert(item.key)
+                            if current.removedKeys.contains(item.key) { continue }
+                            rowsForScope.append((key: item.key, data: incomingMap[item.key] ?? item.data))
+                        }
+                        for item in incoming where !baseKeys.contains(item.key) {
+                            rowsForScope.append(item)
+                        }
+                        merged[scope] = rowsForScope
+                    } else {
+                        merged[scope] = incoming
+                    }
+                }
+                resolvedByScope = merged
+            } else {
+                resolvedByScope = byScope
+            }
+            var finalRows: [Data] = []
+            var nextBaseScopes: [String: (epoch: String, rows: [(key: RowKey, data: Data)])] = [:]
+            for scope in current.scopes.sorted() {
+                let scopeRows = resolvedByScope[scope] ?? []
+                finalRows.append(contentsOf: scopeRows.map(\.data))
+                if let cov = coverage[scope], cov.isComplete, let epoch = cov.serverEpoch {
+                    nextBaseScopes[scope] = (epoch: epoch, rows: scopeRows)
+                }
+            }
+            deltaBase = nextBaseScopes.isEmpty ? nil : DeltaBase(snapshotID: id, scopes: nextBaseScopes)
+            latestReceivedRows = current.rows.map(\.data)
             let observation = HolyHostLinkSnapshot(
                 snapshotID: id, identity: identity,
                 startedAtNanoseconds: current.startedAt, finishedAtNanoseconds: finishedAt,
-                rows: current.rows, coverage: coverage
+                rows: finalRows, coverage: coverage
             )
             latestObservation = observation
             // Partial observations are available for scoped presentation, but

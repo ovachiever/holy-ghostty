@@ -33,6 +33,20 @@ pub const Link = struct {
     pub fn deinit(self: *Link) void {
         self.regex.deinit();
     }
+
+    /// Returns true if this link's highlight condition matches the given mouse state.
+    fn active(
+        self: *const Link,
+        mouse_viewport: ?point.Coordinate,
+        mouse_mods: inputpkg.Mods,
+    ) bool {
+        return switch (self.highlight) {
+            .always => true,
+            .always_mods => |v| mouse_mods.equal(v),
+            .hover => mouse_viewport != null,
+            .hover_mods => |v| mouse_viewport != null and mouse_mods.equal(v),
+        };
+    }
 };
 
 /// A set of links. This provides a higher level API for renderers
@@ -97,6 +111,14 @@ pub const Set = struct {
         // Fast path, not very likely since we have default links.
         if (self.links.len == 0) return;
 
+        // Determine if any links are active before building the string and
+        // byte-to-cell map. Those buffers scale with viewport size and this
+        // function runs during frame updates, so avoid allocating them when
+        // the current mouse/modifier state can't highlight any regex links.
+        for (self.links) |*link| {
+            if (link.active(mouse_viewport, mouse_mods)) break;
+        } else return;
+
         // Convert our render state to a string + byte map.
         var builder: std.Io.Writer.Allocating = .init(alloc);
         defer builder.deinit();
@@ -111,20 +133,7 @@ pub const Set = struct {
 
         // Go through each link and see if we have any matches.
         for (self.links) |*link| {
-            // Determine if our highlight conditions are met. We use a
-            // switch here instead of an if so that we can get a compile
-            // error if any other conditions are added.
-            switch (link.highlight) {
-                .always => {},
-                .always_mods => |v| if (!mouse_mods.equal(v)) continue,
-
-                // We check the hover points later.
-                .hover => if (mouse_viewport == null) continue,
-                .hover_mods => |v| {
-                    if (mouse_viewport == null) continue;
-                    if (!mouse_mods.equal(v)) continue;
-                },
-            }
+            if (!link.active(mouse_viewport, mouse_mods)) continue;
 
             var offset: usize = 0;
             while (offset < str.len) {
@@ -209,7 +218,7 @@ test "renderCellMap" {
     const alloc = testing.allocator;
     try oni.testing.ensureInit();
 
-    var t: terminal.Terminal = try .init(alloc, .{
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{
         .cols = 5,
         .rows = 3,
     });
@@ -263,7 +272,7 @@ test "renderCellMap hover links" {
     const alloc = testing.allocator;
     try oni.testing.ensureInit();
 
-    var t: terminal.Terminal = try .init(alloc, .{
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{
         .cols = 5,
         .rows = 3,
     });
@@ -337,12 +346,72 @@ test "renderCellMap hover links" {
     }
 }
 
+test "renderCellMap inactive links don't allocate" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t: terminal.Terminal = try .init(io, alloc, .{
+        .cols = 5,
+        .rows = 3,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    const str = "1ABCD2EFGH\r\n3IJKL";
+    s.nextSlice(str);
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var set = try Set.fromConfig(alloc, &.{
+        .{
+            .regex = "AB",
+            .action = .{ .open = {} },
+            .highlight = .{ .hover = {} },
+        },
+
+        .{
+            .regex = "EF",
+            .action = .{ .open = {} },
+            .highlight = .{ .always_mods = .{ .ctrl = true } },
+        },
+
+        .{
+            .regex = "IJ",
+            .action = .{ .open = {} },
+            .highlight = .{ .hover_mods = .{ .shift = true } },
+        },
+    }, false, test_manna_gold);
+    defer set.deinit(alloc);
+
+    var failing = std.testing.FailingAllocator.init(
+        alloc,
+        .{ .fail_index = 0 },
+    );
+    const failing_alloc = failing.allocator();
+
+    var result: CellMap = .empty;
+    defer result.deinit(failing_alloc);
+    try set.renderCellMap(
+        failing_alloc,
+        &result,
+        &state,
+        null,
+        .{},
+    );
+
+    try testing.expectEqual(@as(usize, 0), result.count());
+}
+
 test "renderCellMap mods no match" {
     const testing = std.testing;
     const alloc = testing.allocator;
     try oni.testing.ensureInit();
 
-    var t: terminal.Terminal = try .init(alloc, .{
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{
         .cols = 5,
         .rows = 3,
     });
@@ -420,7 +489,7 @@ test "renderCellMap Manna matcher boundaries" {
         .{ .text = "mn-abcdefé", .cells = 0 },
     };
     for (cases) |case| {
-        var t: terminal.Terminal = try .init(alloc, .{ .cols = 40, .rows = 1 });
+        var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 40, .rows = 1 });
         defer t.deinit(alloc);
         var stream = t.vtStream();
         defer stream.deinit();
@@ -444,7 +513,7 @@ test "renderCellMap Manna wrapped cell runs" {
     const alloc = testing.allocator;
     try oni.testing.ensureInit();
 
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 6, .rows = 3 });
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 6, .rows = 3 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -486,7 +555,7 @@ test "renderCellMap Manna config off preserves URL hover" {
         config.@"holy-manna-highlight-color".toTerminalRGB(),
     );
     defer set.deinit(alloc);
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 40, .rows = 1 });
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 40, .rows = 1 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -521,7 +590,7 @@ test "renderCellMap Manna foreground coexists with URL and OSC8 underline" {
         config.@"holy-manna-highlight-color".toTerminalRGB(),
     );
     defer set.deinit(alloc);
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 40, .rows = 1 });
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 40, .rows = 1 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -556,7 +625,7 @@ test "updateCellMap Manna streaming completion invalidation and animation" {
 
     var set = try Set.fromConfig(alloc, &.{}, true, test_manna_gold);
     defer set.deinit(alloc);
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 6, .rows = 4 });
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 6, .rows = 4 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -616,7 +685,7 @@ test "updateCellMap Manna config off clears cached styling" {
     const alloc = testing.allocator;
     try oni.testing.ensureInit();
 
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 12, .rows = 1 });
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 12, .rows = 1 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -653,7 +722,7 @@ test "updateCellMap Manna scrolling remaps viewport rows" {
 
     var set = try Set.fromConfig(alloc, &.{}, true, test_manna_gold);
     defer set.deinit(alloc);
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 12, .rows = 3 });
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 12, .rows = 3 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();
@@ -700,7 +769,7 @@ test "updateCellMap Manna RGB config change updates cached styling" {
         config.@"holy-manna-highlight-color".toTerminalRGB(),
     );
     defer original.deinit(alloc);
-    var t: terminal.Terminal = try .init(alloc, .{ .cols = 12, .rows = 1 });
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 12, .rows = 1 });
     defer t.deinit(alloc);
     var stream = t.vtStream();
     defer stream.deinit();

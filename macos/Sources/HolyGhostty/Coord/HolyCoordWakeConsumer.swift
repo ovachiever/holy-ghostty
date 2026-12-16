@@ -268,7 +268,7 @@ final class HolyCoordWakeConsumer: ObservableObject {
         }
     }
 
-    static let awaitingAcknowledgment = "written to the worker's inbox; awaiting the worker's own acknowledgment"
+    static let awaitingAcknowledgment = "submitted to the worker's runtime; awaiting the worker's own acknowledgment"
 
     /// Dispatch started, or an outcome nobody could establish: settled before anything is claimed.
     private static func isOutstanding(_ demand: HolyCoordWakeDemand) -> Bool {

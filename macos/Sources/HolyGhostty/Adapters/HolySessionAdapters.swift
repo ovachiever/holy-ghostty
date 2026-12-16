@@ -123,11 +123,33 @@ enum HolySessionAdapterRegistry {
                 ]
             )
 
+        case .antigravity:
+            return .init(
+                runtime: .antigravity,
+                runtimeDescription: "Native Antigravity CLI session on the execution host.",
+                recommendedCommand: "agy",
+                idleHeadline: "Antigravity session ready",
+                idleDetail: "Waiting for the next task or permission decision.",
+                approvalMarkers: [], readingMarkers: [], editingMarkers: [], commandMarkers: [],
+                failureHeadlines: [], completionMarkers: []
+            )
+
+        case .shoggoth:
+            return .init(
+                runtime: .shoggoth,
+                runtimeDescription: "Holy Shoggoth raw-completion session with frames and parallel Loom continuations.",
+                recommendedCommand: "holy-shoggoth",
+                idleHeadline: "Holy Shoggoth session ready",
+                idleDetail: "Waiting for the next prompt.",
+                approvalMarkers: [], readingMarkers: [], editingMarkers: [], commandMarkers: [],
+                failureHeadlines: [], completionMarkers: []
+            )
+
         case .opencode:
             return .init(
                 runtime: .opencode,
                 runtimeDescription: "OpenCode-oriented session with generic agent workflow detection and runtime-aware defaults.",
-                recommendedCommand: "opencode",
+                recommendedCommand: "opencode --standalone",
                 idleHeadline: "OpenCode session ready",
                 idleDetail: "Waiting for the next OpenCode task or instruction.",
                 approvalMarkers: [

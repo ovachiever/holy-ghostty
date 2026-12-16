@@ -10,8 +10,7 @@ import SwiftUI
 //
 // One exception, marked where it occurs: the track treatment (gold rows, the
 // TRACK badge, child progress, the tracks section, the parent kept above a
-// track-filtered ledger). Erik ordered it for Holy on 2026-11-05 and the
-// page has no counterpart yet.
+// track-filtered ledger). This native track treatment has no web counterpart yet.
 
 extension Color {
     init(holyHex hex: UInt32) {
@@ -44,11 +43,8 @@ enum HolyMannaBoardPalette {
     /// Selection only: orange never reads as a state (blue = in progress,
     /// amber = decision).
     static let select = Color(holyHex: 0xF0925A)
-    /// Tracks only. Gold is a kind and never a state: it marks the row that
-    /// is a program, whatever that program's state word says (Erik,
-    /// 2026-11-05). It is Holy's own halo, the brand gold, and the page has
-    /// no counterpart; a track row also carries the word TRACK, so the hue
-    /// is never the only cue.
+    /// Gold identifies a track, regardless of its status. The TRACK badge supplies the same
+    /// information in text so color is never the only cue.
     static let gold = HolyGhosttyTheme.halo
 
     /// styles.css `.c-*`: the color a state word is set in.
@@ -108,6 +104,9 @@ enum HolyMannaBoardMetrics {
     static let narrowBreakpoint: CGFloat = 1100
     static let compactBreakpoint: CGFloat = 860 // inspector hidden below this
     static let topbarHeight: CGFloat = 40 // --topbar-h
+    /// A tab's side padding in a pane too narrow for the page's s3. Holy's
+    /// own: the page has three tabs and Holy has four.
+    static let compactTabPadding: CGFloat = 6
     static let stripHeight: CGFloat = 28 // --strip-h
     static let resizerWidth: CGFloat = 6 // .cockpit grid middle track
     static let grepFieldWidth: CGFloat = 400 // .grep input
@@ -117,7 +116,7 @@ enum HolyMannaBoardMetrics {
     static let chipRadius: CGFloat = 9 // .chip border-radius
     /// The page's `--measure`: it centers the cockpit at 1440px on wide
     /// windows. Holy does not apply it — both faces fill the pane column
-    /// like the terminal (Erik, 2026-09-02) — but the token stays for
+    /// like the terminal — but the token stays for
     /// reference against styles.css.
     static let measure: CGFloat = 1440
     static let pillTracking: CGFloat = 0.06 * bodySize // letter-spacing .06em
@@ -136,7 +135,7 @@ enum HolyMannaBoardMetrics {
     /// private to the workspace view).
     static let titlebarInset: CGFloat = 42
 
-    // Track rows. Holy's own treatment (Erik, 2026-11-05); the page has none.
+    // Track rows. Holy's own treatment; the page has none.
     /// The gold wash under every track row, at rest. Contrast on the wash
     /// over --bg is measured by HolyMannaBoardTrackPresentationTests: body
     /// text and the muted gray clear the 4.5:1 floor, the faint gray does
@@ -493,7 +492,17 @@ enum HolyMannaBoardPresentation {
     static func matches(_ item: HolyMannaBoardItem, grep: String) -> Bool {
         let needle = grep.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return true }
-        let hay = [item.id, item.title, item.digest, item.trackTitle, item.claimant?.label, item.description]
+        let fields = [
+            item.id,
+            item.title,
+            item.digest,
+            item.trackTitle,
+            item.claimant?.label,
+            item.description,
+            item.steward?.circuit,
+            item.steward?.circuitLabel,
+        ] + (item.steward?.touchPaths ?? [])
+        let hay = fields
             .compactMap { $0 }
             .joined(separator: " ")
             .lowercased()

@@ -28,10 +28,9 @@ struct HolyRestoreResolveQuery: Equatable, Sendable {
         if let limit {
             arguments += ["--limit", String(limit)]
         }
-        // Non-negotiable: a single resolve must never trigger a full 2.5GB
-        // reindex. Post-reboot, concurrent implicit reindexes starved four of
-        // Erik's rows into 90-second timeouts; batch resolution owns reindex
-        // scoping, single resolves are lookups only.
+        // A single resolve is a lookup only and must never trigger a full reindex. Batch
+        // resolution owns reindex scope to avoid concurrent scans starving individual
+        // restores.
         arguments.append("--no-reindex")
         arguments.append("--json")
         return arguments

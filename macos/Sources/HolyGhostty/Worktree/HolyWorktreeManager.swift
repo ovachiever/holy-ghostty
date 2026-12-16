@@ -447,20 +447,15 @@ actor HolyWorktreeManager {
     }
 
     private nonisolated static func recoverySnapshot(for path: String) -> HolyWorktreeRecoverySnapshot? {
-        let worktreeResult = runGitCommand(arguments: ["-C", path, "rev-parse", "--show-toplevel"], logger: nil)
-        guard worktreeResult.exitCode == 0,
-              let worktreePath = worktreeResult.stdout.holyTrimmed.nilIfEmpty else {
-            return nil
-        }
-
-        let commonDirResult = runGitCommand(
-            arguments: ["-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        let revParseResult = runGitCommand(
+            arguments: ["-C", path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
             logger: nil
         )
-        guard commonDirResult.exitCode == 0,
-              let commonGitDirectory = commonDirResult.stdout.holyTrimmed.nilIfEmpty else {
-            return nil
-        }
+        guard revParseResult.exitCode == 0 else { return nil }
+        let revLines = revParseResult.stdout.split(whereSeparator: \.isNewline).map { String($0).holyTrimmed }.filter { !$0.isEmpty }
+        guard revLines.count >= 2 else { return nil }
+        let worktreePath = revLines[0]
+        let commonGitDirectory = revLines[1]
 
         let branchResult = runGitCommand(arguments: ["-C", path, "branch", "--show-current"], logger: nil)
         let branch = branchResult.stdout.holyTrimmed
@@ -476,7 +471,7 @@ actor HolyWorktreeManager {
 
     private nonisolated static func gitWorktreeIsClean(_ path: String) -> Bool {
         let result = runGitCommand(
-            arguments: ["-C", path, "status", "--porcelain=v1", "--untracked-files=all"],
+            arguments: ["-C", path, "status", "--porcelain=v1", "--untracked-files=normal"],
             logger: nil
         )
         guard result.exitCode == 0 else { return false }
@@ -506,15 +501,25 @@ actor HolyWorktreeManager {
 
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             logger?.error("Failed to start git command: \(arguments.joined(separator: " "), privacy: .public) - \(error.localizedDescription, privacy: .public)")
             return .init(stdout: "", stderr: error.localizedDescription, exitCode: 1)
         }
 
+        let group = DispatchGroup()
+        var stderrData = Data()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stderrData = stderr.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        let stdoutData = stdout.fileHandleForReading.readDataToEndOfFile()
+        group.wait()
+        process.waitUntilExit()
+
         return .init(
-            stdout: String(bytes: stdout.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "",
-            stderr: String(bytes: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "",
+            stdout: String(bytes: stdoutData, encoding: .utf8) ?? "",
+            stderr: String(bytes: stderrData, encoding: .utf8) ?? "",
             exitCode: process.terminationStatus
         )
     }

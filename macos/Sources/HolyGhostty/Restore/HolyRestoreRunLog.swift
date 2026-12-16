@@ -1,9 +1,7 @@
 import Foundation
 
-/// One restore pass, as a durable receipt: when it ran, what asked for it,
-/// which archives it touched, and what became of each. Erik restored about
-/// 38 sessions on 2026-09-26 and Session History showed nothing of it; this
-/// is the record that was missing.
+/// Persist a receipt for every restore pass: its trigger, time, attempted archives, and per-
+/// session outcome. Session History must expose completed restores even after a relaunch.
 struct HolyRestoreRunRecord: Codable, Equatable, Identifiable, Sendable {
     enum Trigger: String, Codable, Equatable, Sendable {
         case restoreAll
@@ -11,6 +9,7 @@ struct HolyRestoreRunRecord: Codable, Equatable, Identifiable, Sendable {
         case restoreShutdownGroup
         case retry
         case attach
+        case rekey
 
         var displayName: String {
             switch self {
@@ -19,26 +18,41 @@ struct HolyRestoreRunRecord: Codable, Equatable, Identifiable, Sendable {
             case .restoreShutdownGroup: return "Restore this shutdown"
             case .retry: return "Retry"
             case .attach: return "Attach"
+            case .rekey: return "Re-key"
             }
         }
     }
 
     enum Outcome: Codable, Equatable, Sendable {
+        /// Legacy receipts did not verify conversations. Keep their bytes
+        /// decodable, but do not promote that historical claim to proof.
         case restored(attached: Bool)
+        case conversationResumed(attached: Bool)
+        case existingAttached(attached: Bool)
+        case shellRecreated(attached: Bool)
+        case unconfirmed(String)
         case failed(String)
         /// Not actionable when the pass ran (blocked, ambiguous, conflict,
         /// remote); the reason is the row's verdict at that moment.
         case skipped(String)
 
         var isRestored: Bool {
-            if case .restored = self { return true }
+            if case .conversationResumed = self { return true }
             return false
         }
 
         var summary: String {
             switch self {
             case let .restored(attached):
-                return attached ? "restored and attached" : "restored headless"
+                return attached ? "legacy recovery attached; conversation unverified" : "legacy recovery; conversation unverified"
+            case let .conversationResumed(attached):
+                return attached ? "conversation confirmed and attached" : "conversation confirmed"
+            case let .existingAttached(attached):
+                return attached ? "existing session attached" : "existing session available to attach"
+            case let .shellRecreated(attached):
+                return attached ? "intentional shell recreated and attached" : "intentional shell recreated"
+            case let .unconfirmed(reason):
+                return "unconfirmed: \(reason)"
             case let .failed(reason):
                 return "failed: \(reason)"
             case let .skipped(reason):
@@ -56,6 +70,9 @@ struct HolyRestoreRunRecord: Codable, Equatable, Identifiable, Sendable {
         /// The exact conversation id the row resumed, when it was one.
         let providerSessionID: String?
         let outcome: Outcome
+        var route: HolyRestoreAttempt.Route?
+        var executionHost: String?
+        var attempt: HolyRestoreAttempt?
 
         var id: UUID { archiveID }
     }
@@ -87,7 +104,22 @@ struct HolyRestoreRunRecord: Codable, Equatable, Identifiable, Sendable {
     var requestedCount: Int { rows.count }
     var restoredCount: Int { rows.filter { $0.outcome.isRestored }.count }
     var attachedCount: Int {
-        rows.filter { if case .restored(attached: true) = $0.outcome { return true } else { return false } }.count
+        rows.filter {
+            switch $0.outcome {
+            case .conversationResumed(attached: true), .existingAttached(attached: true), .shellRecreated(attached: true): true
+            default: false
+            }
+        }.count
+    }
+    var existingCount: Int { rows.filter { if case .existingAttached = $0.outcome { return true }; return false }.count }
+    var shellCount: Int { rows.filter { if case .shellRecreated = $0.outcome { return true }; return false }.count }
+    var unconfirmedCount: Int {
+        rows.filter {
+            switch $0.outcome {
+            case .unconfirmed, .restored: true
+            default: false
+            }
+        }.count
     }
     var failedCount: Int {
         rows.filter { if case .failed = $0.outcome { return true } else { return false } }.count

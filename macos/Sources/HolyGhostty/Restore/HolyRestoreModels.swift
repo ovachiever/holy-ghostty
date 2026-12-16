@@ -1,5 +1,27 @@
 import Foundation
 
+/// Current native conversation and the exact pane facts the user confirmed.
+/// The host compares this token again inside its guarded replacement path.
+struct HolyRestoreLiveIdentity: Equatable, Sendable {
+    let runtime: HolySessionRuntime
+    let conversationID: String
+    let rekeyToken: String
+
+    init(runtime: HolySessionRuntime, conversationID: String, rekeyToken: String) {
+        self.runtime = runtime
+        self.conversationID = conversationID
+        self.rekeyToken = rekeyToken
+    }
+
+    init?(values: [String: String]) {
+        guard let runtime = values["live_runtime"].flatMap(HolySessionRuntime.init(rawValue:)),
+              let id = values["live_conversation"], HolyRestoreCommandBuilder.isSafeProviderSessionID(id),
+              let token = values["rekey_token"], token.count == 64,
+              token.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else { return nil }
+        self.init(runtime: runtime, conversationID: id, rekeyToken: token)
+    }
+}
+
 /// Cold-boot restore candidates split by boot event. `fresh` is the most
 /// recent cold-boot batch — the sessions this reboot interrupted; `older`
 /// is every earlier unrestored interruption. The split is the load-bearing
@@ -73,11 +95,13 @@ enum HolyRestoreRowState: Equatable, Sendable {
     /// A provider row whose conversation could not be found (confidence
     /// "none"): offers a labeled shell-only recreate, never a resume.
     case missingHistory
-    /// Remote sessions are out of scope for restore v1.
+    /// The execution host could not be resolved.
     case wrongHost
-    /// The exact tmux identity is already live: the only correct action is
-    /// adoption, never a duplicate create.
+    /// The exact tmux target is live without a native identity conflict:
+    /// adoption is appropriate, never duplicate creation.
     case alreadyRestored
+    /// Never actionable in a batch. Requires a separate destructive confirmation.
+    case rekeyRequired(expected: String, observed: HolyRestoreLiveIdentity)
     /// Two rows (or a roster session) target the same tmux identity;
     /// restoring either would hijack or duplicate. User must resolve.
     case conflict(String)
@@ -87,9 +111,9 @@ enum HolyRestoreRowState: Equatable, Sendable {
 
     var isActionable: Bool {
         switch self {
-        case .exactResume, .ambiguous, .shellOnly, .missingHistory, .alreadyRestored:
+        case .exactResume, .ambiguous, .shellOnly, .alreadyRestored:
             return true
-        case .wrongHost, .conflict, .blocked:
+        case .missingHistory, .wrongHost, .conflict, .blocked, .rekeyRequired:
             return false
         }
     }
@@ -107,9 +131,11 @@ enum HolyRestoreRowState: Equatable, Sendable {
         case .missingHistory:
             return "no conversation history was found"
         case .wrongHost:
-            return "remote session — restore is local-only"
+            return "execution host unresolved"
         case .alreadyRestored:
             return "already live"
+        case .rekeyRequired:
+            return "live conversation differs from the saved identity; explicit re-key confirmation required"
         case let .conflict(reason):
             return reason
         case let .blocked(reason):
@@ -126,6 +152,9 @@ enum HolyRestoreRowPhase: Equatable, Sendable {
     case ready
     case restoring
     case restored(attached: Bool)
+    case existingAttached(attached: Bool)
+    case shellRecreated(attached: Bool)
+    case unconfirmed(String)
     case failed(String)
 }
 
@@ -155,4 +184,7 @@ struct HolyRestorePreflightContext: Equatable, Sendable {
     /// chosen and the sources of the ones that no longer exist. Nil only in
     /// contexts built before resolution ran (legacy callers and tests).
     var workingDirectoryResolution: HolyRestoreWorkingDirectoryResolution?
+    var expectedConversationID: String?
+    var liveIdentity: HolyRestoreLiveIdentity?
+    var liveIdentityFailure: String?
 }

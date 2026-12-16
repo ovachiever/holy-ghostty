@@ -7,10 +7,10 @@ import Testing
 /// a draft in the composer can neither be read nor disturbed.
 struct HolyCoordWakeReadinessTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
-    private let hosts = ["Eriks-Mac-Studio.local", "Eriks-Mac-Studio"]
+    private let hosts = ["Alpha-Mac-Studio.local", "Alpha-Mac-Studio"]
 
     private func harness(pane: String? = "%5", pid: Int? = 4242, start: String? = "Tue Nov  3 11:05:03 2026",
-                         session: String? = "fb3764c3-3308-4e1c-ae86-b69bb5d41cc6", host: String? = "Eriks-Mac-Studio.local",
+                         session: String? = "fb3764c3-3308-4e1c-ae86-b69bb5d41cc6", host: String? = "Alpha-Mac-Studio.local",
                          process: String? = "alive") -> HolyCoordWakeHarness {
         .init(runtime: "claude", identitySource: "CLAUDE_SESSION_ID", session: session, pid: pid, pidStart: start,
               host: host, pane: pane, process: process)
@@ -65,6 +65,33 @@ struct HolyCoordWakeReadinessTests {
         }
     }
 
+    @Test func reloadRuntimesSettleAndPreserveErrors() {
+        #expect(HolyCoordWakeReadinessPolicy.reloadIdleInterval == 5)
+        #expect(HolyCoordWakeReadinessPolicy.reloadRuntimes == [.antigravity, .codex, .opencode])
+        for runtime in [HolySessionRuntime.antigravity, .codex, .opencode] {
+            for age: TimeInterval in [0, 4.9] {
+                guard case .waiting(let reason) = evaluate(evidence(age: age, runtime: runtime), harness()) else {
+                    Issue.record("reload must settle for five seconds"); continue
+                }
+                #expect(reason.hasPrefix("settling:"))
+            }
+            for state in [HolyAgentLifecycleState.finished, .idle] {
+                guard case .ready(let text) = evaluate(evidence(lifecycle: state, age: 5, runtime: runtime), harness()) else {
+                    Issue.record("settled reload should be ready"); continue
+                }
+                #expect(text.contains("conversation reload delivery"))
+            }
+            guard case .ready = evaluate(evidence(lifecycle: .idle, age: 0, runtime: runtime), harness()) else {
+                Issue.record("explicit idle is ready"); continue
+            }
+            #expect(evaluate(evidence(lifecycle: .failed, age: 120, runtime: runtime), harness())
+                == .waiting(reason: "session failed; conversation reload waits for you rather than respawning over an error"))
+            guard case .waiting = evaluate(evidence(age: 1, reason: "idle-finished", runtime: runtime), harness()) else {
+                Issue.record("Claude idle reason cannot bypass reload settle"); continue
+            }
+        }
+    }
+
     @Test func needsUserIsNeverPermissionToAnswer() {
         let readiness = evaluate(evidence(lifecycle: .needsUser, age: 3, reason: "permission"), harness())
         #expect(readiness == .waiting(reason: "waiting on you (permission); a wake is not an answer to its question"))
@@ -108,13 +135,13 @@ struct HolyCoordWakeReadinessTests {
     }
 
     @Test func otherHostsRuntimesAndDisconnectedLinksAreExplicit() {
-        #expect(evaluate(evidence(), harness(host: "eriks-macbook-pro-1.local")) == .undeliverable(reason: "worker runs on eriks-macbook-pro-1.local, not on Eriks-Mac-Studio.local/Eriks-Mac-Studio"))
-        #expect(evaluate(evidence(runtime: .codex), harness()) == .undeliverable(reason: "Codex has no runtime inbox channel; nothing to deliver through"))
+        #expect(evaluate(evidence(), harness(host: "alpha-macbook-pro-1.local")) == .undeliverable(reason: "worker runs on alpha-macbook-pro-1.local, not on Alpha-Mac-Studio.local/Alpha-Mac-Studio"))
+        #expect(evaluate(evidence(runtime: .shoggoth), harness()) == .undeliverable(reason: "Holy Shoggoth has no supported wake delivery channel"))
         #expect(evaluate(evidence(transportIssue: "Host Link transport: peer_silent"), harness()) == .waiting(reason: "host link: Host Link transport: peer_silent"))
         #expect(evaluate(evidence(), harness(process: "unverifiable")) == .waiting(reason: "coord cannot verify the worker process on its host yet"))
         #expect(evaluate(evidence(lifecycle: nil), harness()) == .waiting(reason: "no lifecycle evidence from the session's hooks yet"))
         // Host names compare case-insensitively and accept the short form coord may record.
-        if case .ready = HolyCoordWakeReadinessPolicy.evaluate(evidence(), recipient: harness(host: "eriks-mac-studio"), deliveryHostNames: hosts, now: now) {} else {
+        if case .ready = HolyCoordWakeReadinessPolicy.evaluate(evidence(), recipient: harness(host: "alpha-mac-studio"), deliveryHostNames: hosts, now: now) {} else {
             Issue.record("short host form must match")
         }
     }

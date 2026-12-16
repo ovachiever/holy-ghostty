@@ -427,6 +427,11 @@ struct HolyContextPanelView: View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 6) {
                 contextRow("Runtime", session.displayRuntime.displayName)
+                if session.displayRuntime != .shell {
+                    HolyObservedSessionContent(session: session) { observed in
+                        contextRow("Current model", HolySessionPresentation.modelLabel(for: observed))
+                    }
+                }
                 contextRow("Owner", session.ownership.label)
                 contextRow("Transport", session.record.launchSpec.transport.summaryText)
                 contextRow("Directory", session.workingDirectory ?? "Unassigned")
@@ -620,7 +625,7 @@ struct HolyContextPanelView: View {
                     store.duplicate(session)
                 }
                 actionButton("Detach from roster", systemImage: "rectangle.stack.badge.minus", role: .destructive) {
-                    store.archive(session)
+                    store.close(session)
                 }
                 if store.canKillTmuxSession(session) {
                     actionButton("Kill from Roster", systemImage: "xmark.octagon", role: .destructive) {
@@ -736,7 +741,22 @@ struct HolyContextPanelView: View {
                 }
 
                 let deadline = DispatchTime.now() + .milliseconds(Int(timeoutSeconds * 1000))
+                final class PipeBox: @unchecked Sendable {
+                    var stdout = Data()
+                    var stderr = Data()
+                }
+                let box = PipeBox()
                 let group = DispatchGroup()
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    box.stdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    box.stderr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
                     process.waitUntilExit()
@@ -748,8 +768,8 @@ struct HolyContextPanelView: View {
                     return
                 }
 
-                let stdout = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                let stderr = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let stdout = String(data: box.stdout, encoding: .utf8) ?? ""
+                let stderr = String(data: box.stderr, encoding: .utf8) ?? ""
                 continuation.resume(returning: SubprocessOutput(
                     stdout: stdout,
                     stderr: stderr,

@@ -60,11 +60,8 @@ struct HolySessionIndicatorPolicyTests {
         #expect(kind(lifecycle: .needsUser, occurredAgo: 30 * 60) == .usedToday)
     }
 
-    // Erik's field report 2026-07-22 (ORCHA): a turn-failed badge survived
-    // him opening the session and reading the wreck. A failure asks for
-    // nothing but eyes, so seeing the session after it occurred acknowledges
-    // it. Questions and permission prompts stay demanding until answered —
-    // looking at an unanswered question resolves nothing.
+    // Reading a session acknowledges an earlier failed turn. Questions and permission prompts
+    // continue to demand attention until answered.
     @Test func seeingASessionAcknowledgesItsFailedTurn() {
         let failedAt = now.addingTimeInterval(-5 * 60)
         #expect(kind(lifecycle: .failed, occurredAgo: 5 * 60, lastSeenAt: nil) == .needsUser)
@@ -529,10 +526,8 @@ struct HolySessionIndicatorPolicyTests {
         ))
     }
 
-    // Erik's field report 2026-07-21: an old session's fresh reply was read
-    // and the row jumped straight to sleeping-z off its ancient creation
-    // date. Aging must key off the whole session going quiet, not the
-    // human-use axis alone.
+    // Reading a fresh reply on an old session must not mark it sleeping. Aging follows
+    // activity on every axis, not session creation or human-use timestamps alone.
     @Test func readingAnOldSessionsFreshReplyLandsOnPlainGreyNotSleeping() {
         #expect(kind(
             lastFinishedAt: now.addingTimeInterval(-3_600),
@@ -620,9 +615,8 @@ struct HolySessionIndicatorPolicyTests {
         #expect(kind(lifecycle: .working, occurredAgo: 60, producerProcessAlive: nil) == .working)
     }
 
-    // Erik's live repro 2026-09-03: claude.exe and fresh window activity
-    // survived a lost Stop hook. Neither is hook traffic, so neither may renew
-    // the 30-minute authoritative working lease.
+    // Process existence and fresh pane activity cannot renew the authoritative working lease
+    // after hook traffic stops.
     @Test func processAndPaneActivityCannotRenewAWorkingLease() {
         #expect(kind(
             lifecycle: .working,

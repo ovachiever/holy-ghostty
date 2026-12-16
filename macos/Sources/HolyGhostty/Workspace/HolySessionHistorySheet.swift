@@ -20,7 +20,7 @@ struct HolySessionHistorySheet: View {
         var parts = [
             run.startedAt.formatted(date: .abbreviated, time: .shortened),
             run.trigger.displayName,
-            "\(run.restoredCount) of \(run.requestedCount) restored",
+            "\(run.restoredCount) of \(run.requestedCount) conversations confirmed",
         ]
         if run.attachedCount > 0 {
             parts.append("\(run.attachedCount) attached")
@@ -28,6 +28,9 @@ struct HolySessionHistorySheet: View {
         if run.failedCount > 0 {
             parts.append("\(run.failedCount) failed")
         }
+        if run.existingCount > 0 { parts.append("\(run.existingCount) existing sessions") }
+        if run.shellCount > 0 { parts.append("\(run.shellCount) shells recreated") }
+        if run.unconfirmedCount > 0 { parts.append("\(run.unconfirmedCount) unconfirmed") }
         if run.skippedCount > 0 {
             parts.append("\(run.skippedCount) skipped")
         }
@@ -70,25 +73,26 @@ struct HolySessionHistorySheet: View {
             : "Needs repair"
     }
 
-    private var filteredArchivedSessions: [HolyArchivedSession] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return store.archivedSessions }
+    static func matchesSearch(_ archived: HolyArchivedSession, query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lowercasedQuery = trimmed.lowercased()
+        return [
+            archived.title,
+            archived.missionDisplay,
+            archived.preview,
+            archived.ownership.summary,
+            archived.gitSnapshot?.repositoryName,
+            archived.gitSnapshot?.branchDisplayName,
+            archived.ownership.branchDisplayName,
+            archived.workingDirectoryDisplay,
+        ]
+        .compactMap { $0?.lowercased() }
+        .contains { $0.contains(lowercasedQuery) }
+    }
 
-        let lowercasedQuery = query.lowercased()
-        return store.archivedSessions.filter { archived in
-            [
-                archived.title,
-                archived.missionDisplay,
-                archived.preview,
-                archived.ownership.summary,
-                archived.gitSnapshot?.repositoryName,
-                archived.gitSnapshot?.branchDisplayName,
-                archived.ownership.branchDisplayName,
-                archived.workingDirectoryDisplay,
-            ]
-            .compactMap { $0?.lowercased() }
-            .contains { $0.contains(lowercasedQuery) }
-        }
+    private var filteredArchivedSessions: [HolyArchivedSession] {
+        store.archivedSessions.filter { Self.matchesSearch($0, query: searchText) }
     }
 
     private var selectedArchivedSession: HolyArchivedSession? {
@@ -198,11 +202,8 @@ struct HolySessionHistorySheet: View {
 
     // MARK: - Restore runs
 
-    /// Every restore pass ever recorded, newest first, one disclosure away.
-    /// The latest run's line sits in the header so the receipt Erik was
-    /// missing on 2026-09-26 ("restored about 38, history shows nothing")
-    /// is visible without a click; opening a run lists every row with its
-    /// outcome, resumed conversation, and any error.
+    /// Show restore passes newest first, with the latest receipt visible in the header.
+    /// Expanding a run lists each session, its outcome, resumed conversation, and any error.
     @ViewBuilder
     private var restoreRunsSection: some View {
         if let latest = store.restoreRuns.first {
@@ -234,11 +235,13 @@ struct HolySessionHistorySheet: View {
 
                 if restoreRunsExpanded {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 3) {
+                        // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+                        VStack(alignment: .leading, spacing: 3) {
                             ForEach(store.restoreRuns) { run in
                                 restoreRunView(run)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .scrollIndicators(.hidden)
                     .frame(maxHeight: 240)
@@ -296,7 +299,8 @@ struct HolySessionHistorySheet: View {
 
     private func restoreRunRowColor(_ outcome: HolyRestoreRunRecord.Outcome) -> Color {
         switch outcome {
-        case .restored: return HolyGhosttyTheme.success
+        case .conversationResumed, .existingAttached, .shellRecreated: return HolyGhosttyTheme.success
+        case .restored, .unconfirmed: return HolyGhosttyTheme.warning
         case .failed: return HolyGhosttyTheme.danger
         case .skipped: return HolyGhosttyTheme.textTertiary
         }
@@ -329,7 +333,8 @@ struct HolySessionHistorySheet: View {
                 .frame(maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 1) {
+                    // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+                    VStack(spacing: 1) {
                         ForEach(filteredArchivedSessions) { archived in
                             HistoryRow(
                                 archived: archived,
@@ -338,6 +343,7 @@ struct HolySessionHistorySheet: View {
                             )
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 4)
                 }
@@ -352,40 +358,11 @@ struct HolySessionHistorySheet: View {
         Group {
             if let archived = selectedArchivedSession {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(archived.title)
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(HolyGhosttyTheme.textPrimary)
-
-                            Text(archived.missionDisplay)
-                                .font(.system(size: 12))
-                                .foregroundStyle(HolyGhosttyTheme.textSecondary)
-                        }
-
-                        actionBar(for: archived)
-                        metadataSection(for: archived)
-                        recoverySection(for: archived)
-
-                        if let git = archived.gitSnapshot {
-                            gitSection(for: git)
-                        }
-
-                        if archived.runtimeTelemetry.isMeaningful
-                            || !archived.signals.isEmpty
-                            || archived.commandTelemetry.runCount > 0
-                            || archived.budgetTelemetry.hasUsage {
-                            telemetrySection(for: archived)
-                        }
-
-                        timelineSection(for: archived)
-
-                        if !archived.preview.isEmpty {
-                            outputSection(for: archived)
-                        }
-
-                        ownershipSection(for: archived)
-                    }
+                    HolyArchivedSessionDetailContent(
+                        store: store,
+                        archived: archived,
+                        onDismissSheet: { store.historyPresented = false }
+                    )
                     .padding(16)
                 }
                 .scrollIndicators(.hidden)
@@ -400,13 +377,179 @@ struct HolySessionHistorySheet: View {
         }
     }
 
+    private func ensureSelection() {
+        guard let first = filteredArchivedSessions.first else {
+            store.selectedArchivedSessionID = nil
+            return
+        }
+        guard let id = store.selectedArchivedSessionID else {
+            store.selectedArchivedSessionID = first.id
+            return
+        }
+        if !filteredArchivedSessions.contains(where: { $0.id == id }) {
+            store.selectedArchivedSessionID = first.id
+        }
+    }
+}
+
+struct HolyRestoreRunsSectionView: View {
+    @ObservedObject var store: HolyWorkspaceStore
+    @State private var restoreRunsExpanded = false
+    @State private var expandedRestoreRunIDs: Set<UUID> = []
+
+    var body: some View {
+        if let latest = store.restoreRuns.first {
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    restoreRunsExpanded.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: restoreRunsExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(HolyGhosttyTheme.textTertiary)
+
+                        Text(HolySessionHistorySheet.restoreRunsHeader(count: store.restoreRuns.count))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                            .textCase(.uppercase)
+                            .tracking(0.5)
+
+                        Spacer()
+
+                        Text("Latest: \(HolySessionHistorySheet.restoreRunTitle(latest))")
+                            .font(.system(size: 10))
+                            .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if restoreRunsExpanded {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(store.restoreRuns) { run in
+                                restoreRunView(run)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .scrollIndicators(.hidden)
+                    .frame(maxHeight: 240)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(HolyGhosttyTheme.bgElevated)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(HolyGhosttyTheme.border)
+                    .frame(height: 0.5)
+            }
+        }
+    }
+
+    private func restoreRunView(_ run: HolyRestoreRunRecord) -> some View {
+        let isExpanded = expandedRestoreRunIDs.contains(run.id)
+        return VStack(alignment: .leading, spacing: 2) {
+            Button {
+                if isExpanded {
+                    expandedRestoreRunIDs.remove(run.id)
+                } else {
+                    expandedRestoreRunIDs.insert(run.id)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(HolyGhosttyTheme.textTertiary)
+                    Text(HolySessionHistorySheet.restoreRunTitle(run))
+                        .font(.system(size: 11))
+                        .foregroundStyle(run.failedCount > 0
+                            ? HolyGhosttyTheme.warning
+                            : HolyGhosttyTheme.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                ForEach(run.rows) { row in
+                    Text(HolySessionHistorySheet.restoreRunRowLine(row))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(restoreRunRowColor(row.outcome))
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                        .padding(.leading, 18)
+                }
+            }
+        }
+    }
+
+    private func restoreRunRowColor(_ outcome: HolyRestoreRunRecord.Outcome) -> Color {
+        switch outcome {
+        case .conversationResumed, .existingAttached, .shellRecreated: return HolyGhosttyTheme.success
+        case .restored, .unconfirmed: return HolyGhosttyTheme.warning
+        case .failed: return HolyGhosttyTheme.danger
+        case .skipped: return HolyGhosttyTheme.textTertiary
+        }
+    }
+}
+
+struct HolyArchivedSessionDetailContent: View {
+    @ObservedObject var store: HolyWorkspaceStore
+    let archived: HolyArchivedSession
+    let onDismissSheet: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(archived.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(HolyGhosttyTheme.textPrimary)
+
+                Text(archived.missionDisplay)
+                    .font(.system(size: 12))
+                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+            }
+
+            actionBar(for: archived)
+            metadataSection(for: archived)
+            recoverySection(for: archived)
+
+            if let git = archived.gitSnapshot {
+                gitSection(for: git)
+            }
+
+            if archived.runtimeTelemetry.isMeaningful
+                || !archived.signals.isEmpty
+                || archived.commandTelemetry.runCount > 0
+                || archived.budgetTelemetry.hasUsage {
+                telemetrySection(for: archived)
+            }
+
+            timelineSection(for: archived)
+
+            if !archived.preview.isEmpty {
+                outputSection(for: archived)
+            }
+
+            ownershipSection(for: archived)
+        }
+    }
+
     // MARK: - Detail Sections
 
     private func actionBar(for archived: HolyArchivedSession) -> some View {
         HStack(spacing: 6) {
             Button {
+                let isCrashCandidate = HolyWorkspaceStore.isCrashRestoreCandidate(archived)
                 store.relaunch(archived)
-                store.historyPresented = false
+                if !isCrashCandidate {
+                    onDismissSheet()
+                }
             } label: {
                 // Cold-boot rows route into the restore engine, so the
                 // button says where the click actually goes.
@@ -416,14 +559,6 @@ struct HolySessionHistorySheet: View {
                         : archived.relaunchActionTitle,
                     systemImage: "arrow.clockwise"
                 )
-            }
-            .buttonStyle(HolyGhosttyActionButtonStyle())
-
-            Button {
-                store.presentComposer(using: archived)
-                store.historyPresented = false
-            } label: {
-                Label("Edit Launch", systemImage: "slider.horizontal.3")
             }
             .buttonStyle(HolyGhosttyActionButtonStyle())
 
@@ -639,20 +774,6 @@ struct HolySessionHistorySheet: View {
             String(runtimeUpdatedAt),
             archived.phase.rawValue,
         ].joined(separator: "-")
-    }
-
-    private func ensureSelection() {
-        guard let first = filteredArchivedSessions.first else {
-            store.selectedArchivedSessionID = nil
-            return
-        }
-        guard let id = store.selectedArchivedSessionID else {
-            store.selectedArchivedSessionID = first.id
-            return
-        }
-        if !filteredArchivedSessions.contains(where: { $0.id == id }) {
-            store.selectedArchivedSessionID = first.id
-        }
     }
 
     private func phaseColor(for phase: HolySessionPhase) -> Color {

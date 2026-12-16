@@ -3,6 +3,22 @@ import OSLog
 
 actor HolyGitClient {
     static let shared = HolyGitClient()
+    private static let cacheTTL: TimeInterval = 4.0
+    static let maxExpandedStatusLines = 500
+
+    private struct CacheKey: Hashable {
+        let transportKey: String
+        let path: String
+    }
+
+    private struct CachedSnapshot {
+        let snapshot: HolyGitSnapshot?
+        let fetchedAt: Date
+    }
+
+    private var cacheByPath: [CacheKey: CachedSnapshot] = [:]
+    private var worktreeByDirectory: [CacheKey: String] = [:]
+    private var inFlight: [CacheKey: Task<HolyGitSnapshot?, Never>] = [:]
 
     private let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "org.holyghostty.app",
@@ -14,28 +30,101 @@ actor HolyGitClient {
             return nil
         }
 
-        switch transport.normalized.kind {
+        let normalizedTransport = transport.normalized
+        let transportKey = Self.transportCacheKey(for: normalizedTransport)
+        let dirKey = CacheKey(transportKey: transportKey, path: directory)
+        let now = Date()
+
+        if let cached = cacheByPath[dirKey], now.timeIntervalSince(cached.fetchedAt) < Self.cacheTTL {
+            return cached.snapshot
+        }
+        if let knownWorktree = worktreeByDirectory[dirKey] {
+            let worktreeKey = CacheKey(transportKey: transportKey, path: knownWorktree)
+            if let cached = cacheByPath[worktreeKey], now.timeIntervalSince(cached.fetchedAt) < Self.cacheTTL {
+                return cached.snapshot
+            }
+            if let existing = inFlight[worktreeKey] {
+                let result = await existing.value
+                guard !Task.isCancelled else { return nil }
+                return result
+            }
+        }
+        if let existing = inFlight[dirKey] {
+            let result = await existing.value
+            guard !Task.isCancelled else { return nil }
+            return result
+        }
+
+        let task = Task<HolyGitSnapshot?, Never> {
+            switch normalizedTransport.kind {
+            case .local:
+                return await self.localSnapshot(for: directory)
+            case .ssh:
+                return await self.remoteSnapshot(for: directory, transport: normalizedTransport)
+            }
+        }
+        inFlight[dirKey] = task
+        let result = await task.value
+        inFlight.removeValue(forKey: dirKey)
+
+        let stamped = CachedSnapshot(snapshot: result, fetchedAt: Date())
+        if let result {
+            cacheByPath[dirKey] = stamped
+            let worktreeKey = CacheKey(transportKey: transportKey, path: result.worktreePath)
+            cacheByPath[worktreeKey] = stamped
+            worktreeByDirectory[dirKey] = result.worktreePath
+        } else if normalizedTransport.kind == .local {
+            cacheByPath[dirKey] = stamped
+        }
+
+        if cacheByPath.count > 256 {
+            let cutoff = Date().addingTimeInterval(-Self.cacheTTL * 4)
+            cacheByPath = cacheByPath.filter { $0.value.fetchedAt >= cutoff }
+        }
+
+        guard !Task.isCancelled else { return nil }
+        return result
+    }
+
+    private static func transportCacheKey(for transport: HolySessionTransportSpec) -> String {
+        switch transport.kind {
         case .local:
-            return await localSnapshot(for: directory)
+            return "local"
         case .ssh:
-            return await remoteSnapshot(for: directory, transport: transport.normalized)
+            return "ssh:" + (transport.sshDestination?.holyTrimmed.lowercased() ?? "")
         }
     }
 
     private func localSnapshot(for directory: String) async -> HolyGitSnapshot? {
-        guard let worktreeResult = await runGit(arguments: ["-C", directory, "rev-parse", "--show-toplevel"]),
-              worktreeResult.exitCode == 0,
-              let worktreePath = worktreeResult.stdout.holyTrimmed.nilIfEmpty,
-              let commonDirResult = await runGit(arguments: ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"]),
-              commonDirResult.exitCode == 0,
-              let commonGitDirectory = commonDirResult.stdout.holyTrimmed.nilIfEmpty,
-              let statusResult = await runGit(arguments: ["-C", directory, "status", "--porcelain=v1", "--branch", "--untracked-files=all"]),
-              statusResult.exitCode == 0 else {
+        guard let revParseResult = await runGit(arguments: ["-C", directory, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]),
+              revParseResult.exitCode == 0 else {
             return nil
+        }
+        let revLines = revParseResult.stdout.split(whereSeparator: \.isNewline).map { String($0).holyTrimmed }.filter { !$0.isEmpty }
+        guard revLines.count >= 2,
+              let normalStatus = await runGit(arguments: ["-C", directory, "status", "--porcelain=v1", "--branch", "--untracked-files=normal"]),
+              normalStatus.exitCode == 0 else {
+            return nil
+        }
+        let worktreePath = revLines[0]
+        let commonGitDirectory = revLines[1]
+        var statusOutput = normalStatus.stdout
+        let normalFileLines = statusOutput.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("## ") }
+        let hasUntrackedDirectory = normalFileLines.contains { line in
+            line.hasPrefix("?? ") && (line.hasSuffix("/") || line.hasSuffix("/\""))
+        }
+        if hasUntrackedDirectory,
+           normalFileLines.count <= Self.maxExpandedStatusLines,
+           let expandedStatus = await runGit(arguments: ["-C", directory, "status", "--porcelain=v1", "--branch", "--untracked-files=all"]),
+           expandedStatus.exitCode == 0 {
+            let expandedCount = expandedStatus.stdout.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("## ") }.count
+            if expandedCount <= Self.maxExpandedStatusLines {
+                statusOutput = expandedStatus.stdout
+            }
         }
 
         return parseStatusOutput(
-            statusResult.stdout,
+            statusOutput,
             repositoryRoot: repositoryRoot(from: commonGitDirectory, fallback: worktreePath),
             worktreePath: worktreePath,
             commonGitDirectory: commonGitDirectory

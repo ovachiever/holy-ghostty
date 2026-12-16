@@ -67,6 +67,8 @@ enum HolyCoordWakeReadinessPolicy {
 
     /// Runtimes with a documented inbox channel Holy can deliver through.
     static let inboxRuntimes: Set<HolySessionRuntime> = [.claude]
+    static let reloadRuntimes: Set<HolySessionRuntime> = [.antigravity, .codex, .opencode]
+    static let reloadIdleInterval: TimeInterval = 5
 
     static func evaluate(
         _ evidence: HolyCoordWakeSessionEvidence,
@@ -112,8 +114,8 @@ enum HolyCoordWakeReadinessPolicy {
         if evidence.producerProcessAlive == false {
             return .undeliverable(reason: "the agent process that published lifecycle is no longer running")
         }
-        guard inboxRuntimes.contains(evidence.runtime) else {
-            return .undeliverable(reason: "\(evidence.runtime.displayName) has no runtime inbox channel; nothing to deliver through")
+        guard inboxRuntimes.union(reloadRuntimes).contains(evidence.runtime) else {
+            return .undeliverable(reason: "\(evidence.runtime.displayName) has no supported wake delivery channel")
         }
         if let issue = evidence.transportIssue?.nilIfBlankWake {
             return .waiting(reason: "host link: \(issue)")
@@ -138,15 +140,21 @@ enum HolyCoordWakeReadinessPolicy {
             let detail = evidence.lifecycleReasonCode.map { " (\($0))" } ?? ""
             return .waiting(reason: "waiting on you\(detail); a wake is not an answer to its question")
         case .finished, .failed, .idle:
+            let reload = reloadRuntimes.contains(evidence.runtime)
+            if reload && lifecycle == .failed {
+                return .waiting(reason: "session failed; conversation reload waits for you rather than respawning over an error")
+            }
+            let interval = reload ? reloadIdleInterval : runtimeIdleInterval
             let settled = lifecycle == .idle
-                || evidence.lifecycleReasonCode == runtimeIdleReasonCode
-                || age >= runtimeIdleInterval
+                || (!reload && evidence.lifecycleReasonCode == runtimeIdleReasonCode)
+                || age >= interval
             guard settled else {
-                let remaining = Int(ceil(runtimeIdleInterval - age))
+                let remaining = Int(ceil(interval - age))
                 return .waiting(reason: "settling: \(lifecycle.rawValue) \(Int(age)) s ago; a Stop hook may still continue the turn (\(remaining) s)")
             }
+            let delivery = reload ? "conversation reload delivery" : "inbox socket delivery"
             let process = "worker pid \(recipient.pid ?? 0) \(recipient.process ?? "unverified")"
-            return .ready(evidence: "lifecycle \(lifecycle.rawValue)\(evidence.lifecycleReasonCode.map { "/\($0)" } ?? "") \(Int(age)) s ago; \(process); pane \(pane); harness \(own); inbox socket delivery")
+            return .ready(evidence: "lifecycle \(lifecycle.rawValue)\(evidence.lifecycleReasonCode.map { "/\($0)" } ?? "") \(Int(age)) s ago; \(process); pane \(pane); harness \(own); \(delivery)")
         }
     }
 }

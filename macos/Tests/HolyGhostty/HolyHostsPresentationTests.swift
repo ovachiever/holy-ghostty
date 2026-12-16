@@ -9,6 +9,44 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct HolyHostsPresentationTests {
+    @Test func changingAnExplicitRemoteSourceRemovesRowsFromThePreviousChoice() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let store = fixture.store
+        var host = HolyRemoteHostRecord(label: "Fixture", sshDestination: "fixture.invalid", tmuxSocketName: "holy")
+        store.upsertRemoteHost(host)
+        let scope = HolyHostsScope.remote(host.id)
+        let row = session("old-source")
+        store.hosts.setSessions([row], for: scope)
+        store.hosts.selection = [row.id]
+        host.tmuxSocketName = "/custom/socket"
+        store.upsertRemoteHost(host)
+        #expect(store.hosts.rows(for: scope).isEmpty)
+        #expect(store.hosts.selection.isEmpty)
+    }
+
+    @Test func localSourcePreferenceReachesDiscoveryWithoutBroadening() async throws {
+        actor Sources {
+            var received: [String?] = []
+            func record(_ source: String?) { received.append(source) }
+        }
+        let sources = Sources()
+        let fixture = try HolyHostsStoreFixture(localDiscovery: { host, _ in
+            await sources.record(host.tmuxSocketName)
+            return []
+        })
+        defer { fixture.close() }
+        let store = fixture.store
+        #expect(store.setLocalTmuxSourceOverride("/custom/socket with spaces"))
+        #expect(!store.setLocalTmuxSourceOverride("relative/socket"))
+        #expect(store.localTmuxSourceOverride == "/custom/socket with spaces")
+        store.refreshLocalTmuxSessions()
+        #expect(await holyHostsWait { !store.localTmuxDiscoveryBusy })
+        #expect(await sources.received == ["/custom/socket with spaces"])
+        #expect(store.setLocalTmuxSourceOverride(""))
+        #expect(store.localTmuxSourceOverride == nil)
+    }
+
     private func session(
         _ name: String,
         title: String? = nil,
@@ -149,12 +187,14 @@ struct HolyHostsPresentationTests {
             == "Looking for sessions…")
 
         progress.inspectedSocketCount = 1
+        progress.checkedSocketCount = 1
         progress.observedSocketNames = ["default"]
         progress.detailCount = 40
         #expect(HolyHostsActivity(isBusy: true, progress: progress, lastCompletedAt: noon).statusLine(sessionCount: 93).text
-            == "93 sessions · checking tmux servers, 1 of 2")
+            == "93 sessions · checking sources, 1 of 2")
 
         progress.inspectedSocketCount = 2
+        progress.checkedSocketCount = 2
         progress.detailCount = 93
         progress.inspectedDetailCount = 37
         #expect(HolyHostsActivity(isBusy: true, progress: progress, lastCompletedAt: noon).statusLine(sessionCount: 93)
@@ -166,15 +206,15 @@ struct HolyHostsPresentationTests {
 
         progress.scopeIssues["default"] = "no server running"
         #expect(HolyHostsActivity(progress: progress, lastCompletedAt: noon).statusLine(sessionCount: 1)
-            == .init(text: "1 session · 1 tmux server unavailable · updated \(time)", tone: .warning, isBusy: false))
+            == .init(text: "1 session · partial results, retry unavailable sources", tone: .warning, isBusy: false))
 
         let failed = HolyHostsActivity(progress: progress, error: "timed out", lastCompletedAt: noon)
         #expect(failed.statusLine(sessionCount: 93)
-            == .init(text: "Refresh failed · showing 93 retained sessions · last updated \(time)", tone: .danger, isBusy: false))
+            == .init(text: "Refresh failed · showing 93 retained sessions · retry · last updated \(time)", tone: .danger, isBusy: false))
         let details = Dictionary(uniqueKeysWithValues: failed.technicalDetails().map { ($0.label, $0.value) })
         #expect(details["Last error"] == "timed out")
         #expect(details["Unavailable"] == "default: no server running")
-        #expect(details["tmux servers"] == "2 of 2 answered")
+        #expect(details["Sources"] == "2 of 2 checked; 2 answered")
     }
 
     // MARK: Refresh through the store
@@ -333,7 +373,7 @@ struct HolyHostsPresentationTests {
         #expect(activity.progress?.scopeIssues["default"] == "no server running on the fixture default socket")
         let line = activity.statusLine(sessionCount: after.count)
         #expect(line.tone == .warning)
-        #expect(line.text.hasPrefix("5 sessions · 1 tmux server unavailable"))
+        #expect(line.text.hasPrefix("5 sessions · partial results"))
     }
 
     @Test func aRefreshLeavesNothingBehindWhenHostsClosesAndASecondRequestIsNotASecondRefresh() async throws {

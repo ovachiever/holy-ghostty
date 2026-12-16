@@ -48,8 +48,8 @@ struct HolyDatabaseValidationSnapshot: Equatable {
     let rowCounts: [HolyDatabaseTable: Int64]
 }
 
-/// Shared preservation checks for explicit in-place compaction and copy export.
-/// Neither operation belongs in bootstrap or routine persistence.
+/// Shared preservation checks for explicit in-place compaction and online copies.
+/// Whole-file work must run off the foreground persistence path.
 enum HolyDatabaseMaintenance {
     static func createCompactedAppDatabaseCopy(
         at destinationURL: URL
@@ -61,7 +61,8 @@ enum HolyDatabaseMaintenance {
     static func createCompactedCopy(
         of database: HolyDatabase,
         at destinationURL: URL,
-        requireSourceSizedFreeSpace: Bool = true
+        requireSourceSizedFreeSpace: Bool = true,
+        afterSourceValidation: (() throws -> Void)? = nil
     ) throws -> HolyDatabaseCompactionReport {
         let sourceURL = database.url.standardizedFileURL.resolvingSymlinksInPath()
         let destinationURL = destinationURL.standardizedFileURL
@@ -93,16 +94,23 @@ enum HolyDatabaseMaintenance {
         }
 
         let source = try validatedSnapshot(in: database)
-        let temporaryURL = destinationDirectory.appendingPathComponent(
+        let temporaryDirectory = destinationDirectory.appendingPathComponent(
             ".\(destinationURL.lastPathComponent).building-\(UUID().uuidString)",
-            isDirectory: false
+            isDirectory: true
         )
-        var installedCopy = false
+        // The platform SQLite requires an absent VACUUM INTO destination.
+        // A private staging directory protects the copy while SQLite creates it,
+        // including exports outside the application container.
+        try FileManager.default.createDirectory(
+            at: temporaryDirectory,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
         defer {
-            if !installedCopy {
-                removeSQLiteFiles(at: temporaryURL)
-            }
+            try? FileManager.default.removeItem(at: temporaryDirectory)
         }
+        let temporaryURL = temporaryDirectory.appendingPathComponent("snapshot.sqlite")
+        try afterSourceValidation?()
 
         // PASSIVE never forces active readers/writers out. VACUUM INTO then
         // creates a transactionally consistent, compact copy at a new path.
@@ -111,13 +119,13 @@ enum HolyDatabaseMaintenance {
             "VACUUM INTO ?;",
             bindings: [.text(temporaryURL.path)]
         )
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporaryURL.path)
 
         let validation = try validateCompactedCopy(
             at: temporaryURL,
             source: source
         )
         try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
-        installedCopy = true
 
         return .init(
             destinationURL: destinationURL,
@@ -137,7 +145,18 @@ enum HolyDatabaseMaintenance {
         rowCounts: [HolyDatabaseTable: Int64]
     ) {
         let database = try HolyDatabase.open(at: url, readOnly: true)
-        let destination = try validateUnchanged(in: database, from: source)
+        // VACUUM INTO owns one consistent SQLite read snapshot. Live writers may
+        // commit after the earlier source validation, so those row counts cannot
+        // be compared across transactions. Validate and report the copy's own
+        // integrity, foreign keys and row counts. In-place compaction still uses
+        // validateUnchanged to enforce exact preservation under its writer gate.
+        let destination = try validatedSnapshot(in: database)
+        guard destination.schemaVersion == source.schemaVersion else {
+            throw HolyDatabaseMaintenanceError.schemaVersionMismatch(
+                source: source.schemaVersion,
+                destination: destination.schemaVersion
+            )
+        }
         return (
             bytes: try fileSize(at: url),
             schemaVersion: destination.schemaVersion,
@@ -228,14 +247,6 @@ enum HolyDatabaseMaintenance {
         return try sidecars.reduce(into: Int64(0)) { total, url in
             guard FileManager.default.fileExists(atPath: url.path) else { return }
             total += try fileSize(at: url)
-        }
-    }
-
-    private static func removeSQLiteFiles(at databaseURL: URL) {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let url = URL(fileURLWithPath: databaseURL.path + suffix)
-            guard FileManager.default.fileExists(atPath: url.path) else { continue }
-            try? FileManager.default.removeItem(at: url)
         }
     }
 

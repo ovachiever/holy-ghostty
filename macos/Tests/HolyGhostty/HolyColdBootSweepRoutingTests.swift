@@ -24,7 +24,7 @@ struct HolyColdBootSweepRoutingTests {
             title: "Holy Ghostty",
             transport: transportKind == .local
                 ? .init(kind: .local, hostLabel: nil, sshDestination: nil)
-                : .init(kind: .ssh, hostLabel: "studio", sshDestination: "erik@studio"),
+                : .init(kind: .ssh, hostLabel: "studio", sshDestination: "operator@studio"),
             tmux: tmux
                 ? .init(socketName: socketName, sessionName: "holy-session-1", createIfMissing: false)
                 : nil,

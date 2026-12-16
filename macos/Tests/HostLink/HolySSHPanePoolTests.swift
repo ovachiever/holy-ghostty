@@ -14,6 +14,7 @@ private actor PaneStarts {
     func failed(_ id: UUID) { failures.append(id) }
 }
 
+@Suite(.serialized)
 struct HolySSHPanePoolTests {
     @Test func sameRouteUsesTheWholeOpeningWindowWithoutUnboundedProcessStarts() async throws {
         let queue = HolySSHPaneLaunchQueue(), starts = PaneStarts()
@@ -27,6 +28,13 @@ struct HolySSHPanePoolTests {
             try await eventually { await starts.ids.count == admitted }
             #expect(Set(await starts.ids) == Set(ids.prefix(admitted)))
             #expect(await queue.counts.opening == min(HolySSHPaneLaunchQueue.width, ids.count - index))
+            // The retired filesystem gate's invariant belongs to this queue:
+            // completing a start callback does not release its opening slot.
+            // Every remaining client stays queued until complete is called.
+            #expect(await queue.counts.waiting == ids.count - admitted)
+            if admitted < ids.count {
+                #expect(await queue.isOpening(ids[admitted]) == false)
+            }
             await queue.complete(ids[index])
         }
         #expect(await queue.counts == (0, 0))
@@ -59,27 +67,33 @@ struct HolySSHPanePoolTests {
     func realSwiftOwnerUsesSharedControlEvidenceAndNativePTY(recoverOwner: Bool) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let fixture = Process(), input = Pipe(), output = Pipe()
+        try #require(fcntl(input.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0)
         fixture.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         fixture.arguments = ["-B", root.appendingPathComponent("ssh_fixture.py").path]
         fixture.standardInput = input; fixture.standardOutput = output
         try fixture.run()
+        defer {
+            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
+            try? input.fileHandleForWriting.close()
+            if fixture.isRunning { fixture.terminate() }
+        }
         try input.fileHandleForReading.close(); try output.fileHandleForWriting.close()
-        defer { try? input.fileHandleForWriting.close() }
         var line = Data()
         while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty {
             if byte == Data([10]) { break }
             line.append(byte)
         }
         let manifest = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        let route = try #require(manifest["route"] as? String)
         let config = try #require(manifest["config"] as? String)
         let scope = try #require(manifest["socket"] as? String)
         let log = try #require(manifest["log"] as? String)
-        let base = try HolyHostLinkLaunch.ssh(destination: "holy-p1-lab")
+        let base = try HolyHostLinkLaunch.ssh(destination: route)
         let registry = HolyHostLinkRegistry(launch: { _ in
             .init(executable: base.executable, arguments: ["-F", config] + base.arguments, source: base.source, digest: base.digest)
         })
-        let observation = try await registry.read(route: "holy-p1-lab", owner: "test", scopes: [scope], budgetMilliseconds: 10_000)
-        let evidence = try HolyHostLinkEvidence(route: "holy-p1-lab", observation: observation)
+        let observation = try await registry.read(route: route, owner: "test", scopes: [scope], budgetMilliseconds: 10_000)
+        let evidence = try HolyHostLinkEvidence(route: route, observation: observation)
         let identity = try #require(evidence.completePanes.first?.identity)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("hlp-" + UUID().uuidString.prefix(8).lowercased())
@@ -87,7 +101,7 @@ struct HolySSHPanePoolTests {
             try await registry.inspectViewer(route: route, identity: identity, viewer: viewer)
         }
         let viewer = UUID()
-        let command = try pool.command(route: "holy-p1-lab", identity: identity, viewer: viewer)
+        let command = try pool.command(route: route, identity: identity, viewer: viewer)
         let (terminal, terminalFD) = try startPaneTerminal(command)
         defer { Darwin.close(terminalFD); pool.drain() }
         do {
@@ -97,7 +111,7 @@ struct HolySSHPanePoolTests {
                       let counts = status["counts"] as? [String: Int] else { return false }
                 return counts["attached"] == 1
             }
-            let attached = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: viewer)
+            let attached = try await registry.inspectViewer(route: route, identity: identity, viewer: viewer)
             #expect(attached["status"] == "attached")
             #expect(attached["client_pid"] != nil)
             if recoverOwner {
@@ -108,7 +122,7 @@ struct HolySSHPanePoolTests {
                 let replacementDirectory = pool.directory
                 #expect(replacementDirectory != directory)
                 let replacementViewer = UUID()
-                let replacementCommand = try pool.command(route: "holy-p1-lab", identity: identity, viewer: replacementViewer)
+                let replacementCommand = try pool.command(route: route, identity: identity, viewer: replacementViewer)
                 #expect(pool.ownerPID != oldOwner)
                 let (replacement, replacementFD) = try startPaneTerminal(replacementCommand)
                 defer {
@@ -116,7 +130,7 @@ struct HolySSHPanePoolTests {
                     Darwin.close(replacementFD)
                 }
                 try await eventually(timeout: 15) { poolCounts(replacementDirectory)?["attached"] == 1 }
-                let stillAttached = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: viewer)
+                let stillAttached = try await registry.inspectViewer(route: route, identity: identity, viewer: viewer)
                 #expect(stillAttached["status"] == "attached")
                 #expect(stillAttached["client_pid"] == attached["client_pid"])
                 #expect(terminal.isRunning)
@@ -138,7 +152,7 @@ struct HolySSHPanePoolTests {
                       let counts = status["counts"] as? [String: Int] else { return false }
                 return counts["released"] == 1 && counts["masters_reaped"] == 1
             }
-            let after = try await registry.inspectViewer(route: "holy-p1-lab", identity: identity, viewer: viewer)
+            let after = try await registry.inspectViewer(route: route, identity: identity, viewer: viewer)
             #expect(after["status"] == "prepared")
             // One control session plus one session per terminal, including
             // recovery. Evidence checks must not open fresh SSH sessions.
@@ -149,10 +163,15 @@ struct HolySSHPanePoolTests {
             throw error
         }
         await registry.release(owner: "test")
-        await registry.release(owner: "pane-pool:holy-p1-lab")
+        await registry.release(owner: "pane-pool:" + route)
         pool.drain()
+        try input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
         try input.fileHandleForWriting.close()
-        fixture.waitUntilExit()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while fixture.isRunning && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!fixture.isRunning && fixture.terminationStatus == 0)
     }
 }
 

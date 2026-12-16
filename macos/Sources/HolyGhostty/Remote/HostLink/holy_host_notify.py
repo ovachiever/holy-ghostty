@@ -1,4 +1,4 @@
-"""Coord wake delivery through the harness runtime's own inbox socket.
+"""Coord wake delivery through an inbox socket or verified idle conversation reload.
 
 Nothing here types into a terminal. Claude Code binds one Unix-domain inbox
 socket per session (docs: cross-session-messaging, "The session's inbox
@@ -38,9 +38,10 @@ import uuid
 
 NOTIFY_CONTRACT = "holy-notify/2"
 NOTIFY_MODES = ("deliver", "receipt", "store")
-# Runtimes with a documented inbox channel. Every other runtime stays pending
-# with a reason; terminal text is never a delivery channel here.
+# Claude uses its documented inbox. Reload runtimes verify an empty composer
+# and respawn with an exact conversation and prompt, without terminal typing.
 NOTIFY_INBOX_RUNTIMES = ("claude",)
+NOTIFY_RELOAD_RUNTIMES = ("antigravity", "codex", "opencode")
 # Socket directories the runtime itself accepts (its own directory grammar,
 # read from the installed claude.exe: /tmp/cc-socks(-uid), the /private alias
 # and the XDG runtime directory). The file name is the runtime process pid.
@@ -53,7 +54,7 @@ NOTIFY_BYPASS_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-sk
 NOTIFY_LIFECYCLE_READY = ("finished", "failed", "idle")
 NOTIFY_SHELLS = ("zsh", "bash", "fish", "sh", "dash", "tcsh", "csh", "ksh", "login")
 NOTIFY_PANE_FIELDS = ("pane_id", "pane_dead", "pane_pid", "pane_current_command", "session_id", "session_name",
-                      "@holy_agent_state_v1", "@holy_harness_identity_v1", "@holy_runtime")
+                      "@holy_agent_state_v1", "@holy_harness_identity_v1", "@holy_runtime", "pane_in_mode", "cursor_x", "cursor_y")
 # The versioned note/title register bound the helper already enforces for metadata values (holy_host_agent.metadata).
 NOTIFY_INSTRUCTION_BYTES = 4096
 NOTIFY_MIN_SHARED_HEX = 12  # coord publishes a 12-hex session key; see HolyHarnessSessionIdentity
@@ -75,12 +76,12 @@ class NotifyError(Exception):
 
 
 def notify_request(value):
-    """Typed request. Strings only; nothing here is shell syntax."""
+    """Typed request. The bounded bootstrap is trusted host shell source, passed as one tmux argument."""
     if not isinstance(value, dict) or value.get("mode") not in NOTIFY_MODES:
         raise NotifyError("invalid_notify_request", "admission")
     mode = value["mode"]
     required = {"mode"} | {"deliver": set(NOTIFY_DELIVER_KEYS), "receipt": {"request_id"}, "store": set()}[mode]
-    optional = {"budget_ms"} | {"deliver": {"tmux_session_id", "tmux_prefix", "expected_store"},
+    optional = {"budget_ms"} | {"deliver": {"tmux_session_id", "tmux_prefix", "expected_store", "working_directory", "bootstrap_command"},
                                 "receipt": {"expected_store"}, "store": set()}[mode]
     if not required.issubset(value) or set(value) - required - optional:
         raise NotifyError("invalid_notify_request", "admission")
@@ -107,6 +108,11 @@ def notify_request(value):
         raise NotifyError("invalid_notify_request", "admission")
     if "tmux_session_id" in value and value["tmux_session_id"] and not re.fullmatch(r"\$[0-9]+", value["tmux_session_id"]):
         raise NotifyError("invalid_notify_request", "admission")
+    if value["runtime"] in NOTIFY_RELOAD_RUNTIMES:
+        if not value.get("working_directory", "").startswith("/") \
+                or not value.get("bootstrap_command", "").strip() \
+                or len(value["bootstrap_command"].encode("utf-8")) > 32768:
+            raise NotifyError("invalid_notify_request", "admission")
     prefix = value.get("tmux_prefix", ["tmux"])
     if not isinstance(prefix, list) or not prefix or any(not isinstance(item, str) or "\x00" in item for item in prefix):
         raise NotifyError("invalid_notify_request", "admission")
@@ -134,7 +140,7 @@ def notify_shares_identity(expected, observed):
 
 
 def notify_probe(argv, deadline, environment=None):
-    """Transient read-only probe. Never inherits the protocol stdin; bounded by the operation deadline."""
+    """Bounded child command. Never inherits the protocol stdin."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise NotifyError("verification_timed_out")
@@ -164,6 +170,51 @@ def notify_process_in_pane(pid, pane_pid, deadline):
             return False
         current = int(parent)
     return False
+
+
+def notify_harness_foreground_under_wrapper(pid, pane_pid, deadline):
+    """Prove an active wrapper ancestry and no live shell escape below the harness."""
+    if pid == pane_pid:
+        return False
+    completed = notify_probe(["ps", "-ax", "-o", "pid=,ppid=,state=,comm="], deadline)
+    if completed.returncode != 0:
+        return False
+    processes, children = {}, {}
+    for line in completed.stdout.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) != 4 or not fields[0].isdecimal() or not fields[1].isdecimal():
+            return False
+        child, parent = int(fields[0]), int(fields[1])
+        if child in processes:
+            return False
+        processes[child] = (parent, fields[2], fields[3])
+        children.setdefault(parent, []).append(child)
+
+    # Re-prove the whole chain in this snapshot, including the pane wrapper:
+    # a vanished/reparented process or a stopped intermediate shell is unsafe.
+    current, seen = pid, set()
+    while True:
+        if current in seen or current not in processes:
+            return False
+        seen.add(current)
+        parent, state, _ = processes[current]
+        if state.startswith(("T", "Z")):
+            return False
+        if current == pane_pid:
+            break
+        current = parent
+
+    pending, seen = list(children.get(pid, ())), {pid}
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            return False
+        seen.add(current)
+        _, state, command = processes[current]
+        if not state.startswith("Z") and os.path.basename(command).lstrip("-").lower() in NOTIFY_SHELLS:
+            return False
+        pending.extend(children.get(current, ()))
+    return True
 
 
 def notify_socket_directories():
@@ -240,16 +291,116 @@ def notify_envelope_fields(wire):
     return fields if len(fields) == 7 and fields[0] == "v1" else None
 
 
+def notify_opencode_prompt_idle(lines, window, cursor_x, cursor_y):
+    """OpenCode 2.5.1's composer, empty and holding the cursor, above its idle footer.
+
+    The composer and footer stay drawn behind the command palette, the session
+    list and every other dialog, so their presence proves nothing by itself:
+    only the cursor says the composer has focus. A dialog's own field can share
+    the composer's column (the session list does at 88 to 90 columns), so both
+    cursor coordinates must match. A permission prompt replaces the composer.
+    """
+    if re.search(r"(?i)\besc\s+(?:again\s+)?(?:to\s+)?(?:interrupt|cancel)\b", "\n".join(window)):
+        return False
+    borders = [(i, match) for i, match in enumerate(re.match(r"\s*(╹▀{10,})", line) for line in lines) if match]
+    if not borders:
+        return False
+    bottom, border = borders[-1]
+    bar, right = border.span(1)
+    # A wide pane draws its sidebar beside the composer, so a row is read only across the border's columns.
+    composer = []
+    for line in reversed(lines[:bottom]):
+        if line[:bar].strip() or line[bar:bar + 1] != "┃":
+            break
+        composer.insert(0, line[bar + 1:right].strip())
+    # Padding, one input row, padding, then `<Agent> · <Model>`. A multiline draft grows the box.
+    if len(composer) != 4 or composer[0] or composer[2] or not re.fullmatch(r"\S.* · \S.*", composer[3]):
+        return False
+    if composer[1] and not re.fullmatch(r'Ask anything(?:…|\.\.\.)(?: ".*)?', composer[1]):
+        return False
+    if (cursor_x, cursor_y) != (bar + 3, bottom - 3):
+        return False
+    footer = [line.strip() for line in lines[bottom + 1:] if line.strip()]
+    return bool(footer and re.search(r"\b(?:ctrl\+p commands|shift\+tab agents)\b", footer[0])
+                and all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", line) for line in footer[1:]))
+
+
+def notify_reload_prompt_idle(runtime, screen, cursor_x, cursor_y=None):
+    """Fail closed on unrecognized composers, drafts, and active turns."""
+    lines = screen.replace("\r\n", "\n").splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    window = lines[-24:]
+    if runtime == "opencode":
+        return notify_opencode_prompt_idle(lines, window, cursor_x, cursor_y)
+    if runtime == "antigravity":
+        borders = [i for i, line in enumerate(window) if re.fullmatch("─{10,}", line.strip())]
+        if len(borders) < 2:
+            return False
+        top, bottom = borders[-2:]
+        prompt = window[top + 1:bottom]
+        if not prompt or not prompt[0].strip().startswith((">", "❯")):
+            return False
+        fragments = [prompt[0].strip()[1:].strip()] + [line.strip() for line in prompt[1:]]
+        after = " ".join(fragment for fragment in fragments if fragment)
+        placeholder = cursor_x is not None and cursor_x <= 4 and re.search(
+            r"(?i)\(shift\+tab\s+to\s+cycle\)$", after)
+        if after and not placeholder or len(prompt) > 1 and not placeholder:
+            return False
+        footer = "\n".join(window[bottom + 1:])
+        return not (re.search(r"(?i)\besc\s+to\s+cancel\b", footer)
+                    or re.search(r"(?i)\b[1-9][0-9]*\s+tasks?(?:\(s\))?\b", footer) or "/tasks" in footer)
+    if re.search(r"(?i)\besc\s+to\s+interrupt\b", "\n".join(window)):
+        return False
+    prompts = [i for i, line in enumerate(window) if line.lstrip().startswith(("›", ">"))]
+    if not prompts:
+        return False
+    index = prompts[-1]
+    after = window[index].lstrip()[1:].strip()
+    # Only known Codex hint text is a placeholder. Arbitrary text at column 0
+    # is still a draft, including a cursor moved back to the start of a draft.
+    placeholders = ("Ask Codex to do anything", "Ask Codex to do anything, @ to add files",
+                    "Write tests for @filename", "Explain this codebase", "Find and fix a bug in @filename",
+                    "Implement {feature}", "Improve documentation in @filename", "Summarize recent commits",
+                    "Run /review on my current changes")
+    if after and not (cursor_x is not None and cursor_x <= 4 and after in placeholders):
+        return False
+    # Below the prompt only a separated, recognized footer is permitted. This
+    # rejects multiline drafts even when their first line has been emptied.
+    tail = window[index + 1:]
+    nonblank = [line.strip() for line in tail if line.strip()]
+    if not nonblank:
+        return True
+    if not tail or tail[0].strip():
+        return False
+    if len(nonblank) == 2:
+        # Codex 0.157.1 places its model/project status above the shortcut hint.
+        if " · " not in nonblank[0] or nonblank[0].startswith(("›", ">")):
+            return False
+    elif len(nonblank) != 1:
+        return False
+    return bool(re.fullmatch(
+        r"(?:(?:← for agents · )?\? for shortcuts"
+        r"(?:\s+(?:[0-9]{1,3}% context left|⚠\s+[0-9]+\s+warnings?\s+·\s+f2 to view))?"
+        r"|[0-9]{1,3}% context left)", nonblank[-1]))
+
+
 def notify_verify(request, tmux_prefix, environment, deadline):
     """Every fact of the pinned recipient incarnation, re-checked immediately before the transport is touched. Raises NotifyError."""
+    runtime = request["runtime"]
+    reload = runtime in NOTIFY_RELOAD_RUNTIMES
+    if reload and not os.path.isdir(request["working_directory"]):
+        raise NotifyError("working_directory_missing")
     pid = int(request["expected_pid"])
     row = notify_pane_row(tmux_prefix, request["pane"], environment, deadline)
     if row["pane_id"] != request["pane"]:
         raise NotifyError("pane_identity_changed")
     if request.get("tmux_session_id") and row["session_id"] != request["tmux_session_id"]:
         raise NotifyError("pane_moved")
-    if row["pane_dead"] == "1":
+    if row["pane_dead"] == "1" or reload and row["pane_dead"] != "0":
         raise NotifyError("pane_dead")
+    if reload and row["pane_in_mode"] != "0":
+        raise NotifyError("pane_in_scroll_mode")
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -263,20 +414,23 @@ def notify_verify(request, tmux_prefix, environment, deadline):
         raise NotifyError("process_recycled")
     if not row["pane_pid"].isdecimal() or not notify_process_in_pane(pid, int(row["pane_pid"]), deadline):
         raise NotifyError("process_not_in_pane")
-    if row["pane_current_command"].lower() in NOTIFY_SHELLS or not row["pane_current_command"]:
+    if not row["pane_current_command"]:
+        raise NotifyError("harness_not_in_foreground")
+    if row["pane_current_command"].lower() in NOTIFY_SHELLS \
+            and not notify_harness_foreground_under_wrapper(pid, int(row["pane_pid"]), deadline):
         raise NotifyError("harness_not_in_foreground")
     command = notify_ps(pid, "command", deadline) or ""
-    if any(flag in command.split() for flag in NOTIFY_BYPASS_FLAGS):
+    if not reload and any(flag in command.split() for flag in NOTIFY_BYPASS_FLAGS):
         raise NotifyError("recipient_bypasses_permission_prompts")
-    runtime = request["runtime"]
-    if runtime not in NOTIFY_INBOX_RUNTIMES:
+    if runtime not in NOTIFY_INBOX_RUNTIMES + NOTIFY_RELOAD_RUNTIMES:
         raise NotifyError("runtime_without_inbox")
     latest = notify_envelope_fields(row["@holy_agent_state_v1"])
     if latest is None:
         raise NotifyError("no_lifecycle_register")
-    if latest[1] != runtime:
+    sources = ("antigravity", "gemini") if runtime == "antigravity" else (runtime,)
+    if latest[1] not in sources:
         raise NotifyError("lifecycle_source_mismatch")
-    if latest[2] not in NOTIFY_LIFECYCLE_READY:
+    if latest[2] not in (("finished", "idle") if reload else NOTIFY_LIFECYCLE_READY):
         raise NotifyError("lifecycle_" + latest[2].replace("-", "_"))
     # The pane's own identity register must name the pinned session. A pane
     # that publishes no identity is not proof of anything and is refused.
@@ -285,6 +439,12 @@ def notify_verify(request, tmux_prefix, environment, deadline):
         raise NotifyError("harness_identity_unpublished")
     if not notify_shares_identity(request["expected_session"], identity[5]):
         raise NotifyError("harness_identity_mismatch")
+    if reload:
+        capture = notify_probe(list(tmux_prefix) + ["capture-pane", "-p", "-t", request["pane"]], deadline, environment)
+        cursor_x, cursor_y = (int(row[key]) if row[key].isdecimal() else None for key in ("cursor_x", "cursor_y"))
+        if capture.returncode != 0 or not notify_reload_prompt_idle(runtime, capture.stdout, cursor_x, cursor_y):
+            raise NotifyError("unsent_draft_or_not_idle")
+        return {"pid": pid, "pid_start": start, "lifecycle": latest[2], "identity": identity[5]}
     socket_path, reason = notify_inbox_socket(pid, deadline)
     if socket_path is None:
         raise NotifyError(reason)
@@ -437,7 +597,17 @@ def notify_result(record, store, **extra):
     request_id = record.get("request_id", "")
     result = {"contract": NOTIFY_CONTRACT, "store": store.identity, "record": state}
     result.update(extra)
-    if state == "written":
+    if record.get("delivery") == "reload" and state in ("written", "sending", "interrupted"):
+        if state == "written":
+            result.update(status="submitted", sent_at_ms=record.get("completed_at_ms", ""),
+                          evidence="send record %s: conversation reload respawned pane %s (runtime %s; session %s; "
+                                   "previous pid %s started %s) at %s ms; awaiting the worker's acknowledgment" % (
+                                       request_id, record.get("pane", ""), record.get("runtime", ""), record.get("session", ""),
+                                       record.get("pid", ""), record.get("pid_start", ""), record.get("completed_at_ms", "")))
+        else:
+            result.update(status="unknown", evidence="send record %s: conversation reload %s (%s); pane may have respawned"
+                          % (request_id, state, record.get("detail", "completion not recorded")))
+    elif state == "written":
         result.update(
             status="submitted", sent_at_ms=record.get("completed_at_ms", ""), socket=record.get("socket", ""),
             pid=record.get("pid", ""), frame_uuid=record.get("frame_uuid", ""),
@@ -514,11 +684,16 @@ def notify_execute(request, tmux_prefix, environment, deadline, dispatching=lamb
     except NotifyError as error:
         return {"status": "not_sent", "reason": error.code, "contract": NOTIFY_CONTRACT, "store": store.identity}
     dispatching()
-    frame = notify_frame(request)
+    reload = request["runtime"] in NOTIFY_RELOAD_RUNTIMES
+    frame = None if reload else notify_frame(request)
     record = {"contract": NOTIFY_CONTRACT, "state": "sending", "request_id": request_id, "store": store.identity,
               "frame_uuid": notify_frame_uuid(request_id), "session": request["expected_session"],
               "pid": str(facts["pid"]), "pid_start": facts["pid_start"], "pane": request["pane"],
-              "socket": facts["socket"], "lifecycle": facts["lifecycle"], "claimed_at_ms": notify_now_ms()}
+              "socket": facts.get("socket", ""), "lifecycle": facts["lifecycle"], "claimed_at_ms": notify_now_ms()}
+    if reload:
+        record.update(delivery="reload", runtime=request["runtime"])
+        record.pop("frame_uuid")
+        record.pop("socket")
     try:
         claimed = store.claim(request_id, record)
     except OSError as error:
@@ -527,14 +702,34 @@ def notify_execute(request, tmux_prefix, environment, deadline, dispatching=lamb
     if not claimed:
         return notify_result(store.read(request_id) or {"state": "unreadable", "request_id": request_id}, store,
                              replayed="send record")
-    state, detail = notify_send(facts["socket"], frame, deadline)
-    record.update(state=state, detail=detail, bytes=str(len(frame)), completed_at_ms=notify_now_ms())
+    if reload:
+        state, detail = notify_reload(request, tmux_prefix, environment, deadline)
+        record.update(state=state, detail=detail, completed_at_ms=notify_now_ms())
+    else:
+        state, detail = notify_send(facts["socket"], frame, deadline)
+        record.update(state=state, detail=detail, bytes=str(len(frame)), completed_at_ms=notify_now_ms())
     try:
         store.complete(request_id, record)
         return notify_result(record, store)
     except OSError as error:
         # The record still says `sending`; this receipt is the only place the completed state exists.
         return notify_result(record, store, record_persisted="false:" + type(error).__name__)
+
+
+def notify_reload(request, tmux_prefix, environment, deadline):
+    """After the exclusive claim, every failed/uncertain respawn stays unknown."""
+    try:
+        result = notify_probe(list(tmux_prefix) + ["respawn-pane", "-k", "-t", request["pane"],
+                              "-c", request["working_directory"], request["bootstrap_command"]], deadline, environment)
+    except (NotifyError, OSError) as error:
+        return "interrupted", "pane_respawn_interrupted:" + getattr(error, "code", type(error).__name__)
+    if result.returncode != 0:
+        return "interrupted", "pane_respawn_exit:%s" % result.returncode
+    try:
+        notify_probe(list(tmux_prefix) + ["clear-history", "-t", request["pane"]], deadline, environment)
+    except (NotifyError, OSError):
+        pass
+    return "written", "pane_respawned"
 
 
 def notify_main():

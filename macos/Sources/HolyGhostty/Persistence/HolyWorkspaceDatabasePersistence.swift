@@ -105,6 +105,17 @@ final class HolyWorkspaceSaveCache {
     var input: HolyWorkspaceSaveInput?
     var dataVersion: Int64 = -1
     var databaseChanges: Int64 = -1
+    /// Per session, the stored `changed_files_json` text last read and what
+    /// it decoded to. Decoding is a pure function of the text, so a row whose
+    /// text is byte-identical reuses the value; every other column is still
+    /// read and compared on every pass. With 42 sessions, 20 of them in a
+    /// 286-entry checkout, re-decoding cost 42% of a core (sampled 2026-11-15).
+    var decodedChangedFiles: [UUID: HolyDecodedChangedFiles] = [:]
+}
+
+struct HolyDecodedChangedFiles {
+    let json: String
+    let files: [HolyGitFileChange]
 }
 
 /// The one connection the workspace save loop writes through, kept open
@@ -113,7 +124,7 @@ final class HolyWorkspaceSaveCache {
 /// Before this class every flush opened the app database, wrote, and let
 /// the connection deinit; that close ran a WAL checkpoint with F_FULLFSYNC
 /// into a 1.6 GB main file on the main thread, 83 times in 120 s on the
-/// live fleet (lane mn-59bbbf, 2026-09-26). The connection now opens on
+/// live fleet (2026-09-26). The connection now opens on
 /// the first flush with `HolyDatabase.openDurableWriter(at:)` and stays
 /// open; every commit that wrote a frame is F_FULLFSYNC'd by SQLite itself
 /// (`synchronous = FULL`, `fullfsync = ON`), so a flush is on the platter
@@ -128,6 +139,7 @@ final class HolyWorkspaceDatabaseWriter {
     let databaseURL: URL
     private var connection: HolyDatabase?
     private let cache = HolyWorkspaceSaveCache()
+    var saveCacheForTesting: HolyWorkspaceSaveCache { cache }
     private(set) var connectionOpenCount = 0
     private(set) var flushCount = 0
     private(set) var lastReceipt: HolyWorkspaceSaveReceipt?
@@ -329,6 +341,7 @@ enum HolyWorkspaceDatabasePersistence {
         let archivedSessionOrder: [UUID] = try appStateValue(forKey: archivedSessionOrderKey, in: database) ?? []
         let templateOrder: [UUID] = try appStateValue(forKey: templateOrderKey, in: database) ?? []
         let attentionMetadata: [HolySessionAttentionMetadata] = try appStateValue(forKey: attentionMetadataKey, in: database) ?? []
+        let retainedSessionIDs = Set(records.map(\.id)).union(archivedSessions.map(\.sourceSessionID))
 
         return HolyWorkspaceSnapshot(
             sessions: reorder(records, by: activeSessionOrder, id: \.id),
@@ -340,7 +353,7 @@ enum HolyWorkspaceDatabasePersistence {
                 selectedSessionID: selectedSessionID
             ),
             attentionMetadata: attentionMetadata.filter { metadata in
-                records.contains(where: { $0.id == metadata.sessionID })
+                retainedSessionIDs.contains(metadata.sessionID)
             }
         )
     }
@@ -421,6 +434,7 @@ enum HolyWorkspaceDatabasePersistence {
                     attention: input.attentionBySessionID[record.id],
                     compareGit: !wasActive || previousLive[record.id]?.gitSnapshot != liveStateIndex[record.id]?.gitSnapshot,
                     in: database,
+                    cache: cache,
                     receipt: &receipt
                 )
             }
@@ -468,7 +482,7 @@ enum HolyWorkspaceDatabasePersistence {
                 receipt: &receipt
             )
             try upsertAppStateValue(
-                snapshot.attentionMetadata,
+                snapshot.attentionMetadata.filter { desiredSessionIDs.contains($0.sessionID) },
                 forKey: attentionMetadataKey,
                 in: database,
                 receipt: &receipt
@@ -490,6 +504,9 @@ enum HolyWorkspaceDatabasePersistence {
         cache?.input?.pendingEvents = []
         cache?.dataVersion = dataVersion
         cache?.databaseChanges = database.totalChangedRowCount
+        if let cache {
+            cache.decodedChangedFiles = cache.decodedChangedFiles.filter { activeSessionIDs.contains($0.key) }
+        }
         return receipt
     }
 
@@ -500,7 +517,7 @@ enum HolyWorkspaceDatabasePersistence {
 
     private static func loadActiveSessionRecords(from database: HolyDatabase) throws -> [HolySessionRecord] {
         let sql = """
-        SELECT id, launch_spec_json, created_at, updated_at, harness_session_id
+        SELECT id, launch_spec_json, created_at, updated_at, harness_session_id, working_directory, resume_metadata_json
         FROM sessions
         WHERE archived_at IS NULL
           AND purge_pending_at IS NULL
@@ -514,11 +531,15 @@ enum HolyWorkspaceDatabasePersistence {
             let createdAt = try dateColumn(statement, index: 2)
             let updatedAt = try dateColumn(statement, index: 3)
             let launchSpec = try HolyPersistenceCoders.decodeJSON(HolySessionLaunchSpec.self, from: launchSpecJSON)
+            let resume = try decodeResumeMetadata(from: textColumn(statement, index: 6), sourceSessionID: id)
+            let observedDirectory = resume.lastKnownWorkingDirectory
+                ?? textColumn(statement, index: 5).flatMap { $0 == launchSpec.workingDirectory ? nil : $0 }
 
             rows.append(.init(
                 id: id,
                 launchSpec: launchSpec,
                 harnessSessionID: textColumn(statement, index: 4) ?? launchSpec.providerSessionID,
+                lastObservedWorkingDirectory: observedDirectory,
                 createdAt: createdAt,
                 updatedAt: updatedAt
             ))
@@ -664,6 +685,7 @@ enum HolyWorkspaceDatabasePersistence {
         attention: HolySessionAttention?,
         compareGit: Bool = true,
         in database: HolyDatabase,
+        cache: HolyWorkspaceSaveCache? = nil,
         receipt: inout HolyWorkspaceSaveReceipt
     ) throws {
         let livePreview = liveState?.preview
@@ -676,7 +698,8 @@ enum HolyWorkspaceDatabasePersistence {
             HolyResumeMetadata.active(
                 sourceSessionID: record.id,
                 runtime: record.launchSpec.runtime,
-                launchSpec: record.launchSpec
+                launchSpec: record.launchSpec,
+                observedDirectory: liveState?.workingDirectory ?? record.lastObservedWorkingDirectory
             )
         )
 
@@ -692,7 +715,7 @@ enum HolyWorkspaceDatabasePersistence {
                 archivedAt: nil,
                 launchSpec: record.launchSpec,
                 ownershipJSON: nil,
-                workingDirectory: liveState?.workingDirectory ?? record.launchSpec.workingDirectory,
+                workingDirectory: liveState?.workingDirectory ?? record.lastObservedWorkingDirectory ?? record.launchSpec.workingDirectory,
                 repositoryRoot: liveState?.repositoryRoot ?? record.launchSpec.workspace?.repositoryRoot,
                 worktreePath: liveState?.worktreePath,
                 branchName: liveState?.branchName ?? record.launchSpec.workspace?.branchName,
@@ -715,6 +738,7 @@ enum HolyWorkspaceDatabasePersistence {
             liveState?.gitSnapshot,
             sessionID: record.id,
             in: database,
+            cache: cache,
             receipt: &receipt
         )
     }
@@ -779,12 +803,13 @@ enum HolyWorkspaceDatabasePersistence {
         _ gitSnapshot: HolyGitSnapshot?,
         sessionID: UUID,
         in database: HolyDatabase,
+        cache: HolyWorkspaceSaveCache? = nil,
         receipt: inout HolyWorkspaceSaveReceipt
     ) throws {
         var gitSnapshotID: Int64?
         if let gitSnapshot {
             receipt.gitSnapshotsCompared += 1
-            let stored = try storeLatestGitSnapshot(gitSnapshot, sessionID: sessionID, in: database)
+            let stored = try storeLatestGitSnapshot(gitSnapshot, sessionID: sessionID, in: database, cache: cache)
             gitSnapshotID = stored.id
             if stored.inserted {
                 receipt.gitSnapshotsInserted += 1
@@ -949,9 +974,10 @@ enum HolyWorkspaceDatabasePersistence {
     private static func storeLatestGitSnapshot(
         _ snapshot: HolyGitSnapshot,
         sessionID: UUID,
-        in database: HolyDatabase
+        in database: HolyDatabase,
+        cache: HolyWorkspaceSaveCache? = nil
     ) throws -> (id: Int64, inserted: Bool) {
-        if let latest = try latestGitSnapshot(sessionID: sessionID, in: database),
+        if let latest = try latestGitSnapshot(sessionID: sessionID, in: database, cache: cache),
            latest.snapshot == snapshot {
             return (latest.id, false)
         }
@@ -961,7 +987,8 @@ enum HolyWorkspaceDatabasePersistence {
 
     private static func latestGitSnapshot(
         sessionID: UUID,
-        in database: HolyDatabase
+        in database: HolyDatabase,
+        cache: HolyWorkspaceSaveCache? = nil
     ) throws -> (id: Int64, snapshot: HolyGitSnapshot)? {
         let sql = """
         SELECT
@@ -987,7 +1014,9 @@ enum HolyWorkspaceDatabasePersistence {
 
         var latest: (id: Int64, snapshot: HolyGitSnapshot)?
         try database.query(sql, bindings: [.text(sessionID.uuidString)]) { statement in
-            guard let snapshot = try decodeGitSnapshot(from: statement, startingAt: 1) else { return }
+            guard let snapshot = try decodeGitSnapshot(
+                from: statement, startingAt: 1, cache: cache, sessionID: sessionID
+            ) else { return }
             latest = (sqlite3_column_int64(statement, 0), snapshot)
         }
         return latest
@@ -1149,14 +1178,25 @@ enum HolyWorkspaceDatabasePersistence {
 
     private static func decodeGitSnapshot(
         from statement: OpaquePointer,
-        startingAt baseIndex: Int32
+        startingAt baseIndex: Int32,
+        cache: HolyWorkspaceSaveCache? = nil,
+        sessionID: UUID? = nil
     ) throws -> HolyGitSnapshot? {
         guard let repositoryRoot = textColumn(statement, index: baseIndex) else {
             return nil
         }
 
         let changedFilesJSON = try requiredTextColumn(statement, index: baseIndex + 12)
-        let changedFiles = try HolyPersistenceCoders.decodeJSON([HolyGitFileChange].self, from: changedFilesJSON)
+        let changedFiles: [HolyGitFileChange]
+        if let cache, let sessionID,
+           let known = cache.decodedChangedFiles[sessionID], known.json == changedFilesJSON {
+            changedFiles = known.files
+        } else {
+            changedFiles = try HolyPersistenceCoders.decodeJSON([HolyGitFileChange].self, from: changedFilesJSON)
+            if let cache, let sessionID {
+                cache.decodedChangedFiles[sessionID] = .init(json: changedFilesJSON, files: changedFiles)
+            }
+        }
 
         return HolyGitSnapshot(
             repositoryRoot: repositoryRoot,
@@ -1294,7 +1334,8 @@ private struct HolyResumeMetadata: Codable {
     static func active(
         sourceSessionID: UUID,
         runtime: HolySessionRuntime,
-        launchSpec: HolySessionLaunchSpec
+        launchSpec: HolySessionLaunchSpec,
+        observedDirectory: String? = nil
     ) -> Self {
         .init(
             archiveID: nil,
@@ -1303,7 +1344,7 @@ private struct HolyResumeMetadata: Codable {
             workingDirectory: launchSpec.workingDirectory,
             preferredCommand: launchSpec.command,
             resumeKind: "active_session",
-            lastKnownWorkingDirectory: nil,
+            lastKnownWorkingDirectory: observedDirectory,
             lastActivityAt: nil,
             recoveryReason: nil,
             recoveryCleanupSummary: nil,

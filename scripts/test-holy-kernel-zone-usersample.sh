@@ -204,11 +204,11 @@ EOF
 
 +-o AppleKeyStoreUserClient  <class AppleKeyStoreUserClient, id 0x100001d10, !registered, !matched, active, busy 0, retain 6>
     {
-      "IOUserClientCreator" = "pid 3300, Comet Helper (Renderer)"
+      "IOUserClientCreator" = "pid 3300, ExampleBrowser Helper (Renderer)"
     }
 +-o IOSurfaceRootUserClient  <class IOSurfaceRootUserClient, id 0x100001d11, !registered, !matched, active, busy 0, retain 6>
     {
-      "IOUserClientCreator" = "pid 3300, Comet Helper (Renderer)"
+      "IOUserClientCreator" = "pid 3300, ExampleBrowser Helper (Renderer)"
     }
 +-o IOHIDLibUserClient  <class IOHIDLibUserClient, id 0x100001d12, !registered, !matched, active, busy 0, retain 6>
     {
@@ -256,10 +256,10 @@ f3
 n/dev/ptmx
 p3300
 f5
-n/Users/erik/Library/Application Support/Comet/Default/History
+n/Users/operator/Library/Application Support/ExampleBrowser/Default/History
 p4000
 fcwd
-n/Users/erik
+n/Users/operator
 ftxt
 n/bin/zsh
 f0
@@ -269,7 +269,7 @@ n/dev/ttys001
 f2
 n/dev/ttys001
 f10
-n/Users/erik/.zsh_history
+n/Users/operator/.zsh_history
 EOF
 /bin/cat "$FIXTURES/lsof-before.txt" > "$FIXTURES/lsof-after.txt"
 printf '%s\n' f11 n/private/tmp/a f12 n/private/tmp/b f13 n/private/tmp/c f14 n/private/tmp/d p5000 f0 n/dev/ttys002 \
@@ -278,8 +278,8 @@ printf '%s\n' f11 n/private/tmp/a f12 n/private/tmp/b f13 n/private/tmp/c f14 n/
 /bin/cat > "$FIXTURES/netstat-anv-before.txt" <<'EOF'
 Active Internet connections (including servers)
 Proto Recv-Q Send-Q  Local Address                                 Foreign Address                               (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs
-tcp4       0      0  192.168.50.143.64245   142.251.178.188.5228   ESTABLISHED        13928         2265  131072  131600   Comet Helper:3300   00102 00000008 0000000000344a58 00000080 04000900      2      0 000000
-tcp6       0      0  fe80::c34:4384:6.49194 fe80::142d:1153:.64524 ESTABLISHED        10640         1962  131072  131376         rapportd:3000    00102 00000004 000000000033af39 00080083 01000800      2      0 000000
+tcp4       0      0  198.51.100.10.64245   203.0.113.20.5228   ESTABLISHED        13928         2265  131072  131600   ExampleBrowser Helper:3300   00102 00000008 0000000000344a58 00000080 04000900      2      0 000000
+tcp6       0      0  2001:db8::1.49194 2001:db8::2.64524 ESTABLISHED        10640         1962  131072  131376         rapportd:3000    00102 00000004 000000000033af39 00080083 01000800      2      0 000000
 Active Multipath Internet connections
 Proto/ID  Flags      Local Address          Foreign Address        (state)
 Active LOCAL (UNIX) domain sockets
@@ -310,7 +310,7 @@ NETSTAT_IB_HEADER='Name       Mtu   Network       Address            Ipkts Ierrs
     'lo0        16384 127           localhost          36536     -  133081914    36536     -  133081914     -' \
     'en0*       1500  <Link#10>   1c:1d:d3:dd:60:f3        0     0          0        0     0          0     0' \
     'utun0      1280  <Link#33>                         6172     0     425032      178     0      20601     0' \
-    'utun0      1280  100.64.0.2/ example-studio     6172     -     425032      178     -      20601     -' \
+    'utun0      1280  198.51.100.2/ example-studio     6172     -     425032      178     -      20601     -' \
     'utun6      1280  <Link#39>                       267543     0   24680991   714431     0  790539309     0' \
     'utun6      1280  example-stu fe80:27::1e1d:d3f   267543     -   24680991   714431     -  790539309     -'
 } > "$FIXTURES/netstat-ib-before.txt"
@@ -334,7 +334,7 @@ PS_AFTER="$TEST_DIR/ps-after.txt"
  3001  3000    50:00 /usr/bin/ssh
  3100     1    40:00 /usr/bin/login
  3200  3000    30:00 /bin/bash
- 3300     1 01:00:00 /Applications/Comet.app/Contents/Frameworks/Comet Helper (Renderer).app/Contents/MacOS/Comet Helper (Renderer)
+ 3300     1 01:00:00 /Applications/ExampleBrowser.app/Contents/Frameworks/ExampleBrowser Helper (Renderer).app/Contents/MacOS/ExampleBrowser Helper (Renderer)
  4000  3000 01:00:00 /bin/zsh
 EOF
 /bin/cat > "$PS_AFTER" <<'EOF'
@@ -342,7 +342,7 @@ EOF
  3000     1 01:05:00 /opt/homebrew/bin/tmux
  3100     1    00:20 /usr/bin/login
  3200     1    35:00 /bin/bash
- 3300     1 01:05:00 /Applications/Comet.app/Contents/Frameworks/Comet Helper (Renderer).app/Contents/MacOS/Comet Helper (Renderer)
+ 3300     1 01:05:00 /Applications/ExampleBrowser.app/Contents/Frameworks/ExampleBrowser Helper (Renderer).app/Contents/MacOS/ExampleBrowser Helper (Renderer)
  4000  3000 01:05:00 /bin/zsh
  5000  4000    03:10 /usr/local/bin/leaky-helper
 EOF
@@ -403,7 +403,7 @@ first_snapshot=${row##*"$(printf '\t')"}
   || fail "sampler dropped the other data.kalloc size classes"
 [ -s "$EPISODE_LOG/snapshots/$first_snapshot.census.tsv.gz" ] || fail "census snapshot was not written"
 /usr/bin/gzip -dc "$EPISODE_LOG/snapshots/$first_snapshot.census.tsv.gz" > "$TEST_DIR/census-1.tsv"
-assert_contains "$(printf '3300\t1\t01:00:00\t/Applications/Comet.app/Contents/Frameworks/Comet Helper (Renderer).app/Contents/MacOS/Comet Helper (Renderer)')" "$TEST_DIR/census-1.tsv"
+assert_contains "$(printf '3300\t1\t01:00:00\t/Applications/ExampleBrowser.app/Contents/Frameworks/ExampleBrowser Helper (Renderer).app/Contents/MacOS/ExampleBrowser Helper (Renderer)')" "$TEST_DIR/census-1.tsv"
 sample_16_snapshot=$(/usr/bin/awk -F '\t' '{ print $14 }' "$TEST_DIR/sample-16.tsv")
 /usr/bin/gzip -dc "$EPISODE_LOG/snapshots/$sample_16_snapshot.commands.tsv.gz" > "$TEST_DIR/commands-16.tsv"
 assert_contains "$(printf '1\t/usr/local/bin/leaky-helper')" "$TEST_DIR/commands-16.tsv"
@@ -427,7 +427,7 @@ assert_contains "$(printf 'exited\t3001\t3000\t50:00\t/usr/bin/ssh')" "$TEST_DIR
 assert_contains "$(printf 'reparented\t3200\t3000->1\t35:00\t/bin/bash')" "$TEST_DIR/report.txt"
 assert_contains "$(printf 'command_count\t+1\t0->1\t/usr/local/bin/leaky-helper')" "$TEST_DIR/report.txt"
 assert_contains "$(printf 'command_count\t-1\t1->0\t/usr/bin/ssh')" "$TEST_DIR/report.txt"
-assert_not_contains 'Comet Helper' "$TEST_DIR/report.txt"
+assert_not_contains 'ExampleBrowser Helper' "$TEST_DIR/report.txt"
 assert_contains "episode_end_utc=$end_utc" "$TEST_DIR/report.txt"
 
 # Parsers, through the snapshot they feed. Sample 16 read the "after" fixtures.
@@ -442,7 +442,7 @@ assert_contains "$(printf '4000\t5\t1066\t4\t8\t3')" "$TEST_DIR/kobjects-16.tsv"
 # tmux: rapportd's IPv6 socket and mDNSResponder's kevt socket (pid 3000 in the
 # fixture); its /dev/ptmx counts as a pty descriptor, cwd and txt do not count.
 assert_contains "$(printf '3000\t0\t50\t2\t2\t1')" "$TEST_DIR/kobjects-16.tsv"
-# The comm with spaces parses: "Comet Helper:3300" is one tcp4 socket.
+# The comm with spaces parses: "ExampleBrowser Helper:3300" is one tcp4 socket.
 assert_contains "$(printf '3300\t2\t287\t1\t1\t0')" "$TEST_DIR/kobjects-16.tsv"
 assert_contains "$(printf '5000\t1\t12\t1\t1\t1')" "$TEST_DIR/kobjects-16.tsv"
 /usr/bin/gzip -dc "$EPISODE_LOG/snapshots/$sample_16_snapshot.interfaces.tsv.gz" > "$TEST_DIR/interfaces-16.tsv"

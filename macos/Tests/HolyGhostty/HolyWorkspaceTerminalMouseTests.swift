@@ -140,6 +140,42 @@ struct HolyWorkspaceTerminalMouseTests {
         #expect(outside.modifiers.isEmpty)
     }
 
+    @Test func directTouchScrollingDisablesScrollViewRubberBandingAndLeavesMouseEventsUntouched() throws {
+        let temporaryConfig = try TemporaryConfig("shell-integration = none\nwindow-vsync = false\n")
+        let ghostty = Ghostty.App(configPath: temporaryConfig.temporaryFile.path)
+        let app = try #require(ghostty.app)
+        let surfaceView = Ghostty.SurfaceView(app, baseConfig: nil, startImmediately: false)
+        let wrapper = SurfaceScrollView(contentSize: CGSize(width: 600, height: 400), surfaceView: surfaceView)
+        wrapper.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        wrapper.layoutSubtreeIfNeeded()
+
+        let scrollView = try #require(wrapper.subviews.compactMap { $0 as? NSScrollView }.first)
+        if scrollView.responds(to: NSSelectorFromString("isTouchScrollingEnabled")) {
+            #expect((scrollView.value(forKey: "touchScrollingEnabled") as? Bool) == false)
+        }
+        #expect(surfaceView.allowedTouchTypes.contains(.direct))
+
+        let pan = try #require(surfaceView.gestureRecognizers.compactMap { $0 as? NSPanGestureRecognizer }.first)
+        #expect(pan.buttonMask == 0)
+        #expect(pan.allowedTouchTypes == [.direct])
+
+        let window = makeWindow()
+        defer { window.close() }
+        window.contentView = wrapper
+        let mouseEvent = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 120, y: 120),
+            modifierFlags: [],
+            timestamp: 1,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        #expect(!surfaceView.gestureRecognizer(pan, shouldAttemptToRecognizeWith: mouseEvent))
+    }
+
     private func makeWindow() -> NSWindow {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),

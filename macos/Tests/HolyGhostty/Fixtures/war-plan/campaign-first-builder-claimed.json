@@ -1,0 +1,2286 @@
+{
+ "all": [
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "children": {
+    "added_since_claim": [],
+    "decisions": [],
+    "done": 0,
+    "dreams": 0,
+    "eligible": [
+     "mn-59c73b",
+     "mn-c9f54f",
+     "mn-8d86e2",
+     "mn-834ce7",
+     "mn-146665"
+    ],
+    "held": [
+     {
+      "claimed_by": "claude-1111111122223333",
+      "id": "mn-acb09d"
+     }
+    ],
+    "next": "mn-59c73b",
+    "open": 8,
+    "stall": null,
+    "total": 8,
+    "waiting": [
+     {
+      "blocked_by": [
+       "mn-146665"
+      ],
+      "cycle": false,
+      "id": "mn-e1d7ad",
+      "missing": []
+     },
+     {
+      "blocked_by": [
+       "mn-acb09d"
+      ],
+      "cycle": false,
+      "id": "mn-e98884",
+      "missing": []
+     }
+    ]
+   },
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:10.584908Z",
+   "decision": false,
+   "dependents": [],
+   "description": "fixture track",
+   "effective": "ready",
+   "handoff_digest": "sha256:5bb104273ed1c06ad2be8a859848b82ecca61f654e8c395770043ed4b705c5e2",
+   "handoff_exists": true,
+   "id": "mn-b89041",
+   "kind": "track",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-b89041-war-plan-campaign.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-b89041",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-b89041",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-b89041"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-b89041",
+    "kind": "track",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": null
+   },
+   "status": "open",
+   "title": "War Plan campaign",
+   "title_plain": "War Plan campaign",
+   "track_title": null,
+   "type": "track",
+   "updated_at": "2026-11-26T05:58:10.601432Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:10.871538Z",
+   "decision": false,
+   "dependents": [],
+   "description": "second builder",
+   "dispatch": {
+    "isolation": "checkout",
+    "level": "high",
+    "rationale": "SwiftUI layout fits Claude",
+    "runtime": "claude",
+    "tier": "flagship",
+    "wave_hint": 1
+   },
+   "dispatch_resolved": {
+    "actor": "builder",
+    "isolation": "checkout",
+    "level": "high",
+    "model": "fixture-claude-flagship",
+    "model_source": "staffing_yaml",
+    "rationale": "SwiftUI layout fits Claude",
+    "runtime": "claude",
+    "tier": "flagship",
+    "wave_hint": 1
+   },
+   "effective": "ready",
+   "handoff_digest": "sha256:8163b555c54728c3b7635b18096f800b737266ad520c8338593eabcb3d2939e2",
+   "handoff_exists": true,
+   "id": "mn-59c73b",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-59c73b-interface-craft.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-59c73b",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-59c73b",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-59c73b"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-59c73b",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Interface craft",
+   "title_plain": "Interface craft",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:10.887995Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.013153Z",
+   "decision": false,
+   "dependents": [],
+   "description": "soft bump",
+   "dispatch": {
+    "level": "max",
+    "rationale": "Waits for A: both write tools/coord",
+    "runtime": "antigravity",
+    "wave_hint": 2
+   },
+   "dispatch_resolved": {
+    "actor": "builder",
+    "isolation": "worktree",
+    "level": "max",
+    "model": "fixture-agy-flagship",
+    "model_source": "staffing_yaml",
+    "rationale": "Waits for A: both write tools/coord",
+    "runtime": "antigravity",
+    "tier": "flagship",
+    "wave_hint": 2
+   },
+   "effective": "ready",
+   "handoff_digest": "sha256:cc83507342b77bc31ffa483ad49abe719b3634fab9aa67160e51119ea677265e",
+   "handoff_exists": true,
+   "id": "mn-c9f54f",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-c9f54f-shared-path-follow-up.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-c9f54f",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-c9f54f",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-c9f54f"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-c9f54f",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Shared-path follow-up",
+   "title_plain": "Shared-path follow-up",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:11.029406Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.152302Z",
+   "decision": false,
+   "dependents": [],
+   "description": "review",
+   "dispatch": {
+    "actor": "reviewer",
+    "runtime": "antigravity",
+    "wave_hint": 2
+   },
+   "dispatch_resolved": {
+    "actor": "reviewer",
+    "isolation": "worktree",
+    "level": "high",
+    "model": "fixture-agy-flagship",
+    "model_source": "staffing_yaml",
+    "rationale": null,
+    "runtime": "antigravity",
+    "tier": "flagship",
+    "wave_hint": 2
+   },
+   "effective": "ready",
+   "handoff_digest": "sha256:8ce7c64be1362b7a7789af368012f96a5017fe4d47603c50710826750ba2a330",
+   "handoff_exists": true,
+   "id": "mn-8d86e2",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-8d86e2-lead-review-of-a.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-8d86e2",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-8d86e2",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-8d86e2"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-8d86e2",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Lead review of A",
+   "title_plain": "Lead review of A",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:11.168555Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.290466Z",
+   "decision": false,
+   "dependents": [],
+   "description": "operator gate",
+   "dispatch": {
+    "actor": "operator",
+    "wave_hint": 3
+   },
+   "dispatch_resolved": {
+    "actor": "operator",
+    "isolation": null,
+    "level": null,
+    "model": null,
+    "model_source": null,
+    "rationale": null,
+    "runtime": null,
+    "tier": null,
+    "wave_hint": 3
+   },
+   "effective": "ready",
+   "handoff_digest": "sha256:cf6903cc2c01bc42f6d8ea180cf09e25e4875ff242f26fab07ccbcc3d0289022",
+   "handoff_exists": true,
+   "id": "mn-834ce7",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-834ce7-field-check.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-834ce7",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-834ce7",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-834ce7"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-834ce7",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Field check",
+   "title_plain": "Field check",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:11.306820Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.585141Z",
+   "decision": false,
+   "dependents": [
+    "mn-e1d7ad"
+   ],
+   "description": "no dispatch",
+   "effective": "ready",
+   "handoff_digest": "sha256:520c7814b627f0fa77186c24de44a1ac9c8bdc64e8585ce85c2245045ab7ecfc",
+   "handoff_exists": true,
+   "id": "mn-146665",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-146665-unstaffed-row.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-146665",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-146665",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-146665"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-146665",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Unstaffed row",
+   "title_plain": "Unstaffed row",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:11.600725Z"
+  },
+  {
+   "blocked_by": [
+    "mn-146665"
+   ],
+   "blockers": [
+    {
+     "id": "mn-146665",
+     "status": "open",
+     "title": "Unstaffed row"
+    }
+   ],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.723329Z",
+   "decision": false,
+   "dependents": [],
+   "description": "blocked",
+   "effective": "waiting",
+   "handoff_digest": "sha256:1db4cef53fc04db9ea054b12e8ef37ebc88e5bbbb87448bc0841ba1a97c2d0cf",
+   "handoff_exists": true,
+   "id": "mn-e1d7ad",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-e1d7ad-blocked-unstaffed-row.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-e1d7ad",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-e1d7ad",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-e1d7ad"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-e1d7ad",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "blocked",
+   "title": "Blocked unstaffed row",
+   "title_plain": "Blocked unstaffed row",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:21.841118Z"
+  },
+  {
+   "blocked_by": [
+    "mn-acb09d"
+   ],
+   "blockers": [
+    {
+     "id": "mn-acb09d",
+     "status": "in_progress",
+     "title": "Systems plumbing"
+    }
+   ],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.428399Z",
+   "decision": false,
+   "dependents": [],
+   "description": "explicit",
+   "dispatch": {
+    "level": "xhigh",
+    "model": "fixture-explicit-model",
+    "runtime": "codex"
+   },
+   "dispatch_resolved": {
+    "actor": "builder",
+    "isolation": "worktree",
+    "level": "xhigh",
+    "model": "fixture-explicit-model",
+    "model_source": "explicit",
+    "rationale": null,
+    "runtime": "codex",
+    "tier": null,
+    "wave_hint": null
+   },
+   "effective": "waiting",
+   "handoff_digest": "sha256:8c14dc74d81389ebed3caf469835eda6b56defa51e58f7fd78721696e2a4c110",
+   "handoff_exists": true,
+   "id": "mn-e98884",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-e98884-explicit-model-row.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-e98884",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-e98884",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-e98884"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-e98884",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "blocked",
+   "title": "Explicit model row",
+   "title_plain": "Explicit model row",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:21.931545Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": {
+    "age": null,
+    "attention": "unseen",
+    "goal": null,
+    "label": "claude-1111111122223333",
+    "liveness": "unseen",
+    "pulse": null,
+    "runtime": null
+   },
+   "claimed_at": "2026-11-26T05:58:22.532839Z",
+   "claimed_by": "claude-1111111122223333",
+   "commits": [],
+   "created_at": "2026-11-26T05:58:10.729983Z",
+   "decision": false,
+   "dependents": [
+    "mn-e98884"
+   ],
+   "description": "first builder",
+   "dispatch": {
+    "isolation": "worktree",
+    "level": "max",
+    "rationale": "DDL and lock work fits Codex",
+    "runtime": "codex",
+    "tier": "flagship",
+    "wave_hint": 1
+   },
+   "dispatch_resolved": {
+    "actor": "builder",
+    "isolation": "worktree",
+    "level": "max",
+    "model": "fixture-codex-flagship",
+    "model_source": "staffing_yaml",
+    "rationale": "DDL and lock work fits Codex",
+    "runtime": "codex",
+    "tier": "flagship",
+    "wave_hint": 1
+   },
+   "effective": "active",
+   "handoff_digest": "sha256:09333a58ddc640802d6bd3b89fe266e1f25be7787c2121e74d132915617ee1d8",
+   "handoff_exists": true,
+   "id": "mn-acb09d",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-acb09d-systems-plumbing.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-acb09d",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-acb09d",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-acb09d"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-acb09d",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "in_progress",
+   "title": "Systems plumbing",
+   "title_plain": "Systems plumbing",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:22.532839Z"
+  }
+ ],
+ "attention": {
+  "ended": 0,
+  "failed": 0,
+  "finished": 0,
+  "gone": 0,
+  "idle": 0,
+  "needs-user": 0,
+  "present": 0,
+  "working": 0
+ },
+ "board": {
+  "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+  "decision_markers": [
+   "[DECISION]",
+   "[HUMAN]",
+   "[OWNER]"
+  ],
+  "handoff_dir": ".handoff",
+  "issues_modified_at": "2026-11-26T05:58:22.533057Z",
+  "order_count": 0,
+  "path": ".manna/issues.jsonl",
+  "workflow": "strict"
+ },
+ "coord": {
+  "claims": [],
+  "contention": [],
+  "drops": [],
+  "needs": []
+ },
+ "counts": {
+  "active": 1,
+  "ready": 6,
+  "waiting": 2
+ },
+ "decisions": [],
+ "dreams": [],
+ "drift": {
+  "count": 0,
+  "file": {
+   "count": 0,
+   "generated_at": null,
+   "present": false
+  },
+  "findings": [],
+  "generated_at": null,
+  "kinds": {},
+  "present": false,
+  "source": "file"
+ },
+ "federation": {
+  "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+  "enabled": true,
+  "relations": []
+ },
+ "generated_at": "2026-11-26T05:58:22.680683Z",
+ "git": {
+  "branch": "main",
+  "dirty_paths": 1,
+  "head": "479afbc",
+  "is_repo": true
+ },
+ "name": "board",
+ "next": [
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "children": {
+    "added_since_claim": [],
+    "decisions": [],
+    "done": 0,
+    "dreams": 0,
+    "eligible": [
+     "mn-59c73b",
+     "mn-c9f54f",
+     "mn-8d86e2",
+     "mn-834ce7",
+     "mn-146665"
+    ],
+    "held": [
+     {
+      "claimed_by": "claude-1111111122223333",
+      "id": "mn-acb09d"
+     }
+    ],
+    "next": "mn-59c73b",
+    "open": 8,
+    "stall": null,
+    "total": 8,
+    "waiting": [
+     {
+      "blocked_by": [
+       "mn-146665"
+      ],
+      "cycle": false,
+      "id": "mn-e1d7ad",
+      "missing": []
+     },
+     {
+      "blocked_by": [
+       "mn-acb09d"
+      ],
+      "cycle": false,
+      "id": "mn-e98884",
+      "missing": []
+     }
+    ]
+   },
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:10.584908Z",
+   "decision": false,
+   "dependents": [],
+   "description": "fixture track",
+   "effective": "ready",
+   "handoff_digest": "sha256:5bb104273ed1c06ad2be8a859848b82ecca61f654e8c395770043ed4b705c5e2",
+   "handoff_exists": true,
+   "id": "mn-b89041",
+   "kind": "track",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-b89041-war-plan-campaign.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-b89041",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-b89041",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-b89041"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-b89041",
+    "kind": "track",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": null
+   },
+   "status": "open",
+   "title": "War Plan campaign",
+   "title_plain": "War Plan campaign",
+   "track_title": null,
+   "type": "track",
+   "updated_at": "2026-11-26T05:58:10.601432Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:10.871538Z",
+   "decision": false,
+   "dependents": [],
+   "description": "second builder",
+   "dispatch": {
+    "isolation": "checkout",
+    "level": "high",
+    "rationale": "SwiftUI layout fits Claude",
+    "runtime": "claude",
+    "tier": "flagship",
+    "wave_hint": 1
+   },
+   "dispatch_resolved": {
+    "actor": "builder",
+    "isolation": "checkout",
+    "level": "high",
+    "model": "fixture-claude-flagship",
+    "model_source": "staffing_yaml",
+    "rationale": "SwiftUI layout fits Claude",
+    "runtime": "claude",
+    "tier": "flagship",
+    "wave_hint": 1
+   },
+   "effective": "ready",
+   "handoff_digest": "sha256:8163b555c54728c3b7635b18096f800b737266ad520c8338593eabcb3d2939e2",
+   "handoff_exists": true,
+   "id": "mn-59c73b",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-59c73b-interface-craft.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-59c73b",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-59c73b",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-59c73b"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-59c73b",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Interface craft",
+   "title_plain": "Interface craft",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:10.887995Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.013153Z",
+   "decision": false,
+   "dependents": [],
+   "description": "soft bump",
+   "dispatch": {
+    "level": "max",
+    "rationale": "Waits for A: both write tools/coord",
+    "runtime": "antigravity",
+    "wave_hint": 2
+   },
+   "dispatch_resolved": {
+    "actor": "builder",
+    "isolation": "worktree",
+    "level": "max",
+    "model": "fixture-agy-flagship",
+    "model_source": "staffing_yaml",
+    "rationale": "Waits for A: both write tools/coord",
+    "runtime": "antigravity",
+    "tier": "flagship",
+    "wave_hint": 2
+   },
+   "effective": "ready",
+   "handoff_digest": "sha256:cc83507342b77bc31ffa483ad49abe719b3634fab9aa67160e51119ea677265e",
+   "handoff_exists": true,
+   "id": "mn-c9f54f",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-c9f54f-shared-path-follow-up.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-c9f54f",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-c9f54f",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-c9f54f"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-c9f54f",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Shared-path follow-up",
+   "title_plain": "Shared-path follow-up",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:11.029406Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.152302Z",
+   "decision": false,
+   "dependents": [],
+   "description": "review",
+   "dispatch": {
+    "actor": "reviewer",
+    "runtime": "antigravity",
+    "wave_hint": 2
+   },
+   "dispatch_resolved": {
+    "actor": "reviewer",
+    "isolation": "worktree",
+    "level": "high",
+    "model": "fixture-agy-flagship",
+    "model_source": "staffing_yaml",
+    "rationale": null,
+    "runtime": "antigravity",
+    "tier": "flagship",
+    "wave_hint": 2
+   },
+   "effective": "ready",
+   "handoff_digest": "sha256:8ce7c64be1362b7a7789af368012f96a5017fe4d47603c50710826750ba2a330",
+   "handoff_exists": true,
+   "id": "mn-8d86e2",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-8d86e2-lead-review-of-a.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-8d86e2",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-8d86e2",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-8d86e2"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-8d86e2",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Lead review of A",
+   "title_plain": "Lead review of A",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:11.168555Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.290466Z",
+   "decision": false,
+   "dependents": [],
+   "description": "operator gate",
+   "dispatch": {
+    "actor": "operator",
+    "wave_hint": 3
+   },
+   "dispatch_resolved": {
+    "actor": "operator",
+    "isolation": null,
+    "level": null,
+    "model": null,
+    "model_source": null,
+    "rationale": null,
+    "runtime": null,
+    "tier": null,
+    "wave_hint": 3
+   },
+   "effective": "ready",
+   "handoff_digest": "sha256:cf6903cc2c01bc42f6d8ea180cf09e25e4875ff242f26fab07ccbcc3d0289022",
+   "handoff_exists": true,
+   "id": "mn-834ce7",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-834ce7-field-check.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-834ce7",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-834ce7",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-834ce7"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-834ce7",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Field check",
+   "title_plain": "Field check",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:11.306820Z"
+  },
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": null,
+   "commits": [],
+   "created_at": "2026-11-26T05:58:11.585141Z",
+   "decision": false,
+   "dependents": [
+    "mn-e1d7ad"
+   ],
+   "description": "no dispatch",
+   "effective": "ready",
+   "handoff_digest": "sha256:520c7814b627f0fa77186c24de44a1ac9c8bdc64e8585ce85c2245045ab7ecfc",
+   "handoff_exists": true,
+   "id": "mn-146665",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-146665-unstaffed-row.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-146665",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-146665",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-146665"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-146665",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "open",
+   "title": "Unstaffed row",
+   "title_plain": "Unstaffed row",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:11.600725Z"
+  }
+ ],
+ "now": [
+  {
+   "blocked_by": [],
+   "blockers": [],
+   "claimant": {
+    "age": null,
+    "attention": "unseen",
+    "goal": null,
+    "label": "claude-1111111122223333",
+    "liveness": "unseen",
+    "pulse": null,
+    "runtime": null
+   },
+   "claimed_at": "2026-11-26T05:58:22.532839Z",
+   "claimed_by": "claude-1111111122223333",
+   "commits": [],
+   "created_at": "2026-11-26T05:58:10.729983Z",
+   "decision": false,
+   "dependents": [
+    "mn-e98884"
+   ],
+   "description": "first builder",
+   "dispatch": {
+    "isolation": "worktree",
+    "level": "max",
+    "rationale": "DDL and lock work fits Codex",
+    "runtime": "codex",
+    "tier": "flagship",
+    "wave_hint": 1
+   },
+   "dispatch_resolved": {
+    "actor": "builder",
+    "isolation": "worktree",
+    "level": "max",
+    "model": "fixture-codex-flagship",
+    "model_source": "staffing_yaml",
+    "rationale": "DDL and lock work fits Codex",
+    "runtime": "codex",
+    "tier": "flagship",
+    "wave_hint": 1
+   },
+   "effective": "active",
+   "handoff_digest": "sha256:09333a58ddc640802d6bd3b89fe266e1f25be7787c2121e74d132915617ee1d8",
+   "handoff_exists": true,
+   "id": "mn-acb09d",
+   "kind": "item",
+   "managed": null,
+   "order": null,
+   "prompt": ".handoff/mn-acb09d-systems-plumbing.md",
+   "relations": [],
+   "reports": {
+    "availability": "available",
+    "contract": "manna-reports/1",
+    "count": 0,
+    "latest": null,
+    "mode": "unmanaged",
+    "read": [
+     "show",
+     "mn-acb09d",
+     "--report",
+     "--json"
+    ],
+    "work": {
+     "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+     "issue_id": "mn-acb09d",
+     "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-acb09d"
+    }
+   },
+   "responsibility": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-acb09d",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "status": "in_progress",
+   "title": "Systems plumbing",
+   "title_plain": "Systems plumbing",
+   "track": "mn-b89041",
+   "track_title": "War Plan campaign",
+   "updated_at": "2026-11-26T05:58:22.532839Z"
+  }
+ ],
+ "peers": [],
+ "reports": {
+  "availability": "available",
+  "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+  "contract": "manna-reports/1",
+  "decisions": {},
+  "read": [
+   "state",
+   "--json"
+  ],
+  "report_count": 0,
+  "reported_items": 0
+ },
+ "responsibility": {
+  "appointments": {},
+  "authority_id": null,
+  "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+  "contract": "manna-responsibility/1",
+  "coord_source": "unavailable",
+  "coordinator": null,
+  "grants": [],
+  "operations": {},
+  "source": "available",
+  "source_revision": {
+   "coordinators.json": null,
+   "federation.yaml": "5ae6bb87f4c848c563cbec7a793f0fd12cb12b6d8189fc468a5707d1d6cd9aa5",
+   "issues.jsonl": "c59186817e4ae15c58074bad10ef63709f6b0e904b22134a70031456a18aab4b",
+   "managed-intent.json": null,
+   "managed.json": null
+  },
+  "work": {
+   "mn-146665": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-146665",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "mn-59c73b": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-59c73b",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "mn-834ce7": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-834ce7",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "mn-8d86e2": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-8d86e2",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "mn-acb09d": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-acb09d",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "mn-b89041": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-b89041",
+    "kind": "track",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": null
+   },
+   "mn-c9f54f": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-c9f54f",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "mn-e1d7ad": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-e1d7ad",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   },
+   "mn-e98884": {
+    "appointment": null,
+    "authority": {
+     "capabilities": [],
+     "grants": []
+    },
+    "coord_source": "unavailable",
+    "item": "mn-e98884",
+    "kind": "item",
+    "pending_drops": [],
+    "presence": "not_observed",
+    "review": null,
+    "status": "independent",
+    "track": "mn-b89041"
+   }
+  }
+ },
+ "root": "/synthetic/war-plan",
+ "staffing": {
+  "defaults": {
+   "isolation": "worktree",
+   "level": "max",
+   "model": "fixture-codex-flagship",
+   "model_source": "staffing_yaml",
+   "runtime": "codex",
+   "tier": "flagship"
+  },
+  "error": null,
+  "path": "/synthetic/agent-do-home/manna/staffing.yaml",
+  "present": true,
+  "runtimes": {
+   "antigravity": {
+    "fast": null,
+    "flagship": "fixture-agy-flagship",
+    "isolation": "worktree",
+    "level": "high",
+    "tier": "flagship"
+   },
+   "claude": {
+    "fast": null,
+    "flagship": "fixture-claude-flagship",
+    "isolation": "worktree",
+    "level": "max",
+    "tier": "flagship"
+   },
+   "codex": {
+    "fast": "fixture-codex-fast",
+    "flagship": "fixture-codex-flagship",
+    "isolation": "worktree",
+    "level": "max",
+    "tier": "flagship"
+   }
+  },
+  "valid": true
+ },
+ "status_counts": {
+  "blocked": 2,
+  "in_progress": 1,
+  "open": 6
+ },
+ "success": true,
+ "total": 9,
+ "tracks": [
+  {
+   "id": "mn-b89041",
+   "items": [
+    {
+     "blocked_by": [],
+     "blockers": [],
+     "claimant": null,
+     "commits": [],
+     "created_at": "2026-11-26T05:58:10.871538Z",
+     "decision": false,
+     "dependents": [],
+     "description": "second builder",
+     "dispatch": {
+      "isolation": "checkout",
+      "level": "high",
+      "rationale": "SwiftUI layout fits Claude",
+      "runtime": "claude",
+      "tier": "flagship",
+      "wave_hint": 1
+     },
+     "dispatch_resolved": {
+      "actor": "builder",
+      "isolation": "checkout",
+      "level": "high",
+      "model": "fixture-claude-flagship",
+      "model_source": "staffing_yaml",
+      "rationale": "SwiftUI layout fits Claude",
+      "runtime": "claude",
+      "tier": "flagship",
+      "wave_hint": 1
+     },
+     "effective": "ready",
+     "handoff_digest": "sha256:8163b555c54728c3b7635b18096f800b737266ad520c8338593eabcb3d2939e2",
+     "handoff_exists": true,
+     "id": "mn-59c73b",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-59c73b-interface-craft.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-59c73b",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-59c73b",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-59c73b"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-59c73b",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "open",
+     "title": "Interface craft",
+     "title_plain": "Interface craft",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:10.887995Z"
+    },
+    {
+     "blocked_by": [],
+     "blockers": [],
+     "claimant": null,
+     "commits": [],
+     "created_at": "2026-11-26T05:58:11.013153Z",
+     "decision": false,
+     "dependents": [],
+     "description": "soft bump",
+     "dispatch": {
+      "level": "max",
+      "rationale": "Waits for A: both write tools/coord",
+      "runtime": "antigravity",
+      "wave_hint": 2
+     },
+     "dispatch_resolved": {
+      "actor": "builder",
+      "isolation": "worktree",
+      "level": "max",
+      "model": "fixture-agy-flagship",
+      "model_source": "staffing_yaml",
+      "rationale": "Waits for A: both write tools/coord",
+      "runtime": "antigravity",
+      "tier": "flagship",
+      "wave_hint": 2
+     },
+     "effective": "ready",
+     "handoff_digest": "sha256:cc83507342b77bc31ffa483ad49abe719b3634fab9aa67160e51119ea677265e",
+     "handoff_exists": true,
+     "id": "mn-c9f54f",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-c9f54f-shared-path-follow-up.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-c9f54f",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-c9f54f",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-c9f54f"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-c9f54f",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "open",
+     "title": "Shared-path follow-up",
+     "title_plain": "Shared-path follow-up",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:11.029406Z"
+    },
+    {
+     "blocked_by": [],
+     "blockers": [],
+     "claimant": null,
+     "commits": [],
+     "created_at": "2026-11-26T05:58:11.152302Z",
+     "decision": false,
+     "dependents": [],
+     "description": "review",
+     "dispatch": {
+      "actor": "reviewer",
+      "runtime": "antigravity",
+      "wave_hint": 2
+     },
+     "dispatch_resolved": {
+      "actor": "reviewer",
+      "isolation": "worktree",
+      "level": "high",
+      "model": "fixture-agy-flagship",
+      "model_source": "staffing_yaml",
+      "rationale": null,
+      "runtime": "antigravity",
+      "tier": "flagship",
+      "wave_hint": 2
+     },
+     "effective": "ready",
+     "handoff_digest": "sha256:8ce7c64be1362b7a7789af368012f96a5017fe4d47603c50710826750ba2a330",
+     "handoff_exists": true,
+     "id": "mn-8d86e2",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-8d86e2-lead-review-of-a.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-8d86e2",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-8d86e2",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-8d86e2"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-8d86e2",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "open",
+     "title": "Lead review of A",
+     "title_plain": "Lead review of A",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:11.168555Z"
+    },
+    {
+     "blocked_by": [],
+     "blockers": [],
+     "claimant": null,
+     "commits": [],
+     "created_at": "2026-11-26T05:58:11.290466Z",
+     "decision": false,
+     "dependents": [],
+     "description": "operator gate",
+     "dispatch": {
+      "actor": "operator",
+      "wave_hint": 3
+     },
+     "dispatch_resolved": {
+      "actor": "operator",
+      "isolation": null,
+      "level": null,
+      "model": null,
+      "model_source": null,
+      "rationale": null,
+      "runtime": null,
+      "tier": null,
+      "wave_hint": 3
+     },
+     "effective": "ready",
+     "handoff_digest": "sha256:cf6903cc2c01bc42f6d8ea180cf09e25e4875ff242f26fab07ccbcc3d0289022",
+     "handoff_exists": true,
+     "id": "mn-834ce7",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-834ce7-field-check.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-834ce7",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-834ce7",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-834ce7"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-834ce7",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "open",
+     "title": "Field check",
+     "title_plain": "Field check",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:11.306820Z"
+    },
+    {
+     "blocked_by": [],
+     "blockers": [],
+     "claimant": null,
+     "commits": [],
+     "created_at": "2026-11-26T05:58:11.585141Z",
+     "decision": false,
+     "dependents": [
+      "mn-e1d7ad"
+     ],
+     "description": "no dispatch",
+     "effective": "ready",
+     "handoff_digest": "sha256:520c7814b627f0fa77186c24de44a1ac9c8bdc64e8585ce85c2245045ab7ecfc",
+     "handoff_exists": true,
+     "id": "mn-146665",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-146665-unstaffed-row.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-146665",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-146665",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-146665"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-146665",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "open",
+     "title": "Unstaffed row",
+     "title_plain": "Unstaffed row",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:11.600725Z"
+    },
+    {
+     "blocked_by": [
+      "mn-146665"
+     ],
+     "blockers": [
+      {
+       "id": "mn-146665",
+       "status": "open",
+       "title": "Unstaffed row"
+      }
+     ],
+     "claimant": null,
+     "commits": [],
+     "created_at": "2026-11-26T05:58:11.723329Z",
+     "decision": false,
+     "dependents": [],
+     "description": "blocked",
+     "effective": "waiting",
+     "handoff_digest": "sha256:1db4cef53fc04db9ea054b12e8ef37ebc88e5bbbb87448bc0841ba1a97c2d0cf",
+     "handoff_exists": true,
+     "id": "mn-e1d7ad",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-e1d7ad-blocked-unstaffed-row.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-e1d7ad",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-e1d7ad",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-e1d7ad"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-e1d7ad",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "blocked",
+     "title": "Blocked unstaffed row",
+     "title_plain": "Blocked unstaffed row",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:21.841118Z"
+    },
+    {
+     "blocked_by": [
+      "mn-acb09d"
+     ],
+     "blockers": [
+      {
+       "id": "mn-acb09d",
+       "status": "in_progress",
+       "title": "Systems plumbing"
+      }
+     ],
+     "claimant": null,
+     "commits": [],
+     "created_at": "2026-11-26T05:58:11.428399Z",
+     "decision": false,
+     "dependents": [],
+     "description": "explicit",
+     "dispatch": {
+      "level": "xhigh",
+      "model": "fixture-explicit-model",
+      "runtime": "codex"
+     },
+     "dispatch_resolved": {
+      "actor": "builder",
+      "isolation": "worktree",
+      "level": "xhigh",
+      "model": "fixture-explicit-model",
+      "model_source": "explicit",
+      "rationale": null,
+      "runtime": "codex",
+      "tier": null,
+      "wave_hint": null
+     },
+     "effective": "waiting",
+     "handoff_digest": "sha256:8c14dc74d81389ebed3caf469835eda6b56defa51e58f7fd78721696e2a4c110",
+     "handoff_exists": true,
+     "id": "mn-e98884",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-e98884-explicit-model-row.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-e98884",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-e98884",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-e98884"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-e98884",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "blocked",
+     "title": "Explicit model row",
+     "title_plain": "Explicit model row",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:21.931545Z"
+    },
+    {
+     "blocked_by": [],
+     "blockers": [],
+     "claimant": {
+      "age": null,
+      "attention": "unseen",
+      "goal": null,
+      "label": "claude-1111111122223333",
+      "liveness": "unseen",
+      "pulse": null,
+      "runtime": null
+     },
+     "claimed_at": "2026-11-26T05:58:22.532839Z",
+     "claimed_by": "claude-1111111122223333",
+     "commits": [],
+     "created_at": "2026-11-26T05:58:10.729983Z",
+     "decision": false,
+     "dependents": [
+      "mn-e98884"
+     ],
+     "description": "first builder",
+     "dispatch": {
+      "isolation": "worktree",
+      "level": "max",
+      "rationale": "DDL and lock work fits Codex",
+      "runtime": "codex",
+      "tier": "flagship",
+      "wave_hint": 1
+     },
+     "dispatch_resolved": {
+      "actor": "builder",
+      "isolation": "worktree",
+      "level": "max",
+      "model": "fixture-codex-flagship",
+      "model_source": "staffing_yaml",
+      "rationale": "DDL and lock work fits Codex",
+      "runtime": "codex",
+      "tier": "flagship",
+      "wave_hint": 1
+     },
+     "effective": "active",
+     "handoff_digest": "sha256:09333a58ddc640802d6bd3b89fe266e1f25be7787c2121e74d132915617ee1d8",
+     "handoff_exists": true,
+     "id": "mn-acb09d",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-acb09d-systems-plumbing.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-acb09d",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-acb09d",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-acb09d"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-acb09d",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "in_progress",
+     "title": "Systems plumbing",
+     "title_plain": "Systems plumbing",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:22.532839Z"
+    }
+   ],
+   "status": "open",
+   "title": "War Plan campaign"
+  }
+ ],
+ "unlayered": [],
+ "waves": [
+  {
+   "items": [
+    {
+     "blocked_by": [
+      "mn-146665"
+     ],
+     "blockers": [
+      {
+       "id": "mn-146665",
+       "status": "open",
+       "title": "Unstaffed row"
+      }
+     ],
+     "claimant": null,
+     "commits": [],
+     "created_at": "2026-11-26T05:58:11.723329Z",
+     "decision": false,
+     "dependents": [],
+     "description": "blocked",
+     "effective": "waiting",
+     "handoff_digest": "sha256:1db4cef53fc04db9ea054b12e8ef37ebc88e5bbbb87448bc0841ba1a97c2d0cf",
+     "handoff_exists": true,
+     "id": "mn-e1d7ad",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-e1d7ad-blocked-unstaffed-row.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-e1d7ad",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-e1d7ad",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-e1d7ad"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-e1d7ad",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "blocked",
+     "title": "Blocked unstaffed row",
+     "title_plain": "Blocked unstaffed row",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:21.841118Z"
+    },
+    {
+     "blocked_by": [
+      "mn-acb09d"
+     ],
+     "blockers": [
+      {
+       "id": "mn-acb09d",
+       "status": "in_progress",
+       "title": "Systems plumbing"
+      }
+     ],
+     "claimant": null,
+     "commits": [],
+     "created_at": "2026-11-26T05:58:11.428399Z",
+     "decision": false,
+     "dependents": [],
+     "description": "explicit",
+     "dispatch": {
+      "level": "xhigh",
+      "model": "fixture-explicit-model",
+      "runtime": "codex"
+     },
+     "dispatch_resolved": {
+      "actor": "builder",
+      "isolation": "worktree",
+      "level": "xhigh",
+      "model": "fixture-explicit-model",
+      "model_source": "explicit",
+      "rationale": null,
+      "runtime": "codex",
+      "tier": null,
+      "wave_hint": null
+     },
+     "effective": "waiting",
+     "handoff_digest": "sha256:8c14dc74d81389ebed3caf469835eda6b56defa51e58f7fd78721696e2a4c110",
+     "handoff_exists": true,
+     "id": "mn-e98884",
+     "kind": "item",
+     "managed": null,
+     "order": null,
+     "prompt": ".handoff/mn-e98884-explicit-model-row.md",
+     "relations": [],
+     "reports": {
+      "availability": "available",
+      "contract": "manna-reports/1",
+      "count": 0,
+      "latest": null,
+      "mode": "unmanaged",
+      "read": [
+       "show",
+       "mn-e98884",
+       "--report",
+       "--json"
+      ],
+      "work": {
+       "board_id": "mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82",
+       "issue_id": "mn-e98884",
+       "uri": "manna://mb-4db5bd94171fa1dc1c4ac5fb8e3ceb82/mn-e98884"
+      }
+     },
+     "responsibility": {
+      "appointment": null,
+      "authority": {
+       "capabilities": [],
+       "grants": []
+      },
+      "coord_source": "unavailable",
+      "item": "mn-e98884",
+      "kind": "item",
+      "pending_drops": [],
+      "presence": "not_observed",
+      "review": null,
+      "status": "independent",
+      "track": "mn-b89041"
+     },
+     "status": "blocked",
+     "title": "Explicit model row",
+     "title_plain": "Explicit model row",
+     "track": "mn-b89041",
+     "track_title": "War Plan campaign",
+     "updated_at": "2026-11-26T05:58:21.931545Z"
+    }
+   ],
+   "wave": 1
+  }
+ ]
+}

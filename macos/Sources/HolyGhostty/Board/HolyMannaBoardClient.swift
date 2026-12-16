@@ -32,7 +32,7 @@ enum HolyMannaBoardClientError: LocalizedError, Equatable {
     case rejected(command: String, error: String, directory: String?)
     /// A remote host answered that the directory is gone or holds no `.manna`.
     /// Host Link opens the board directory before it runs the CLI, so this
-    /// absence never arrives in the CLI's own words (mn-8993cd).
+    /// absence never arrives in the CLI's own words.
     case noBoard(command: String, directory: String?)
 
     var errorDescription: String? {
@@ -105,8 +105,26 @@ struct HolyMannaMutationReceipt: Equatable, Sendable {
     let output: String
 }
 
+enum HolyMannaStateReadMode: String, Equatable, Sendable {
+    /// Core board payload + cached drift (`MANNA_STATE_LIVE_DRIFT=0`,
+    /// `MANNA_STATE_AGENT_DO=none`), skipping synchronous markdown drift walks
+    /// and Python coord sweeps so cold board opens settle in ~0.35s.
+    case fast
+    /// Core board payload + cached drift + live coordination (`peers`,
+    /// `claims`, `drops`, `needs`, `attention`).
+    case full
+}
+
 struct HolyMannaBoardClient: Sendable {
     typealias Runner = @Sendable (HolyMannaProcessInvocation, TimeInterval) async throws -> HolyMannaProcessOutput
+    /// Finds the local agent-do. A local command is refused before it runs
+    /// when this answers nil.
+    typealias BinaryLocator = @Sendable () async -> String?
+
+    /// The path a local invocation carries when its client was given a
+    /// runner. Nothing can exist under /dev/null, so it names the tool
+    /// without being a file anyone could run by mistake.
+    static let injectedRunnerBinaryPath = "/dev/null/agent-do"
 
     static let stateTimeout: TimeInterval = 90
     static let estateTimeout: TimeInterval = 60
@@ -115,14 +133,30 @@ struct HolyMannaBoardClient: Sendable {
 
     private let runner: Runner
     private let identityStore: HolyMannaActorIdentityStore
+    private let locateBinary: BinaryLocator
 
+    /// The live client: commands run as processes, through the agent-do the
+    /// login shell resolves.
+    init(identityStore: HolyMannaActorIdentityStore = .shared) {
+        self.init(
+            identityStore: identityStore,
+            locateBinary: { await HolyBoardExecutableResolver.agentDo.binaryPath() },
+            runner: { invocation, timeout in try await HolyMannaProcessRunner.run(invocation, timeout) }
+        )
+    }
+
+    /// A client whose commands are handed to `runner` instead of being run.
+    /// Whoever supplies the runner decides what a command means, so no
+    /// executable is looked up on its behalf: a fixture must not pass or
+    /// fail by what is installed on the machine that runs it. A runner that
+    /// does execute the command passes the locator it needs.
     init(
         identityStore: HolyMannaActorIdentityStore = .shared,
-        runner: @escaping Runner = { invocation, timeout in
-            try await HolyMannaProcessRunner.run(invocation, timeout)
-        }
+        locateBinary: @escaping BinaryLocator = { HolyMannaBoardClient.injectedRunnerBinaryPath },
+        runner: @escaping Runner
     ) {
         self.identityStore = identityStore
+        self.locateBinary = locateBinary
         self.runner = runner
     }
 
@@ -130,13 +164,27 @@ struct HolyMannaBoardClient: Sendable {
         (try await identityStore.identity()).sessionID
     }
 
-    func state(for context: HolyMannaBoardContext) async throws -> HolyMannaStatePayload {
+    func state(
+        for context: HolyMannaBoardContext,
+        mode: HolyMannaStateReadMode = .full,
+        linkedRoots: [String] = []
+    ) async throws -> HolyMannaStatePayload {
         guard context.boardRoot != nil else { throw HolyMannaBoardClientError.noFocusedBoard }
+        guard linkedRoots.allSatisfy({ $0.hasPrefix("/") && !$0.contains("\0") }) else {
+            throw HolyMannaBoardClientError.launchFailed("Linked boards need absolute repository paths.")
+        }
+        let arguments = ["manna", "state", "--json"]
+            + Array(Set(linkedRoots)).sorted().flatMap { ["--linked", $0] }
+        let stateEnvironment: [String: String] = mode == .fast
+            ? ["MANNA_STATE_LIVE_DRIFT": "0", "MANNA_STATE_AGENT_DO": "none"]
+            : ["MANNA_STATE_LIVE_DRIFT": "0"]
         let invocation = try await invocation(
-            arguments: ["manna", "state", "--json"],
+            arguments: arguments,
             context: context,
             needsBoardRoot: true,
-            identity: nil
+            identity: nil,
+            stateMode: mode,
+            extraEnvironment: stateEnvironment
         )
         let output: HolyMannaProcessOutput
         do {
@@ -215,9 +263,9 @@ struct HolyMannaBoardClient: Sendable {
         return payload
     }
 
-    /// Decode the `{success, error}` envelope first so a refusal surfaces in
-    /// the CLI's own words; only a successful reply is held to the full
-    /// contract, and a contract miss names the field that failed.
+    /// Decode compact replies envelope-first so refusals surface in the CLI's
+    /// own words; for multi-kilobyte payloads, decode `Payload` in one pass
+    /// and inspect the envelope only if `Payload` fails to decode.
     static func decodeReply<Payload: Decodable>(
         _ type: Payload.Type,
         from stdout: String,
@@ -226,6 +274,21 @@ struct HolyMannaBoardClient: Sendable {
     ) throws -> Payload {
         let data = Data(stdout.utf8)
         let decoder = JSONDecoder()
+        if data.count >= 4_096 {
+            do {
+                return try decoder.decode(Payload.self, from: data)
+            } catch let payloadError {
+                if let envelope = try? decoder.decode(HolyMannaReplyEnvelope.self, from: data),
+                   envelope.success == false {
+                    throw HolyMannaBoardClientError.rejected(
+                        command: command,
+                        error: envelope.error ?? "the command reported failure without a reason",
+                        directory: directory
+                    )
+                }
+                throw HolyMannaBoardClientError.invalidPayload(command: command, detail: describe(payloadError))
+            }
+        }
         let envelope: HolyMannaReplyEnvelope
         do {
             envelope = try decoder.decode(HolyMannaReplyEnvelope.self, from: data)
@@ -281,12 +344,43 @@ struct HolyMannaBoardClient: Sendable {
         return invocation.currentDirectoryPath ?? context.boardRoot
     }
 
+    /// `agent-do manna init` in a local repository root that holds no board.
+    /// Local only: a remote repository is set up on its own host.
+    func initializeBoard(at root: String) async throws -> HolyMannaMutationReceipt {
+        guard root.hasPrefix("/"), !root.contains("\0") else { throw HolyMannaBoardClientError.noFocusedBoard }
+        let context = HolyMannaBoardContext(boardRoot: root, remoteHost: nil)
+        let invocation = try await invocation(
+            arguments: ["manna", "init"],
+            context: context,
+            needsBoardRoot: true,
+            identity: nil
+        )
+        let output = try await checkedRun(invocation, context: context, timeout: Self.mutationTimeout)
+        return .init(
+            command: invocation.displayCommand,
+            output: output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
     func perform(
         _ mutation: HolyMannaMutation,
         in context: HolyMannaBoardContext
     ) async throws -> [HolyMannaMutationReceipt] {
         guard context.boardRoot != nil else { throw HolyMannaBoardClientError.noFocusedBoard }
         let identity = try await identityStore.identity()
+        if context.remoteHost != nil, mutation.completionItemID != nil {
+            // Prove the originating GUI before crossing SSH, where the
+            // originating machine's process ancestry is no longer visible.
+            let local = HolyMannaBoardContext(boardRoot: nil, remoteHost: nil)
+            let probe = try await invocation(arguments: ["manna", "identity", "--json"], context: local,
+                needsBoardRoot: false, identity: identity, extraEnvironment: ["MANNA_OPERATOR": "holy-gui"])
+            let output = try await checkedRun(probe, context: local, timeout: Self.mutationTimeout)
+            let reply = try JSONDecoder().decode(HolyMannaOperatorIdentityReply.self, from: Data(output.stdout.utf8))
+            guard reply.success, reply.operatorAuthority else {
+                throw HolyMannaBoardClientError.rejected(command: probe.displayCommand,
+                    error: "Manna did not verify Holy's operator authority.", directory: nil)
+            }
+        }
         var receipts: [HolyMannaMutationReceipt] = []
         for command in mutation.commands {
             let invocation = try await invocation(
@@ -304,11 +398,25 @@ struct HolyMannaBoardClient: Sendable {
         return receipts
     }
 
+    /// The structured state transport accepts only repeated absolute --linked roots.
+    static func stateLinkedRoots(_ arguments: [String]) -> [String]? {
+        guard arguments.count >= 3, Array(arguments.prefix(3)) == ["manna", "state", "--json"],
+              (arguments.count - 3).isMultiple(of: 2) else { return nil }
+        var roots: [String] = []
+        for index in stride(from: 3, to: arguments.count, by: 2) {
+            guard arguments[index] == "--linked", arguments[index + 1].hasPrefix("/"),
+                  !arguments[index + 1].contains("\0") else { return nil }
+            roots.append(arguments[index + 1])
+        }
+        return roots
+    }
+
     static func remoteInvocation(
         arguments: [String],
         context: HolyMannaBoardContext,
         needsBoardRoot: Bool,
-        identity: HolyMannaActorIdentity?
+        identity: HolyMannaActorIdentity?,
+        stateMode: HolyMannaStateReadMode = .full
     ) throws -> HolyMannaProcessInvocation {
         guard let remoteHost = context.remoteHost else {
             preconditionFailure("remoteInvocation requires a remote host")
@@ -324,9 +432,15 @@ struct HolyMannaBoardClient: Sendable {
         let timeout: TimeInterval
         var payload: [String: String] = [:]
         if let root = context.boardRoot { payload["directory"] = root }
-        if arguments == ["manna", "state", "--json"] {
+        if let linkedRoots = stateLinkedRoots(arguments) {
             kind = .boardState
             timeout = Self.stateTimeout
+            if !linkedRoots.isEmpty {
+                payload["linked"] = String(data: try JSONEncoder().encode(linkedRoots), encoding: .utf8)
+            }
+            if stateMode == .fast {
+                payload["mode"] = "fast"
+            }
         } else if arguments.count == 4, arguments.prefix(2) == ["manna", "locate"],
                   arguments[3] == "--json", HolyMannaLink.isIdentifier(arguments[2]) {
             kind = .boardLocate
@@ -343,6 +457,9 @@ struct HolyMannaBoardClient: Sendable {
             payload["action_id"] = UUID().uuidString
             payload["claimant_id"] = identity.sessionID
             payload["claimant_token"] = identity.token
+            if arguments.prefix(2) == ["manna", "done"] {
+                payload["operator"] = "holy-gui"
+            }
         }
         return .init(executablePath: "", arguments: [], currentDirectoryPath: nil, environment: [:], stdin: nil,
             displayCommand: "\(remoteHost): agent-do \(arguments.joined(separator: " "))", remoteHost: remoteHost,
@@ -366,28 +483,36 @@ struct HolyMannaBoardClient: Sendable {
         arguments: [String],
         context: HolyMannaBoardContext,
         needsBoardRoot: Bool,
-        identity: HolyMannaActorIdentity?
+        identity: HolyMannaActorIdentity?,
+        stateMode: HolyMannaStateReadMode = .full,
+        extraEnvironment: [String: String] = [:]
     ) async throws -> HolyMannaProcessInvocation {
         if context.remoteHost != nil {
             return try Self.remoteInvocation(
                 arguments: arguments,
                 context: context,
                 needsBoardRoot: needsBoardRoot,
-                identity: identity
+                identity: identity,
+                stateMode: stateMode
             )
         }
 
         if needsBoardRoot, context.boardRoot == nil {
             throw HolyMannaBoardClientError.noFocusedBoard
         }
-        guard let binaryPath = await HolyBoardExecutableResolver.agentDo.binaryPath() else {
+        guard let binaryPath = await locateBinary() else {
             throw HolyMannaBoardClientError.localBinaryMissing
         }
+        var environment = identity?.environment ?? [:]
+        if identity != nil, arguments.prefix(2) == ["manna", "done"] {
+            environment["MANNA_OPERATOR"] = "holy-gui"
+        }
+        environment.merge(extraEnvironment) { _, override in override }
         return .init(
             executablePath: binaryPath,
             arguments: arguments,
             currentDirectoryPath: context.boardRoot ?? FileManager.default.homeDirectoryForCurrentUser.path,
-            environment: identity?.environment ?? [:],
+            environment: environment,
             stdin: nil,
             displayCommand: "agent-do \(arguments.joined(separator: " "))"
         )
@@ -410,7 +535,13 @@ struct HolyMannaBoardClient: Sendable {
                     directory: Self.directoryDescription(invocation: invocation, context: context)
                 )
             }
-            let detail = output.stderr
+            // Mutation verbs return YAML on stdout. If stderr is empty,
+            // retain that diagnostic instead of hiding the core's refusal
+            // behind a bare exit code. JSON replies were handled above.
+            let diagnostic = [output.stderr, output.stdout].first {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } ?? ""
+            let detail = diagnostic
                 .components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .last { !$0.isEmpty }
@@ -422,6 +553,16 @@ struct HolyMannaBoardClient: Sendable {
             )
         }
         return output
+    }
+}
+
+private struct HolyMannaOperatorIdentityReply: Decodable {
+    let success: Bool
+    let operatorAuthority: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case success
+        case operatorAuthority = "operator"
     }
 }
 
@@ -479,6 +620,59 @@ actor HolyBoardExecutableResolver {
 enum HolyMannaProcessRunner {
     private static let maximumOutputBytes = 8 * 1_024 * 1_024
 
+    static func directMannaCoreExecutable(forAgentDoPath executablePath: String) -> String? {
+        guard !executablePath.isEmpty else { return nil }
+        let resolvedRouter = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath()
+        guard resolvedRouter.lastPathComponent == "agent-do" else { return nil }
+        let toolDir = resolvedRouter
+            .deletingLastPathComponent()
+            .appendingPathComponent("tools", isDirectory: true)
+            .appendingPathComponent("agent-manna", isDirectory: true)
+        let candidate = toolDir
+            .appendingPathComponent("target", isDirectory: true)
+            .appendingPathComponent("release", isDirectory: true)
+            .appendingPathComponent("manna-core", isDirectory: false)
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: candidate.path),
+              let binaryDate = (try? fm.attributesOfItem(atPath: candidate.path))?[.modificationDate] as? Date else {
+            return nil
+        }
+        let cargoToml = toolDir.appendingPathComponent("Cargo.toml", isDirectory: false)
+        if let cargoDate = (try? fm.attributesOfItem(atPath: cargoToml.path))?[.modificationDate] as? Date,
+           cargoDate > binaryDate {
+            return nil
+        }
+        let srcDir = toolDir.appendingPathComponent("src", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: srcDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        for entry in entries where entry.pathExtension == "rs" {
+            if let mtime = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               mtime > binaryDate {
+                return nil
+            }
+        }
+        return candidate.path
+    }
+
+    private static func isDirectMannaCoreRead(_ arguments: [String]) -> Bool {
+        if HolyMannaBoardClient.stateLinkedRoots(arguments) != nil {
+            return true
+        }
+        if arguments.count == 4,
+           arguments[0] == "manna",
+           arguments[1] == "locate",
+           arguments[3] == "--json",
+           HolyMannaLink.isIdentifier(arguments[2]) {
+            return true
+        }
+        return false
+    }
+
     static func run(
         _ invocation: HolyMannaProcessInvocation,
         _ timeout: TimeInterval
@@ -489,7 +683,7 @@ enum HolyMannaProcessRunner {
                 let deadline = ProcessInfo.processInfo.systemUptime + timeout
                 guard let root = operation.arguments["directory"] else { throw HolyMannaBoardClientError.noFocusedBoard }
                 let identity = try await HolyHostLinkHostsAdapter.routes.perform(route: host, operation: .init(
-                    kind: .boardState, arguments: ["directory": root], budgetMilliseconds: Int(timeout * 1000)))
+                    kind: .boardState, arguments: ["directory": root, "mode": "fast"], budgetMilliseconds: Int(timeout * 1000)))
                 guard try identity.require("exit_code") == "0" else {
                     return .init(stdout: try identity.require("stdout"), stderr: try identity.require("stderr"), exitCode: 1)
                 }
@@ -508,6 +702,9 @@ enum HolyMannaProcessRunner {
                 reply = try await HolyHostLinkHostsAdapter.routes.perform(route: host, operation: operation)
             }
             if operation.kind == .workerPreflight {
+                if operation.arguments["runtime"] == "antigravity" {
+                    return .init(stdout: try reply.require("readiness"), stderr: "", exitCode: 0)
+                }
                 if operation.arguments["directory"] != nil {
                     return .init(stdout: "", stderr: "", exitCode: try reply.require("exists") == "true" ? 0 : 1)
                 }
@@ -521,19 +718,32 @@ enum HolyMannaProcessRunner {
             return .init(stdout: try reply.require("stdout"), stderr: try reply.require("stderr"), exitCode: code)
         }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: invocation.executablePath)
-        process.arguments = invocation.arguments
+        let directMannaCore = isDirectMannaCoreRead(invocation.arguments)
+            ? directMannaCoreExecutable(forAgentDoPath: invocation.executablePath)
+            : nil
+        if let directMannaCore {
+            process.executableURL = URL(fileURLWithPath: directMannaCore)
+            process.arguments = Array(invocation.arguments.dropFirst())
+        } else {
+            process.executableURL = URL(fileURLWithPath: invocation.executablePath)
+            process.arguments = invocation.arguments
+        }
         if let currentDirectoryPath = invocation.currentDirectoryPath {
             process.currentDirectoryURL = URL(fileURLWithPath: currentDirectoryPath)
         }
 
         var environment = ProcessInfo.processInfo.environment
-        // A GUI action must never inherit the coding session that launched
-        // the app. Reads need no actor; writes overlay Holy's own identity.
-        for key in ["MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"] {
+        // Overlay Holy's claim identity, but preserve runtime markers. Manna
+        // must refuse operator elevation if an agent launched this process.
+        for key in ["MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "MANNA_OPERATOR"] {
             environment.removeValue(forKey: key)
         }
         environment.merge(invocation.environment) { _, holyValue in holyValue }
+        if HolyMannaBoardClient.stateLinkedRoots(invocation.arguments) != nil,
+           environment["MANNA_STATE_AGENT_DO"] == nil,
+           !invocation.executablePath.isEmpty {
+            environment["MANNA_STATE_AGENT_DO"] = invocation.executablePath
+        }
         process.environment = environment
 
         let stdout = Pipe()

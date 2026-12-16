@@ -17,9 +17,6 @@ enum HolyTmuxCommandBuilder {
     static func realizedLaunchSpec(_ launchSpec: HolySessionLaunchSpec) -> HolySessionLaunchSpec {
         var copy = launchSpec
         copy.transport = copy.transport.normalized
-        if shouldDisableImplicitTmux(for: copy) {
-            copy.tmux = nil
-        }
 
         var tmux = copy.tmux?.normalized
         if tmux?.sessionName == nil, tmux != nil {
@@ -30,16 +27,23 @@ enum HolyTmuxCommandBuilder {
     }
 
     static func surfaceConfiguration(for launchSpec: HolySessionLaunchSpec, viewerID: UUID? = nil,
-                                     panePool: HolySSHPanePool = .shared) -> Ghostty.SurfaceConfiguration {
+                                     panePool: HolySSHPanePool = .shared,
+                                     isTesting: Bool = HolyRestoreTestIsolation.isTesting) -> Ghostty.SurfaceConfiguration {
         let realizedLaunchSpec = realizedLaunchSpec(launchSpec)
-        let launchCommand = command(for: realizedLaunchSpec, viewerID: viewerID, panePool: panePool)
 
         var config = Ghostty.SurfaceConfiguration()
         config.workingDirectory = realizedLaunchSpec.transport.isRemote ? nil : realizedLaunchSpec.workingDirectory
-        config.command = launchCommand
-        config.initialInput = realizedLaunchSpec.initialInput
         config.waitAfterCommand = false
         config.environmentVariables = sanitizedEnvironment(realizedLaunchSpec.environment)
+        if isTesting, !realizedLaunchSpec.transport.isRemote,
+           let tmux = realizedLaunchSpec.tmux,
+           [nil, "default", HolySessionTmuxSpec.defaultSocketName].contains(tmux.socketName) {
+            config.command = "printf '%s\\n' 'Test surface refused: production tmux socket is forbidden under XCTest.' >&2; exit 1"
+            config.initialInput = nil
+            return config
+        }
+        config.command = command(for: realizedLaunchSpec, viewerID: viewerID, panePool: panePool)
+        config.initialInput = realizedLaunchSpec.tmux == nil ? realizedLaunchSpec.initialInput : nil
         return config
     }
 
@@ -71,12 +75,13 @@ enum HolyTmuxCommandBuilder {
     /// never realizes the spec — restore must target the exact persisted
     /// identity, not a synthesized one. Local transport only (restore v1).
     static func detachedCreateCommand(
-        for launchSpec: HolySessionLaunchSpec
+        for launchSpec: HolySessionLaunchSpec,
+        isTesting: Bool = HolyRestoreTestIsolation.isTesting
     ) -> HolyTmuxDetachedCreateCommand? {
         guard !launchSpec.transport.normalized.isRemote,
               let tmux = launchSpec.tmux?.normalized,
               tmux.createIfMissing,
-              let localScript = localLaunchScript(for: launchSpec, attach: false) else {
+              let localScript = localLaunchScript(for: launchSpec, attach: false, isTesting: isTesting) else {
             return nil
         }
 
@@ -97,12 +102,15 @@ enum HolyTmuxCommandBuilder {
             do {
                 let wrapper = try panePool.command(route: destination,
                     identity: identity, viewer: viewerID ?? UUID())
-                return shellCommand(["zsh", "-lc", "exec " + wrapper])
+                return wrapper
             } catch {
                 return "printf '%s\\n' \(posixQuote("Remote pane could not start: \(error)")) >&2; exit 1"
             }
         }
         guard let localScript = localLaunchScript(for: launchSpec, attach: true) else {
+            if launchSpec.runtime == .antigravity {
+                return "printf '%s\\n' 'Antigravity requires a managed tmux session identity.' >&2; exit 1"
+            }
             return launchSpec.command?.holyTrimmed.nilIfEmpty
         }
         return shellCommand(["zsh", "-lc", localScript])
@@ -111,7 +119,7 @@ enum HolyTmuxCommandBuilder {
     /// tmux resolves a bare `-t name` by exact match, then by prefix, then by
     /// pattern: with only `lane-2` alive, `has-session -t lane` succeeds and
     /// `attach -t lane` joins lane-2. Measured on tmux 3.7c with a throwaway
-    /// socket (lane mn-8905ec): the leading `=` forces an exact session match,
+    /// socket: the leading `=` forces an exact session match,
     /// but only commands that resolve a *session* target honor it bare.
     /// `has-session` and `attach-session` take a session target, so `=name`
     /// is exact there.
@@ -132,7 +140,8 @@ enum HolyTmuxCommandBuilder {
 
     private static func localLaunchScript(
         for launchSpec: HolySessionLaunchSpec,
-        attach: Bool
+        attach: Bool,
+        isTesting: Bool = HolyRestoreTestIsolation.isTesting
     ) -> String? {
         guard let tmux = launchSpec.tmux?.normalized,
               let sessionName = tmux.sessionName?.holyTrimmed.nilIfEmpty else {
@@ -142,7 +151,11 @@ enum HolyTmuxCommandBuilder {
         let paneTarget = exactSessionPaneTarget(sessionName)
 
         let usesManagedServer = tmux.createIfMissing && tmux.socketName == HolySessionTmuxSpec.defaultSocketName
-        let tmuxPrefix = tmuxPrefixArguments(for: tmux, useCleanConfig: usesManagedServer)
+        let configPath = usesManagedServer || isTesting ? managedTmuxConfigPath() : nil
+        let tmuxPrefix = tmuxPrefixArguments(for: tmux, configPath: configPath)
+        // Tests never reach launchd: the job is the operator's live server.
+        let serverPlistPath = usesManagedServer && !isTesting
+            ? configPath.flatMap(HolyManagedTmuxServer.writePropertyList(configPath:)) : nil
         let bootstrapCommand = bootstrapCommand(for: launchSpec)
         let metadataCommands = metadataCommands(
             for: launchSpec,
@@ -171,11 +184,19 @@ enum HolyTmuxCommandBuilder {
             createArguments.append(bootstrapCommand)
 
             let hasSessionArguments = tmuxPrefix + ["has-session", "-t", sessionTarget]
-            let createCommands = [shellCommand(createArguments)] + initialNoteCommands(
+            var createCommands = [shellCommand(createArguments)]
+            var ensureServerCommand = ""
+            if let serverPlistPath {
+                ensureServerCommand = HolyManagedTmuxServer.ensureServerRunningCommand(
+                    tmuxPrefix: tmuxPrefix, plistPath: serverPlistPath
+                ) + "; "
+                createCommands.append(shellCommand(tmuxPrefix + HolyManagedTmuxServer.exitWithLastSessionArguments))
+            }
+            createCommands += initialNoteCommands(
                 for: launchSpec, tmuxPrefix: tmuxPrefix, target: paneTarget
             )
             let ensureSessionCommand = "\(shellCommand(hasSessionArguments)) 2>/dev/null || { "
-                + createCommands.joined(separator: " && ") + "; }"
+                + ensureServerCommand + createCommands.joined(separator: " && ") + "; }"
 
             if metadataCommands.isEmpty {
                 lines.append(ensureSessionCommand)
@@ -224,13 +245,25 @@ enum HolyTmuxCommandBuilder {
         return arguments
     }
 
+    static func paneBootstrapCommand(for launchSpec: HolySessionLaunchSpec) -> String {
+        bootstrapCommand(for: launchSpec)
+    }
+
     private static func bootstrapCommand(for launchSpec: HolySessionLaunchSpec) -> String {
         let shellScript: String
         if let command = launchSpec.command?.holyTrimmed.nilIfEmpty {
-            if launchSpec.runtime == .claude {
-                shellScript = "\(command); \(clearClaudeOwnedModelLabelCommand); exec ${SHELL:-/bin/zsh} -l"
+            var after = "; holy_status=$?; "
+            if let attempt = launchSpec.restoreAttempt {
+                after += "tmux set-option -pq -t \"$TMUX_PANE\" @holy_restore_exit_v1 \"\(attempt.id.uuidString)|$holy_status\"; "
+            }
+            after += "if [ \"$holy_status\" -ne 0 ]; then printf '\\n[holy] command exited with status %s; keeping shell open in %s\\n' \"$holy_status\" \"$PWD\"; fi"
+            if launchSpec.runtime == .antigravity {
+                shellScript = HolyAntigravityLaunch.paneCommand(command: command, directory: launchSpec.workingDirectory)
+                    + after + "; exec ${SHELL:-/bin/zsh} -l"
+            } else if launchSpec.runtime == .claude {
+                shellScript = "\(command)\(after); \(clearClaudeOwnedModelLabelCommand); exec ${SHELL:-/bin/zsh} -l"
             } else {
-                shellScript = "\(command); exec ${SHELL:-/bin/zsh} -l"
+                shellScript = "\(command)\(after); exec ${SHELL:-/bin/zsh} -l"
             }
         } else {
             shellScript = "exec ${SHELL:-/bin/zsh} -l"
@@ -242,7 +275,14 @@ enum HolyTmuxCommandBuilder {
         let databasePath = launchSpec.transport.isRemote ? "" : HolyDatabasePaths.databaseURL.path
         var preamble = [
             "tmux set-option -pq -t \"$TMUX_PANE\" @holy_agent_state_owner_v1 holy || exit 1",
+            "tmux set-option -pq -t \"$TMUX_PANE\" @holy_runtime \(posixQuote(launchSpec.runtime.rawValue)) || exit 1",
         ]
+        if let attempt = launchSpec.restoreAttempt {
+            preamble.append("tmux set-option -pq -t \"$TMUX_PANE\" @holy_restore_attempt_v1 \(posixQuote(attempt.id.uuidString)) || exit 1")
+        }
+        if HolyRestoreTestIsolation.isTesting, let run = ProcessInfo.processInfo.environment["HOLY_TEST_RUN_ID"] {
+            preamble.append("tmux set-option -pq -t \"$TMUX_PANE\" @holy_test_run \(posixQuote(run)) || exit 1")
+        }
         if !databasePath.isEmpty {
             preamble.append("tmux set-option -q -t \"$TMUX_PANE\" @holy_host_state_db_v1 \(posixQuote(databasePath)) || exit 1")
         }
@@ -252,6 +292,9 @@ enum HolyTmuxCommandBuilder {
         preamble.append(HolyHostStateMirror.command(
             tmuxPrefix: ["tmux"], databasePath: databasePath
         ) + " || true")
+        if let initialInput = launchSpec.initialInput, !initialInput.isEmpty {
+            preamble.append("tmux send-keys -l -t \"$TMUX_PANE\" -- \(posixQuote(initialInput))")
+        }
         return "sh -lc \(posixQuote((preamble + [shellScript]).joined(separator: "; ")))"
     }
 
@@ -277,16 +320,14 @@ enum HolyTmuxCommandBuilder {
 
     private static func tmuxPrefixArguments(
         for tmux: HolySessionTmuxSpec,
-        useCleanConfig: Bool = false
+        configPath: String?
     ) -> [String] {
         var arguments = ["tmux"]
         if let socketName = tmux.socketName?.holyTrimmed.nilIfEmpty {
-            arguments += ["-L", socketName]
+            arguments += HolyTmuxSource.arguments(socketName)
         }
-        if useCleanConfig {
-            if let configPath = managedTmuxConfigPath() {
-                arguments += ["-f", configPath]
-            }
+        if let configPath {
+            arguments += ["-f", configPath]
         }
         return arguments
     }
@@ -347,21 +388,18 @@ enum HolyTmuxCommandBuilder {
     private static let managedTmuxHistoryLimit = "50000"
     private static let managedTmuxTerminalOverrides = "linux*:AX@,xterm-256color:RGB,xterm-ghostty:RGB"
     private static let managedTmuxTerminalFeatures = "xterm*:clipboard:ccolour:cstyle:focus:title,screen*:title,rxvt*:ignorefkeys,xterm-ghostty:clipboard:ccolour:cstyle:focus:title"
-    // The green bar, Erik's layout: session name then the quoted pane title
-    // on the left, the machine-global usage segment beside the clock on the
-    // right. Model and effort never ride the bar — they live in the status
-    // row Claude prints inside its own pane. The usage probe publishes
-    // @holy_usage_v1 server-wide, so every session shows the same value;
-    // percent signs arrive doubled because the status line is strftimed.
-    // Left length: a bracketed 40-column session-name slice (Holy's machine
-    // names like holy-<project>-shell-XXXXXXXX run past 30), the quoted
-    // 21-column title slice, and their separators — 40 + 21 + 7 chrome. A
-    // budget that lands short of the sum swallows the closing quote and jams
-    // the window list against the title.
-    fileprivate static let managedTmuxStatusLeftLength = "68"
-    fileprivate static let managedTmuxStatusLeft = "[#{=40:session_name}] \"#{=21:pane_title}\" "
-    fileprivate static let managedTmuxStatusRightLength = "96"
-    fileprivate static let managedTmuxStatusRight = "#{?@holy_usage_v1,#{E:@holy_usage_v1} · ,}%H:%M %d-%b-%y"
+    // Leave session/title identity in metadata and the roster. The bar keeps
+    // window navigation, provider usage and the clock. The existing probe
+    // publishes measured full/compact widths; tiny windows explicitly elide
+    // detail for every provider instead of clipping the final provider away.
+    fileprivate static let managedTmuxStatusLeftLength = "0"
+    fileprivate static let managedTmuxStatusLeft = ""
+    fileprivate static let managedTmuxStatusRightLength = "512"
+    fileprivate static let managedTmuxStatusRight = "#{?@holy_usage_compact_v1,"
+        + "#{?#{e|>=:#{client_width},#{@holy_usage_full_width_v1}},#{E:@holy_usage_v1} · %H:%M %d-%b-%y,"
+        + "#{?#{e|>=:#{client_width},#{@holy_usage_compact_width_v1}},"
+        + "#{E:@holy_usage_compact_v1},#{E:@holy_usage_tiny_v1}} · %H:%M},"
+        + "#{?@holy_usage_v1,#{E:@holy_usage_v1} · ,}%H:%M %d-%b-%y}"
     private static var managedTmuxConfigBody: String {
         get throws { try HolyHostLinkLaunch.bundledProgram("holy_managed_tmux", extension: "conf") }
     }
@@ -397,20 +435,33 @@ enum HolyTmuxCommandBuilder {
         for launchSpec: HolySessionLaunchSpec, tmuxPrefix: [String], target: String
     ) -> [String] {
         // Stamp only after creation, never on attach to an existing session:
-        // a persisted launch spec must not overwrite a newer human note.
-        guard let payload = HolyTmuxSessionMetadataPayload(launchSpec: launchSpec, includeTodayPin: false),
-              let encodedNote = payload.encodedNote,
-              let timestamp = payload.noteUpdatedAtMilliseconds else { return [] }
-        return [("@holy_note_v1", encodedNote), ("@holy_note_updated_at_v1", String(timestamp))].map { key, value in
+        // a persisted launch spec must not overwrite a newer human note, Lead toggle or parent Lead.
+        guard let payload = HolyTmuxSessionMetadataPayload(launchSpec: launchSpec, includeTodayPin: false) else {
+            return []
+        }
+        var pairs: [(String, String)] = []
+        if let encodedNote = payload.encodedNote,
+           let timestamp = payload.noteUpdatedAtMilliseconds {
+            pairs += [("@holy_note_v1", encodedNote), ("@holy_note_updated_at_v1", String(timestamp))]
+        }
+        if let lead = payload.lead,
+           let timestamp = payload.leadUpdatedAtMilliseconds {
+            pairs += [("@holy_lead_v1", lead ? "1" : "0"), ("@holy_lead_updated_at_v1", String(timestamp))]
+        }
+        if let parentLead = payload.parentLead,
+           let timestamp = payload.parentLeadUpdatedAtMilliseconds {
+            pairs += [("@holy_parent_lead_v1", parentLead), ("@holy_parent_lead_updated_at_v1", String(timestamp))]
+        }
+        return pairs.map { key, value in
             shellCommand(tmuxPrefix + ["set-option", "-q", "-t", target, key, value])
         }
     }
 
-    private static func shellCommand(_ arguments: [String]) -> String {
+    fileprivate static func shellCommand(_ arguments: [String]) -> String {
         arguments.map(posixQuote).joined(separator: " ")
     }
 
-    private static func posixQuote(_ value: String) -> String {
+    fileprivate static func posixQuote(_ value: String) -> String {
         if value.isEmpty {
             return "''"
         }
@@ -436,30 +487,59 @@ enum HolyTmuxCommandBuilder {
 
         return String(collapsed.prefix(24))
     }
+}
 
-    private static func shouldDisableImplicitTmux(for launchSpec: HolySessionLaunchSpec) -> Bool {
-        guard let tmux = launchSpec.tmux?.normalized,
-              let sessionName = tmux.sessionName?.holyTrimmed.nilIfEmpty,
-              HolyDiscoveredTmuxSession.isGeneratedHolyShellSessionName(sessionName) else {
-            return false
+/// Hosts the managed `-L holy` server in its own user launchd job. A server
+/// forked by Holy joins the app's coalition, and a Dock Force Quit kills that
+/// whole coalition: the server and every agent in it. A launchd job gets a
+/// coalition of its own (measured with proc_pidinfo: server and panes share
+/// the job's coalition ids, never the app's).
+enum HolyManagedTmuxServer {
+    static let label = "org.holyghostty.tmux"
+
+    /// `-D` also turns exit-empty off, but the supervisor reads a live server
+    /// as proof that sessions exist. Restoring the default once a session
+    /// exists keeps the server exiting with its last one.
+    static let exitWithLastSessionArguments = ["set-option", "-s", "exit-empty", "on"]
+
+    static func propertyList(configPath: String) throws -> Data {
+        try PropertyListSerialization.data(fromPropertyList: [
+            "Label": label,
+            "ProgramArguments": [
+                "/bin/zsh", "-lc",
+                "unset TMUX TMUX_PANE TMUX_TMPDIR; ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true; exec tmux -L \(HolySessionTmuxSpec.defaultSocketName) -f \"$1\" -D",
+                "holy-tmux-server", configPath,
+            ],
+            "RunAtLoad": false,
+            "KeepAlive": false,
+            "ProcessType": "Interactive",
+            "SoftResourceLimits": ["NumberOfFiles": 65_536],
+        ], format: .xml, options: 0)
+    }
+
+    /// Written beside the managed config; nil leaves the plain launch path.
+    static func writePropertyList(configPath: String) -> String? {
+        let url = URL(fileURLWithPath: configPath).deletingLastPathComponent()
+            .appendingPathComponent(label + ".plist")
+        do {
+            try propertyList(configPath: configPath).write(to: url, options: .atomic)
+        } catch {
+            return nil
         }
+        return url.path
+    }
 
-        guard launchSpec.runtime == .shell,
-              launchSpec.transport.kind == .local,
-              launchSpec.workspace == nil,
-              launchSpec.task == nil,
-              launchSpec.budget == nil,
-              launchSpec.command?.holyTrimmed.nilIfEmpty == nil,
-              launchSpec.initialInput?.holyTrimmed.nilIfEmpty == nil,
-              launchSpec.objective?.holyTrimmed.nilIfEmpty == nil else {
-            return false
-        }
-
-        guard launchSpec.resolvedTitle == "Shell" else {
-            return false
-        }
-
-        return tmux.socketName?.holyTrimmed.nilIfEmpty == HolySessionTmuxSpec.defaultSocketName
+    /// A server that answers is never touched. Otherwise load and start the
+    /// job, then wait for its socket. Both launchctl calls may fail (already
+    /// loaded by a concurrent launch, or no GUI domain); `new-session` follows
+    /// either way and starts a server itself if none appeared.
+    static func ensureServerRunningCommand(tmuxPrefix: [String], plistPath: String) -> String {
+        let probe = HolyTmuxCommandBuilder.shellCommand(tmuxPrefix + ["display-message", "-p", "#{pid}"])
+            + " >/dev/null 2>&1"
+        return "\(probe) || { holy_domain=\"gui/$(id -u)\"; "
+            + "launchctl bootstrap \"$holy_domain\" \(HolyTmuxCommandBuilder.posixQuote(plistPath)) >/dev/null 2>&1 || true; "
+            + "launchctl kickstart \"$holy_domain/\(label)\" >/dev/null 2>&1 || true; "
+            + "for _ in {1..25}; do \(probe) && break; sleep 0.02; done; }"
     }
 }
 
@@ -495,7 +575,7 @@ struct HolyTmuxModelLabelUpdateCommand: Sendable, Equatable {
                          remoteLabel: sanitizedLabel(label))
         }
 
-        let tmuxArguments = ["tmux", "-L", socketName]
+        let tmuxArguments = ["tmux"] + HolyTmuxSource.arguments(socketName)
         // `set-option -p` expects a pane target. The leading `=` disables
         // tmux's dangerous prefix matching; the trailing `:` resolves the
         // active pane only within that exact session.
@@ -521,33 +601,34 @@ struct HolyTmuxModelLabelUpdateCommand: Sendable, Equatable {
             ]))
         }
 
+        var modelCommands: [String] = []
         if let label = sanitizedLabel(label) {
-            commandScripts.append(shellCommand(tmuxArguments + [
+            modelCommands.append(shellCommand([
                 "set-option", "-p", "-t", exactPaneTarget,
                 "@holy_model_label", label,
             ]))
-            commandScripts.append(shellCommand(tmuxArguments + [
+            modelCommands.append(shellCommand([
                 "set-option", "-p", "-t", exactPaneTarget,
                 "@holy_model_source", "app",
             ]))
         } else {
-            let sourceCommand = shellCommand(tmuxArguments + [
-                "show-options", "-pqv", "-t", exactPaneTarget,
-                "@holy_model_source",
-            ])
-            let clearLabelCommand = shellCommand(tmuxArguments + [
+            let clearLabelCommand = shellCommand([
                 "set-option", "-pu", "-t", exactPaneTarget,
                 "@holy_model_label",
             ])
-            let clearSourceCommand = shellCommand(tmuxArguments + [
+            let clearSourceCommand = shellCommand([
                 "set-option", "-pu", "-t", exactPaneTarget,
                 "@holy_model_source",
             ])
-            commandScripts.append(
-                "if [ \"$(\(sourceCommand))\" != 'claude' ]; then "
-                    + "\(clearLabelCommand); \(clearSourceCommand); fi"
-            )
+            modelCommands += [clearLabelCommand, clearSourceCommand]
         }
+        // Native model evidence owns its label on both transports. Checking
+        // and writing in tmux prevents an app poll racing a native update.
+        commandScripts.append(shellCommand(tmuxArguments + [
+            "if-shell", "-F", "-t", exactPaneTarget,
+            "#{||:#{==:#{@holy_model_source},},#{==:#{@holy_model_source},app}}",
+            modelCommands.joined(separator: "; "),
+        ]))
 
         let tmuxScript = commandScripts.joined(separator: "; ")
         return .init(
@@ -643,6 +724,10 @@ extension HolyTmuxCommandBuilder {
 
     static var managedTmuxStatusLeftForTesting: String {
         managedTmuxStatusLeft
+    }
+
+    static var managedTmuxStatusLeftLengthForTesting: String {
+        managedTmuxStatusLeftLength
     }
 }
 #endif

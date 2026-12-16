@@ -3,17 +3,27 @@ import Foundation
 /// Closed vocabulary. Arguments are data; there is no remote shell operation.
 struct HolyHostLinkOperation: Sendable, Equatable {
     enum Kind: String, Sendable, Codable {
+        case sourcesDiscover = "sources.discover"
         case gitSnapshot = "git.snapshot"
         case repositoryOrigin = "repo.origin"
         case workerPreflight = "worker.preflight"
+        case workerWorktree = "worker.worktree"
         case sessionCreateContext = "session.createContext"
         case sessionCreate = "session.create"
         case sessionInspect = "session.inspect"
+        case sessionsInspect = "sessions.inspect"
         case sessionProbe = "session.probe"
+        case sessionRestoreObserve = "session.restoreObserve"
+        case sessionRestoreTarget = "session.restoreTarget"
+        case sessionRestoreRekey = "session.restoreRekey"
         case sessionKill = "session.killVerified"
         case viewerDetach = "viewer.detach"
         case viewerInspect = "viewer.inspect"
         case viewersInspect = "viewers.inspect"
+        case rosterReplace = "roster.replace"
+        /// Read-only worker reap facts (`holy-roster/1`) from the shared
+        /// `holy_host_reap.py` over the helper's own census. Never closes anything.
+        case rosterReap = "roster.reap"
         case metadata = "metadata.compareAndSet"
         case modelLabel = "modelLabel.update"
         case boardState = "board.state"
@@ -35,6 +45,12 @@ struct HolyHostLinkOperation: Sendable, Equatable {
         /// What the host's own send record says about one notify request, or that
         /// record store's identity. Reads the host's files; never touches a session.
         case sessionNotifyReceipt = "session.notifyReceipt"
+        /// Incremental compaction and context-token readings from bound local
+        /// transcripts on the execution host; never touches a tmux session.
+        case sessionFreshness = "session.freshness"
+        /// Verified idle/draft-free Antigravity Option 1 Always-Terminal Reload
+        /// on the execution host over Host Link (zero controller daemon).
+        case sessionAntigravityReload = "session.antigravityReload"
     }
 
     let kind: Kind
@@ -44,13 +60,17 @@ struct HolyHostLinkOperation: Sendable, Equatable {
     var operationOrder: UInt64?
     var body: Data?
 
-    var isMutation: Bool { [.metadata, .modelLabel, .boardAction, .bridgeInstall, .bridgeRemove, .sessionKill, .viewerDetach, .sessionCreate, .sessionNotify, .cleanupUnlock].contains(kind) }
+    var isMutation: Bool { [.workerWorktree, .rosterReplace, .metadata, .modelLabel, .boardAction, .bridgeInstall, .bridgeRemove, .sessionKill, .viewerDetach, .sessionCreate, .sessionRestoreRekey, .sessionNotify, .cleanupUnlock].contains(kind) }
 
     var isViewerRead: Bool { kind == .viewerInspect || kind == .viewersInspect }
 
+    var isInteractiveRead: Bool {
+        [.boardLocate, .sessionCreateContext, .sessionProbe, .sessionRestoreObserve, .sessionRestoreTarget, .reconcile, .cleanupStatus, .sessionNotifyReceipt, .sessionAntigravityReload].contains(kind)
+    }
+
     var maximumResultBytes: Int? {
         switch kind {
-        case .archiveQuery, .boardState, .boardEstate, .boardLocate, .boardAction, .coordWake:
+        case .archiveQuery, .boardState, .boardEstate, .boardLocate, .boardAction, .coordWake, .sessionsInspect, .rosterReap:
             // Existing 16 MiB Archive page / two 8 MiB Board streams, at
             // worst six JSON bytes per input byte plus one envelope frame.
             6 * 16 * 1_024 * 1_024 + 65_536

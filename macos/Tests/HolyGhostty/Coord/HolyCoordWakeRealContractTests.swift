@@ -141,9 +141,9 @@ final class HolyCoordWakeRealBoard: @unchecked Sendable {
 
     var wakeBoard: HolyCoordWakeBoard { .init(root: board.path, route: nil) }
 
-    func facts(lifecycle: HolyAgentLifecycleState = .finished, age: TimeInterval = 120, reason: String = "turn-finished") -> HolyCoordWakeSessionFacts {
+    func facts(lifecycle: HolyAgentLifecycleState = .finished, age: TimeInterval = 120, reason: String = "turn-finished", now: Date = Date()) -> HolyCoordWakeSessionFacts {
         let evidence = HolyCoordWakeSessionEvidence(
-            runtime: .claude, lifecycle: lifecycle, lifecycleOccurredAt: Date().addingTimeInterval(-age), lifecycleReasonCode: reason,
+            runtime: .claude, lifecycle: lifecycle, lifecycleOccurredAt: now.addingTimeInterval(-age), lifecycleReasonCode: reason,
             lifecycleSource: "claude", processExited: false, producerProcessAlive: true, harnessSessionID: workerSession, paneIDs: [workerPane])
         return .init(sessionID: UUID(uuidString: "22222222-2222-2222-2222-222222222222")!,
                      launchSpec: .localTmuxClientShell(title: "worker", workingDirectory: board.path), evidence: evidence, boardRoot: board.path)
@@ -187,9 +187,9 @@ final class HolyCoordWakeRealInstall {
     }
 
     /// A consumer object over this install's durable state. Building another one is a restart.
-    func consumer(_ facts: HolyCoordWakeFactsBox) -> HolyCoordWakeConsumer {
+    func consumer(_ facts: HolyCoordWakeFactsBox, now: @escaping () -> Date = Date.init) -> HolyCoordWakeConsumer {
         .init(ledger: ledger, transport: transport, journal: journal, deliveryHostNames: HolyWorkspaceStore.localDeliveryHostNames(),
-              facts: { [facts.value] })
+              now: now, facts: { [facts.value] })
     }
 
     func listing() async throws -> HolyCoordWakeLedgerListing { try await ledger.list(board: board.wakeBoard) }
@@ -209,6 +209,7 @@ struct HolyCoordWakeRealContractTests {
     @Test func twoInstallsAreTwoConsumersAndABusyWorkersReservationContinuesWhenItGoesIdle() async throws {
         let board = try HolyCoordWakeRealBoard()
         defer { board.close() }
+        var now = Date()
         // The Studio's Holy was launched from the worker's own shell: that session's pane, session
         // id and manna pins are all in its environment.
         let studio = try HolyCoordWakeRealInstall(board, leaking: [
@@ -227,8 +228,9 @@ struct HolyCoordWakeRealContractTests {
         #expect(studioID == "session-" + studioName && macbookID == "session-" + macbookName)
 
         // The worker is busy: the Studio reserves the demand and records why it waits.
-        let facts = HolyCoordWakeFactsBox(board.facts(lifecycle: .working, age: 30, reason: "tool-complete"))
-        let studioConsumer = studio.consumer(facts)
+        // Fixture evidence and readiness share one clock, regardless of real CLI latency.
+        let facts = HolyCoordWakeFactsBox(board.facts(lifecycle: .working, age: 30, reason: "tool-complete", now: now))
+        let studioConsumer = studio.consumer(facts, now: { now })
         await studioConsumer.pollOnce()
         #expect(studio.transport.frames == 0)
         #expect(studioConsumer.status(for: facts.value.sessionID)?.phase == .queued)
@@ -239,9 +241,21 @@ struct HolyCoordWakeRealContractTests {
         let requestID = try #require(demand.notification.request?.id)
         #expect(try studio.journal.load(requestID: requestID)?.consumer == studioID)
 
+        // The same evidence becomes 31 seconds old solely by advancing readiness's clock.
+        // This reproduces the former race without sleeping or relaxing the reason contract.
+        now = now.addingTimeInterval(1)
+        await studioConsumer.pollOnce()
+        demand = try await macbook.demand()
+        #expect(demand.notification.state == "pending readiness")
+        #expect(demand.notification.request?.id == requestID)
+        #expect(demand.notification.request?.consumer == studioID)
+        #expect(demand.notification.request?.waiting?.reason == "busy: working for 31 s")
+        #expect(studioConsumer.status(for: facts.value.sessionID)?.phase == .queued)
+        #expect(studio.transport.frames == 0)
+
         // The MacBook's Holy sees another consumer's reservation. It neither takes it nor sends.
-        let idle = HolyCoordWakeFactsBox(board.facts())
-        let macbookConsumer = macbook.consumer(idle)
+        let idle = HolyCoordWakeFactsBox(board.facts(now: now))
+        let macbookConsumer = macbook.consumer(idle, now: { now })
         await macbookConsumer.pollOnce()
         #expect(macbookConsumer.status(for: idle.value.sessionID)?.phase == .heldByOther)
         #expect(macbook.transport.frames == 0)
@@ -249,7 +263,7 @@ struct HolyCoordWakeRealContractTests {
 
         // The worker goes idle. The Studio recognizes its own reservation under Coord's id and
         // delivers once, to exactly the recipient Coord's dispatch receipt pinned.
-        facts.value = board.facts()
+        facts.value = board.facts(now: now)
         await studioConsumer.pollOnce()
         #expect(studio.transport.frames == 1)
         let target = try #require(studio.transport.delivered.first)
@@ -341,14 +355,14 @@ struct HolyCoordWakeRealContractTests {
         let board = try HolyCoordWakeRealBoard()
         defer { board.close() }
         // The first build, on this machine: consumer `holy:<hostname>`, which Coord folds to
-        // `session-holyeriksmac`. It reserved the demand, entered dispatch and never recorded an outcome.
+        // `session-holyalphamac`. It reserved the demand, entered dispatch and never recorded an outcome.
         let anchor = try board.anchor()
-        let legacy = board.identity("holy:eriks-mac-studio.local", pid: anchor.processIdentifier)
+        let legacy = board.identity("holy:alpha-mac-studio.local", pid: anchor.processIdentifier)
         let requested = try board.cli(["coord", "drop", "wake", board.dropID, "--json"], identity: legacy)
         let request = try #require(requested["request"] as? [String: Any])
         let requestID = try #require(request["id"] as? String)
         let legacyID = try #require(request["consumer"] as? String)
-        #expect(legacyID == "session-holyeriksmac")
+        #expect(legacyID == "session-holyalphamac")
         try board.cli(["coord", "drop", "wake", board.dropID, "--request", requestID, "--dispatching", "first build", "--json"], identity: legacy)
 
         // The corrected build opens the same database: the old journal entry is there, the identity is new.

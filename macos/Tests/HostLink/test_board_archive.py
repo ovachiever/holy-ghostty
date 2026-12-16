@@ -18,9 +18,56 @@ from test_operations import operation_result
 
 
 class BoardArchiveTests(unittest.TestCase):
+    def test_board_state_linked_roots_are_structured_and_validated(self):
+        roots = ["/repo with spaces", "/repo with ' 雪"]
+        args = {"directory": "/primary", "linked": json.dumps(roots), "mode": "full"}
+        self.assertEqual(agent.Operation.board_command(args, "board.state"),
+                         ["manna", "state", "--json", "--linked", roots[0], "--linked", roots[1]])
+        for invalid in ('"/repo"', '[1]', '["relative"]', '["/bad\\u0000root"]', '{'):
+            with self.subTest(invalid=invalid), self.assertRaises(agent.LinkError):
+                agent.Operation.board_command(dict(args, linked=invalid), "board.state")
+
+    def test_real_linked_plan_and_park_as_dream_round_trip(self):
+        binary = shutil.which("agent-do")
+        if binary is None:
+            self.skipTest("agent-do CLI not installed on this runner")
+        with tempfile.TemporaryDirectory(prefix="holy-linked-plan-") as folder:
+            home = Path(folder).resolve()
+            env = {key: value for key, value in os.environ.items()
+                   if key in ("PATH", "TMPDIR", "USER", "LOGNAME", "LANG")}
+            env["HOME"] = str(home)
+            roots = [home / "primary", home / "linked ' 雪"]
+            for root in roots:
+                root.mkdir()
+                subprocess.run(["git", "init", "-q", str(root)], env=env, check=True)
+                for command in (["manna", "init"], ["manna", "create", "Park fixture"]):
+                    result = subprocess.run([binary] + command, cwd=root, env=env, capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+            item = json.loads((roots[0] / ".manna/issues.jsonl").read_text().splitlines()[0])["id"]
+            helper = AgentProcess(environment=env)
+            try:
+                state = operation_result(helper, 1, "board.state",
+                    {"directory": str(roots[0]), "linked": json.dumps([str(roots[1])])}, budget=30000)
+                self.assertEqual(state["exit_code"], "0", state)
+                plan = json.loads(state["stdout"])["dispatch_plan"]
+                self.assertEqual(plan["schema"], "manna-dispatch-plan/1")
+                self.assertEqual({board["root"] for board in plan["boards"]}, set(map(str, roots)))
+                args = {"directory": str(roots[0]), "argv": json.dumps(["manna", "update", item, "--type", "dream"]),
+                        "action_id": str(uuid.uuid4()), "claimant_id": "holy-park-fixture", "claimant_token": "a" * 64}
+                args.update({key: state[key] for key in ("root_device", "root_inode", "uid", "host_boot_id")})
+                result = operation_result(helper, 2, "board.action", args, budget=30000,
+                                          operation_id=str(uuid.uuid4()), order=1)
+                self.assertEqual(result["exit_code"], "0", result)
+                after = operation_result(helper, 3, "board.state", {"directory": str(roots[0])}, budget=30000)
+                parked = next(row for row in json.loads(after["stdout"])["all"] if row["id"] == item)
+                self.assertEqual(parked["kind"], "dream")
+            finally:
+                helper.close()
+
     def test_locate_reads_35_boards_through_host_link_without_an_origin_board(self):
         binary = shutil.which("agent-do")
-        self.assertIsNotNone(binary)
+        if binary is None:
+            self.skipTest("agent-do CLI not installed on this runner")
         with tempfile.TemporaryDirectory(prefix="holy-board-locate-") as folder:
             home = Path(folder)
             env = {key: value for key, value in os.environ.items() if key in ("PATH", "TMPDIR", "USER", "LOGNAME", "LANG")}
@@ -67,7 +114,8 @@ class BoardArchiveTests(unittest.TestCase):
 
     def test_real_board_state_action_reconciliation_root_fence_and_credentials(self):
         binary = shutil.which("agent-do")
-        self.assertIsNotNone(binary)
+        if binary is None:
+            self.skipTest("agent-do CLI not installed on this runner")
         with tempfile.TemporaryDirectory(prefix="holy-p4-board-") as folder:
             home = Path(folder)
             root = home / "repo with ' 雪"
@@ -112,13 +160,15 @@ class BoardArchiveTests(unittest.TestCase):
                     dict({key: value for key, value in args.items() if key != "claimant_token"}, original_op="board.action"), budget=30000)
                 self.assertEqual(reconciled["status"], "applied")
                 estate = operation_result(helper, 5, "board.estate", {}, budget=30000)
-                self.assertEqual(estate["exit_code"], "0")
+                self.assertEqual(estate["exit_code"], "0", estate)
                 self.assertIn("boards", json.loads(estate["stdout"]))
                 records = [json.loads(line) for line in (home / "child-env.jsonl").read_text().splitlines()]
                 self.assertEqual(len(records), 4)  # replay never executes a child
-                self.assertEqual(records[0], {})
-                self.assertEqual(records[1], {"MANNA_SESSION_ID": claimant, "MANNA_SESSION_TOKEN": hashlib.sha256(token.encode()).hexdigest()})
-                self.assertEqual(records[2:], [{}, {}])
+                markers = {"CLAUDE_SESSION_ID": "foreign", "CODEX_THREAD_ID": "foreign"}
+                self.assertEqual(records[0], markers)
+                self.assertEqual(records[1], dict(markers, MANNA_SESSION_ID=claimant,
+                                                 MANNA_SESSION_TOKEN=hashlib.sha256(token.encode()).hexdigest()))
+                self.assertEqual(records[2:], [markers, markers])
                 self.assertNotIn(token, json.dumps([state, result, replay, reconciled, estate]))
                 with self.assertRaises(agent.LinkError) as conflict:
                     operation_result(helper, 10, "board.action", dict(args, argv=json.dumps(["manna", "abandon", item])),
@@ -169,7 +219,8 @@ class BoardArchiveTests(unittest.TestCase):
         # whose .manna exists but was never initialized passes the open and
         # answers in the real CLI's own words instead.
         binary = shutil.which("agent-do")
-        self.assertIsNotNone(binary)
+        if binary is None:
+            self.skipTest("agent-do CLI not installed on this runner")
         with tempfile.TemporaryDirectory(prefix="holy-board-absent-") as folder:
             home = Path(folder)
             env = {key: value for key, value in os.environ.items() if key in ("PATH", "TMPDIR", "USER", "LOGNAME", "LANG")}
@@ -236,6 +287,57 @@ class BoardArchiveTests(unittest.TestCase):
             finally:
                 helper.close()
 
+    def test_shoggoth_archive_search_transcript_and_resume_survive_host_link(self):
+        with tempfile.TemporaryDirectory(prefix="holy-shoggoth-archive-") as folder:
+            database = Path(folder) / "Library/Application Support/org.holyghostty.app/HolyGhostty/holy-archive.sqlite3"
+            database.parent.mkdir(parents=True)
+            session_id = "87b13f67-37e1-4f6c-a332-aabdc68806b3"
+            content = ("chosen moon garden\n\nReality Frame: oracle · Backend: studio-base · Model: base-model"
+                       "\n\nLoom branches — selected 2 of 2"
+                       "\n\nAlternate Loom branch 1 (unchosen):\nobsidian dragon")
+            values = dict(id=session_id, harness="shoggoth", raw_path="/home/operator/.local/share/holy-shoggoth/sessions/" + session_id + ".jsonl",
+                          project_path="/workspace", project_name="workspace", title="seed question",
+                          first_prompt_preview="seed question", last_prompt_preview="seed question", last_response_preview="chosen moon garden",
+                          timestamp=1700000000, timestamp_end=1700000001, is_child=0, child_type=None, parent_id=None, model="base-model",
+                          tool_calls_json="[]", tokens_used=None, summary=None, content_hash="fixture",
+                          extra_json=json.dumps(dict(frame="oracle", backend="studio-base", model="base-model")),
+                          resume_command="holy-shoggoth --session " + session_id, message_count=1, turn_count=1,
+                          file_mtime=1700000001, indexed_at=1700000001, auto_tags_json="[]")
+            with sqlite3.connect(database) as connection:
+                connection.execute("PRAGMA user_version=1")
+                connection.execute("CREATE TABLE archive_sessions (" + ",".join(values) + ")")
+                connection.execute("INSERT INTO archive_sessions VALUES (" + ",".join("?" for _ in values) + ")", list(values.values()))
+                connection.execute("CREATE TABLE archive_messages(id TEXT,session_id TEXT,role TEXT,content TEXT,timestamp REAL,sequence INTEGER)")
+                connection.execute("INSERT INTO archive_messages VALUES (?,?,?,?,?,?)", ("turn", session_id, "assistant", content, None, 0))
+                connection.execute("CREATE VIRTUAL TABLE archive_messages_fts USING fts5(content)")
+                connection.execute("INSERT INTO archive_messages_fts(rowid,content) VALUES(1,?)", (content,))
+                connection.execute("CREATE VIRTUAL TABLE archive_sessions_fts USING fts5(title)")
+                connection.execute("INSERT INTO archive_sessions_fts(rowid,title) VALUES(1,'seed question')")
+            original = hashlib.sha256(database.read_bytes()).hexdigest()
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder))
+            request = dict(operation="search", text="obsidian dragon", fts_query='"obsidian" AND "dragon"',
+                           filter=dict(harness="shoggoth"), limit=10, offset=0, supported_schema_version=1,
+                           bundle_identifiers=["org.holyghostty.app"])
+            try:
+                for number, operation in enumerate(("search", "messages"), 1):
+                    query = dict(request, operation=operation, session_id=session_id)
+                    payload = {"request": base64.b64encode(json.dumps(query).encode()).decode()}
+                    result = operation_result(helper, number, "archive.query", payload)
+                    self.assertEqual(result["exit_code"], "0", result)
+                    page = json.loads(result["stdout"])
+                    self.assertEqual(page["total"], 1)
+                    if operation == "search":
+                        row = page["sessions"][0]
+                        self.assertEqual(row["harness"], "shoggoth")
+                        self.assertEqual(row["resume_command"], "holy-shoggoth --session " + session_id)
+                        self.assertEqual(row["project_path"], "/workspace")
+                        self.assertEqual(row["extra"]["frame"], "oracle")
+                    else:
+                        self.assertEqual(page["messages"][0]["content"], content)
+                self.assertEqual(hashlib.sha256(database.read_bytes()).hexdigest(), original)
+            finally:
+                helper.close()
+
     def test_archive_readonly_paging_schema_failure_and_large_page_bound(self):
         with tempfile.TemporaryDirectory(prefix="holy-p4-archive-") as folder:
             database = Path(folder) / "Library/Application Support/org.holyghostty.app/HolyGhostty/holy-archive.sqlite3"
@@ -271,3 +373,74 @@ class BoardArchiveTests(unittest.TestCase):
                 self.assertEqual([row["content"] for row in json.loads(small["stdout"])["messages"]], ["row 2", "row 3"])
             finally:
                 helper.close()
+
+@unittest.skipUnless(os.environ.get("HOLY_MANNA_CANDIDATE_AGENT_DO"),
+                     "Requires guarded GUI app host and HOLY_MANNA_CANDIDATE_AGENT_DO")
+class BoardOperatorCandidateTests(unittest.TestCase):
+    """Run from the guarded app host; a shell under an agent must be refused."""
+
+    def test_real_candidate_operator_completion_and_agent_marker_refusal(self):
+        binary = Path(os.environ["HOLY_MANNA_CANDIDATE_AGENT_DO"]).resolve()
+        core = binary.parent / "tools/agent-manna/target/release/manna-core"
+        self.assertTrue(core.is_file(), "Build the isolated release candidate first")
+        with tempfile.TemporaryDirectory(prefix="gui-operator-", dir=os.environ["HOME"]) as folder:
+            home = Path(folder).resolve()
+            root = home / "board"
+            root.mkdir()
+            env = dict(os.environ, HOME=str(home), AGENT_DO_HOME=str(home / ".agent-do"),
+                       PATH=str(binary.parent) + os.pathsep + os.environ["PATH"])
+            for key in ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "MANNA_OPERATOR"):
+                env.pop(key, None)
+            actor = {"session_id": "holy-" + uuid.uuid4().hex[:16], "token": uuid.uuid4().hex + uuid.uuid4().hex}
+            credential = home / "Library/Application Support/org.holyghostty.app/HolyGhostty/manna-actor.json"
+            credential.parent.mkdir(parents=True)
+            credential.write_text(json.dumps(actor))
+            credential.chmod(0o600)
+
+            def cli(*args, overlay=None):
+                result = subprocess.run([str(core)] + list(args), cwd=root, env=dict(env, **(overlay or {})),
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return result.stdout
+
+            subprocess.run(["/usr/bin/git", "init", "-q", str(root)], env=env, check=True)
+            cli("init")
+            ids = []
+            for kind in ("open", "[FIELD CHECK]", "dead", "gone", "refused"):
+                cli("create", kind, *(["--actor", "operator"] if kind == "[FIELD CHECK]" else []))
+                item = next(json.loads(line)["id"] for line in (root / ".manna/issues.jsonl").read_text().splitlines()
+                            if json.loads(line)["title"] == kind)
+                ids.append(item)
+                if kind in ("dead", "gone"):
+                    cli("claim", item, overlay={"MANNA_SESSION_ID": "codex-exited-" + kind,
+                                               "MANNA_SESSION_TOKEN": "b" * 64})
+            helper = AgentProcess(environment=env)
+            try:
+                state = operation_result(helper, 1, "board.state", {"directory": str(root)}, budget=30000)
+                self.assertEqual(state["exit_code"], "0", state)
+                for number, item in enumerate(ids[:4], 2):
+                    args = dict(directory=str(root), argv=json.dumps(["manna", "done", item]),
+                                action_id=str(uuid.uuid4()), claimant_id="holy-originating-gui",
+                                claimant_token="c" * 64, operator="holy-gui")
+                    args.update({key: state[key] for key in ("root_device", "root_inode", "uid", "host_boot_id")})
+                    result = operation_result(helper, number, "board.action", args, budget=30000,
+                                              operation_id=str(uuid.uuid4()), order=number)
+                    self.assertEqual(result["exit_code"], "0", result)
+                    self.assertIn("authority: operator", result["stdout"])
+                    self.assertEqual(json.loads(cli("show", item, "--json"))["issue"]["status"], "done")
+            finally:
+                helper.close()
+            self.assertNotEqual(subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root,
+                                               env=env, capture_output=True).returncode, 0)
+            helper = AgentProcess(environment=dict(env, CODEX_THREAD_ID=""))
+            try:
+                args.update(argv=json.dumps(["manna", "done", ids[4]]), action_id=str(uuid.uuid4()))
+                result = operation_result(helper, 1, "board.action", args, budget=30000,
+                                          operation_id=str(uuid.uuid4()), order=1)
+                self.assertNotEqual(result["exit_code"], "0", result)
+                self.assertIn("agent marker CODEX_THREAD_ID", result["stdout"])
+                self.assertEqual(json.loads(cli("show", ids[4], "--json"))["issue"]["status"], "open")
+            finally:
+                helper.close()
+            print("Candidate Host Link: 4 operator completions, 0 commits, agent marker refused; core sha256="
+                  + hashlib.sha256(core.read_bytes()).hexdigest())

@@ -107,6 +107,43 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertEqual(result.stderr, b"holy_host_bootstrap: bootstrap_digest_mismatch\n")
 
+    def test_cached_helper_hits_verifies_sha256_and_self_heals_on_tampering(self):
+        import os
+        import tempfile
+        source = (
+            b"import json\n"
+            b"request = json.loads(HOST_LINK_INPUT.readline())\n"
+            b"print(json.dumps({'cached': request, 'digest': HOST_LINK_SOURCE_SHA256}))\n"
+        )
+        digest = hashlib.sha256(source).hexdigest()
+        query = {"kind": "hello", "seq": 1}
+        cached_wire = b"HL1 CACHED " + digest.encode("ascii") + b"\n" + json.dumps(query).encode() + b"\n"
+        with tempfile.TemporaryDirectory(prefix="holy-bootstrap-cache-") as home:
+            env = dict(os.environ, HOME=home)
+            miss = subprocess.run([sys.executable, "-B", str(BOOTSTRAP), str(len(source)), "cache"],
+                                  input=cached_wire, env=env, capture_output=True, timeout=10)
+            self.assertEqual(miss.returncode, 75)
+            self.assertEqual(miss.stderr, b"holy_host_cache_miss\n")
+
+            populate = subprocess.run([sys.executable, "-B", str(BOOTSTRAP), str(len(source)), "cache"],
+                                      input=packet(source, json.dumps(query).encode() + b"\n"),
+                                      env=env, capture_output=True, timeout=10)
+            self.assertEqual(populate.returncode, 0, populate.stderr)
+            cache_file = Path(home) / ".holy" / "cache" / f"host-agent-{digest}.py"
+            self.assertTrue(cache_file.is_file())
+
+            hit = subprocess.run([sys.executable, "-B", str(BOOTSTRAP), str(len(source)), "cache"],
+                                 input=cached_wire, env=env, capture_output=True, timeout=10)
+            self.assertEqual(hit.returncode, 0, hit.stderr)
+            self.assertEqual(json.loads(hit.stdout)["cached"], query)
+
+            cache_file.write_bytes(b"raise RuntimeError('TAMPERED')\n")
+            tampered = subprocess.run([sys.executable, "-B", str(BOOTSTRAP), str(len(source)), "cache"],
+                                      input=cached_wire, env=env, capture_output=True, timeout=10)
+            self.assertEqual(tampered.returncode, 75)
+            self.assertEqual(tampered.stdout, b"")
+            self.assertFalse(cache_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -69,7 +69,7 @@ struct HolyCoordWakeContractTests {
         #expect(harness.session == "fixture-worker")
         #expect(harness.pid == 88879)
         #expect(harness.pidStart == "Tue Nov  3 11:05:03 2026")
-        #expect(harness.host == "Eriks-Mac-Studio.local")
+        #expect(harness.host == "Alpha-Mac-Studio.local")
         #expect(harness.pane == nil)
         #expect(harness.process == "alive")
         #expect(list.held[0].recipient.state == "pending" && list.held[0].reason?.hasPrefix("recipient pending") == true)
@@ -169,11 +169,11 @@ struct HolyCoordWakeContractTests {
     @Test func consumerIdentityIsDistinctPerInstallInsideTheCharactersCoordKeeps() throws {
         // Coord keeps the first twelve alphanumerics of the pinned name. The old `holy:<hostname>`
         // scheme put the difference between two machines past that point: both read below fold to
-        // `holyeriksmac`, which is what the real CLI returned for each (identity-collision.json).
+        // `holyalphamac`, which is what the real CLI returned for each (identity-collision.json).
         let compacted: (String) -> String = { name in
             String(name.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(HolyCoordWakeContract.coordConsumerKeyLength))
         }
-        #expect(compacted("holy:eriks-mac-studio.local") == compacted("holy:eriks-macbook-pro-1.local"))
+        #expect(compacted("holy:alpha-mac-studio.local") == compacted("holy:alpha-macbook-pro-1.local"))
 
         var generator = SystemRandomNumberGenerator()
         // Enough draws to catch a constant or repeating generator; each has eight base-36 characters of its own.
@@ -188,7 +188,7 @@ struct HolyCoordWakeContractTests {
             #expect(identity.range(of: "^[A-Za-z0-9._:/-]{1,128}$", options: .regularExpression) != nil)
         }
         #expect(Set(minted).count == minted.count, "installs must not share an identity")
-        for rejected in ["holy:eriks-mac-studio.local", "holy1a2b3c4", "holy1a2b3c4d5", "HOLY1A2B3C4D", "moly1a2b3c4d", "holy1a2b-c4d", ""] {
+        for rejected in ["holy:alpha-mac-studio.local", "holy1a2b3c4", "holy1a2b3c4d5", "HOLY1A2B3C4D", "moly1a2b3c4d", "holy1a2b-c4d", ""] {
             #expect(!HolyCoordWakeContract.isConsumerIdentity(rejected), "\(rejected)")
         }
     }

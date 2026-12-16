@@ -10,8 +10,8 @@ enum HolyCoordWakeContract {
     /// Coord keeps the first twelve alphanumerics of a pinned consumer name as
     /// its agent id (`derive_identity`: `compact(explicit)[:12]`, agent-do
     /// `tools/agent-coord` at 882291a). Whatever tells two Holy installs apart
-    /// has to sit inside those characters: `holy:eriks-mac-studio.local` and
-    /// `holy:eriks-macbook-pro-1.local` both fold to `session-holyeriksmac`,
+    /// has to sit inside those characters: `holy:alpha-mac-studio.local` and
+    /// `holy:alpha-macbook-pro-1.local` both fold to `session-holyalphamac`,
     /// one consumer that would hold, dispatch and settle the other's requests.
     static let coordConsumerKeyLength = 12
     static let consumerIdentityMarker = "holy"

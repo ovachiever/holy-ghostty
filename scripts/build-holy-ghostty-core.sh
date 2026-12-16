@@ -21,7 +21,7 @@ ROLLBACK_FAILED=0
 FRAMEWORK="$LIVE_FRAMEWORK"
 RESOURCE_DIR="$LIVE_RESOURCE_DIR"
 RECEIPT="$FRAMEWORK/.holy-ghostty-core"
-MACOS_LIBRARY="$FRAMEWORK/macos-arm64_x86_64/libghostty.a"
+MACOS_LIBRARY="$FRAMEWORK/macos-arm64_x86_64/ghostty-internal.a"
 
 fail() {
   printf 'Holy Ghostty core: %s\n' "$*" >&2
@@ -32,7 +32,7 @@ use_payload() {
   FRAMEWORK=$1
   RESOURCE_DIR=$2
   RECEIPT="$FRAMEWORK/.holy-ghostty-core"
-  MACOS_LIBRARY="$FRAMEWORK/macos-arm64_x86_64/libghostty.a"
+  MACOS_LIBRARY="$FRAMEWORK/macos-arm64_x86_64/ghostty-internal.a"
 }
 
 rollback_publish() {
@@ -103,6 +103,18 @@ zon_value() {
 
 required_zig_version() {
   zon_value minimum_zig_version
+}
+
+zig_version_compatible() {
+  /usr/bin/awk -v actual="$1" -v minimum="$2" 'BEGIN {
+    # An explicitly pinned prerelease must match exactly. Otherwise only
+    # stable patches from the declared major/minor series are supported.
+    if (minimum !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit actual != minimum
+    if (actual !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
+    split(actual, a, ".")
+    split(minimum, m, ".")
+    exit !(a[1] == m[1] && a[2] == m[2] && a[3] >= m[3])
+  }'
 }
 
 core_base_version() {
@@ -201,7 +213,7 @@ resolve_zig() {
   if [ -n "${HOLY_GHOSTTY_ZIG:-}" ]; then
     [ -x "$HOLY_GHOSTTY_ZIG" ] || fail "HOLY_GHOSTTY_ZIG is not executable: $HOLY_GHOSTTY_ZIG"
     actual=$("$HOLY_GHOSTTY_ZIG" version 2>/dev/null || true)
-    [ "$actual" = "$required" ] || fail "HOLY_GHOSTTY_ZIG reports $actual; exactly $required is required"
+    zig_version_compatible "$actual" "$required" || fail "HOLY_GHOSTTY_ZIG reports $actual; $required or a newer stable patch in the same major/minor series is required"
     printf '%s\n' "$HOLY_GHOSTTY_ZIG"
     return
   fi
@@ -209,13 +221,15 @@ resolve_zig() {
   path_zig=$(command -v zig 2>/dev/null || true)
   for candidate in \
     "$path_zig" \
-    "/opt/homebrew/opt/zig@0.15/bin/zig" \
-    "/usr/local/opt/zig@0.15/bin/zig"
+    "/opt/homebrew/opt/zig/bin/zig" \
+    "/opt/homebrew/opt/zig@0.17/bin/zig" \
+    "/usr/local/opt/zig/bin/zig" \
+    "/usr/local/opt/zig@0.17/bin/zig"
   do
     [ -n "$candidate" ] || continue
     [ -x "$candidate" ] || continue
     actual=$("$candidate" version 2>/dev/null || true)
-    if [ "$actual" = "$required" ]; then
+    if zig_version_compatible "$actual" "$required"; then
       printf '%s\n' "$candidate"
       return
     fi
@@ -230,7 +244,7 @@ resolve_zig() {
     "$required" \
     "$found" \
     "${actual:+ (version $actual)}" >&2
-  printf 'Install the pinned compiler with `brew install zig@0.15`, then set HOLY_GHOSTTY_ZIG to its absolute path, or enter the repo Nix development shell.\n' >&2
+  printf 'Install a compatible compiler with `brew install zig`, then set HOLY_GHOSTTY_ZIG to its absolute path, or enter the repo Nix development shell.\n' >&2
   ci_fallback
   exit 69
 }
@@ -238,7 +252,7 @@ resolve_zig() {
 validate_payload() {
   expected_version=$1
   [ -f "$FRAMEWORK/Info.plist" ] || fail "framework Info.plist is missing"
-  [ -f "$MACOS_LIBRARY" ] || fail "macOS libghostty.a is missing"
+  [ -f "$MACOS_LIBRARY" ] || fail "macOS ghostty-internal.a is missing"
   [ -d "$RESOURCE_DIR" ] || fail "generated resources are missing at $RESOURCE_DIR"
 
   for name in $RESOURCE_NAMES; do
@@ -280,7 +294,7 @@ verify_core_unlocked() {
 
   [ "$schema" = "2" ] || fail "unsupported build-receipt schema: ${schema:-<none>}"
   [ "$optimize" = "$EXPECTED_OPTIMIZE" ] || fail "core mode is ${optimize:-<none>}; $EXPECTED_OPTIMIZE is required"
-  [ "$zig_version" = "$expected_zig" ] || fail "core used Zig ${zig_version:-<none>}; $expected_zig is required"
+  zig_version_compatible "$zig_version" "$expected_zig" || fail "core used Zig ${zig_version:-<none>}; $expected_zig or a newer stable patch in the same major/minor series is required"
   [ "$recorded_inputs" = "$current_inputs" ] || fail "core sources changed after the payload was built"
   [ "$recorded_framework" = "$current_framework" ] || fail "framework payload does not match its build receipt"
   [ "$recorded_resources" = "$current_resources" ] || fail "generated resources do not match their build receipt"
@@ -290,7 +304,7 @@ verify_core_unlocked() {
 
   printf 'Verified Holy core payload: %s, Zig %s, inputs %s\n' \
     "$EXPECTED_OPTIMIZE" \
-    "$expected_zig" \
+    "$zig_version" \
     "$current_inputs"
 }
 
@@ -310,7 +324,11 @@ verify_app_unlocked() {
   expected_zig=$(receipt_value zig_version)
   expected_version=$(receipt_value core_version)
 
-  [ "$actual_mode" = ".ReleaseFast" ] || fail "linked app core is ${actual_mode:-<unknown>}; .ReleaseFast is required"
+  # Zig 0.17 renamed the enum tag; the build CLI still uses ReleaseFast.
+  case "$actual_mode" in
+    .fast|.ReleaseFast) ;;
+    *) fail "linked app core is ${actual_mode:-<unknown>}; .fast or .ReleaseFast is required" ;;
+  esac
   [ "$actual_zig" = "$expected_zig" ] || fail "linked app core reports Zig ${actual_zig:-<unknown>}; $expected_zig is required"
   [ "$actual_version" = "$expected_version" ] || fail "app core version ${actual_version:-<unknown>} does not match verified framework $expected_version"
 
@@ -354,7 +372,7 @@ publish_payload() {
 
 build_core() {
   zig_bin=$(resolve_zig)
-  zig_version=$(required_zig_version)
+  actual_zig=$("$zig_bin" version)
   acquire_lock
   BUILD_STAGE=$(/usr/bin/mktemp -d "$LOCK_DIR/holy-ghostty-core-stage.XXXXXX")
   stage_name=$(/usr/bin/basename "$BUILD_STAGE")
@@ -363,7 +381,7 @@ build_core() {
   before=$(input_fingerprint)
   core_version="$(core_base_version)+holy.$before"
 
-  printf 'Building the complete Holy core payload (%s, Zig %s)...\n' "$EXPECTED_OPTIMIZE" "$zig_version"
+  printf 'Building the complete Holy core payload (%s, Zig %s)...\n' "$EXPECTED_OPTIMIZE" "$actual_zig"
   if ! (
     cd "$ROOT_DIR"
     "$zig_bin" build \
@@ -376,7 +394,7 @@ build_core() {
       -Demit-docs=false \
       -Dversion-string="$core_version"
   ); then
-    printf 'Holy Ghostty core: the local ReleaseFast build failed. Your Zig may be unable to link against this macOS SDK.\n' >&2
+    printf 'Holy Ghostty core: the local ReleaseFast build failed; see the compiler and toolchain diagnostics above.\n' >&2
     ci_fallback
     exit 1
   fi
@@ -396,7 +414,7 @@ build_core() {
   {
     printf 'schema=2\n'
     printf 'optimize=%s\n' "$EXPECTED_OPTIMIZE"
-    printf 'zig_version=%s\n' "$zig_version"
+    printf 'zig_version=%s\n' "$actual_zig"
     printf 'core_version=%s\n' "$core_version"
     printf 'input_sha256=%s\n' "$after"
     printf 'framework_sha256=%s\n' "$framework_sha"

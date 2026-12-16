@@ -3,7 +3,7 @@ name: Build Holy macOS core
 # Minimal Holy-specific build workflow that does NOT depend on the
 # Namespace.so runner profile or Nix. Uses GitHub-hosted macOS with
 # mlugg/setup-zig (the same action upstream Ghostty pins) to install
-# Zig 0.15.2 directly, then builds a receipt-bound ReleaseFast
+# Zig 0.17.1 directly, then builds a receipt-bound ReleaseFast
 # GhosttyKit.xcframework plus its generated resources as a downloadable
 # .zip artifact. A monthly run keeps a current-main artifact from expiring.
 #
@@ -60,10 +60,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Setup Zig 0.15.2
+      - name: Setup Zig 0.17.1
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.15.2
+          version: 0.17.1
 
       - name: Show toolchain versions
         run: |
@@ -86,9 +86,9 @@ jobs:
       # The macOS app build is intentionally NOT run here. The GitHub runner's
       # Xcode is older than the local toolchain and rejects code the local
       # Xcode accepts (Swift 6 strict-concurrency). We only need CI for the
-      # one thing the local machine can't do: link the Zig engine (Zig 0.15.2
-      # can't link against the macOS 26 SDK). So CI emits ONLY the ReleaseFast
-      # complete core payload; the app is then built locally against it.
+      # source-bound universal core payload, including compiled Metal shaders.
+      # CI emits only that ReleaseFast payload; the app is built locally
+      # against the verified artifact with the current Xcode toolchain.
       - name: Build complete Holy core payload (ReleaseFast)
         run: scripts/build-holy-ghostty-core.sh build
 

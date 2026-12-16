@@ -5,12 +5,34 @@ enum HolyMannaWorkerLevel: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
     var effort: String { self == .med ? "medium" : rawValue }
+
+    static func supported(for runtime: HolySessionRuntime) -> [Self] {
+        runtime == .antigravity ? [.low, .med, .high, .xhigh] : allCases
+    }
+
+    static func defaultLevel(for runtime: HolySessionRuntime) -> Self {
+        runtime == .antigravity ? .high : .max
+    }
+
+    func clamped(for runtime: HolySessionRuntime) -> Self {
+        runtime == .antigravity && self == .max ? .xhigh : self
+    }
 }
 
 struct HolyMannaWorkerProfile: Equatable {
-    var runtime: HolySessionRuntime = .codex
-    var model = ""
-    var level: HolyMannaWorkerLevel = .max
+    static let runtimes: [HolySessionRuntime] = [.codex, .claude, .antigravity]
+
+    let runtime: HolySessionRuntime
+    let model: String
+    let level: HolyMannaWorkerLevel
+
+    init(runtime: HolySessionRuntime = .codex, model: String = "", level: HolyMannaWorkerLevel? = nil) {
+        self.runtime = runtime
+        self.model = model
+        self.level = (level ?? .defaultLevel(for: runtime)).clamped(for: runtime)
+    }
+
+    var modelDescription: String { resolvedModel.isEmpty ? "" : ", model \(resolvedModel)" }
 
     var resolvedModel: String {
         let override = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -19,25 +41,6 @@ struct HolyMannaWorkerProfile: Equatable {
         case .codex: return "gpt-6-astra"
         case .claude: return "fable"
         default: return ""
-        }
-    }
-
-    /// Dispatch-host probes: Codex 0.154.0 help + bundled Astra catalog,
-    /// Claude Code 2.1.272 help (2026-09-15). Full mapping/receipts: mn-d9e12d handoff.
-    /// A model override changes only the model; the selected effort stays explicit.
-    var launchArguments: [String] {
-        switch runtime {
-        case .codex:
-            // Dispatched workers are unattended: the update prompt or the shared
-            // daemon's feature-mismatch menu would block the claim, and a
-            // daemon-hosted worker's hooks would report to the wrong pane
-            // (see HolyRestoreCommandBuilder.codexUnattendedLaunchOverrides).
-            return ["--model", resolvedModel, "-c", "model_reasoning_effort=\"\(level.effort)\""]
-                + HolyRestoreCommandBuilder.codexUnattendedLaunchOverrides
-        case .claude:
-            return ["--model", resolvedModel, "--effort", level.effort]
-        default:
-            return []
         }
     }
 }
@@ -58,10 +61,9 @@ enum HolyMannaWorkerLaunchError: LocalizedError, Equatable {
     }
 }
 
-/// Asked on the execution host immediately before a worker is opened
-/// (mn-9682f6): a worker is never created into a directory that is not
-/// there. tmux silently falls back to another directory for a missing
-/// `-c` path, so the spawn itself cannot be trusted to refuse.
+/// Validate the directory on the execution host immediately before opening a worker. tmux can
+/// silently substitute another directory for a missing -c path, so spawn success alone is not
+/// evidence of a valid working directory.
 struct HolyMannaWorkerDirectoryProbe: Sendable {
     typealias Check = @Sendable (_ path: String, _ remoteHost: String?) async throws -> Bool
     static let live = HolyMannaWorkerDirectoryProbe(check: HolyMannaWorkerDirectoryProbe.exists)
@@ -125,8 +127,8 @@ actor HolyMannaWorkerExecutableResolver {
     }
 
     func binaryPath(runtime: HolySessionRuntime, remoteHost: String?) async throws -> String {
-        guard runtime == .codex || runtime == .claude else {
-            throw HolyMannaAskError.unavailable("Choose Codex or Claude for the board worker.")
+        guard HolyMannaWorkerProfile.runtimes.contains(runtime) else {
+            throw HolyMannaAskError.unavailable("Choose Codex, Claude or Antigravity for the board worker.")
         }
         let key = Key(runtime: runtime, remoteHost: remoteHost)
         let task: Task<String?, Error>
@@ -157,7 +159,7 @@ actor HolyMannaWorkerExecutableResolver {
     /// The same bounded zsh login-shell probe runs on the execution host.
     /// Reuse restore's known installer locations, including every nvm version.
     static func probeScript(runtime: HolySessionRuntime) -> String {
-        let name = runtime.rawValue
+        let name = runtime.executableName
         let candidates = HolyRestoreExecutableSearch.wellKnownCandidates(
             name: name, home: "$HOME", nvmVersionDirectoryNames: []
         ) + ["$HOME/.npm-global/bin/\(name)", "$HOME/.npm/bin/\(name)"]
@@ -186,7 +188,7 @@ actor HolyMannaWorkerExecutableResolver {
             }
             return .init(executablePath: "", arguments: [], currentDirectoryPath: nil, environment: [:], stdin: nil,
                 displayCommand: "\(host): locate \(runtime.rawValue)", remoteHost: host,
-                remoteOperation: .init(kind: .workerPreflight, arguments: ["executable": runtime.rawValue],
+                remoteOperation: .init(kind: .workerPreflight, arguments: ["executable": runtime.executableName],
                                        budgetMilliseconds: Int(probeTimeout * 1000)))
         }
         return .init(executablePath: "/bin/zsh", arguments: ["-lc", script],
@@ -194,7 +196,26 @@ actor HolyMannaWorkerExecutableResolver {
                      displayCommand: "locate \(runtime.rawValue)")
     }
 
+    private static func fastLocalExecutable(runtime: HolySessionRuntime) -> String? {
+        let name = runtime.executableName
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let nvmRoot = URL(fileURLWithPath: home).appendingPathComponent(".nvm/versions/node", isDirectory: true)
+        let nvmDirs = ((try? fm.contentsOfDirectory(atPath: nvmRoot.path)) ?? [])
+            .filter { $0.hasPrefix("v") }
+            .sorted(by: >)
+        let candidates = HolyRestoreExecutableSearch.wellKnownCandidates(
+            name: name,
+            home: home,
+            nvmVersionDirectoryNames: nvmDirs
+        ) + ["\(home)/.npm-global/bin/\(name)", "\(home)/.npm/bin/\(name)"]
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
     private static func locate(runtime: HolySessionRuntime, remoteHost: String?) async throws -> String? {
+        if remoteHost == nil, let localPath = fastLocalExecutable(runtime: runtime) {
+            return localPath
+        }
         let invocation = try probeInvocation(runtime: runtime, remoteHost: remoteHost)
         let output = try await HolyMannaProcessRunner.run(invocation, probeTimeout)
         if output.exitCode == 1 { return nil }
@@ -213,12 +234,46 @@ struct HolyMannaWorkerDispatch: Equatable {
     let item: HolyMannaBoardItem
     let context: HolyMannaBoardContext
     let profile: HolyMannaWorkerProfile
+    var defaultIsolation: String?
 
-    /// The kinds this flow may claim and build, named rather than inferred.
-    /// Items always; tracks since agent-do mn-9b4359 (8e78689) made a track
-    /// carrying a sealed dispatch work order a claimable, launchable
-    /// whole-track assignment through the same board flow. Dreams are never
-    /// claimable, and a kind this list does not name is refused, never guessed.
+    var effectiveIsolation: String {
+        let explicit = item.staffedDispatch?.isolation?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if isTrack && explicit != "worktree" { return "checkout" }
+        return explicit ?? defaultIsolation?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "worktree"
+    }
+
+    var workingDirectory: String? {
+        guard let root = context.boardRoot else { return nil }
+        return effectiveIsolation == "worktree" ? root + "/.dev/worktrees/manna-" + item.id : root
+    }
+
+    var isolationBrief: String {
+        guard effectiveIsolation == "worktree" else { return "" }
+        return "Canonical board root: \(context.boardRoot ?? "") (canonical .manna/ and sealed .handoff/ authority). "
+            + "Assigned isolated worktree: \(workingDirectory ?? "") on branch manna/\(item.id). "
+            + "Do all edits, tests, and commits here; never switch branches or edit the canonical board root directly. "
+            + "Read the sealed handoff from the canonical board root. agent-do manna commands here resolve there automatically."
+    }
+
+    /// Unconfirmed persisted create intent survives Board/app recreation.
+    /// Reconnect that row through Host Link reconciliation before any retry.
+    static func matchesPriorAntigravityLaunch(_ prior: HolySessionLaunchSpec, request: HolySessionLaunchSpec) -> Bool {
+        request.runtime == .antigravity && prior.runtime == .antigravity
+            && request.note?.hasPrefix("mn-") == true && prior.note == request.note
+            && matchingDirectory(prior.workingDirectory, request.workingDirectory, itemID: request.note!)
+            && prior.transport.normalized.kind == request.transport.normalized.kind
+            && prior.transport.normalized.sshDestination == request.transport.normalized.sshDestination
+    }
+
+    private static func matchingDirectory(_ lhs: String?, _ rhs: String?, itemID: String) -> Bool {
+        guard let lhs, let rhs else { return false }
+        let suffix = "/.dev/worktrees/manna-" + itemID
+        let root: (String) -> String = { $0.hasSuffix(suffix) ? String($0.dropLast(suffix.count)) : $0 }
+        return root(lhs) == root(rhs)
+    }
+
+    /// Only explicitly supported kinds may be claimed: items and tracks with sealed dispatch
+    /// work orders. Dreams and unknown kinds are refused.
     static let dispatchableKinds: Set<String> = ["item", "track"]
 
     static func isTrack(_ item: HolyMannaBoardItem) -> Bool { item.kind == "track" }
@@ -260,8 +315,11 @@ struct HolyMannaWorkerDispatch: Equatable {
     var isTrack: Bool { Self.isTrack(item) }
 
     var confirmation: String {
-        let opening = "Start a new \(profile.runtime.rawValue) worker (intelligence \(profile.level.rawValue), model \(profile.resolvedModel)) "
+        let opening = "Start a new \(profile.runtime.rawValue) worker (intelligence \(profile.level.rawValue)\(profile.modelDescription)) "
             + "in \(context.remoteHost.map { "\($0):" } ?? "")\(context.boardRoot ?? "")"
+        if effectiveIsolation == "worktree" {
+            return opening + " for \(item.id)? " + isolationBrief + " The worker will claim first. No launches, installs, screenshots, or push."
+        }
         if isTrack {
             return opening + " for track \(item.id)? "
                 + "The worker will claim the track first and read \(item.prompt ?? ""), then claim and build its items "
@@ -272,77 +330,20 @@ struct HolyMannaWorkerDispatch: Equatable {
             + "The worker will claim first and read \(item.prompt ?? ""). No launches, installs, screenshots, or push."
     }
 
-    /// One startup argument. The item brief is unchanged by track support; a
-    /// track brief passes the track id and its sealed work order, which
-    /// governs how the worker claims the track's items one at a time (agent-do
-    /// mn-9b4359). Holy launches one worker and never a worker per child.
-    var brief: String {
-        let noun = isTrack ? "track" : "item"
-        var lines = [
-            "Claim and build \(item.id) in \(context.boardRoot ?? "").",
-            "",
-            "Worker profile: \(profile.runtime.rawValue), intelligence level \(profile.level.rawValue), model \(profile.resolvedModel).",
-            "",
-            "First run: agent-do manna claim \(item.id)",
-            "If the claim fails or another worker owns the \(noun), stop and report the refusal. Never steal a claim.",
-            "Then read the sealed handoff at \(item.prompt ?? "") (expected binding \(item.handoffDigest ?? "")).",
-            "Verify the handoff against canonical Manna state; if missing, changed, or unsealed, stop and report.",
-        ]
-        if isTrack {
-            lines += [
-                "\(item.id) is a track: that handoff is the whole-track dispatch work order, and it governs this assignment.",
-                "Follow its protocol exactly. agent-do manna show \(item.id) --json names children.next, the one item to claim now.",
-                "Claim that item individually, build it under its own sealed handoff, commit it with its own trailer (Manna: <item-id>),",
-                "close it, re-read the board, and continue while children.next is non-null: one worker, one item at a time, in dependency order.",
-                "Never open other workers for the track's items, and never claim an item the board does not list as eligible.",
-            ]
-        }
-        lines += [
-            "Read the nearest AGENTS.md and obey the repository's work order.",
-            "Establish agent-do coord focus and path claims before editing. Preserve other workers' changes.",
-            isTrack ? "Implement each item's acceptance requirements and keep the tree buildable."
-                : "Implement the handoff's acceptance requirements and keep the tree buildable.",
-            "Run focused test suites only, using the repository's canonical validation commands.",
-            "Execute them: the receipt is an executed run (xcodebuild test), never build-for-testing alone.",
-            "App-hosted test targets start their test host when executed; that is expected and is not an app launch.",
-            "No launches of the installed app, installs, screenshots, or live session spawning mid-lane.",
-            "Coordinate the live/visual acceptance pass at close.",
-        ]
-        if isTrack {
-            lines += [
-                "Commit each item's verified change with a Conventional Commit and that item's own trailer (Manna: <item-id>).",
-                "Use this exact trailer only on a commit that advances the track itself:",
-                "Manna: \(item.id)",
-                "Never push or create a pull request.",
-                "Update and seal the track handoff only when continuation context changed. Run agent-do manna done \(item.id) "
-                    + "only when every item in the track is done; when children.next is null while items remain open, record the "
-                    + "blocker in the handoff, reseal, and release the track with agent-do manna abandon \(item.id).",
-                "Standard report: outcome; items claimed, built, and closed; focused test/build commands and actual results; commits;",
-                "remaining items, acceptance, or blockers. Distinguish compiled tests from executed tests.",
-            ]
-        } else {
-            lines += [
-                "Commit the verified change with a Conventional Commit and this exact trailer:",
-                "Manna: \(item.id)",
-                "Never push or create a pull request.",
-                "Update and seal the handoff with verification receipts. Mark done only after required acceptance is verified.",
-                "Standard report: outcome; changes; focused test/build commands and actual results; commit;",
-                "remaining acceptance or blockers. Distinguish compiled tests from executed tests.",
-            ]
-        }
-        lines += [
-            "Include Lessons logged: N (new) | Decisions logged: N (new).",
-            "End the report with TL;DR (12th grade): a plain-language summary.",
-        ]
-        return lines.joined(separator: "\n")
-    }
-
-    func launchSpec(executablePath: String) throws -> HolySessionLaunchSpec {
+    func launchSpec(plan: HolyMannaWorkerPlan) throws -> HolySessionLaunchSpec {
         if let reason = Self.refusal(for: item, context: context) { throw HolyMannaAskError.unavailable(reason) }
-        guard profile.runtime == .codex || profile.runtime == .claude else {
-            throw HolyMannaAskError.unavailable("Choose Codex or Claude for the board worker.")
+        guard HolyMannaWorkerProfile.runtimes.contains(profile.runtime) else {
+            throw HolyMannaAskError.unavailable("Choose Codex, Claude or Antigravity for the board worker.")
         }
-        guard HolyMannaWorkerExecutableResolver.isAbsoluteExecutablePath(executablePath) else {
+        guard plan.id == item.id, plan.prompt == item.prompt, plan.handoffDigest == item.handoffDigest,
+              plan.runtime == profile.runtime.rawValue, plan.model == profile.resolvedModel,
+              plan.level == profile.level.rawValue, plan.isolation == effectiveIsolation,
+              plan.workingDirectory == workingDirectory,
+              !plan.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !plan.brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw HolyMannaAskError.unavailable("Dispatch plan no longer matches the confirmed work order.")
+        }
+        guard HolyMannaWorkerExecutableResolver.isAbsoluteExecutablePath(plan.executable) else {
             throw HolyMannaWorkerLaunchError.runtimeMissing(profile.runtime, host: context.remoteHost)
         }
         if let host = context.remoteHost {
@@ -360,24 +361,153 @@ struct HolyMannaWorkerDispatch: Equatable {
         spec.objective = "Claim and build \(item.id)"
         spec.note = item.id
         spec.noteUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
-        spec.workingDirectory = context.boardRoot
+        guard ["worktree", "checkout"].contains(effectiveIsolation) else {
+            throw HolyMannaAskError.unavailable("Unsupported worker isolation: \(effectiveIsolation).")
+        }
+        if effectiveIsolation == "worktree", item.id.range(of: "^mn-[0-9a-f]{6}$", options: .regularExpression) == nil {
+            throw HolyMannaAskError.unavailable("Invalid worktree item identifier.")
+        }
+        spec.workingDirectory = plan.workingDirectory
         if let host = context.remoteHost {
             spec.transport = .init(kind: .ssh, hostLabel: host, sshDestination: host)
         }
         spec.tmux?.sessionName = "holy-worker-\(UUID().uuidString.lowercased())"
-        let arguments = [executablePath] + profile.launchArguments + ["--", brief]
-        // The prompt is one startup argument, never terminal input or an executable claim command.
-        let quote: (String) -> String = { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        // npm's Codex entry point uses /usr/bin/env node. Its sibling node
-        // must resolve even when the pane inherited only the system PATH.
-        let binaryDirectory = URL(fileURLWithPath: executablePath).deletingLastPathComponent().path
-        // exec replaces the pane's shell with the runtime: the agent IS the
-        // pane process, so discovery, the hosts sheet, kill targeting, and
-        // liveness all see codex/claude instead of a bash wrapper (mn-37c1b4:
-        // six invisible workers were bash-leader panes).
-        spec.command = "export PATH=\(quote(binaryDirectory)):\"$PATH\"; exec "
-            + arguments.map(quote).joined(separator: " ")
+        if profile.runtime == .antigravity {
+            // Holy's native adapter owns the environment and readiness boundary.
+            // Use agent-do's exact native argv, not its shell entrypoint.
+            guard plan.argv.first == plan.executable,
+                  URL(fileURLWithPath: plan.executable).lastPathComponent == "agy",
+                  plan.argv.last == plan.brief else {
+                throw HolyMannaAskError.unavailable("Dispatch plan has invalid Antigravity arguments.")
+            }
+            spec.command = plan.argv.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+                .joined(separator: " ")
+        } else {
+            spec.command = plan.command
+        }
         spec.initialInput = nil
         return spec
+    }
+}
+
+/// agent-do owns the executable, native arguments and complete startup brief.
+struct HolyMannaWorkerPlan: Decodable, Equatable {
+    let id: String
+    let prompt: String
+    let handoffDigest: String
+    let runtime: String
+    let model: String
+    let level: String
+    let isolation: String
+    let executable: String
+    let workingDirectory: String
+    let command: String
+    let brief: String
+    let argv: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id, prompt, runtime, model, level, isolation, executable, command, brief, argv
+        case handoffDigest = "handoff_digest"
+        case workingDirectory = "working_directory"
+    }
+}
+
+struct HolyMannaWorkerPlanner {
+    var plan: (HolyMannaWorkerDispatch) async throws -> HolyMannaWorkerPlan
+    static let live = Self(plan: execute)
+
+    static func arguments(for request: HolyMannaWorkerDispatch) -> [String] {
+        ["manna", "dispatch", request.item.id, "--plan-only", "--json",
+         "--runtime", request.profile.runtime.rawValue, "--model", request.profile.resolvedModel,
+         "--level", request.profile.level.rawValue, "--isolation", request.effectiveIsolation]
+    }
+
+    static func decode(_ output: HolyMannaProcessOutput, root: String) throws -> HolyMannaWorkerPlan {
+        guard output.exitCode == 0 else {
+            throw HolyMannaAskError.unavailable("Dispatch planning failed: \(output.stderr.isEmpty ? output.stdout : output.stderr)")
+        }
+        struct Reply: Decodable {
+            let contract: String
+            let mode: String
+            let board_root: String
+            let items: [HolyMannaWorkerPlan]
+        }
+        let reply = try JSONDecoder().decode(Reply.self, from: Data(output.stdout.utf8))
+        guard reply.contract == "manna-dispatch/1", reply.mode == "plan",
+              reply.board_root == root, reply.items.count == 1 else {
+            throw HolyMannaAskError.unavailable("Dispatch planner returned an unexpected board or plan.")
+        }
+        return reply.items[0]
+    }
+
+    private static func execute(_ request: HolyMannaWorkerDispatch) async throws -> HolyMannaWorkerPlan {
+        guard let root = request.context.boardRoot else { throw HolyMannaBoardClientError.noFocusedBoard }
+        let output: HolyMannaProcessOutput
+        if let host = request.context.remoteHost {
+            let reply = try await HolyHostLinkHostsAdapter.routes.perform(route: host, operation: .init(
+                kind: .workerPreflight, arguments: ["dispatch_item": request.item.id, "directory": root,
+                    "runtime": request.profile.runtime.rawValue, "model": request.profile.resolvedModel,
+                    "level": request.profile.level.rawValue, "isolation": request.effectiveIsolation],
+                budgetMilliseconds: 60_000))
+            guard let code = Int32(try reply.require("exit_code")) else {
+                throw HolyHostLinkFailure(code: "invalid_response", stage: "dispatch")
+            }
+            output = .init(stdout: try reply.require("stdout"), stderr: try reply.require("stderr"), exitCode: code)
+        } else {
+            guard let binary = await HolyBoardExecutableResolver.agentDo.binaryPath() else {
+                throw HolyMannaAskError.unavailable("agent-do is unavailable.")
+            }
+            output = try await HolyMannaProcessRunner.run(.init(executablePath: binary,
+                arguments: arguments(for: request), currentDirectoryPath: root, environment: [:], stdin: nil,
+                displayCommand: "agent-do manna dispatch \(request.item.id) --plan-only --json"), 60)
+        }
+        return try decode(output, root: root)
+    }
+}
+
+/// Shared host-side implementation also backs scripts/holy-roster.py. No shell
+/// receives repository paths as code, and a failed prepare never yields a launch.
+struct HolyMannaWorkerWorktrees: Sendable {
+    typealias Run = @Sendable (_ action: String, _ root: String, _ item: String,
+                              _ host: String?, _ token: String) async throws -> [String: String]
+    let run: Run
+    static let live = Self(run: execute)
+
+    static func coordinates(_ path: String) -> (root: String, item: String)? {
+        guard let range = path.range(of: #"/\.dev/worktrees/manna-mn-[0-9a-fA-F]{6}(?:/.*)?$"#, options: .regularExpression),
+              range.lowerBound != path.startIndex else { return nil }
+        let worktree = path[range].dropFirst("/.dev/worktrees/manna-".count)
+        return (String(path[..<range.lowerBound]), String(worktree.prefix(9)).lowercased())
+    }
+
+    static func execute(action: String, root: String, item: String, host: String?, token: String) async throws -> [String: String] {
+        let output: HolyMannaProcessOutput
+        if let host {
+            let reply = try await HolyHostLinkOperationsAdapter.mutate(route: host, operation: .init(
+                kind: .workerWorktree, arguments: ["directory": root, "item": item, "action": action, "token": token],
+                budgetMilliseconds: 60_000), key: "host_link_worktree_" + host + "_" + root + "_" + item + "_" + action)
+            output = .init(stdout: try reply.require("stdout"), stderr: try reply.require("stderr"),
+                           exitCode: Int32(try reply.require("exit_code")) ?? 1)
+        } else {
+            #if SWIFT_PACKAGE
+            let bundle = Bundle.module
+            #else
+            let bundle = Bundle.main
+            #endif
+            guard let script = bundle.url(forResource: "holy_host_reap", withExtension: "py"),
+                  let binary = await HolyBoardExecutableResolver.agentDo.binaryPath() else {
+                throw HolyMannaAskError.unavailable("Worker worktree tooling is unavailable.")
+            }
+            let invocation = HolyMannaProcessInvocation(executablePath: "/bin/zsh",
+                arguments: ["-lc", "exec python3 -B \"$0\" --worktree-action \"$1\" --board-root \"$2\" --item \"$3\" --token \"$4\"",
+                            script.path, action, root, item, token],
+                currentDirectoryPath: root, environment: ["HOLY_REAP_AGENT_DO": binary], stdin: nil,
+                displayCommand: "worker worktree " + action)
+            output = try await HolyMannaProcessRunner.run(invocation, 60)
+        }
+        guard output.exitCode == 0 else {
+            throw HolyMannaAskError.unavailable("Worktree \(action) failed: \(output.stderr.suffix(800))")
+        }
+        return try JSONDecoder().decode([String: String].self, from: Data(output.stdout.utf8))
     }
 }

@@ -281,7 +281,7 @@ final class HolyDatabase {
             // A READONLY connection to a WAL database cannot create the
             // -shm/-wal companions, so once a checkpoint removes them every
             // prepare fails with SQLITE_CANTOPEN (reproduced live on the app
-            // DB, mn-d32871). Open read-write — never CREATE — so SQLite can
+            // DB). Open read-write — never CREATE — so SQLite can
             // rebuild WAL infrastructure; configure() enforces the read-only
             // contract with query_only. Files this user cannot write (a
             // federated foreign archive) fall back to a true readonly open.

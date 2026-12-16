@@ -28,8 +28,10 @@ if [ "$TESTING" = "1" ]; then
     "$TEST_TMP_ROOT"/*|/tmp/*|/private/tmp/*) ;;
     *) printf 'Test mode requires a temporary Applications directory.\n' >&2; exit 64 ;;
   esac
+  LOCAL_BIN_DIR="$(dirname "$APPLICATIONS_DIR")/bin"
 else
   APPLICATIONS_DIR="/Applications"
+  LOCAL_BIN_DIR="$HOME/.local/bin"
   XCODEBUILD="/usr/bin/xcodebuild"
   LSREGISTER="$DEFAULT_LSREGISTER"
   PKILL="/usr/bin/pkill"
@@ -300,6 +302,32 @@ PUBLISHED_DESTINATION=1
 /usr/bin/touch "$DESTINATION"
 "$LSREGISTER" -f -R -trusted "$DESTINATION"
 verify_app_bundle "$DESTINATION"
+/bin/mkdir -p "$LOCAL_BIN_DIR"
+if [ "$TESTING" != "1" ]; then
+  for launcher in holy-shoggoth shoggoth; do
+    launcher_stage=$(/usr/bin/mktemp "$LOCAL_BIN_DIR/.$launcher.XXXXXX")
+    cat > "$launcher_stage" <<'SHOGGOTH'
+#!/bin/sh
+# Holy Shoggoth wrapper generation 13
+set -eu
+if [ -n "${HOLY_SHOGGOTH_SCRIPT:-}" ]; then
+  [ -f "$HOLY_SHOGGOTH_SCRIPT" ] || { echo "Holy Shoggoth: configured script is missing" >&2; exit 127; }
+  exec python3 "$HOLY_SHOGGOTH_SCRIPT" "$@"
+fi
+for script in '/Applications/Holy Ghostty.app/Contents/Resources/holy-shoggoth.py' \
+  "$HOME/Applications/Holy Ghostty.app/Contents/Resources/holy-shoggoth.py" \
+  "$HOME/Custom-Coding/holy-ghostty/scripts/holy-shoggoth.py"; do
+  if [ -f "$script" ]; then exec python3 "$script" "$@"; fi
+done
+echo "Holy Shoggoth: install the bundled CLI or set HOLY_SHOGGOTH_SCRIPT" >&2
+exit 127
+SHOGGOTH
+    /bin/chmod 755 "$launcher_stage"
+    /bin/mv -f "$launcher_stage" "$LOCAL_BIN_DIR/$launcher"
+  done
+fi
+/usr/bin/install -m 755 "$ROOT_DIR/scripts/holy-agy-rotate.py" "$LOCAL_BIN_DIR/.agy-rotate.$$"
+/bin/mv -f "$LOCAL_BIN_DIR/.agy-rotate.$$" "$LOCAL_BIN_DIR/agy-rotate"
 stop_old_app
 SWAP_ACTIVE=0
 printf 'Installed %s\n' "$DESTINATION"

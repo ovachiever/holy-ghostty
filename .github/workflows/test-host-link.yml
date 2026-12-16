@@ -17,7 +17,10 @@ on:
       - "macos/Sources/HolyGhostty/Session/HolySession.swift"
       - "macos/Sources/HolyGhostty/Tmux/HolyTmuxModels.swift"
       - "macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift"
-      - "macos/Tests/HostLink/**"
+      - "macos/Tests/**"
+      - "macos/Sources/**"
+      - "scripts/**"
+      - "docs/**"
   push:
     branches: [main, "wip/**"]
     paths:
@@ -34,14 +37,17 @@ on:
       - "macos/Sources/HolyGhostty/Session/HolySession.swift"
       - "macos/Sources/HolyGhostty/Tmux/HolyTmuxModels.swift"
       - "macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift"
-      - "macos/Tests/HostLink/**"
+      - "macos/Tests/**"
+      - "macos/Sources/**"
+      - "scripts/**"
+      - "docs/**"
 
 permissions:
   contents: read
 
 jobs:
   boundaries:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -53,7 +59,7 @@ jobs:
       - name: Install isolated test prerequisite
         run: brew list tmux >/dev/null 2>&1 || brew install tmux
       - name: Test production wire and snapshot code without launching Holy
-        run: swift test --package-path macos --scratch-path .dev/host-link-swift
+        run: swift test --no-parallel --package-path macos --scratch-path .dev/host-link-swift
       - name: Test helper, bootstrap and source ownership on installed runtimes
         run: |
           /usr/bin/python3 -B -m unittest discover -s macos/Tests/HostLink -p 'test_*.py' -v

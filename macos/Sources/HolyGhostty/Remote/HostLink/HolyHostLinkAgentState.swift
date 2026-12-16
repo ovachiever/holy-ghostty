@@ -107,11 +107,12 @@ struct HolyTmuxAgentStateObservation: Equatable, Sendable {
     /// Last output activity in the producer pane's window. Diagnostic evidence
     /// for stalled-agent handling only; pane redraws cannot renew a hook lease.
     let producerLastOutputAt: Date?
-    /// When the session's armed /loop wakeup will fire (mn-f4d77b). Read from
+    /// When the session's armed /loop wakeup will fire. Read from
     /// the independent @holy_watcher_v1 register; nil when no pane publishes
     /// a valid claim or when multiple panes disagree.
     let watcherFireAt: Date?
     var harnessIdentityEnvelope: HolyAgentStateEnvelope?
+    var harnessMetadata: HolyHarnessMetadata?
 }
 
 struct HolyTmuxAgentStateSnapshot: Equatable, Sendable {
@@ -214,7 +215,21 @@ enum HolyAgentStateParser {
         guard panes.allSatisfy({ pane in keys.allSatisfy { pane.fields[$0] != nil } }) else {
             throw HolyTmuxAgentStateMonitorFailure(kind: .malformedOutput, context: endpoint.hostLabel)
         }
-        return try parse(rows: panes.map { pane in keys.map { pane[$0] } }, endpoint: endpoint, observedAt: observedAt)
+        var observations = try parse(rows: panes.map { pane in keys.map { pane[$0] } }, endpoint: endpoint, observedAt: observedAt)
+        for (sessionName, sessionPanes) in Dictionary(grouping: panes, by: { $0["session_name"] }) {
+            let producers = sessionPanes.filter {
+                !$0["@holy_hook_owner_v1"].isEmpty || !$0["@holy_harness_metadata_v1"].isEmpty
+            }
+            let candidates = producers.compactMap(HolyHarnessMetadata.init)
+            // More than one producer in a session is ambiguous, even if a
+            // label happens to match. Preserve the rest of the snapshot.
+            if producers.count == 1 && candidates.count == 1 {
+                let key = HolyTmuxAgentStateObservationKey(hostID: endpoint.hostID,
+                    socketName: endpoint.socketName, sessionName: sessionName)
+                observations[key]?.harnessMetadata = candidates[0]
+            }
+        }
+        return observations
     }
 
     private static func parse(rows: [[String]], endpoint: HolyTmuxAgentStateEndpoint,

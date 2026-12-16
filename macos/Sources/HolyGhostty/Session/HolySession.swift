@@ -7,6 +7,10 @@ struct HolySessionModelSelection: Equatable, Sendable {
     enum Source: Equatable, Sendable {
         case codexFooter
         case openCodePrompt
+        case nativeHook
+        case antigravityFooter
+        case tmuxGeminiLabel
+        case archivedSeed
     }
 
     let runtime: HolySessionRuntime
@@ -15,20 +19,16 @@ struct HolySessionModelSelection: Equatable, Sendable {
     let qualifier: String?
     let source: Source
 
-    var statusLabel: String {
-        [modelName, qualifier]
-            .compactMap { value in
-                guard let value else { return nil }
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? nil : trimmed
-            }
-            .joined(separator: " · ")
-    }
+    var shorthand: String? { HolyModelShorthand.label(modelName, qualifier: qualifier) }
+    var statusLabel: String { shorthand ?? "" }
 }
 
 enum HolySessionModelSelectionParser {
     private static let codexFooterPattern = try? NSRegularExpression(
-        pattern: #"(?i)^\s*((?:gpt-[a-z0-9][a-z0-9._-]*|o[1-9](?:-[a-z0-9._-]+)?|codex-[a-z0-9][a-z0-9._-]*))\s+(?:fast\s+)?(none|minimal|low|medium|high|xhigh|ultra)(?:\s+fast)?(?:\s+·\s+.+)?\s*$"#
+        pattern: #"(?i)^\s*((?:gpt-[a-z0-9][a-z0-9._-]*|o[1-9](?:-[a-z0-9._-]+)?|codex-[a-z0-9][a-z0-9._-]*))\s+(?:fast\s+)?(none|minimal|low|medium|high|xhigh|max|ultra)(?:\s+fast)?(?:\s+·\s+.+)?\s*$"#
+    )
+    private static let antigravityFooterPattern = try? NSRegularExpression(
+        pattern: #"(?i)^(?:.*\S[ \t]{2,}|[ \t]{2,})(?:auto|plan|fast|manual)\s+·\s+((?:gemini|claude|gpt)[a-z0-9 ._-]{1,80}?)\s+·\s+(minimal|low|medium|high|xhigh|max|ultra)\s*$"#
     )
     private static let openCodePromptPattern = try? NSRegularExpression(
         pattern: #"(?i)^\s*(?:build|plan)\s*(?:-|·)\s*(.{1,56}?)\s+(anthropic|openai|google|xai|deepseek|mistral|openrouter)\s*(?:-|·)\s*([a-z0-9][a-z0-9._-]{0,31})\s*$"#
@@ -43,13 +43,19 @@ enum HolySessionModelSelectionParser {
         // Looking farther back allows pasted examples and exited-TUI remnants
         // to masquerade as the selected model.
         let liveChromeLineCount = expectedRuntime == .opencode ? 4 : 2
-        let candidateLines = visibleContents
-            .components(separatedBy: .newlines)
-            .suffix(liveChromeLineCount)
+        let lines = visibleContents.components(separatedBy: .newlines)
+        let candidateLines = (expectedRuntime == .antigravity
+            ? lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty } : lines).suffix(liveChromeLineCount)
 
         for rawLine in candidateLines.reversed() {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
+
+            if expectedRuntime == .antigravity,
+               let captures = match(rawLine, regex: antigravityFooterPattern) {
+                return .init(runtime: .antigravity, modelName: captures[1], provider: "Google",
+                             qualifier: captures[2].lowercased(), source: .antigravityFooter)
+            }
 
             if let selection = match(line, regex: codexFooterPattern).map({ captures in
                 HolySessionModelSelection(
@@ -159,6 +165,7 @@ struct HolyTmuxModelLabelDeliveryState {
 /// server, an SSH host or a database.
 struct HolySessionEnvironment {
     var panePool: HolySSHPanePool
+    var modelSeedHomeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     var surfaceConfiguration: @MainActor (HolySessionLaunchSpec, UUID, HolySSHPanePool) -> Ghostty.SurfaceConfiguration
     var deliverModelLabel: @Sendable (HolyTmuxModelLabelUpdateCommand) async throws -> Bool
     var deliverSessionMetadata: @Sendable (HolyTmuxSessionMetadataUpdateCommand) async throws -> Bool
@@ -189,7 +196,10 @@ final class HolySession: ObservableObject, Identifiable {
     let awaitsRemoteObservation: Bool
     let viewerID = UUID()
     @Published private(set) var paneAttachmentQueued = false
+    @Published private(set) var isRemoteViewerHibernated = false
+    private(set) var lastRemoteViewerActiveAt: Date = .now
     private var reportsPaneLaunchExit = false
+    private let ghosttyApp: ghostty_app_t
     private let panePool: HolySSHPanePool
     private let environment: HolySessionEnvironment
 
@@ -203,7 +213,18 @@ final class HolySession: ObservableObject, Identifiable {
     @Published private(set) var gitSnapshot: HolyGitSnapshot?
     @Published private(set) var activityAt: Date
     @Published private(set) var inferredRuntime: HolySessionRuntime?
-    @Published private(set) var modelSelection: HolySessionModelSelection?
+    @Published private var modelEvidence = HolySessionModelEvidence()
+    private(set) var modelSelection: HolySessionModelSelection? {
+        get { modelEvidence.selection }
+        set {
+            var next = modelEvidence
+            next.receiveNative(newValue, metadata: nativeHarnessMetadata)
+            if next != modelEvidence { modelEvidence = next }
+        }
+    }
+    private var archivedModelSeedIdentity: String?
+    private(set) var nativeHarnessMetadata: HolyHarnessMetadata?
+    private var nativeModelRuntime: HolySessionRuntime?
     /// Last valid state emitted by the harness running in this exact pane.
     /// Screen-derived telemetry never writes this value.
     @Published private(set) var agentStateEnvelope: HolyAgentStateEnvelope?
@@ -211,7 +232,9 @@ final class HolySession: ObservableObject, Identifiable {
     /// Last working directory tmux discovery reported for this pane that
     /// exists on its host. Observed state only: the launch spec keeps the
     /// directory Holy recorded at creation.
-    @Published private(set) var observedWorkingDirectory: String?
+    @Published private(set) var observedWorkingDirectory: String? {
+        didSet { record.lastObservedWorkingDirectory = observedWorkingDirectory }
+    }
     @Published private(set) var metadataSyncIssue: String?
     @Published var remoteAttachmentIssue: String?
     private var metadataConflicts: Set<HolyTmuxSessionMetadataMerge.Field> = []
@@ -254,6 +277,7 @@ final class HolySession: ObservableObject, Identifiable {
         record: HolySessionRecord,
         app: ghostty_app_t,
         deferRemoteAttachment: Bool = false,
+        hibernateRemoteViewer: Bool = false,
         paneLaunchIsUserAction: Bool = false,
         attachOnly: Bool = false,
         panePool: HolySSHPanePool? = nil,
@@ -270,15 +294,27 @@ final class HolySession: ObservableObject, Identifiable {
             ? HolyTmuxCommandBuilder.attachmentLaunchSpec(record.launchSpec) : record.launchSpec
         self.id = record.id
         self.record = record
+        if record.launchSpec.runtime == .shell,
+           let resumedRuntime = record.launchSpec.recoveryIdentity?.runtime,
+           resumedRuntime != .shell {
+            self.inferredRuntime = resumedRuntime
+        }
+        self.observedWorkingDirectory = record.lastObservedWorkingDirectory
+        self.ghosttyApp = app
         self.panePool = panePool
         self.environment = environment
         let shouldDefer = deferRemoteAttachment || (record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
             && (record.launchSpec.tmux?.pendingCreateID != nil || record.launchSpec.tmux?.observedIdentity == nil))
         self.awaitsRemoteObservation = shouldDefer
-        let queuePane = !shouldDefer && record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
-        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: shouldDefer || queuePane ? nil : environment.surfaceConfiguration(viewerLaunchSpec, viewerID, panePool),
-            uuid: record.id, startImmediately: !shouldDefer && !queuePane)
+        let shouldHibernate = hibernateRemoteViewer && !shouldDefer
+            && record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
+        self.isRemoteViewerHibernated = shouldHibernate
+        let queuePane = !shouldDefer && !shouldHibernate && record.launchSpec.transport.isRemote && record.launchSpec.tmux != nil
+        self.surfaceView = Ghostty.SurfaceView(app, baseConfig: shouldHibernate || shouldDefer || queuePane ? nil : environment.surfaceConfiguration(viewerLaunchSpec, viewerID, panePool),
+            uuid: record.id, startImmediately: !shouldDefer && !queuePane && !shouldHibernate)
+        self.surfaceView.isRemoteSession = record.launchSpec.transport.isRemote
         self.activityAt = record.updatedAt
+        self.lastRemoteViewerActiveAt = .now
         surfaceView.setFrameSize(Self.detachedSurfaceFallbackSize)
         surfaceView.sizeDidChange(Self.detachedSurfaceFallbackSize)
         setSurfaceOcclusionVisible(false)
@@ -301,6 +337,10 @@ final class HolySession: ObservableObject, Identifiable {
             }
             self.paneAttachmentQueued = false
             self.reportsPaneLaunchExit = true
+            self.lastRemoteViewerActiveAt = .now
+            if self.isPresentedInWorkspace {
+                pool.setForegroundLane(true, for: viewer)
+            }
             self.surfaceView.startTerminalIO(app,
                 baseConfig: self.environment.surfaceConfiguration(self.record.launchSpec, viewer, pool))
             self.surfaceView.sizeDidChange(self.surfaceView.bounds.size)
@@ -321,6 +361,44 @@ final class HolySession: ObservableObject, Identifiable {
         }
     }
 
+    func markForegroundPaneLaunch() {
+        panePool.setForegroundLane(true, for: viewerID)
+    }
+
+    func wakeHibernatedRemoteViewer(userAction: Bool = true, foreground: Bool = true) {
+        guard isRemoteViewerHibernated else { return }
+        isRemoteViewerHibernated = false
+        remoteAttachmentIssue = nil
+        lastRemoteViewerActiveAt = .now
+        if foreground {
+            panePool.setForegroundLane(true, for: viewerID)
+        }
+        enqueuePaneAttachment(app: ghosttyApp, userAction: userAction)
+    }
+
+    func inheritPresentationSnapshot(from prior: HolySession) {
+        phase = prior.phase
+        if !prior.preview.isEmpty {
+            preview = prior.preview
+        }
+        signals = prior.signals
+        commandTelemetry = prior.commandTelemetry
+        budgetTelemetry = prior.budgetTelemetry
+        runtimeTelemetry = prior.runtimeTelemetry
+        gitSnapshot = prior.gitSnapshot
+        activityAt = prior.activityAt
+        inferredRuntime = prior.inferredRuntime
+        modelEvidence = prior.modelEvidence
+        archivedModelSeedIdentity = prior.archivedModelSeedIdentity
+        nativeHarnessMetadata = prior.nativeHarnessMetadata
+        nativeModelRuntime = prior.nativeModelRuntime
+        agentStateEnvelope = prior.agentStateEnvelope
+        agentStateObservedAt = prior.agentStateObservedAt
+        observedWorkingDirectory = prior.observedWorkingDirectory
+        discoveredMetadata = prior.discoveredMetadata
+        backgroundShellCount = prior.backgroundShellCount
+    }
+
     /// The user has asked for this terminal while its pane still waits its
     /// turn to open a connection: it takes a user's turn from here on.
     func promotePaneLaunch() async {
@@ -338,11 +416,8 @@ final class HolySession: ObservableObject, Identifiable {
 
     var title: String {
         let configured = record.launchSpec.resolvedTitle
-        if configured != "Shell" || surfaceView.title.isEmpty {
-            return configured
-        }
-
-        return surfaceView.title.isEmpty ? configured : surfaceView.title
+        guard configured == "Shell" else { return configured }
+        return Self.normalizedTerminalTitle(surfaceView.title) ?? configured
     }
 
     var runtime: HolySessionRuntime {
@@ -396,6 +471,10 @@ final class HolySession: ObservableObject, Identifiable {
         Self.normalizedMetadataString(record.launchSpec.note)
     }
 
+    /// The Lead this worker names, `"none"` for an explicit choice of no Lead,
+    /// or nil when it was never tagged.
+    var parentLead: String? { Self.normalizedMetadataString(record.launchSpec.parentLead) }
+
     var isFocused: Bool {
         record.launchSpec.isFocused ?? false
     }
@@ -404,6 +483,10 @@ final class HolySession: ObservableObject, Identifiable {
         // Stable identity only — repository name, then working directory.
         // Deliberately NOT inferred from live screen content (it produced
         // churning, wrong names like a word scraped from chat prose).
+        if let directory = workingDirectory, let root = HolyMannaWorkerWorktrees.coordinates(directory)?.root {
+            return Self.displayName(fromPathComponent: URL(fileURLWithPath: root).lastPathComponent)
+        }
+
         if let repositoryName = gitSnapshot?.repositoryName {
             return Self.displayName(fromPathComponent: repositoryName)
         }
@@ -424,7 +507,7 @@ final class HolySession: ObservableObject, Identifiable {
     /// since 1a04ce38c (2026-09-26) discovery no longer rewrites it, so a
     /// shell created at `~/Custom-Coding` and moved into a project stayed at
     /// the umbrella for the roster, the git snapshot, new shells, and the
-    /// board (`manna state` refused there; mn-56c24a follow-up, 2026-10-28).
+    /// board (`manna state` refuses non-board roots).
     /// The surface pwd is the outer shell's, so an attached tmux session
     /// without an observation keeps its recorded directory.
     var workingDirectory: String? {
@@ -734,6 +817,50 @@ final class HolySession: ObservableObject, Identifiable {
         requestTmuxSessionMetadataSync(includeTodayPin: true)
     }
 
+    func setLead(_ lead: Bool) {
+        guard isLeadSession != lead
+                || record.launchSpec.isLead != lead
+                || record.launchSpec.leadUpdatedAtMilliseconds == nil
+                || metadataConflicts.contains(.lead) else {
+            return
+        }
+        let now = Date()
+        record.launchSpec.isLead = lead
+        record.launchSpec.leadUpdatedAtMilliseconds = nextMetadataStamp(
+            local: record.launchSpec.leadUpdatedAtMilliseconds,
+            remote: discoveredMetadata.lead?.updatedAtMilliseconds
+        )
+        clearMetadataConflict(.lead)
+        markUpdated(at: now)
+        objectWillChange.send()
+        if record.launchSpec.tmux != nil {
+            requestTmuxSessionMetadataSync(includeLead: true)
+        }
+    }
+
+    /// Names this worker's Lead. A token the register cannot carry is refused
+    /// here, before it becomes a local value no host would accept.
+    func setParentLead(_ value: String?) {
+        let parentLead = Self.normalizedMetadataString(value)
+        guard parentLead.map(HolyTmuxSessionMetadataCodec.isValidParentLead) ?? true else { return }
+        guard record.launchSpec.parentLead != parentLead
+                || record.launchSpec.parentLeadUpdatedAtMilliseconds == nil
+                || metadataConflicts.contains(.parentLead) else {
+            return
+        }
+        record.launchSpec.parentLead = parentLead
+        record.launchSpec.parentLeadUpdatedAtMilliseconds = nextMetadataStamp(
+            local: record.launchSpec.parentLeadUpdatedAtMilliseconds,
+            remote: discoveredMetadata.parentLead?.updatedAtMilliseconds
+        )
+        clearMetadataConflict(.parentLead)
+        markUpdated()
+        objectWillChange.send()
+        if record.launchSpec.tmux != nil {
+            requestTmuxSessionMetadataSync(includeParentLead: true)
+        }
+    }
+
     /// Bind the exact result of this persisted creation intent before attachment.
     @discardableResult
     func completeRemoteCreation(_ identity: HolyHostLinkSessionIdentity, name: String, pendingID: UUID) -> Bool {
@@ -851,7 +978,8 @@ final class HolySession: ObservableObject, Identifiable {
         var synchronizedMetadataToPublish: Set<HolyTmuxSessionMetadataMerge.Field> = []
         var titleRepair: HolyTmuxSessionTitleRepair?
 
-        if record.launchSpec.runtime == .shell,
+        if record.launchSpec.runtime == .shell || discoveredLaunchSpec.runtime == .antigravity,
+           record.launchSpec.runtime != discoveredLaunchSpec.runtime,
            discoveredLaunchSpec.runtime != .shell {
             record.launchSpec.runtime = discoveredLaunchSpec.runtime
             reconcileInferredRuntime(detectedRuntime: nil)
@@ -895,6 +1023,13 @@ final class HolySession: ObservableObject, Identifiable {
         }
 
         if let synchronizedMetadata {
+            var next = modelEvidence
+            next.receivePaneLabel(synchronizedMetadata.modelLabel, source: synchronizedMetadata.modelSource,
+                                  runtime: displayRuntime)
+            if next != modelEvidence {
+                modelEvidence = next
+                changed = true
+            }
             let synchronizedMerge = applyDiscoveredSynchronizedMetadata(synchronizedMetadata)
             changed = synchronizedMerge.changed || changed
             synchronizedMetadataToPublish = synchronizedMerge.fieldsToPublish
@@ -907,6 +1042,8 @@ final class HolySession: ObservableObject, Identifiable {
                     includeNote: synchronizedMetadataToPublish.contains(.note),
                     includeTodayPin: synchronizedMetadataToPublish.contains(.todayPin),
                     includeTitle: synchronizedMetadataToPublish.contains(.title),
+                    includeLead: synchronizedMetadataToPublish.contains(.lead),
+                    includeParentLead: synchronizedMetadataToPublish.contains(.parentLead),
                     repairingTitle: titleRepair
                 )
             }
@@ -923,6 +1060,8 @@ final class HolySession: ObservableObject, Identifiable {
                 includeNote: synchronizedMetadataToPublish.contains(.note),
                 includeTodayPin: synchronizedMetadataToPublish.contains(.todayPin),
                 includeTitle: synchronizedMetadataToPublish.contains(.title),
+                includeLead: synchronizedMetadataToPublish.contains(.lead),
+                includeParentLead: synchronizedMetadataToPublish.contains(.parentLead),
                 repairingTitle: titleRepair
             )
         }
@@ -950,6 +1089,12 @@ final class HolySession: ObservableObject, Identifiable {
             if spec.todayPinUpdatedAtMilliseconds != record.launchSpec.todayPinUpdatedAtMilliseconds {
                 fieldsToPublish.insert(.todayPin)
             }
+            if spec.leadUpdatedAtMilliseconds != record.launchSpec.leadUpdatedAtMilliseconds {
+                fieldsToPublish.insert(.lead)
+            }
+            if spec.parentLeadUpdatedAtMilliseconds != record.launchSpec.parentLeadUpdatedAtMilliseconds {
+                fieldsToPublish.insert(.parentLead)
+            }
         }
         for field in resolved.fieldsToPublish {
             switch field {
@@ -962,6 +1107,14 @@ final class HolySession: ObservableObject, Identifiable {
             case .todayPin:
                 if spec.todayPinUpdatedAtMilliseconds == nil {
                     spec.todayPinUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
+                }
+            case .lead:
+                if spec.leadUpdatedAtMilliseconds == nil {
+                    spec.leadUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
+                }
+            case .parentLead:
+                if spec.parentLeadUpdatedAtMilliseconds == nil {
+                    spec.parentLeadUpdatedAtMilliseconds = HolyTmuxSessionMetadataClock.next(after: nil)
                 }
             }
         }
@@ -1008,6 +1161,11 @@ final class HolySession: ObservableObject, Identifiable {
             return false
         }
 
+        if HolyMannaWorkerWorktrees.coordinates(workingDirectory ?? "") != nil,
+           HolyTmuxSessionTitle.isMannaWorkerPlaceholder(record.launchSpec.title) {
+            return true
+        }
+
         if HolyTmuxSessionTitle.isGenerated(record.launchSpec.title) ||
             Self.isGenericLocalTitle(record.launchSpec.title, transport: record.launchSpec.transport) {
             return true
@@ -1044,6 +1202,7 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     func refreshDerivedState(forceGitRefresh: Bool = false) {
+        requestArchivedModelSeedIfNeeded()
         if paneAttachmentQueued {
             preview = "Waiting for a remote terminal connection."
             return
@@ -1055,7 +1214,11 @@ final class HolySession: ObservableObject, Identifiable {
             Task { await pool.launches.complete(viewer) }
         }
         guard !awaitsRemoteObservation else {
-            preview = "Waiting to verify the remote session. Run Sync to check again."
+            preview = "Waiting to verify the remote session. Open Attach to check again."
+            return
+        }
+        guard !isRemoteViewerHibernated else {
+            lastDerivedStateRefreshAt = Date()
             return
         }
         let now = Date()
@@ -1074,27 +1237,23 @@ final class HolySession: ObservableObject, Identifiable {
             preview: nextPreview,
             command: record.launchSpec.command,
             initialInput: record.launchSpec.initialInput,
-            launchTitle: record.launchSpec.resolvedTitle,
-            tmuxSessionName: record.launchSpec.tmux?.sessionName,
-            tmuxSocketName: record.launchSpec.tmux?.socketName,
-            objective: record.launchSpec.objective
+            metadataValues: [record.launchSpec.resolvedTitle, record.launchSpec.tmux?.sessionName,
+                             record.launchSpec.tmux?.socketName, record.launchSpec.objective]
         )
         reconcileInferredRuntime(detectedRuntime: detectedRuntime)
 
         let effectiveRuntime = displayRuntime
-        var modelSelectionChanged = false
-        if effectiveRuntime == .claude {
+        var modelSelectionChanged = refreshLiveModelSelection(from: activeContents, isVisible: isPresentedInWorkspace, at: now)
+        if effectiveRuntime == .codex || effectiveRuntime == .antigravity || nativeModelRuntime == effectiveRuntime {
+            // Hooks and idle chrome are observations, not leases. An empty or
+            // hidden pane must retain its last model until fresh evidence.
+        } else if effectiveRuntime == .claude {
             // Claude's explicit status-line integration writes its structured
             // model JSON directly to the tmux pane. Never re-read terminal
             // text here: ordinary shell output could impersonate that row.
-            if modelSelection != nil {
-                modelSelection = nil
-                modelSelectionChanged = true
-            }
-            lastModelEvidenceAt = nil
             // Clear stale app-owned state once, then yield this pane to the
             // Claude helper. Delivery deduplication prevents repeated clears.
-            requestTmuxModelLabel(nil)
+            if effectiveRuntime == .claude { requestTmuxModelLabel(nil) }
         } else {
             let nextModelSelection = HolySessionModelSelectionParser.selection(
                 from: activeContents,
@@ -1109,7 +1268,9 @@ final class HolySession: ObservableObject, Identifiable {
                 requestTmuxModelLabel(nextModelSelection.statusLabel)
             } else if let nextModelSelection {
                 lastModelEvidenceAt = now
-                modelSelection = nextModelSelection
+                var next = modelEvidence
+                next.receiveFooter(nextModelSelection, at: now)
+                modelEvidence = next
                 requestTmuxModelLabel(nextModelSelection.statusLabel)
                 modelSelectionChanged = true
             } else {
@@ -1210,6 +1371,47 @@ final class HolySession: ObservableObject, Identifiable {
         refreshGitSnapshotIfNeeded(force: forceGitRefresh)
     }
 
+    @discardableResult
+    func refreshLiveModelSelection(from contents: String, isVisible: Bool, at now: Date = .now) -> Bool {
+        guard isVisible, agentStateEnvelope?.lifecycle != .working, nativeHarnessMetadata?.ended != true,
+              displayRuntime == .codex || displayRuntime == .antigravity,
+              let footer = HolySessionModelSelectionParser.selection(from: contents, expectedRuntime: displayRuntime) else { return false }
+        var next = modelEvidence
+        next.receiveFooter(footer, at: now)
+        guard next != modelEvidence else { return false }
+        let changed = next.selection != modelSelection
+        modelEvidence = next
+        // App-owned Codex labels can be synchronized. Gemini's register is
+        // producer-owned; preserve the newer local observation until that
+        // producer reports a changed value, never write over its ownership.
+        if displayRuntime == .codex { requestTmuxModelLabel(footer.statusLabel) }
+        return changed
+    }
+
+    func requestArchivedModelSeedIfNeeded() {
+        guard record.launchSpec.transport == .local, nativeModelRuntime == nil,
+              !modelEvidence.hasLiveSource, let identity = harnessSessionID,
+              [.claude, .codex, .antigravity].contains(displayRuntime), archivedModelSeedIdentity == nil else { return }
+        archivedModelSeedIdentity = identity
+        let runtime = displayRuntime
+        let home = environment.modelSeedHomeDirectory
+        Task { [weak self] in
+            let seed = await Task.detached(priority: .utility) {
+                HolyArchivedModelSeed.read(runtime: runtime, conversationID: identity, home: home)
+            }.value
+            guard let self, self.harnessSessionID == identity, self.displayRuntime == runtime,
+                  self.nativeModelRuntime == nil, let seed else { return }
+            self.applyArchivedModelSeed(seed)
+        }
+    }
+
+    func applyArchivedModelSeed(_ seed: HolySessionModelSelection) {
+        guard nativeModelRuntime == nil, seed.runtime == displayRuntime else { return }
+        var next = modelEvidence
+        next.receiveSeed(seed)
+        if next != modelEvidence { modelEvidence = next }
+    }
+
     private func requestTmuxModelLabel(_ label: String?) {
         guard !awaitsRemoteObservation else { return }
         let trimmedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1283,6 +1485,8 @@ final class HolySession: ObservableObject, Identifiable {
         includeNote: Bool = false,
         includeTodayPin: Bool = false,
         includeTitle: Bool = false,
+        includeLead: Bool = false,
+        includeParentLead: Bool = false,
         repairingTitle: HolyTmuxSessionTitleRepair? = nil
     ) {
         guard !awaitsRemoteObservation else { return }
@@ -1294,6 +1498,8 @@ final class HolySession: ObservableObject, Identifiable {
                   includeNote: includeNote,
                   includeTodayPin: includeTodayPin,
                   includeTitle: includeTitle,
+                  includeLead: includeLead,
+                  includeParentLead: includeParentLead,
                   repairingTitle: repairingTitle
               ),
               HolyTmuxSessionMetadataUpdateCommand.command(
@@ -1355,7 +1561,7 @@ final class HolySession: ObservableObject, Identifiable {
                 self.refreshMetadataConflictMessage()
                 self.startTmuxSessionMetadataSyncIfNeeded()
             } else {
-                self.metadataSyncIssue = "Metadata sync: \(failure ?? "refused or unavailable"). Local edits are saved. Run Sync to inspect the host values."
+                self.metadataSyncIssue = "Metadata sync: \(failure ?? "refused or unavailable"). Local edits are saved. Open Attach to inspect the host values."
                 self.scheduleTmuxSessionMetadataRetryIfNeeded()
             }
         }
@@ -1393,20 +1599,46 @@ final class HolySession: ObservableObject, Identifiable {
         guard isPresentedInWorkspace != isPresented else { return }
 
         isPresentedInWorkspace = isPresented
+        lastRemoteViewerActiveAt = .now
+        if isPresented {
+            if isRemoteViewerHibernated {
+                wakeHibernatedRemoteViewer(userAction: true, foreground: true)
+            } else if paneAttachmentQueued {
+                panePool.setForegroundLane(true, for: viewerID)
+            }
+        }
         setSurfaceOcclusionVisible(isPresented)
         if isPresented {
-            refreshDerivedStateIfNeeded(force: true, forceGitRefresh: true)
+            let needsGitRefresh = gitSnapshot == nil || Date().timeIntervalSince(lastGitRefreshAt) >= 4
+            refreshDerivedStateIfNeeded(force: true, forceGitRefresh: needsGitRefresh)
         }
     }
 
     private func bind() {
-        // OSC title animation is presentation, not a session mutation. The
-        // existing refresh coordinator reads the latest title with terminal
-        // contents for runtime inference. Structured lifecycle events below
-        // still arrive immediately, as do actual working-directory changes.
+        // Compare semantic titles before scheduling main-queue work. Frames
+        // never reach session observers, activity detection, or persistence.
+        // A semantic change arrives on the next main-queue turn after the
+        // surface publishes it (its existing 75 ms coalescer is upstream).
+        // There is no session debounce that continuous output can postpone.
+        surfaceView.$title
+            .map { Self.normalizedTerminalTitle($0) }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.objectWillChange.send()
+                self.refreshDerivedStateIfNeeded(force: true)
+            }
+            .store(in: &cancellables)
+
+        // Published delivers in willSet. Read the effective cwd only after
+        // assignment; otherwise a lone directory change refreshes the old
+        // path and waits for the background polling cadence to catch up.
         surfaceView.$pwd
             .dropFirst()
             .removeDuplicates()
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshDerivedStateIfNeeded(force: true)
             }
@@ -1458,6 +1690,7 @@ final class HolySession: ObservableObject, Identifiable {
         agentStateObservedAt = observedAt
         activityAt = max(activityAt, observedAt)
         record.captureHarnessSessionIdentity(from: envelope)
+        reconcileInferredRuntime(detectedRuntime: record.harnessRuntime(for: envelope))
         markUpdated()
         return true
     }
@@ -1466,8 +1699,53 @@ final class HolySession: ObservableObject, Identifiable {
     @discardableResult
     func captureHarnessSessionIdentity(from envelope: HolyAgentStateEnvelope) -> Bool {
         guard record.captureHarnessSessionIdentity(from: envelope) else { return false }
+        reconcileInferredRuntime(detectedRuntime: record.harnessRuntime(for: envelope))
         markUpdated()
         return true
+    }
+
+    /// Preserve exact identity through the existing record, while exposing the
+    /// current process-incarnation evidence to the separate Restore consumer.
+    @discardableResult
+    func applyNativeHarnessMetadata(_ metadata: HolyHarnessMetadata?) -> Bool {
+        guard let metadata else {
+            nativeHarnessMetadata = nil
+            guard modelSelection?.source == .nativeHook else { return false }
+            modelSelection = nil
+            // Once native reporting owns this runtime's label, a missing or
+            // ambiguous snapshot is unknown. An old footer cannot replace it.
+            markUpdated()
+            return true
+        }
+        guard let identity = metadata.identityEnvelope,
+              let nativeRuntime = record.harnessRuntime(for: identity) else { return false }
+        if let held = nativeHarnessMetadata, held.owner == metadata.owner,
+           held.observedAtMilliseconds > metadata.observedAtMilliseconds || held == metadata { return false }
+        nativeHarnessMetadata = metadata
+        // Native identity is stronger than a display inference and can arrive
+        // before the first process poll. Validate before mutating either one.
+        var changed = record.captureHarnessSessionIdentity(from: identity)
+        reconcileInferredRuntime(detectedRuntime: nativeRuntime)
+        nativeModelRuntime = nativeRuntime
+        let evidence = HolyRestoreIdentityEvidence(metadata: metadata, spec: record.launchSpec)
+        if record.launchSpec.recoveryIdentity != evidence {
+            record.launchSpec.recoveryIdentity = evidence
+            changed = true
+        }
+        if let directory = metadata.workingDirectory, directory != observedWorkingDirectory {
+            observedWorkingDirectory = directory
+            changed = true
+        }
+        let selection = metadata.model.map {
+            HolySessionModelSelection(runtime: nativeRuntime, modelName: $0,
+                provider: nil, qualifier: metadata.effort, source: .nativeHook)
+        }
+        if selection != modelSelection {
+            modelSelection = selection
+            changed = true
+        }
+        if changed { markUpdated() }
+        return changed
     }
 
     /// Minimum interval before this session is eligible for another derived-state poll,
@@ -1522,6 +1800,7 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     private func refreshGitSnapshotIfNeeded(force: Bool = false) {
+        guard !isRemoteViewerHibernated else { return }
         let currentDirectory = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
         let directoryChanged = currentDirectory != lastGitRefreshDirectory
 
@@ -1644,9 +1923,9 @@ final class HolySession: ObservableObject, Identifiable {
         pattern: #"·\s*([0-9]{1,2})\s+shells?(?=\s*·|\s*$)"#
     )
 
-    // Codex's live footer says "· 1 background terminal running · /ps to
-    // view ·" where Claude's says "· 2 shells ·" — same fencepost discipline,
-    // different vocabulary. Pinned against Erik's screenshot 2026-08-10.
+    // Codex and Claude use different live footer labels for background work. Match each
+    // runtime at its own footer boundaries instead of treating arbitrary transcript text as
+    // activity.
     private static let codexBackgroundTerminalCensusPattern = try? NSRegularExpression(
         pattern: #"·\s*([0-9]{1,2})\s+background terminals?\s+running(?=\s*·|\s*$)"#
     )
@@ -1686,7 +1965,7 @@ final class HolySession: ObservableObject, Identifiable {
             pattern = codexBackgroundTerminalCensusPattern
             window = 8
             requiredMarker = codexLiveChromeMarkerPattern
-        case .opencode, .shell:
+        case .opencode, .antigravity, .shoggoth, .shell:
             pattern = nil
             window = 0
             requiredMarker = nil
@@ -2048,7 +2327,7 @@ final class HolySession: ObservableObject, Identifiable {
 
     private static func isAgentRuntime(_ runtime: HolySessionRuntime) -> Bool {
         switch runtime {
-        case .claude, .codex, .opencode:
+        case .claude, .codex, .opencode, .antigravity, .shoggoth:
             return true
         case .shell:
             return false
@@ -2068,7 +2347,7 @@ final class HolySession: ObservableObject, Identifiable {
         }
 
         if previewChangedRecently, isBusyAgentTitle(surfaceTitle) {
-            return normalizedTerminalTitle(surfaceTitle) ?? surfaceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            return normalizedTerminalTitle(surfaceTitle)
         }
 
         guard previewChangedRecently else { return nil }
@@ -2429,7 +2708,10 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     private static func normalizedTerminalTitle(_ title: String) -> String? {
-        let normalized = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Reuse the status-glyph vocabulary for Claude, Codex, and OpenCode.
+        // Keep the text verbatim, including unknown harness names and task
+        // summaries. Raw titles still supply the separate busy-state hint.
+        let normalized = agentStatusBody(from: title)
         guard !normalized.isEmpty,
               normalized != "Shell" else {
             return nil
@@ -2546,7 +2828,7 @@ final class HolySession: ObservableObject, Identifiable {
         preview: String
     ) -> String? {
         switch runtime {
-        case .claude, .codex, .opencode:
+        case .claude, .codex, .opencode, .antigravity, .shoggoth:
             break
         case .shell:
             return nil
@@ -2649,6 +2931,7 @@ final class HolySession: ObservableObject, Identifiable {
         launchRuntime: HolySessionRuntime = .shell,
         preview: String = "",
         command: String? = nil,
+        initialInput: String? = nil,
         surfaceTitle: String = ""
     ) -> HolySessionRuntime? {
         inferredRuntime(
@@ -2656,11 +2939,8 @@ final class HolySession: ObservableObject, Identifiable {
             surfaceTitle: surfaceTitle,
             preview: preview,
             command: command,
-            initialInput: nil,
-            launchTitle: "Shell",
-            tmuxSessionName: "holy-shell0",
-            tmuxSocketName: nil,
-            objective: nil
+            initialInput: initialInput,
+            metadataValues: ["Shell", "holy-shell0", nil, nil]
         )
     }
 
@@ -2745,18 +3025,22 @@ final class HolySession: ObservableObject, Identifiable {
         preview: String,
         command: String?,
         initialInput: String?,
-        launchTitle: String?,
-        tmuxSessionName: String?,
-        tmuxSocketName: String?,
-        objective: String?
+        metadataValues: [String?]
     ) -> HolySessionRuntime? {
         guard launchRuntime == .shell else { return nil }
 
         let title = surfaceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let launchMetadata = [launchTitle, tmuxSessionName, tmuxSocketName, objective]
+        let launchMetadata = metadataValues
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .joined(separator: "\n")
-        let commandText = [command, initialInput]
+        let strippedInitialInput = Self.strippingLeadingCdPrefix(from: initialInput)
+        // A native executable is stronger than model names, titles or prose
+        // in a Board work order. Gemini text alone proves nothing.
+        if [command, strippedInitialInput].compactMap({ $0 }).contains(where: {
+            $0.range(of: #"^\s*(?:exec\s+)?(?:agy|[^\s'\"]*/agy|'[^']*/agy'|\"[^\"]*/agy\")(?:\s|$)"#,
+                     options: .regularExpression) != nil
+        }) { return .antigravity }
+        let commandText = [command, strippedInitialInput]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .joined(separator: "\n")
 
@@ -2775,17 +3059,34 @@ final class HolySession: ObservableObject, Identifiable {
             .joined(separator: "\n")
             .lowercased()
 
+        if launchEvidence.range(of: #"(?:^|[\s/"'])holy-shoggoth(?:\.py)?(?:[\s"']|$)"#,
+                                options: .regularExpression) != nil { return .shoggoth }
         if containsOpenCodeMarker(launchEvidence) { return .opencode }
         if containsCodexMarker(launchEvidence) { return .codex }
         if containsClaudeMarker(launchEvidence) { return .claude }
 
         // Live, structural screen signals (not prose). Provider/model labels
         // are not runtime labels: OpenCode can run Claude or OpenAI models.
+        if previewEvidence.range(of: #"(?m)^\s*=== Holy Shoggoth(?:\s|=|$)"#,
+                                 options: [.regularExpression, .caseInsensitive]) != nil { return .shoggoth }
         if containsOpenCodeScreenMarker(previewEvidence) { return .opencode }
         if containsCodexStatusFooter(previewEvidence) { return .codex }
         if containsClaudeScreenMarker(previewEvidence) { return .claude }
         if containsCodexScreenMarker(previewEvidence) { return .codex }
 
+        return nil
+    }
+
+    private static func strippingLeadingCdPrefix(from raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        guard trimmed.hasPrefix("cd ") else { return trimmed }
+        if let separatorRange = trimmed.range(of: " && ") {
+            let remainder = String(trimmed[separatorRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return remainder.isEmpty ? nil : remainder
+        }
         return nil
     }
 

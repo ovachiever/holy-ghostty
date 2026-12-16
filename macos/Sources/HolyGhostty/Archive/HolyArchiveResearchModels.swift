@@ -122,22 +122,16 @@ struct HolyArchiveResearchModelOption: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Shares Dock-safe credential lookup with the existing OpenAI research path.
+/// Shares Holy's app-owned credential lookup with the research path.
 /// No credentials, catalogs, or provider conversation state are written to defaults.
 struct HolyArchiveResearchAPI: Sendable {
-    var keyLookup: HolyLoginShellEnvironment.Lookup = .shared
+    var keyLookup: HolyLoginShellEnvironment.Lookup = HolyArchiveProviderCredentials.lookup
     var session: URLSession = .shared
 
     func json(provider: HolyArchiveResearchProvider, path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
-        let explicit = ProcessInfo.processInfo.environment[provider.keyName]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key: String?
-        if let explicit, !explicit.isEmpty {
-            key = explicit
-        } else {
-            key = await keyLookup.value(provider.keyName)
-        }
+        let key = await keyLookup.value(provider.keyName)
         guard let key, !key.isEmpty else {
-            throw HolyArchiveResearchError.invalidResponse(HolyLoginShellEnvironment.missingVariableMessage(provider.keyName))
+            throw HolyArchiveProviderCredentials.CredentialError.unavailable(provider.keyName)
         }
         guard let url = URL(string: path, relativeTo: provider.baseURL) else {
             throw HolyArchiveResearchError.invalidResponse("Invalid provider request URL.")
@@ -213,7 +207,20 @@ actor HolyArchiveAnthropicResearchModel: HolyArchiveResearchModeling {
         }
         let body = try Self.body(request, option: option)
         let payload = try await api.json(provider: .anthropic, path: "messages", body: body)
-        return try Self.response(payload, messages: body["messages"] as? [[String: Any]] ?? [])
+        return try Self.response(payload, requestBody: body)
+    }
+
+    static func prefix(instructions: String, tools: [[String: Any]]) -> [String: Any] {
+        ["system": instructions, "tools": tools.map { tool in
+            ["name": tool["name"] ?? "", "description": tool["description"] ?? "",
+             "input_schema": tool["parameters"] ?? [:]]
+        }]
+    }
+
+    static func canContinue(stateJSON: String, instructions: String, tools: [[String: Any]]) -> Bool {
+        guard let state = try? JSONSerialization.jsonObject(with: Data(stateJSON.utf8)) as? [String: Any],
+              let saved = state["prefix"] as? [String: Any], state["messages"] is [[String: Any]] else { return false }
+        return NSDictionary(dictionary: saved).isEqual(to: prefix(instructions: instructions, tools: tools))
     }
 
     static func body(_ request: HolyArchiveResearchRequest, option: HolyArchiveResearchModelOption) throws -> [String: Any] {
@@ -224,6 +231,9 @@ actor HolyArchiveAnthropicResearchModel: HolyArchiveResearchModeling {
             throw HolyArchiveResearchError.invalidResponse("Saved Claude conversation state is invalid.")
         }
         var messages = state["messages"] as? [[String: Any]] ?? []
+        guard messages.isEmpty || canContinue(stateJSON: request.stateJSON, instructions: request.instructions, tools: request.tools) else {
+            throw HolyArchiveResearchError.invalidResponse("Claude's saved conversation has a different system prompt or tools. Rebuild the conversation before continuing.")
+        }
         for item in request.input {
             let role: String
             let blocks: [[String: Any]]
@@ -253,10 +263,7 @@ actor HolyArchiveAnthropicResearchModel: HolyArchiveResearchModeling {
             "system": request.instructions, "messages": messages,
         ]
         if !request.tools.isEmpty {
-            body["tools"] = request.tools.map { tool in
-                ["name": tool["name"] ?? "", "description": tool["description"] ?? "",
-                 "input_schema": tool["parameters"] ?? [:]]
-            }
+            body["tools"] = prefix(instructions: request.instructions, tools: request.tools)["tools"]
             body["tool_choice"] = ["type": request.allowTools ? "auto" : "none"]
         }
         if request.reasoningEffort != "default" {
@@ -273,7 +280,7 @@ actor HolyArchiveAnthropicResearchModel: HolyArchiveResearchModeling {
         return body
     }
 
-    static func response(_ payload: [String: Any], messages: [[String: Any]]) throws -> HolyArchiveResearchModelResponse {
+    static func response(_ payload: [String: Any], requestBody: [String: Any]) throws -> HolyArchiveResearchModelResponse {
         guard let id = payload["id"] as? String, let content = payload["content"] as? [[String: Any]],
               let stop = payload["stop_reason"] as? String else {
             throw HolyArchiveResearchError.invalidResponse("Claude response ID, content, or stop reason was missing.")
@@ -298,7 +305,12 @@ actor HolyArchiveAnthropicResearchModel: HolyArchiveResearchModeling {
             }
         }
         // Preserve signed thinking and all tool-use blocks verbatim across turns/restarts.
-        let state = try JSONSerialization.data(withJSONObject: ["messages": messages + [["role": "assistant", "content": content]]])
+        let messages = requestBody["messages"] as? [[String: Any]] ?? []
+        let state = try JSONSerialization.data(withJSONObject: [
+            "response_id": id,
+            "prefix": ["system": requestBody["system"] ?? "", "tools": requestBody["tools"] ?? []],
+            "messages": messages + [["role": "assistant", "content": content]],
+        ])
         guard let stateJSON = String(data: state, encoding: .utf8) else {
             throw HolyArchiveResearchError.invalidResponse("Could not encode Claude conversation state.")
         }

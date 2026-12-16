@@ -1,28 +1,5 @@
 import Foundation
 
-/// How the previous run of the app ended, decided from the liveness ledger
-/// and the kernel — never from what an archive row happens to say.
-enum HolyRestoreShutdownKind: String, Codable, Equatable, Sendable {
-    /// The boot identity changed: a kernel panic, a power loss, or a
-    /// deliberate restart. Every local tmux session died with the machine.
-    case reboot
-    /// Same boot, and the app recorded its own orderly exit. tmux survived
-    /// the app; sessions still there are live, not interrupted.
-    case cleanQuit
-    /// Same boot, no orderly exit on record: the installer's kill, an app
-    /// crash, or a force quit. tmux normally survived; anything missing now
-    /// was lost somewhere the app could not watch.
-    case appRelaunch
-
-    var displayName: String {
-        switch self {
-        case .reboot: return "rebooted"
-        case .cleanQuit: return "quit cleanly"
-        case .appRelaunch: return "app relaunched without a clean quit"
-        }
-    }
-}
-
 /// The last shutdown as reconciled at launch: what kind it was, what the
 /// app last saw live, and which archive rows it interrupted.
 struct HolyRestoreShutdownEvent: Equatable, Sendable {
@@ -33,7 +10,8 @@ struct HolyRestoreShutdownEvent: Equatable, Sendable {
     /// moment the app can vouch the live set for.
     let lastSeenLiveAt: Date
     let cleanExitAt: Date?
-    /// How many local sessions the ledger listed as live.
+    /// How many local sessions the ledger listed as live, attached to the
+    /// roster or detached from it with tmux still running.
     let liveAtExitCount: Int
     /// The batch every session interrupted by the last shutdown carries.
     /// Carried forward from the ledger when this shutdown itself interrupted
@@ -77,6 +55,10 @@ enum HolyRestoreFreshness {
     ///     swept) at this launch.
     ///   - liveSessionIDs: every session observed live in THIS run so far.
     ///     A session live now was not interrupted, however it got here.
+    ///   - stillRunningDetachedSourceIDs: sessions the ledger lists as
+    ///     detached that tmux still reports running (or could not be asked
+    ///     about). Attach owns those; they were not interrupted. Empty after
+    ///     a reboot, which no local tmux server survives.
     ///   - ledger: the previous run's ledger, or nil on the first launch
     ///     after this build shipped — then the sweep's own batch law stands.
     ///   - launchStartedAt: rows archived at or after this instant were
@@ -86,6 +68,7 @@ enum HolyRestoreFreshness {
     static func reconcile(
         archivedSessions: [HolyArchivedSession],
         liveSessionIDs: Set<UUID>,
+        stillRunningDetachedSourceIDs: Set<UUID> = [],
         ledger: HolyRestoreLivenessLedger?,
         currentBoot: HolyBootIdentity,
         launchStartedAt: Date,
@@ -96,22 +79,15 @@ enum HolyRestoreFreshness {
             return .init(archivedSessions: archivedSessions, shutdown: nil)
         }
 
-        let kind: HolyRestoreShutdownKind
-        if ledger.boot.isKnown, currentBoot.isKnown, !currentBoot.isSameBoot(as: ledger.boot) {
-            kind = .reboot
-        } else if ledger.cleanExitAt != nil {
-            kind = .cleanQuit
-        } else {
-            kind = .appRelaunch
-        }
-
-        let liveAtExit = ledger.liveSessions.filter(\.isLocal)
+        let kind = ledger.shutdownKind(currentBoot: currentBoot)
+        let liveAtExit = ledger.localSessionsLiveAtExit
         let archivesBySource = Dictionary(
             archivedSessions.map { ($0.sourceSessionID, $0) },
             uniquingKeysWith: { newest, other in newest.archivedAt >= other.archivedAt ? newest : other }
         )
         let interrupted = liveAtExit.filter { live in
             !liveSessionIDs.contains(live.sourceSessionID)
+                && !stillRunningDetachedSourceIDs.contains(live.sourceSessionID)
                 && archivesBySource[live.sourceSessionID]?.record.launchSpec.transport.kind == .local
         }
         let interruptedIDs = interrupted.map(\.sourceSessionID)
@@ -150,10 +126,30 @@ enum HolyRestoreFreshness {
             }
         }
 
+        let effectiveKind: HolyRestoreShutdownKind
+        let effectiveBoot: HolyBootIdentity
+        if interruptedIDs.isEmpty, let batchID {
+            if let savedKind = ledger.lastInterruptionKind {
+                effectiveKind = savedKind
+                effectiveBoot = ledger.lastInterruptionBoot ?? currentBoot
+            } else {
+                let batchRows = reconciled.filter { $0.recoveryBootBatchID == batchID }
+                let looksLikeReboot = batchRows.contains { row in
+                    guard let reason = row.recoveryReason?.lowercased() else { return false }
+                    return reason.contains("reboot") || reason.contains("not running at launch")
+                }
+                effectiveKind = looksLikeReboot ? .reboot : kind
+                effectiveBoot = currentBoot
+            }
+        } else {
+            effectiveKind = kind
+            effectiveBoot = currentBoot
+        }
+
         let shutdown = HolyRestoreShutdownEvent(
-            kind: kind,
+            kind: effectiveKind,
             previousBoot: ledger.boot,
-            currentBoot: currentBoot,
+            currentBoot: effectiveBoot,
             lastSeenLiveAt: ledger.recordedAt,
             cleanExitAt: ledger.cleanExitAt,
             liveAtExitCount: liveAtExit.count,

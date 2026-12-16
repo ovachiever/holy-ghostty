@@ -2,7 +2,7 @@ import AppKit
 
 /// The sheet a gated spawn URL must pass before a session exists. Cancel is
 /// the first button, so it owns Return (and, by its title, Escape); creating
-/// the session takes a deliberate click on the second button (mn-e9f9a9).
+/// the session takes a deliberate click on the second button.
 enum HolyAutomationSpawnConfirmation {
     static let cancelTitle = "Cancel"
     static let createTitle = "Create Session"

@@ -26,10 +26,7 @@ struct HolyAgentStateEnvelopeTests {
             let captured = record.captureHarnessSessionIdentity(from: envelope)
             #expect(captured)
             #expect(record.harnessSessionID == harnessSessionID)
-            #expect(
-                record.launchSpec.providerSessionID
-                    == (runtime == .claude ? harnessSessionID : nil)
-            )
+            #expect(record.launchSpec.providerSessionID == harnessSessionID)
             let recaptured = record.captureHarnessSessionIdentity(from: envelope)
             #expect(!recaptured)
         }

@@ -3,9 +3,12 @@ import GhosttyKit
 
 enum HolyLocalTmuxDefaults {
     static var workingDirectory: String {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Custom-Coding", isDirectory: true)
-            .path
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let customCoding = home.appendingPathComponent("Custom-Coding", isDirectory: true)
+        if FileManager.default.fileExists(atPath: customCoding.path) {
+            return customCoding.path
+        }
+        return home.path
     }
 
     static func launchSpec(fallbackTitle: String = "Shell") -> HolySessionLaunchSpec {
@@ -40,16 +43,29 @@ enum HolySessionRuntime: String, Codable, CaseIterable, Identifiable {
     case shell
     case claude
     case codex
+    case antigravity
     case opencode
+    case shoggoth
+
+    static let rosterOrder: [HolySessionRuntime] = [
+        .antigravity, .claude, .codex, .shoggoth, .opencode, .shell,
+    ]
+
+    static let optionalRosterOrder: [HolySessionRuntime?] =
+        rosterOrder.map(Optional.some) + [nil]
 
     var id: String { rawValue }
+
+    var executableName: String { self == .antigravity ? "agy" : (self == .shoggoth ? "holy-shoggoth" : rawValue) }
 
     var displayName: String {
         switch self {
         case .shell: "Shell"
         case .claude: "Claude"
         case .codex: "Codex"
+        case .antigravity: "Antigravity"
         case .opencode: "OpenCode"
+        case .shoggoth: "Holy Shoggoth"
         }
     }
 }
@@ -571,7 +587,7 @@ enum HolySessionIndicatorPolicy {
         // Blue is earned by human use alone, but the aging axis below it
         // keys off the whole session going quiet: a session whose agent
         // replied an hour ago is not "sleeping" just because the operator
-        // has not prompted it since yesterday (mn-596f61's later-axis rule).
+        // has not prompted it since yesterday.
         let humanAge = max(0, evidence.now.timeIntervalSince(evidence.lastUsedAt))
         if humanAge < usedTodayInterval {
             return .usedToday
@@ -1505,6 +1521,13 @@ enum HolyCoordinationFileAttribution {
 
     static func attribute(sessionFiles: Set<String>, peers: [Peer]) -> Attribution {
         var attribution = Attribution()
+        // Peers in one checkout report the same dirty list. Twenty sessions
+        // in a 286-entry checkout used to re-insert that list once per peer,
+        // per session, on the main thread (63% of its busy time, sampled
+        // 2026-11-15). A list already merged is recognised by equality and
+        // skipped; the result is the same union.
+        var mergedSessionFiles = false
+        var mergedPeerLists: [[String]] = []
 
         for peer in peers {
             if peer.sharesWorktree {
@@ -1512,8 +1535,15 @@ enum HolyCoordinationFileAttribution {
                 // between the two sessions would be invention. This session's
                 // own snapshot is a valid reading of that checkout even when
                 // the peer has none of its own.
-                attribution.sharedWorktreeChangedFiles.formUnion(sessionFiles)
-                attribution.sharedWorktreeChangedFiles.formUnion(peer.changedFiles ?? [])
+                if !mergedSessionFiles {
+                    attribution.sharedWorktreeChangedFiles.formUnion(sessionFiles)
+                    mergedSessionFiles = true
+                }
+                if let peerFiles = peer.changedFiles, !peerFiles.isEmpty,
+                   !mergedPeerLists.contains(peerFiles) {
+                    attribution.sharedWorktreeChangedFiles.formUnion(peerFiles)
+                    mergedPeerLists.append(peerFiles)
+                }
                 continue
             }
 
@@ -1729,6 +1759,20 @@ struct HolySessionLaunchSpec: Codable, Equatable {
     /// Millisecond epoch for the last Today-pin edit. The flag may be nil while
     /// this stamp remains present, which represents an authoritative unpin.
     var todayPinUpdatedAtMilliseconds: Int64?
+    /// Explicit operator Lead / Orchestrator toggle from the session `...` menu
+    /// (or Fresh Lead launch). Nil falls back to legacy objective/note inference;
+    /// true/false explicitly marks or unmarks the row as a Lead.
+    var isLead: Bool?
+    /// Millisecond epoch for the last explicit Lead-status edit, synced via
+    /// `@holy_lead_v1` / `@holy_lead_updated_at_v1` across hosts.
+    var leadUpdatedAtMilliseconds: Int64?
+    /// The Lead this worker belongs to: the Lead's conversation
+    /// identity or its Holy row UUID. `"none"` is an explicit choice of no
+    /// Lead; nil is an untagged worker, the only kind its repository may place.
+    var parentLead: String?
+    /// Millisecond epoch for the last parent-Lead edit, synced via
+    /// `@holy_parent_lead_v1` / `@holy_parent_lead_updated_at_v1` across hosts.
+    var parentLeadUpdatedAtMilliseconds: Int64?
     var task: HolyExternalTaskReference?
     var budget: HolySessionBudget?
     var transport: HolySessionTransportSpec
@@ -1744,6 +1788,10 @@ struct HolySessionLaunchSpec: Codable, Equatable {
     /// this remains in launch-spec JSON only so the immediately preceding
     /// crash-restore build keeps decoding and restoring safely.
     var providerSessionID: String?
+    /// Recovery intent and native evidence travel with the existing record.
+    /// An intended resume ID is never evidence that the provider accepted it.
+    var restoreAttempt: HolyRestoreAttempt?
+    var recoveryIdentity: HolyRestoreIdentityEvidence?
 
     static func interactiveShell(title: String = "Shell") -> Self {
         .init(
@@ -1797,6 +1845,10 @@ struct HolySessionLaunchSpec: Codable, Equatable {
         noteUpdatedAtMilliseconds: Int64? = nil,
         isFocused: Bool? = nil,
         todayPinUpdatedAtMilliseconds: Int64? = nil,
+        isLead: Bool? = nil,
+        leadUpdatedAtMilliseconds: Int64? = nil,
+        parentLead: String? = nil,
+        parentLeadUpdatedAtMilliseconds: Int64? = nil,
         task: HolyExternalTaskReference? = nil,
         budget: HolySessionBudget? = nil,
         transport: HolySessionTransportSpec = .local,
@@ -1816,6 +1868,10 @@ struct HolySessionLaunchSpec: Codable, Equatable {
         self.noteUpdatedAtMilliseconds = noteUpdatedAtMilliseconds
         self.isFocused = isFocused
         self.todayPinUpdatedAtMilliseconds = todayPinUpdatedAtMilliseconds
+        self.isLead = isLead
+        self.leadUpdatedAtMilliseconds = leadUpdatedAtMilliseconds
+        self.parentLead = parentLead
+        self.parentLeadUpdatedAtMilliseconds = parentLeadUpdatedAtMilliseconds
         self.task = task
         self.budget = budget
         self.transport = transport
@@ -1836,6 +1892,10 @@ struct HolySessionLaunchSpec: Codable, Equatable {
         self.noteUpdatedAtMilliseconds = nil
         self.isFocused = nil
         self.todayPinUpdatedAtMilliseconds = nil
+        self.isLead = nil
+        self.leadUpdatedAtMilliseconds = nil
+        self.parentLead = nil
+        self.parentLeadUpdatedAtMilliseconds = nil
         self.task = nil
         self.budget = nil
         self.transport = .local
@@ -1870,6 +1930,10 @@ struct HolySessionLaunchSpec: Codable, Equatable {
         copy.providerSessionID = nil
         copy.isFocused = nil
         copy.todayPinUpdatedAtMilliseconds = nil
+        copy.isLead = nil
+        copy.leadUpdatedAtMilliseconds = nil
+        copy.parentLead = nil
+        copy.parentLeadUpdatedAtMilliseconds = nil
         copy.task = nil
         copy.workingDirectory = nil
         copy.tmux = copy.tmux?.normalized
@@ -1894,6 +1958,8 @@ struct HolySessionRecord: Codable, Identifiable, Equatable {
     /// `sessions.harness_session_id` so board, coord, archive, and restore all
     /// join through one first-class value.
     var harnessSessionID: String?
+    /// The pane's observed project, independent of the creation directory.
+    var lastObservedWorkingDirectory: String?
     var createdAt: Date
     var updatedAt: Date
 
@@ -1901,12 +1967,14 @@ struct HolySessionRecord: Codable, Identifiable, Equatable {
         id: UUID = UUID(),
         launchSpec: HolySessionLaunchSpec,
         harnessSessionID: String? = nil,
+        lastObservedWorkingDirectory: String? = nil,
         createdAt: Date = .init(),
         updatedAt: Date = .init()
     ) {
         self.id = id
         self.launchSpec = launchSpec
         self.harnessSessionID = harnessSessionID ?? launchSpec.providerSessionID
+        self.lastObservedWorkingDirectory = lastObservedWorkingDirectory
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -1921,38 +1989,56 @@ struct HolySessionRecord: Codable, Identifiable, Equatable {
         HolyHarnessSessionIdentity.matches(effectiveHarnessSessionID, identity)
     }
 
-    /// Records the stable conversation identity proved by a lifecycle hook.
-    /// Codex's older top-level notify adapter uses the same wire field for a
-    /// per-turn token, so that synthetic finish may report lifecycle but may
-    /// not replace the session identity captured by stdin-backed hooks.
+    /// A native hook can identify a shell-started harness before process
+    /// discovery, but cannot reinterpret a different saved provider identity.
+    func harnessRuntime(for envelope: HolyAgentStateEnvelope) -> HolySessionRuntime? {
+        let nativeRuntime: HolySessionRuntime?
+        switch envelope.source {
+        case HolyAgentStateSource.claude: nativeRuntime = .claude
+        case HolyAgentStateSource.codex: nativeRuntime = .codex
+        case "gemini": nativeRuntime = .antigravity
+        case "shoggoth": nativeRuntime = .shoggoth
+        case HolyAgentStateSource.openCode: nativeRuntime = .opencode
+        default: nativeRuntime = nil
+        }
+        // The legacy notify adapter puts a per-turn token in sessionID.
+        let isCodexTurnNotification = envelope.source == HolyAgentStateSource.codex
+            && envelope.reasonCode == "turn-finished"
+        guard let nativeRuntime,
+              launchSpec.runtime == .shell || launchSpec.runtime == nativeRuntime,
+              !isCodexTurnNotification,
+              let sessionID = envelope.sessionID,
+              HolyRestoreCommandBuilder.isSafeProviderSessionID(sessionID),
+              nativeRuntime != .antigravity || UUID(uuidString: sessionID) != nil else {
+            return nil
+        }
+        if launchSpec.runtime == .shell {
+            guard [harnessSessionID, launchSpec.providerSessionID].compactMap({ $0 })
+                .allSatisfy({ $0 == sessionID }) else { return nil }
+            if let evidence = launchSpec.recoveryIdentity,
+               evidence.runtime != nativeRuntime || evidence.conversationID != sessionID { return nil }
+            if let attempt = launchSpec.restoreAttempt, attempt.runtime != .shell,
+               attempt.runtime != nativeRuntime || attempt.providerSessionID != sessionID { return nil }
+        }
+        return nativeRuntime
+    }
+
+    /// Records both identity mirrors and the runtime in the same update, even
+    /// when the first native hook beats background process discovery.
     @discardableResult
     mutating func captureHarnessSessionIdentity(
         from envelope: HolyAgentStateEnvelope
     ) -> Bool {
-        let runtimeMatchesSource = switch (launchSpec.runtime, envelope.source) {
-        case (.claude, HolyAgentStateSource.claude),
-             (.codex, HolyAgentStateSource.codex),
-             (.opencode, HolyAgentStateSource.openCode):
-            true
-        default:
-            false
-        }
-        let isCodexTurnNotification = envelope.source == HolyAgentStateSource.codex
-            && envelope.reasonCode == "turn-finished"
-        guard runtimeMatchesSource,
-              !isCodexTurnNotification,
+        guard let nativeRuntime = harnessRuntime(for: envelope),
               let sessionID = envelope.sessionID,
-              HolyRestoreCommandBuilder.isSafeProviderSessionID(sessionID),
-              harnessSessionID != sessionID else {
-            return false
-        }
-
+              launchSpec.runtime != nativeRuntime || harnessSessionID != sessionID
+                || launchSpec.providerSessionID != sessionID else { return false }
+        launchSpec.runtime = nativeRuntime
         harnessSessionID = sessionID
-        // Claude's hook identity is also its exact resume target. Keep the
-        // legacy launch-spec mirror until old persisted snapshots age out.
-        if envelope.source == HolyAgentStateSource.claude {
-            launchSpec.providerSessionID = sessionID
-        }
+        // Keep the launch-spec mirror aligned whenever a running harness
+        // proves a new conversation ID so restore never sees an older pre-turn
+        // resume target contradicting `harnessSessionID`.
+        launchSpec.providerSessionID = sessionID
         return true
     }
 }
@@ -2291,7 +2377,7 @@ struct HolySessionDraft: Equatable {
     var transportKind: HolySessionTransportKind = .local
     var remoteHostLabel: String = ""
     var remoteHostDestination: String = ""
-    var useTmuxBacking: Bool = false
+    var useTmuxBacking: Bool = true
     var tmuxSocketName: String = HolySessionTmuxSpec.defaultSocketName
     var tmuxSessionName: String = ""
     var tmuxCreateIfMissing: Bool = true

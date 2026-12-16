@@ -4,6 +4,14 @@ import errno
 import socket
 
 
+def creation_environment(environment):
+    if not isinstance(environment, dict) or any(not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+            or not isinstance(item, str) or "\x00" in item or key in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR", "HOLY_VIEWER_ID", "HOLY_HOST_STATE_DATABASE")
+            or key.startswith("HOLY_CREATE_") or key == "HOLY_SESSION_RECORD_ID" for key, item in environment.items()):
+        raise LinkError("invalid_creation_environment", "admission")
+    return environment
+
+
 def creation_payload(raw):
     try:
         value = decode(raw, limit=len(raw))
@@ -11,19 +19,22 @@ def creation_payload(raw):
         raise LinkError("invalid_creation_payload", "admission") from error
     fields = {"runtime", "command", "initial_input", "directory", "title", "objective", "task_title", "task_source",
               "transport_target", "note", "note_stamp", "journal_timeout_ms", "environment"}
-    if not isinstance(value, dict) or set(value) != fields or any(
-            not isinstance(value[key], str) or "\x00" in value[key] for key in fields - {"environment"}):
+    optional_fields = {"restore_attempt", "lead", "lead_stamp", "parent_lead", "parent_lead_stamp"}
+    if not isinstance(value, dict) or set(value) - optional_fields != fields or any(
+            not isinstance(value[key], str) or "\x00" in value[key]
+            for key in (fields | (set(value) & (optional_fields - {"restore_attempt"}))) - {"environment"}):
         raise LinkError("invalid_creation_payload", "admission")
-    if value["runtime"] not in ("shell", "claude", "codex", "opencode") or \
+    if "restore_attempt" in value:
+        try:
+            uuid.UUID(value["restore_attempt"])
+        except (ValueError, TypeError, AttributeError):
+            raise LinkError("invalid_recovery_attempt", "admission")
+    if value["runtime"] not in ("shell", "claude", "codex", "opencode", "antigravity", "shoggoth") or \
             not value["journal_timeout_ms"].isdecimal() or not 0 < int(value["journal_timeout_ms"]) <= (1 << 31) - 1:
         raise LinkError("invalid_creation_payload", "admission")
     if value["directory"] and not os.path.isabs(value["directory"]):
         raise LinkError("invalid_directory", "admission")
-    environment = value["environment"]
-    if not isinstance(environment, dict) or any(not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
-            or not isinstance(item, str) or "\x00" in item or key in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR", "HOLY_VIEWER_ID", "HOLY_HOST_STATE_DATABASE")
-            or key.startswith("HOLY_CREATE_") or key == "HOLY_SESSION_RECORD_ID" for key, item in environment.items()):
-        raise LinkError("invalid_creation_environment", "admission")
+    creation_environment(value["environment"])
     if value["note_stamp"]:
         try:
             note = base64.b64decode(value["note"], validate=True).decode("utf-8", "strict")
@@ -33,6 +44,19 @@ def creation_payload(raw):
             raise LinkError("invalid_metadata", "admission")
     elif value["note"]:
         raise LinkError("invalid_metadata", "admission")
+    if value.get("lead_stamp", ""):
+        if value.get("lead", "") not in ("0", "1") or not value["lead_stamp"].isdecimal() or int(value["lead_stamp"]) > (1 << 63) - 1:
+            raise LinkError("invalid_metadata", "admission")
+    elif value.get("lead", ""):
+        raise LinkError("invalid_metadata", "admission")
+    if value.get("parent_lead_stamp", ""):
+        if not PARENT_LEAD.fullmatch(value.get("parent_lead", "")) or not value["parent_lead_stamp"].isdecimal() \
+                or int(value["parent_lead_stamp"]) > (1 << 63) - 1:
+            raise LinkError("invalid_metadata", "admission")
+    elif value.get("parent_lead", ""):
+        raise LinkError("invalid_metadata", "admission")
+    if value["runtime"] == "antigravity" and (not value["command"] or value["initial_input"]):
+        raise LinkError("invalid_antigravity_launch", "admission")
     return value
 
 
@@ -41,12 +65,25 @@ def creation_script(operation, payload, operation_id, digest):
     args = operation.request["args"]
     tmux = shlex.quote(operation.collector.tmux)
     lines = ["set -e", tmux + ' set-option -pq -t "$TMUX_PANE" @holy_agent_state_owner_v1 holy']
+    if payload.get("restore_attempt"):
+        lines.append(tmux + ' set-option -pq -t "$TMUX_PANE" @holy_restore_attempt_v1 ' + shlex.quote(payload["restore_attempt"]))
+    if args["socket"] == "holy":
+        # -f is only read on a new server. Reapply just the owned status
+        # fields inside this admitted new pane on an existing server too.
+        for line in CREATE_MANAGED_CONFIG.splitlines():
+            if line.startswith("set -g status-"):
+                lines.append(tmux + " " + shlex.join(shlex.split(line)))
     metadata = {"@holy_title": payload["title"], "@holy_runtime": payload["runtime"], "@holy_transport": "ssh",
                 "@holy_transport_target": payload["transport_target"], "@holy_session_name": args["name"],
                 "@holy_working_directory": payload["directory"], "@holy_objective": payload["objective"],
                 "@holy_command": payload["command"], "@holy_task_title": payload["task_title"], "@holy_task_source": payload["task_source"]}
     if payload["note_stamp"]:
         metadata.update({"@holy_note_v1": payload["note"], "@holy_note_updated_at_v1": payload["note_stamp"]})
+    if payload.get("lead_stamp"):
+        metadata.update({"@holy_lead_v1": payload["lead"], "@holy_lead_updated_at_v1": payload["lead_stamp"]})
+    if payload.get("parent_lead_stamp"):
+        metadata.update({"@holy_parent_lead_v1": payload.get("parent_lead", ""),
+                         "@holy_parent_lead_updated_at_v1": payload["parent_lead_stamp"]})
     for key, value in metadata.items():
         lines.append(tmux + ' set-option -q -t "$TMUX_PANE" ' + key + " " + shlex.quote(value))
     database = operation.collector.environment.get("HOLY_HOST_STATE_DATABASE", "")
@@ -62,7 +99,16 @@ def creation_script(operation, payload, operation_id, digest):
     # cannot run an arbitrary script outside the new pane.
     lines.append("set +e")
     if payload["command"]:
-        lines.append(payload["command"])
+        if payload["runtime"] == "antigravity":
+            lines.append(shlex.join([sys.executable, "-c", ANTIGRAVITY_PROGRAM, "launch",
+                                     "--command", payload["command"], "--directory", payload["directory"],
+                                     "--tmux", operation.collector.tmux]))
+        else:
+            lines.append(payload["command"])
+        if payload.get("restore_attempt"):
+            lines.append('holy_restore_status=$?')
+            lines.append(tmux + ' set-option -pq -t "$TMUX_PANE" @holy_restore_exit_v1 "'
+                         + payload["restore_attempt"] + '|$holy_restore_status"')
         if payload["runtime"] == "claude":
             lines.append(tmux + ' if-shell -F -t "$TMUX_PANE" \'#{==:#{@holy_model_source},claude}\' '
                 '"set-option -pu -t \'$TMUX_PANE\' @holy_model_label ; set-option -pu -t \'$TMUX_PANE\' @holy_model_source" 2>/dev/null || true')
@@ -77,7 +123,7 @@ def creation_observation(operation, operation_id, digest):
               "@holy_create_ready", "@holy_create_journal_issue")
     decoder = TmuxDecoder()
     fmt = "\t".join("#{q:" + field + "}" for field in fields)
-    raw = operation.command([operation.collector.tmux, "-N", "-L", args["socket"], "list-sessions", "-F", fmt])
+    raw = operation.command([operation.collector.tmux, "-N"] + host_socket_arguments(args["socket"]) + ["list-sessions", "-F", fmt])
     values = list(decoder.feed(raw.encode("utf-8"))); decoder.finish()
     if any(len(row) != len(fields) for row in values):
         raise LinkError("invalid_creation_observation", "reconciliation")
@@ -144,7 +190,21 @@ def host_session_create(operation, reconcile=False):
         directory = payload["directory"] or os.path.expanduser("~")
         if not os.path.isdir(directory):
             raise LinkError("directory_missing", "precondition")
-        prefix = [operation.collector.tmux, "-L", args["socket"]]
+        if payload["runtime"] == "antigravity":
+            # Admission runs on the execution host; the new pane repeats it
+            # against its final inherited environment before exec.
+            environment = dict(operation.collector.environment)
+            environment.update(payload["environment"])
+            result = operation.bounded_process([sys.executable, "-c", ANTIGRAVITY_PROGRAM, "check",
+                "--command", payload["command"], "--directory", directory,
+                "--tmux", operation.collector.tmux, "--socket", args["socket"]], 1024 * 1024, environment=environment)
+            try:
+                readiness = json.loads(result["stdout"])
+            except ValueError:
+                readiness = {}
+            if result["exit_code"] != "0" or readiness.get("ready") is not True:
+                raise LinkError(readiness.get("code", "antigravity_not_ready"), "antigravity_preflight")
+        prefix = [operation.collector.tmux] + host_socket_arguments(args["socket"])
         if args["socket"] == "holy":
             # This fixed config goes to the authenticated host, never a path
             # guessed on the viewing Mac. Existing servers keep their config.
@@ -202,5 +262,9 @@ def creation_dispatch(operation, prefix, payload, operation_id, digest, director
     # quoted word that spans lines tmux drops each continuation line's leading
     # whitespace, which unindents the journal program and any indented brief.
     # Every word therefore travels on one line with tmux's own escapes.
-    operation.command(prefix + ["start-server", ";", "source-file", "-"], mutation=True,
+    # Raise the limit in the process that can actually fork the remote server.
+    # Positional arguments preserve the literal tmux argv and streamed config.
+    operation.command(["/bin/sh", "-c",
+                       'ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true; exec "$@"',
+                       "holy-tmux-create"] + prefix + ["start-server", ";", "source-file", "-"], mutation=True,
                       input_data=(" ".join(tmux_source_word(word) for word in argv) + "\n").encode("utf-8"))

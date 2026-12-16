@@ -340,13 +340,13 @@ actor HolyArchiveFederation {
         let byHost = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.host.id, $0) })
         return hosts.compactMap { host in
             if let snapshot = byHost[host.id], snapshot.isStale {
-                return "\(host.label) is offline; showing its cached archive from \(Self.cacheStamp(snapshot.fetchedAt))."
+                return "\(host.label) is offline; showing its cached library from \(Self.cacheStamp(snapshot.fetchedAt))."
             }
             if let snapshot = byHost[host.id], snapshot.error != nil {
-                return "\(host.label) is live, but its offline archive cache could not update."
+                return "\(host.label) is live, but its offline library cache could not update."
             }
             if byHost[host.id] == nil {
-                return "\(host.label) archive is unavailable and has no cached page yet."
+                return "\(host.label) library is unavailable and has no cached page yet."
             }
             return nil
         }
@@ -456,7 +456,14 @@ actor HolyArchiveFederation {
 enum HolyArchiveResumeLaunchSpec {
     static func make(for session: HolyArchiveSession) -> HolySessionLaunchSpec? {
         let source = session.archiveSource
-        guard let runtime = session.harness.runtime,
+        guard !source.isRemote || source.sshDestination?.holyArchiveNilIfBlank != nil else { return nil }
+        // Malformed host provenance must not turn a remote history row into a
+        // local launch merely because the host UUID failed to decode.
+        guard session.extra[HolyArchiveSourceMetadata.hostID] == nil || source.isRemote else { return nil }
+        // A conversation retained from agent-sessions has no provider
+        // transcript behind it, so no launch is built for its id.
+        guard !session.isRetainedFromAgentSessions,
+              let runtime = session.harness.runtime,
               let command = HolyRestoreCommandBuilder.renderedResumeCommand(
                   runtime: runtime,
                   providerSessionID: source.providerSessionID

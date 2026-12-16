@@ -5,11 +5,14 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import uuid
 
+from private_home import BASE
 from test_agent import AGENT, ROOT, AgentProcess, TmuxFixture, agent
 
 
@@ -319,6 +322,70 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(f.saved(option), newer)
         finally:
             worker.close()
+
+
+class JournalDatabaseResolutionTests(unittest.TestCase):
+    """mn-3aec79: change detection must stat the file the journal writer writes."""
+
+    RELEASE_DEFAULT = ("Library", "Application Support", "org.holyghostty.app", "HolyGhostty", "holy-ghostty.sqlite3")
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="journal-default-", dir=BASE))
+        # Neither the override nor the pane register is set: the normal case
+        # for a remote-created pane. HOME is private to this test.
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("HOLY_HOST_STATE_DATABASE", None)
+
+    def pane(self, **registers):
+        row = dict(server_epoch="1", socket_path=str(self.home / "tmux-socket"), session_name="test",
+                   session_id="$1", pane_id="%1", window_index="0", pane_index="0")
+        row["@holy_runtime"] = "codex"
+        row.update({option: "" for option in agent.JOURNAL_OPTIONS})
+        row.update(registers)
+        return row
+
+    def write_out_of_band(self, wire, **registers):
+        # An independent producer (hook/launch mirror) journals through the
+        # same shared writer while Host Link's snapshot keeps an empty register.
+        agent.journal_sync([self.pane(**{"@holy_agent_state_v1": wire}, **registers)], None, 5.0, restore=False)
+
+    def test_signature_sees_out_of_band_writes_to_the_release_default_database(self):
+        default = self.home.joinpath(*self.RELEASE_DEFAULT)
+        watched = [self.pane()]  # every register empty, so the DB must be statted
+        self.assertEqual(agent.journal_database(watched[0]), str(default))
+        before = agent.JournalWorker.snapshot_signature(watched)
+        self.assertEqual({path for path, _, _ in before[1]}, {str(default), str(default) + "-wal"})
+        self.assertFalse(default.exists())
+
+        self.write_out_of_band("v1|codex|working|80|prompt|thread|user-prompt")
+        self.assertTrue(default.exists(), "the writer did not use the release default database")
+        created = agent.JournalWorker.snapshot_signature(watched)
+        self.assertNotEqual(created, before, "signature missed the journal database being created")
+
+        self.write_out_of_band("v1|codex|finished|90|finish|thread|turn-finished")
+        modified = agent.JournalWorker.snapshot_signature(watched)
+        self.assertNotEqual(modified, created, "signature missed an out-of-band journal write")
+        self.assertFalse(self.home.joinpath("Library", "Application Support", "com.mitchellh.ghostty").exists())
+
+    def test_signature_and_writer_share_override_precedence(self):
+        override, register = self.home / "override.sqlite3", self.home / "register.sqlite3"
+        os.environ["HOLY_HOST_STATE_DATABASE"] = str(override)
+        watched = [self.pane(**{"@holy_host_state_db_v1": str(register)})]
+        self.assertEqual(agent.journal_database(watched[0]), str(override))
+        signature = agent.JournalWorker.snapshot_signature(watched)
+        self.assertEqual({path for path, _, _ in signature[1]}, {str(override), str(override) + "-wal"})
+        self.write_out_of_band("v1|codex|working|80|prompt|thread|user-prompt",
+                               **{"@holy_host_state_db_v1": str(register)})
+        self.assertTrue(override.exists())
+        self.assertFalse(register.exists())
+        self.assertNotEqual(agent.JournalWorker.snapshot_signature(watched), signature)
+
+    def test_host_link_sources_name_no_upstream_bundle_directory(self):
+        for path in sorted(AGENT.parent.iterdir()):
+            if path.is_file() and path.suffix in (".py", ".zsh", ".conf", ".sh"):
+                self.assertFalse("com.mitchellh.ghostty" in path.read_text(), path.name + " names the upstream bundle")
 
 
 if __name__ == "__main__":

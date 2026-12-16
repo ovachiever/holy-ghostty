@@ -43,7 +43,7 @@ struct HolyTmuxLifecycleIdentityTests {
     }
 
     @Test func completePersistedIdentityAuthorizesExactLifecycleTargetWithoutDiscovery() throws {
-        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         spec.tmux = .init(
             socketName: " holy ",
             sessionName: " holy-shell-35-shell-CDF0B8FC ",
@@ -69,7 +69,7 @@ struct HolyTmuxLifecycleIdentityTests {
     }
 
     @Test func incompletePersistedIdentityStillRequiresLiveDiscovery() {
-        var missingName = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var missingName = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         missingName.tmux = .init(socketName: "holy", sessionName: nil, createIfMissing: true)
         var missingSocket = missingName
         missingSocket.tmux = .init(socketName: nil, sessionName: "known-name", createIfMissing: true)
@@ -99,27 +99,27 @@ struct HolyTmuxLifecycleIdentityTests {
     }
 
     @Test func missingNameRequiresStrongMetadataEvidence() {
-        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         spec.runtime = .codex
-        spec.workingDirectory = "/tmp/versova"
+        spec.workingDirectory = "/tmp/acme"
         spec.tmux?.sessionName = nil
         let live = discovered(
-            sessionName: "holy-versova-codex-12345678",
-            title: "Versova",
+            sessionName: "holy-acme-codex-12345678",
+            title: "Acme",
             runtime: .codex,
-            workingDirectory: "/tmp/versova"
+            workingDirectory: "/tmp/acme"
         )
 
         #expect(HolyTmuxIdentityResolver.resolve(launchSpec: spec, among: [live]) == .matched(live))
     }
 
     @Test func missingNameNormalizesInventoryControlBytesBeforeMatching() {
-        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         spec.objective = "first line\nsecond\rpart\u{1F}final"
         spec.tmux?.sessionName = nil
         let live = discovered(
-            sessionName: "holy-versova-shell-12345678",
-            title: "Versova",
+            sessionName: "holy-acme-shell-12345678",
+            title: "Acme",
             objective: "first line second part final"
         )
 
@@ -127,9 +127,9 @@ struct HolyTmuxLifecycleIdentityTests {
     }
 
     @Test func titleOnlyEvidenceCannotAuthorizeDestructiveTarget() {
-        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         spec.tmux?.sessionName = nil
-        let live = discovered(sessionName: "unrelated", title: "Versova")
+        let live = discovered(sessionName: "unrelated", title: "Acme")
 
         #expect(HolyTmuxIdentityResolver.resolve(launchSpec: spec, among: [live]) == .notFound)
         #expect(spec.tmux?.sessionName == nil)
@@ -137,62 +137,62 @@ struct HolyTmuxLifecycleIdentityTests {
 
     @Test func workingDirectoryAloneCannotAuthorizeDestructiveTarget() {
         var spec = HolySessionLaunchSpec.interactiveTmuxShell()
-        spec.workingDirectory = "/tmp/versova"
+        spec.workingDirectory = "/tmp/acme"
         spec.tmux?.sessionName = nil
-        let live = discovered(sessionName: "unrelated", workingDirectory: "/tmp/versova")
+        let live = discovered(sessionName: "unrelated", workingDirectory: "/tmp/acme")
 
         #expect(HolyTmuxIdentityResolver.resolve(launchSpec: spec, among: [live]) == .notFound)
     }
 
     @Test func contradictoryMetadataRejectsOtherwiseStrongCandidate() {
-        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         spec.runtime = .codex
-        spec.workingDirectory = "/tmp/versova"
+        spec.workingDirectory = "/tmp/acme"
         spec.tmux?.sessionName = nil
         let live = discovered(
             sessionName: "unrelated",
             title: "Different Project",
             runtime: .codex,
-            workingDirectory: "/tmp/versova"
+            workingDirectory: "/tmp/acme"
         )
 
         #expect(HolyTmuxIdentityResolver.resolve(launchSpec: spec, among: [live]) == .notFound)
     }
 
     @Test func equallyStrongLegacyMatchesAreAmbiguous() {
-        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         spec.runtime = .codex
-        spec.workingDirectory = "/tmp/versova"
+        spec.workingDirectory = "/tmp/acme"
         spec.tmux?.sessionName = nil
         let first = discovered(
             sessionName: "first",
-            title: "Versova",
+            title: "Acme",
             runtime: .codex,
-            workingDirectory: "/tmp/versova"
+            workingDirectory: "/tmp/acme"
         )
         let second = discovered(
             sessionName: "second",
-            title: "Versova",
+            title: "Acme",
             runtime: .codex,
-            workingDirectory: "/tmp/versova"
+            workingDirectory: "/tmp/acme"
         )
 
         #expect(HolyTmuxIdentityResolver.resolve(launchSpec: spec, among: [first, second]) == .ambiguous)
     }
 
     @Test func twoRecordsCannotClaimOneLiveIdentity() {
-        var firstSpec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var firstSpec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         firstSpec.runtime = .codex
-        firstSpec.workingDirectory = "/tmp/versova"
+        firstSpec.workingDirectory = "/tmp/acme"
         firstSpec.tmux?.sessionName = nil
         let secondSpec = firstSpec
         let firstID = UUID()
         let secondID = UUID()
         let live = discovered(
-            sessionName: "holy-versova-codex-12345678",
-            title: "Versova",
+            sessionName: "holy-acme-codex-12345678",
+            title: "Acme",
             runtime: .codex,
-            workingDirectory: "/tmp/versova"
+            workingDirectory: "/tmp/acme"
         )
 
         let matches = HolyTmuxIdentityResolver.resolveOneToOne(
@@ -233,16 +233,16 @@ struct HolyTmuxLifecycleIdentityTests {
 
     @Test func restoreRepairsDiscoverableMissingNameBeforeSurfaceCreation() throws {
         let sessionID = UUID()
-        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         spec.runtime = .codex
-        spec.workingDirectory = "/tmp/versova"
+        spec.workingDirectory = "/tmp/acme"
         spec.tmux = .init(socketName: "holy", sessionName: nil, createIfMissing: true)
         let record = HolySessionRecord(id: sessionID, launchSpec: spec)
         let live = discovered(
-            sessionName: "holy-versova-codex-12345678",
-            title: "Versova",
+            sessionName: "holy-acme-codex-12345678",
+            title: "Acme",
             runtime: .codex,
-            workingDirectory: "/tmp/versova"
+            workingDirectory: "/tmp/acme"
         )
 
         let restored = try #require(HolySessionSupervisor.preflightRestoredRecordForTesting(
@@ -257,7 +257,7 @@ struct HolyTmuxLifecycleIdentityTests {
     }
 
     @Test func restoreQuarantinesMissingSocketDespiteHolyOnlyObservation() {
-        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         spec.tmux = .init(socketName: nil, sessionName: "known-name", createIfMissing: true)
         let record = HolySessionRecord(launchSpec: spec)
         let live = discovered(socketName: "holy", sessionName: "known-name")
@@ -400,7 +400,7 @@ struct HolyTmuxLifecycleIdentityTests {
         let sourceID = UUID()
         let createdAt = Date(timeIntervalSince1970: 100)
         let updatedAt = Date(timeIntervalSince1970: 200)
-        var archivedSpec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Versova")
+        var archivedSpec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Acme")
         archivedSpec.note = "Check the remote deployment before merging"
         archivedSpec.isFocused = true
         archivedSpec.tmux = .init(socketName: "holy", sessionName: nil, createIfMissing: true)
@@ -427,7 +427,7 @@ struct HolyTmuxLifecycleIdentityTests {
         var liveSpec = archivedSpec
         liveSpec.note = nil
         liveSpec.isFocused = nil
-        liveSpec.tmux = .init(socketName: "holy", sessionName: "holy-versova-12345678", createIfMissing: false)
+        liveSpec.tmux = .init(socketName: "holy", sessionName: "holy-acme-12345678", createIfMissing: false)
 
         let readopted = HolySessionSupervisor.readoptedRecordForTesting(
             archived,

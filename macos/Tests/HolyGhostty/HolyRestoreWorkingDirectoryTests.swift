@@ -5,12 +5,12 @@ import Testing
 // A row whose working directory no longer exists names the source of the
 // path and still restores into the last known valid directory (mn-3c4b23,
 // deliverable 4). Row 985BC829 on 2026-09-26 claimed
-// "/Users/erik/Custom-Coding/Research Comprehensive App Security" — a pane
+// "/Users/operator/Custom-Coding/Research Comprehensive App Security" — a pane
 // title appended to a folder by tmux discovery — while the launch record
-// still knew "/Users/erik/Custom-Coding".
+// still knew "/Users/operator/Custom-Coding".
 
-private let inferredBad = "/Users/erik/Custom-Coding/Research Comprehensive App Security"
-private let launchGood = "/Users/erik/Custom-Coding"
+private let inferredBad = "/Users/operator/Custom-Coding/Research Comprehensive App Security"
+private let launchGood = "/Users/operator/Custom-Coding"
 
 private func resolve(
     lastKnown: String? = inferredBad,
@@ -29,14 +29,13 @@ private func resolve(
 }
 
 struct HolyRestoreWorkingDirResolutionTests {
-    @Test func theInferredPathLosesToTheLaunchDirectoryThatExists() {
+    @Test func aMissingObservedProjectBlocksEvenWhenTheLaunchDirectoryExists() {
         let resolution = resolve(existing: [launchGood])
-        #expect(resolution.path == launchGood)
-        #expect(resolution.source == .launchDirectory)
-        #expect(resolution.usedFallback)
-        #expect(resolution.missingBeforeChosen.map(\.path) == [inferredBad])
-        #expect(resolution.displayLine
-            == "\(launchGood) — launch directory (last known directory \(inferredBad) no longer exists)")
+        #expect(resolution.path == nil)
+        #expect(resolution.source == nil)
+        #expect(!resolution.usedFallback)
+        #expect(resolution.candidates.map(\.path) == [inferredBad, launchGood])
+        #expect(resolution.displayLine.contains(inferredBad))
     }
 
     @Test func theFirstRecordedDirectoryWinsWhenItExists() {
@@ -47,28 +46,26 @@ struct HolyRestoreWorkingDirResolutionTests {
         #expect(resolution.displayLine == inferredBad)
     }
 
-    @Test func gitEvidenceIsTheNextFallbackInOrder() {
+    @Test func gitEvidenceCannotReplaceTheRecordedProject() {
         let resolution = resolve(
-            worktree: "/Users/erik/Custom-Coding/.claude/worktrees/lane",
-            root: "/Users/erik/Custom-Coding/holy-ghostty",
-            existing: ["/Users/erik/Custom-Coding/holy-ghostty"]
+            worktree: "/Users/operator/Custom-Coding/.claude/worktrees/lane",
+            root: "/Users/operator/Custom-Coding/holy-ghostty",
+            existing: ["/Users/operator/Custom-Coding/holy-ghostty"]
         )
-        #expect(resolution.source == .repositoryRoot)
+        #expect(resolution.source == nil)
         #expect(resolution.candidates.map(\.source)
             == [.lastKnownDirectory, .launchDirectory, .gitWorktree, .repositoryRoot])
-        #expect(resolution.missingBeforeChosen.count == 3)
+        #expect(resolution.missingBeforeChosen.count == 4)
     }
 
-    @Test func whenEveryRecordedPathIsGoneTheParentIsTheLastKnownValidDirectory() {
-        let resolution = resolve(launch: "/Users/erik/Custom-Coding/lane-gone", existing: ["/Users/erik/Custom-Coding"])
-        #expect(resolution.path == "/Users/erik/Custom-Coding")
-        #expect(resolution.source == .parentOfLastKnownDirectory)
-        #expect(resolution.displayLine
-            == "/Users/erik/Custom-Coding — parent of the last known directory (last known directory \(inferredBad) no longer exists)")
+    @Test func anExistingParentDoesNotAuthorizeAReplacementProject() {
+        let resolution = resolve(launch: "/Users/operator/Custom-Coding/lane-gone", existing: [launchGood])
+        #expect(resolution.path == nil)
+        #expect(resolution.source == nil)
     }
 
     @Test func parentsAreNeverOfferedWhileARecordedPathExists() {
-        let resolution = resolve(existing: [launchGood, "/Users/erik"])
+        let resolution = resolve(existing: [launchGood, "/Users/operator"])
         #expect(resolution.candidates.map(\.source) == [.lastKnownDirectory, .launchDirectory])
     }
 
@@ -80,7 +77,7 @@ struct HolyRestoreWorkingDirResolutionTests {
         // once, under the source that recorded it first.
         #expect(resolution.missingReason
             == "The working directory no longer exists — last known directory \(inferredBad); "
-            + "launch directory \(launchGood); parent of the launch directory /Users/erik.")
+            + "launch directory \(launchGood); parent of the launch directory /Users/operator.")
         #expect(resolution.displayLine == "\(inferredBad) — last known directory, no longer exists")
     }
 
@@ -122,11 +119,11 @@ struct HolyRestoreWorkingDirPreflightTests {
         #expect(gone.missingReason.contains("launch directory \(launchGood)"))
     }
 
-    @Test func aFallbackDirectoryIsNotABlocker() {
+    @Test func aFallbackDirectoryDoesNotUnblockRecovery() {
         let fallback = resolve(existing: [launchGood])
-        #expect(HolyRestorePreflight.rowState(runtime: .shell, context: context(resolution: fallback)) == .shellOnly)
+        #expect(HolyRestorePreflight.rowState(runtime: .shell, context: context(resolution: fallback)) == .blocked(fallback.missingReason))
         #expect(HolyRestorePreflight.rowState(runtime: .claude, context: context(resolution: fallback))
-            == .blocked("The conversation resolver has not run yet."))
+            == .blocked(fallback.missingReason))
     }
 
     @Test func contextsWithoutAResolutionKeepTheSinglePathMessage() {
@@ -193,6 +190,12 @@ private struct ScriptedEnvironment: HolyRestoreEnvironmentProbing {
 
 @MainActor
 private final class PlainAdapter: HolyRestoreWorkspaceAdapting {
+    func rosterOwnsConversation(_ id: String, spec: HolySessionLaunchSpec) -> Bool { false }
+    func launchSibling(_ spec: HolySessionLaunchSpec) -> UUID? {
+        Issue.record("Unexpected sibling launch in this fixture")
+        return nil
+    }
+
     let fresh: [HolyArchivedSession]
     private(set) var persistedSpecs: [HolySessionLaunchSpec] = []
 
@@ -234,30 +237,17 @@ struct HolyRestoreWorkingDirectoryEngineTests {
         )
     }
 
-    @Test func theRowNamesTheFallbackAndRestoreRunsThere() async throws {
+    @Test func theRowNamesTheMissingProjectAndDoesNotCreateInItsUmbrella() async throws {
         let tmux = RecordingTmux()
         let adapter = PlainAdapter(fresh: [row985BC829()])
-        let engine = HolyRestoreEngine(
-            batchResolver: StubBatchResolver(),
-            tmux: tmux,
-            environment: ScriptedEnvironment(existingDirectories: [launchGood]),
-            adapter: adapter
-        )
+        let engine = HolyRestoreEngine(batchResolver: StubBatchResolver(), tmux: tmux,
+            environment: ScriptedEnvironment(existingDirectories: [launchGood]), adapter: adapter)
         engine.buildPlan()
-        let planned = try #require(engine.rows.first)
-        #expect(planned.workingDirectoryResolution.source == .launchDirectory)
-        #expect(planned.workingDirectoryDisplay
-            == "\(launchGood) — launch directory (last known directory \(inferredBad) no longer exists)")
-
         await engine.runPreflight()
-        let ready = try #require(engine.rows.first)
-        #expect(ready.state == .shellOnly)
-
+        guard case .blocked = engine.rows.first?.state else { Issue.record("Missing project must block"); return }
         await engine.restoreAll()
-        let created = try #require(tmux.createdSpecs.first)
-        #expect(created.workingDirectory == launchGood)
-        #expect(adapter.persistedSpecs.last?.workingDirectory == launchGood)
-        #expect(engine.rows.first?.phase == .restored(attached: false))
+        #expect(tmux.createdSpecs.isEmpty)
+        #expect(adapter.persistedSpecs.isEmpty)
     }
 
     @Test func aDirectoryRecreatedBetweenPassesCountsOnTheNextPreflight() async throws {
@@ -281,7 +271,7 @@ struct HolyRestoreWorkingDirectoryEngineTests {
 
         // The engine re-resolves each pass; a new engine over the same
         // rows with the directory back sees it (environments are values).
-        environment.existingDirectories = [launchGood]
+        environment.existingDirectories = [inferredBad]
         let recovered = HolyRestoreEngine(
             batchResolver: StubBatchResolver(),
             tmux: RecordingTmux(),

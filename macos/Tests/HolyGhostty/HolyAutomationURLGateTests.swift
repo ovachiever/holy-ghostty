@@ -106,7 +106,7 @@ struct HolyAutomationURLGateTests {
     }
 
     @Test(arguments: [
-        ("studio", true), ("erik@[::1]", true), ("studio%zone", true),
+        ("studio", true), ("operator@[::1]", true), ("studio%zone", true),
         (String(repeating: "a", count: 512), true),
         (String(repeating: "a", count: 513), false),
         ("-oProxyCommand=anything", false), ("studio;id", false),
@@ -208,10 +208,10 @@ struct HolyAutomationURLGateTests {
     }
 
     /// The exact query scripts/holy-spawn-session.sh emits (urlencode with
-    /// quote_via=quote), so Erik's automations keep working after opt-in.
+    /// quote_via=quote), so the operator's automations keep working after opt-in.
     @Test func scriptShapedURLIsAdmittedForConfirmationWithEveryFieldIntact() throws {
         let decision = HolyAutomationURLGate.decide(
-            try url("holy-ghostty://spawn?title=studio%2Ftemp&runtime=claude&transport=ssh&host=erik%40studio"
+            try url("holy-ghostty://spawn?title=studio%2Ftemp&runtime=claude&transport=ssh&host=operator%40studio"
                     + "&tmuxSession=temp&tmuxSocket=holy&workingDirectory=%7E/Custom-Coding/holy-ghostty"
                     + "&bootstrapCommand=agent-do%20coord%20touch&initialInput=hello&createIfMissing=true"),
             policy: fullPolicy
@@ -224,7 +224,7 @@ struct HolyAutomationURLGateTests {
         #expect(spec.title == "studio/temp")
         #expect(spec.runtime == .claude)
         #expect(spec.transport.kind == .ssh)
-        #expect(spec.transport.sshDestination == "erik@studio")
+        #expect(spec.transport.sshDestination == "operator@studio")
         #expect(spec.tmux == HolySessionTmuxSpec(socketName: "holy", sessionName: "temp", createIfMissing: true))
         #expect(spec.workingDirectory == "~/Custom-Coding/holy-ghostty")
         #expect(spec.command == "agent-do coord touch")
@@ -829,7 +829,7 @@ struct HolyAutomationNonCommandFieldSinkTests {
             .workingDirectory: "/tmp/a b;$(id)`x`'q'\"d\"",
             .title: "T;$(id)|`x`>y 'q' \"d\" #{session_name}",
             .objective: "O&&$HOME ${x} *?[a] !! ~root",
-            .host: "erik@studio:22",
+            .host: "operator@studio:22",
         ]
         var components = URLComponents()
         components.scheme = "holy-ghostty"
@@ -854,7 +854,7 @@ struct HolyAutomationNonCommandFieldSinkTests {
         #expect(line("Working directory") == values[.workingDirectory])
         #expect(line("Title") == values[.title])
         #expect(line("Objective") == values[.objective])
-        #expect(line("Transport") == "SSH to erik@studio:22")
+        #expect(line("Transport") == "SSH to operator@studio:22")
         #expect(line("URL") == url.absoluteString)
         let sheet = HolyAutomationSpawnConfirmation.makeAlert(for: request, origin: nil).informativeText
         for value in values.values {

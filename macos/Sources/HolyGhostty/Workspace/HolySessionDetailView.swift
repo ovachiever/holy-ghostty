@@ -8,12 +8,18 @@ struct HolySessionDetailView: View {
     var focusMode: Bool = false
     var showsSessionHeader: Bool = true
     var splitSurface: Bool = false
+    /// Fog readings and Fresh Lead warm-ups; nil hides the accessory.
+    var freshLead: HolyFreshLeadCoordinator?
+    var canOfferFreshLead: Bool = false
+    var onFreshLead: ((HolySession) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let session {
                 if showsSessionHeader {
-                    sessionHeader(session)
+                    HolyObservedSessionContent(session: session) { observed in
+                        sessionHeader(observed)
+                    }
                 }
 
                 HolyGhosttySurfaceFrame(halo: true) {
@@ -58,6 +64,15 @@ struct HolySessionDetailView: View {
 
             Spacer()
 
+            if let freshLead {
+                HolySessionFreshLeadAccessory(
+                    session: session,
+                    coordinator: freshLead,
+                    canOffer: canOfferFreshLead && onFreshLead != nil,
+                    onFreshLead: { onFreshLead?(session) }
+                )
+            }
+
             if let headerStatus = headerStatus(for: session) {
                 Text(headerStatus.text)
                     .font(.system(size: 10, weight: .medium))
@@ -71,7 +86,7 @@ struct HolySessionDetailView: View {
     }
 
     private func headerSubtitle(for session: HolySession) -> String? {
-        var parts: [String] = [session.displayRuntime.displayName]
+        var parts: [String] = [HolySessionPresentation.runtimeAndModel(for: session)]
         let launchSpec = session.record.launchSpec
 
         if launchSpec.transport.isRemote {
@@ -99,7 +114,7 @@ struct HolySessionDetailView: View {
     private func activeSurface(session: HolySession) -> some View {
         if session.awaitsRemoteObservation {
             HolyGhosttyEmptyStateView(title: "Waiting for remote session",
-                subtitle: session.remoteAttachmentIssue ?? "Holy will reconnect after verifying this session. Run Sync to check again.", symbol: "network")
+                subtitle: session.remoteAttachmentIssue ?? "Holy will reconnect after verifying this session. Open Attach to check again.", symbol: "network")
         } else if let ghosttyApp {
             Ghostty.SurfaceWrapper(surfaceView: session.surfaceView, isSplit: splitSurface)
                 .environmentObject(ghosttyApp)
@@ -231,4 +246,139 @@ struct HolySessionDetailView: View {
             return HolyGhosttyTheme.textTertiary
         }
     }
+}
+
+/// All session surfaces read the existing session model evidence. A launch
+/// preference alone never becomes a claim about the current model.
+@MainActor
+enum HolySessionPresentation {
+    static func modelLabel(for session: HolySession) -> String {
+        inlineModelLabel(for: session) ?? "Model unavailable"
+    }
+
+    static func inlineModelLabel(for session: HolySession) -> String? {
+        guard session.displayRuntime != .shell,
+              let selection = session.modelSelection, selection.runtime == session.displayRuntime else { return nil }
+        return selection.shorthand
+    }
+
+    static func runtimeAndModel(for session: HolySession) -> String {
+        guard session.displayRuntime != .shell else { return session.displayRuntime.displayName }
+        return "\(session.displayRuntime.displayName) · \(modelLabel(for: session))"
+    }
+}
+
+/// The quiet fog tag, Lead indicator, and one-click non-destructive Fresh Lead
+/// pill button.
+struct HolySessionFreshLeadAccessory: View {
+    @ObservedObject var session: HolySession
+    @ObservedObject var coordinator: HolyFreshLeadCoordinator
+    let canOffer: Bool
+    let onFreshLead: () -> Void
+
+    static let freshLeadHelp = "Open a clean Antigravity Lead (gemini-4-carbon, medium) beside this session "
+        + "(keeping this session open so you can close it whenever you want): same repository, host, and tmux "
+        + "server, with zero baton carried over. The new Lead immediately takes focus and warms up over three "
+        + "rounds: code and commits, meaning, and the live war plan."
+
+    var body: some View {
+        let reading = coordinator.reading(for: session.id)
+        let inFog = reading?.level == .fog
+        let warmup = coordinator.warmup(for: session.id)
+        let isBooting = warmup.map { !$0.isFinished } ?? false
+
+        HStack(spacing: 8) {
+            if canOffer, !isBooting {
+                let opening = coordinator.isReplacing(session.id)
+                let pillAccent = inFog ? HolyGhosttyTheme.warning : HolyGhosttyTheme.leadAccent
+                Button {
+                    coordinator.clearError(for: session.id)
+                    onFreshLead()
+                } label: {
+                    Text(opening ? "Opening Lead…" : "Fresh Lead")
+                        .font(.system(size: 10, weight: inFog ? .semibold : .medium))
+                        .foregroundStyle(opening ? HolyGhosttyTheme.textTertiary : pillAccent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule().fill(opening ? HolyGhosttyTheme.bgSurface : pillAccent.opacity(inFog ? 0.14 : 0.10))
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                opening ? Color.white.opacity(0.12) : pillAccent.opacity(inFog ? 0.48 : 0.34),
+                                lineWidth: 1
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(opening)
+                .help(Self.freshLeadHelp)
+            }
+
+            if let warmup, let status = warmup.statusText {
+                let badgeColor = warmup.failure == nil ? HolyGhosttyTheme.leadAccent : HolyGhosttyTheme.warning
+                Text(status)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(badgeColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(badgeColor.opacity(0.12)))
+                    .overlay(Capsule().strokeBorder(badgeColor.opacity(0.34), lineWidth: 0.8))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(Self.warmupHelp(warmup))
+            }
+
+            let tag: String? = if let activeTag = reading?.tagText {
+                activeTag
+            } else if session.isLeadSession {
+                if let tokens = reading?.contextTokens {
+                    "0x compact · \(HolySessionFreshnessReading.thousands(tokens)) ctx"
+                } else {
+                    "0x compact"
+                }
+            } else {
+                nil
+            }
+            if let tag {
+                Text(tag)
+                    .font(.system(size: 10, weight: inFog ? .semibold : .medium))
+                    .foregroundStyle(inFog ? HolyGhosttyTheme.warning : HolyGhosttyTheme.textTertiary)
+                    .lineLimit(1)
+                    .help(reading?.detailText ?? "0 compactions in this conversation; no context size reported yet. Fresh Lead starts a clean conversation beside this session.")
+            }
+
+            if let error = coordinator.error(for: session.id) {
+                Button {
+                    coordinator.clearError(for: session.id)
+                } label: {
+                    Text("Fresh Lead: \(error) ×")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(HolyGhosttyTheme.warning)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 320, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .help(error + " Click to dismiss.")
+            }
+        }
+    }
+
+    static func warmupHelp(_ warmup: HolyFreshLeadWarmup) -> String {
+        var lines: [String] = []
+        if let failure = warmup.failure { lines.append(failure) }
+        if let hold = warmup.hold { lines.append("Held: \(hold)") }
+        if let prompt = warmup.prompts.prompt(round: warmup.round) { lines.append("Round \(warmup.round): \(prompt)") }
+        if let note = warmup.prompts.overrideNote { lines.append(note) }
+        lines += warmup.receipts
+        return lines.joined(separator: "\n")
+    }
+}
+
+struct HolyObservedSessionContent<Content: View>: View {
+    @ObservedObject var session: HolySession
+    @ViewBuilder var content: (HolySession) -> Content
+
+    var body: some View { content(session) }
 }

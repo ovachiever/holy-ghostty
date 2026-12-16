@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import GhosttyKit
 import SwiftUI
 import Testing
 @testable import Ghostty
@@ -10,6 +11,40 @@ import Testing
 /// TEST_RUNNER_HOLY_INDICATOR_RENDER_DIR set, the PNGs are kept there for a
 /// human look.
 struct HolyRosterIndicatorRenderTests {
+    @Test @MainActor func issueStripStaysOneLineAndDismissalsFollowExactSessionAndIssue() {
+        let id = UUID(), other = UUID()
+        let issue = "Metadata could not be sent.\n" + String(repeating: "Long detail. ", count: 40)
+        let view = HolySessionIssueStrip(issue: issue, onDismiss: {})
+        let size = NSHostingController(rootView: view).sizeThatFits(in: CGSize(width: 300, height: 1000))
+        #expect(size.height == 22)
+        #expect(size.width <= 300)
+        var state = HolySessionIssueDismissals()
+        #expect(state.visibleIssue(sessionID: id, issues: [nil, " ", issue]) == issue)
+        state.dismiss(issue, sessionID: id)
+        #expect(state.visibleIssue(sessionID: id, issues: [issue]) == nil)
+        #expect(state.visibleIssue(sessionID: other, issues: [issue]) == issue)
+        #expect(state.visibleIssue(sessionID: id, issues: [issue, "Attachment changed"]) == "Attachment changed")
+        #expect(state.visibleIssue(sessionID: id, issues: [nil, nil, nil]) == nil)
+    }
+
+    @Test @MainActor func sidebarRowNeverGrowsAnInlineIssueParagraph() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let app = try #require(fixture.host.ghostty.app)
+        let session = HolySession(record: .init(launchSpec: .interactiveShell(title: "Worker")),
+            app: app, environment: fixture.viewers.environment)
+        let row = HolyRosterRow(session: session, primaryTitle: "Worker", paneLabel: nil, paneSlot: nil,
+            coordination: .empty, attention: face(.inactive, "circle.fill"), isSelected: true,
+            onSelect: {}, onAssignToPane: { _ in }, isPaneZoomed: false, onTogglePaneZoom: {},
+            onRemoveFromSplit: {}, onBreakSplit: {}, onDuplicate: {}, canReattach: false, onReattach: {},
+            onArchive: {}, canKillTmux: false, onKillTmux: {}, commandHeld: false, pointerInRoster: false,
+            killPending: false, onInstantKill: { _ in }, onRename: { _ in }, onSetNote: { _ in }, onSetFocus: { _ in })
+        let healthy = NSHostingController(rootView: row).sizeThatFits(in: CGSize(width: 240, height: 1000))
+        session.remoteAttachmentIssue = String(repeating: "Attachment failed with a long explanation.\n", count: 20)
+        let unhealthy = NSHostingController(rootView: row).sizeThatFits(in: CGSize(width: 240, height: 1000))
+        #expect(healthy == unhealthy, "issues belong only in the focused terminal strip")
+    }
+
     /// The orb is drawn this many times its roster size so its strokes are
     /// many pixels wide and a shape is unambiguous in the bitmap.
     private static let magnification: CGFloat = 8
@@ -75,7 +110,7 @@ struct HolyRosterIndicatorRenderTests {
             Color.black
             HolyRosterIndicator(
                 attention: attention, commandHeld: false, pointerInRoster: false,
-                killPending: false, sessionTitle: name, onKill: {}
+                killPending: false, sessionTitle: name, onKill: { _ in }
             )
             .scaleEffect(Self.magnification)
         }

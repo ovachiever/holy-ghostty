@@ -22,11 +22,11 @@ struct HolyHostLinkCleanupTests {
         let row = HolyHostLinkCleanupBlock(marker: "cleanup-blocked-fixture", digest: "reviewed-digest",
             host: "studio", pid: "22002", start: "darwin:123:000001", pgid: "22002",
             socket: "holy", state: "live", observed: "matching process")
-        let request = row.unlockOperation(actor: "erik@macbook", reason: "inspected helper")
+        let request = row.unlockOperation(actor: "operator@macbook", reason: "inspected helper")
         #expect(request.isMutation)
         #expect(request.kind == .cleanupUnlock)
         #expect(request.arguments == ["marker": row.marker, "digest": row.digest,
-                                     "actor": "erik@macbook", "reason": "inspected helper"])
+                                     "actor": "operator@macbook", "reason": "inspected helper"])
         for text in ["studio", "22002", "darwin:123:000001", "holy", "matching process"] {
             #expect(row.evidenceDescription.contains(text))
         }

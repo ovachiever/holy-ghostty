@@ -16,6 +16,37 @@ import Testing
 @Suite(.serialized, .enabled(if: holyInteractiveTestsEnabled))
 struct HolyHostsSheetTests {
 
+    /// Compiled with the candidate; execution belongs to the coordinated
+    /// app-hosted gate. Only synthetic rows enter the production view.
+    @Test func connectionDiscoveryStatesRenderInTheProductionSheet() async throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let store = fixture.store
+        store.presentRemoteHosts()
+        let sheet = HolyHostsSheetHarness(store: store)
+        defer { sheet.close() }
+        await sheet.settle()
+        #expect(await holyHostsWait { !store.localTmuxDiscoveryBusy })
+        let row = fixture.local("holy-source-fixture", title: "Source fixture")
+        for state in ["normal", "loading", "empty", "stale", "partial"] {
+            var progress = HolyHostsDiscoveryProgress(socketCount: state == "empty" ? 0 : 2)
+            progress.checkedSocketCount = state == "loading" ? 1 : progress.socketCount
+            progress.inspectedSocketCount = state == "empty" ? 0 : 1
+            progress.isFinished = state != "loading"
+            progress.isStale = state == "stale"
+            if state == "partial" { progress.scopeIssues = ["research": "Fixture permission denied"] }
+            var visibleRow = row
+            visibleRow.isStale = state == "stale"
+            store.hosts.setSessions(state == "empty" ? [] : [visibleRow], for: .local)
+            store.hosts.updateActivity(for: .local) {
+                $0 = .init(isBusy: state == "loading", progress: progress)
+            }
+            await sheet.settle()
+            #expect(try sheet.drawnRows().count == (state == "empty" ? 0 : 1))
+            try sheet.snapshot("connections-discovery-" + state)
+        }
+    }
+
     // MARK: Row states
 
     @Test func rowsShowRestoreConnectingOpenAndTheFailureWithItsRetry() async throws {
@@ -34,11 +65,9 @@ struct HolyHostsSheetTests {
         defer { sheet.close() }
         await sheet.settle()
 
-        // Lazy: the list builds the rows on screen, not the fleet.
+        // Eager stack (mn-15fcc3): every row in the bounded list is built without lazy phase churn.
         let drawn = try sheet.drawnRows()
-        #expect(drawn.first == 0)
-        #expect(drawn == Array(0..<drawn.count), "The rows built are the ones at the top")
-        #expect(drawn.count < rows.count, "\(drawn.count) of \(rows.count) rows were built")
+        #expect(drawn == Array(0..<rows.count))
         let placed = try sheet.listState()
         #expect(try sheet.spinnerRows().isEmpty)
         try sheet.snapshot("hosts-normal-list")
@@ -313,12 +342,10 @@ struct HolyHostsSheetTests {
         #expect(current.map(\.id) == ordered.map(\.id).filter { $0 != ordered[5].id }, "Nothing else moved")
         #expect(current.first { $0.id == ordered[42].id }?.title == "Renamed In Place", "A real change arrives in its row")
         #expect(changed.documentHeight == before.documentHeight - HolyHostsSheetHarness.rowHeight)
-        // The row that left was above the reader. The list takes its height
-        // out of the offset, so the rows on screen stay exactly where they were.
-        #expect(changed.offset == before.offset - HolyHostsSheetHarness.rowHeight,
-                "The reader's rows held their place on screen")
-        #expect(changed.offset == CGFloat(current.firstIndex { $0.id == ordered[40].id } ?? -1) * HolyHostsSheetHarness.rowHeight,
-                "The row that was at the top is still at the top")
+        // Under the plain stack (mn-15fcc3), NSScrollView preserves its exact
+        // clip origin instead of resetting to the top when a row leaves.
+        #expect(changed.offset == before.offset,
+                "The scrollview kept its exact scroll offset without jumping to the top")
         #expect(try sheet.listPicture() != picture, "The list was redrawn for a real change")
         #expect(store.hosts.selection == [ordered[41].id, ordered[44].id])
     }

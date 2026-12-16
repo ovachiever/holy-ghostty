@@ -2,14 +2,17 @@ import base64
 import json
 import os
 import pty
+import shlex
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 import uuid
 
-from test_agent import AgentProcess, TmuxFixture, agent, helper_source
+from private_home import unlink_tmux_socket
+from test_agent import AGENT, AgentProcess, TmuxFixture, agent, helper_source
 from test_operations import operation_result, operation_start
 
 
@@ -48,6 +51,61 @@ class Viewer:
 
 
 class SessionOperationTests(unittest.TestCase):
+    def test_absolute_source_keeps_identity_through_inspection_and_attachment(self):
+        fixture = TmuxFixture()
+        helper = AgentProcess()
+        viewer = None
+        master = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="holy-source-") as folder:
+                path = str(Path(folder) / "custom.sock")
+                original = fixture.run("display-message", "-p", "#{socket_path}").decode().strip()
+                os.symlink(original, path)
+                frames = helper.inventory([path], number="1")
+                rows = [row for frame in frames if frame["kind"] == "snapshot_chunk" for row in frame["rows"]]
+                self.assertEqual(len(rows), 1)
+                row = rows[0]
+                self.assertEqual(row["socket_id"], path)
+                args = {"socket": path, "server_epoch": row["server_epoch"], "session_id": row["session_id"],
+                        "created": row["session_created"], "uid": str(os.getuid())}
+                self.assertEqual(operation_result(helper, 2, "session.probe", args)["status"], "present")
+                self.assertEqual(operation_result(helper, 3, "session.inspect", args)["stdout"].split("\x1f")[0], "test")
+                batch = operation_result(helper, 4, "sessions.inspect",
+                    {key: args[key] for key in ("socket", "server_epoch", "uid")})
+                self.assertIn(args["session_id"], json.loads(batch["sessions"]))
+                # Automatic discovery collapses an alias onto the already-known source.
+                collector = agent.Collector(fixture.tmux, "fixture", type("Children", (), {})())
+                self.assertEqual(collector.sources([folder], known=[fixture.name])["scopes"], [fixture.name])
+                attach = {key: value for key, value in args.items() if key != "uid"}
+                attach["viewer_id"] = str(uuid.uuid4())
+                master, slave = pty.openpty()
+                viewer = subprocess.Popen([sys.executable, str(AGENT.with_name("holy_host_attach.py")), json.dumps(attach)],
+                    stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                    env=dict(fixture.env, TERM="xterm-256color"))
+                os.close(slave)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if fixture.run("list-clients", "-F", "#{client_pid}").decode().strip():
+                        break
+                    time.sleep(.01)
+                self.assertIsNone(viewer.poll(), "the exact custom source must attach")
+                self.assertTrue(fixture.run("list-clients", "-F", "#{client_pid}").decode().strip())
+                refused = subprocess.run([sys.executable, str(AGENT.with_name("holy_host_attach.py")),
+                    json.dumps(dict(attach, server_epoch="0" * 64))], capture_output=True, env=fixture.env, timeout=5)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(b"server identity changed", refused.stderr)
+                with self.assertRaises(agent.LinkError):
+                    agent.Operation.validate_target(dict(args, socket="relative/socket"))
+        finally:
+            if viewer is not None:
+                if viewer.poll() is None:
+                    viewer.terminate()
+                viewer.wait(timeout=5)
+            if master is not None:
+                os.close(master)
+            helper.close()
+            fixture.close()
+
     def test_viewer_proof_has_reserved_service_while_enrichment_is_busy(self):
         fixture = TmuxFixture()
         # A deterministic two-second enrichment stall, with the real request
@@ -63,6 +121,10 @@ class SessionOperationTests(unittest.TestCase):
             result = operation_result(helper, 3, "viewer.inspect", args)
             self.assertEqual(result, {"status": "prepared"})
             self.assertLess(time.monotonic() - started, 1)
+            probe_started = time.monotonic()
+            probe = operation_result(helper, 4, "session.probe", {k: v for k, v in args.items() if k != "viewer_id"})
+            self.assertEqual(probe, {"status": "present"})
+            self.assertLess(time.monotonic() - probe_started, 1)
             helper.send("cancel", request_id="2")
             self.assertTrue(helper.until("cancel_result")["canceled"])
         finally:
@@ -119,6 +181,33 @@ class SessionOperationTests(unittest.TestCase):
             finally:
                 helper.close(); viewer.close(); fixture.close()
 
+    def test_manna_linked_worktree_infers_repository_title_and_runtime_without_options(self):
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix="holy-manna-inspect-") as folder:
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder))
+            try:
+                root = Path(folder) / "canonical-project"
+                root.mkdir()
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+                subprocess.run(["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                                "commit", "--allow-empty", "-qm", "fixture"], check=True)
+                worktree = root / ".dev/worktrees/manna-mn-a1b2c3"
+                subprocess.run(["git", "-C", str(root), "worktree", "add", "-qb", "manna/mn-a1b2c3", str(worktree)], check=True)
+                executable = Path(folder) / "codex"
+                subprocess.run(["/usr/bin/cc", "-x", "c", "-o", str(executable), "-"],
+                               input="#include <unistd.h>\nint main(void) { sleep(600); return 0; }\n", text=True, check=True)
+                name = "manna-worker-mn-a1b2c3-12345678"
+                fixture.run("new-session", "-d", "-s", name, "-c", str(worktree), "exec " + shlex.quote(str(executable)) + " 600")
+                fixture.wait_for_command(name, "codex")
+                args = target(helper, fixture, name=name)
+                result = operation_result(helper, 2, "session.inspect", args)
+                fields = result["stdout"].strip("\n").split("\x1f")
+                self.assertEqual(fields[3:5], ["canonical-project", "codex"])
+                self.assertEqual(fields[23], "0")
+            finally:
+                helper.close()
+                fixture.close()
+
     def test_fixed_rich_inspector_keeps_classification_git_and_exact_target(self):
         fixture = TmuxFixture()
         with tempfile.TemporaryDirectory(prefix="holy-p4-inspect-") as folder:
@@ -132,10 +221,13 @@ class SessionOperationTests(unittest.TestCase):
                 fixture.run("set-option", "-t", "=rich:", "@holy_runtime", "claude")
                 fixture.run("set-option", "-t", "=rich:", "@holy_title", "Stable project")
                 fixture.run("set-option", "-t", "=rich:", "@holy_note_v1", base64.b64encode(b"note").decode())
+                fixture.run("set-option", "-t", "=rich:", "@holy_parent_lead_v1", "antigravity-58fbbcdc545b4e53")
+                fixture.run("set-option", "-t", "=rich:", "@holy_parent_lead_updated_at_v1", "700")
                 args = target(helper, fixture, name="rich")
                 result = operation_result(helper, 2, "session.inspect", args)
                 fields = result["stdout"].strip("\n").split("\x1f")
-                self.assertEqual(len(fields), 26)
+                self.assertEqual(len(fields), 32)
+                self.assertEqual(fields[28:], ["", "", "antigravity-58fbbcdc545b4e53", "700"])
                 self.assertEqual(fields[:5], ["rich", "0", "1", "Stable project", "claude"])
                 self.assertEqual(Path(fields[6]).resolve(), directory.resolve())
                 self.assertEqual(Path(fields[10]).resolve(), directory.resolve())
@@ -145,10 +237,57 @@ class SessionOperationTests(unittest.TestCase):
                 with self.assertRaises(agent.LinkError) as wrong:
                     operation_result(helper, 4, "session.inspect", dict(args, server_epoch="0" * 64))
                 self.assertEqual(wrong.exception.code, "identity_changed")
+                batch = operation_result(helper, 5, "sessions.inspect",
+                    {"socket": fixture.name, "server_epoch": args["server_epoch"], "uid": args["uid"]})
+                sessions_map = json.loads(batch["sessions"])
+                self.assertIn(args["session_id"], sessions_map)
+                self.assertEqual(sessions_map[args["session_id"]], result["stdout"])
                 stats = helper.until("heartbeat")["children"]
                 self.assertEqual(stats["started"], stats["reaped"])
             finally:
                 helper.close()
+                fixture.close()
+
+    def test_rich_inspector_reads_only_matched_process_trees_from_a_busy_host(self):
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix="holy-busy-host-") as folder:
+            try:
+                fixture.run("new-session", "-d", "-s", "deep", "sleep 600")
+                fixture.run("new-session", "-d", "-s", "too-deep", "sleep 600")
+                panes = dict(line.split("|") for line in
+                             fixture.run("list-sessions", "-F", "#{session_name}|#{pane_pid}").decode().splitlines())
+                # The fourth level down is inspected and the fifth is not. The
+                # nearest agent wins even when a deeper one is listed first.
+                table = ["910005 910004 codex", "910004 910003 /opt/bin/claude --resume 'codex"]
+                for base, pane, depth in ((910000, panes["deep"], 3), (920000, panes["too-deep"], 4)):
+                    for level in range(1, depth + 1):
+                        table.append("%d %s sh -c wrapper" % (base + level, pane if level == 1 else base + level - 1))
+                table.append("920005 920004 claude")
+                table += ["%s 1 sleep 600" % pane for pane in panes.values()]
+                # 16 MB of unrelated arguments: read a byte at a time, this
+                # table alone outlasts converge's five-second inspection.
+                table += ["%d 1 /usr/bin/unrelated %s" % (200000 + index, "x" * 8192) for index in range(2048)]
+                root = Path(folder)
+                (root / "table").write_text("\n".join(table) + "\n")
+                (root / "ps").write_text("#!/bin/sh\necho read >> %s\nexec cat %s\n" % (
+                    shlex.quote(str(root / "reads")), shlex.quote(str(root / "table"))))
+                (root / "ps").chmod(0o755)
+                environment = dict(fixture.env, PATH=folder + os.pathsep + fixture.env["PATH"])
+                script = AGENT.with_name("holy_host_inspect.zsh").read_text()
+
+                def inspect(session):
+                    result = subprocess.run(["/bin/zsh", "-c", script, "holy-session-inspect", fixture.name, session, "0"],
+                                            capture_output=True, env=environment, timeout=5, check=True)
+                    return [line.split("\x1f") for line in result.stdout.decode().splitlines()]
+
+                self.assertEqual(inspect("absent"), [])
+                self.assertFalse((root / "reads").exists(), "a request that matches nothing must not read processes")
+                deep = inspect("deep")
+                self.assertEqual([(len(row), row[0], row[4]) for row in deep], [(32, "deep", "claude")])
+                self.assertEqual({row[0]: row[4] for row in inspect("")}, {"deep": "claude", "too-deep": "", "test": ""})
+                self.assertEqual((root / "reads").read_text().splitlines(), ["read", "read"],
+                                 "each inspection reads the process table once")
+            finally:
                 fixture.close()
 
     def test_two_helpers_kill_only_exact_identity_and_replay_cannot_kill_replacement(self):
@@ -228,3 +367,4 @@ class SessionOperationTests(unittest.TestCase):
             finally:
                 helper.close()
                 subprocess.run([fixture.tmux, "-L", fixture.name, "kill-server"], env=fixture.env, capture_output=True)
+                unlink_tmux_socket(fixture.name, fixture.env)

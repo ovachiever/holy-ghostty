@@ -26,11 +26,9 @@ enum HolyRestoreCrashGroupKey: Hashable, Sendable {
     case legacyCluster(anchor: Date)
 }
 
-/// Which section of the sheet a crash's rows live under. `fresh` is the
-/// newest batch (the existing fresh section IS that crash); every earlier
-/// crash is an `older` group. Lineage ticks speak in these ids so the
-/// dual-membership flip Erik reserved stays a render change: the membership
-/// map already names every section a source session appears in.
+/// Crash sections use the newest batch as fresh and earlier crashes as older groups. The
+/// membership map names every section containing each source session, so lineage and dual-
+/// membership rendering use the same identities.
 enum HolyRestoreCrashSectionID: Hashable, Sendable {
     case fresh
     case older(HolyRestoreCrashGroupKey)

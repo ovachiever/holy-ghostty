@@ -95,6 +95,11 @@ private final class FakeTmux: HolyRestoreTmuxControlling, @unchecked Sendable {
         liveSessionNames.insert(sessionName)
     }
 
+    func observeRecovery(spec: HolySessionLaunchSpec, attempt: HolyRestoreAttempt) async -> HolyRestoreObservation {
+        // Explicit orchestration fixture. Production never derives confirmation from liveness.
+        .init(outcome: .confirmed, reason: "Scripted exact native confirmation")
+    }
+
     func createCount(forSessionName sessionName: String) -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -203,8 +208,26 @@ private final class FakeAdapter: HolyRestoreWorkspaceAdapting {
     var rosterTmuxSessionNames: Set<String> = []
     private(set) var persistedSpecsByArchiveID: [UUID: [HolySessionLaunchSpec]] = [:]
     private(set) var attachedArchiveIDs: [UUID] = []
+    private(set) var attachedSpecsByArchiveID: [UUID: HolySessionLaunchSpec] = [:]
     private(set) var deletedArchiveIDs: [UUID] = []
     var attachSucceeds = true
+    var siblingLaunchSucceeds = true
+    var siblingSpecs: [HolySessionLaunchSpec] = []
+    var claimedConversationIDs: Set<String> = []
+    var failedSiblingIDs: Set<String> = []
+    var runs: [HolyRestoreRunRecord] = []
+
+    func recordRestoreRun(_ run: HolyRestoreRunRecord) { runs.append(run) }
+
+    func rosterOwnsConversation(_ id: String, spec: HolySessionLaunchSpec) -> Bool {
+        claimedConversationIDs.contains(id) || siblingSpecs.contains { $0.providerSessionID == id }
+    }
+
+    func launchSibling(_ spec: HolySessionLaunchSpec) -> UUID? {
+        guard siblingLaunchSucceeds, !failedSiblingIDs.contains(spec.providerSessionID ?? "") else { return nil }
+        siblingSpecs.append(spec)
+        return UUID()
+    }
 
     init(archives: [HolyArchivedSession]) {
         self.archives = archives
@@ -235,6 +258,7 @@ private final class FakeAdapter: HolyRestoreWorkspaceAdapting {
     func attachRestoredArchive(archiveID: UUID, launchSpec: HolySessionLaunchSpec) -> Bool {
         guard attachSucceeds else { return false }
         attachedArchiveIDs.append(archiveID)
+        attachedSpecsByArchiveID[archiveID] = launchSpec
         return true
     }
 
@@ -248,9 +272,249 @@ private final class FakeAdapter: HolyRestoreWorkspaceAdapting {
 
 @MainActor
 struct HolyRestoreEngineTests {
+    @Test func bothChoicesKeepPrimaryIdentityAndLaunchFreshSiblingOnlyOnRestore() async throws {
+        var archive = archived()
+        archive.record.launchSpec.note = "Primary note"
+        archive.record.launchSpec.isFocused = true
+        let (engine, adapter, tmux) = makeEngine(archives: [archive], resolver: FakeBatchResolver(
+            candidatesByCwd: ["/tmp/lane-a": [candidate("primary"), candidate("sibling")]]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(engine.pickCandidates(rowID: archive.id, candidateIDs: ["primary", "sibling"]))
+        #expect(tmux.createdSpecs.isEmpty)
+        #expect(adapter.siblingSpecs.isEmpty)
+        await engine.runPreflight()
+        #expect(engine.rows.first?.selectedCandidateIDs == ["primary", "sibling"])
+        await engine.restoreSelected()
+        #expect(adapter.attachedArchiveIDs == [archive.id])
+        #expect(adapter.attachedSpecsByArchiveID[archive.id]?.note == "Primary note")
+        #expect(adapter.attachedSpecsByArchiveID[archive.id]?.isFocused == true)
+        let sibling = try #require(adapter.siblingSpecs.first)
+        #expect(sibling.command == "'claude' '--resume' 'sibling'")
+        #expect(sibling.workingDirectory == "/tmp/lane-a")
+        #expect(sibling.note == nil && sibling.isFocused == nil)
+        #expect(sibling.initialInput == nil && sibling.tmux?.sessionName == nil)
+        #expect(sibling.title != archive.title)
+        await engine.retry(rowID: archive.id)
+        #expect(adapter.siblingSpecs.count == 1)
+        #expect(tmux.createdSpecs.count == 1)
+    }
+
+    @Test func multiChoiceReservesEveryConversationAndRejectsInvalidSelectionAtomically() async throws {
+        let first = archived(sessionName: "first"), second = archived(sessionName: "second")
+        let (engine, adapter, _) = makeEngine(archives: [first, second], resolver: FakeBatchResolver(
+            candidatesByCwd: ["/tmp/lane-a": [candidate("a"), candidate("b"), candidate("c")]]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        for invalid in [[], ["a", "a"], ["a", "unknown"], ["a", "$(unsafe)"]] {
+            #expect(!engine.pickCandidates(rowID: first.id, candidateIDs: invalid))
+            #expect(engine.rows.first?.selectedCandidateIDs.isEmpty == true)
+        }
+        #expect(engine.pickCandidates(rowID: first.id, candidateIDs: ["a", "b"]))
+        #expect(engine.availableCandidates(rowID: second.id).map(\.id) == ["c"])
+        #expect(!engine.pickCandidates(rowID: second.id, candidateIDs: ["c", "b"]))
+        adapter.claimedConversationIDs.insert("c")
+        #expect(engine.availableCandidates(rowID: second.id).isEmpty)
+        #expect(!engine.pickCandidates(rowID: second.id, candidateIDs: ["c"]))
+        // Changing the unlaunched choice releases only the removed candidate.
+        #expect(engine.pickCandidates(rowID: first.id, candidateIDs: ["b"]))
+        #expect(engine.availableCandidates(rowID: second.id).map(\.id) == ["a"])
+    }
+
+    @Test func failedPrimaryBlocksSiblingsAndFailedSiblingRemainsRetryable() async throws {
+        let archive = archived()
+        let (engine, adapter, tmux) = makeEngine(archives: [archive], resolver: FakeBatchResolver(
+            candidatesByCwd: ["/tmp/lane-a": [candidate("a"), candidate("b")]]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(engine.pickCandidates(rowID: archive.id, candidateIDs: ["a", "b"]))
+        adapter.attachSucceeds = false
+        await engine.restoreSelected()
+        #expect(adapter.siblingSpecs.isEmpty)
+        adapter.attachSucceeds = true
+        adapter.siblingLaunchSucceeds = false
+        await engine.retry(rowID: archive.id)
+        #expect(engine.rows.first?.siblingLaunchError != nil)
+        #expect(engine.rows.first?.launchedSiblings.isEmpty == true)
+        adapter.siblingLaunchSucceeds = true
+        await engine.retry(rowID: archive.id)
+        #expect(adapter.siblingSpecs.count == 1)
+        #expect(engine.rows.first?.siblingLaunchError == nil)
+        #expect(tmux.createdSpecs.count == 1)
+    }
+
+    @Test func partialSiblingFailureSurvivesReopeningAndRetriesOnlyRemainingChoice() async throws {
+        let archive = archived()
+        let (engine, adapter, _) = makeEngine(archives: [archive], resolver: FakeBatchResolver(
+            candidatesByCwd: ["/tmp/lane-a": [candidate("a"), candidate("b"), candidate("c")]]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(engine.pickCandidates(rowID: archive.id, candidateIDs: ["a", "b", "c"]))
+        adapter.failedSiblingIDs = ["c"]
+        await engine.restoreSelected()
+        #expect(adapter.siblingSpecs.map(\.providerSessionID) == ["b"])
+        #expect(adapter.runs.last?.failedCount == 1)
+        adapter.archives = [] // Production readoption removes the primary archive.
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(engine.rows.count == 1)
+        adapter.failedSiblingIDs = []
+        await engine.restoreSelected()
+        #expect(adapter.siblingSpecs.map(\.providerSessionID) == ["b", "c"])
+        #expect(engine.selectedCount == 0)
+        #expect(adapter.runs.last?.failedCount == 0)
+    }
+
+    @Test func conversationClaimedAfterPickingPreventsDispatch() async {
+        let archive = archived()
+        let (engine, adapter, tmux) = makeEngine(archives: [archive], resolver: FakeBatchResolver(
+            candidatesByCwd: ["/tmp/lane-a": [candidate("a"), candidate("b")]]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(engine.pickCandidates(rowID: archive.id, candidateIDs: ["a", "b"]))
+        adapter.claimedConversationIDs = ["a"]
+        await engine.restoreSelected()
+        #expect(tmux.createdSpecs.isEmpty)
+        #expect(adapter.siblingSpecs.isEmpty)
+        #expect(adapter.runs.last?.failedCount == 1)
+    }
+
+    @Test func antigravityRestoresOnlyItsUniqueRecordedNativeConversation() async throws {
+        let id = "67cd735b-91cb-4931-ad5b-f58e28774933"
+        var lane = archived(runtime: .antigravity, command: "agy")
+        lane.record.harnessSessionID = id
+        let resolver = FakeBatchResolver(candidatesByCwd: ["/tmp/lane-a": [candidate("wrong-claude")]])
+        let (engine, _, tmux) = makeEngine(archives: [lane], resolver: resolver)
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(resolver.calls.isEmpty)
+        #expect((try #require(engine.rows.first)).state == .exactResume(providerSessionID: id))
+        await engine.restoreAll()
+        #expect(tmux.createdSpecs.compactMap(\.command) == ["'agy' '--conversation' '\(id)'"])
+        #expect(tmux.createdSpecs.first?.runtime == .antigravity)
+    }
+
+    @Test func duplicateAntigravityIdentityBlocksAndMissingIdentityConsultsHistory() async throws {
+        let id = "67cd735b-91cb-4931-ad5b-f58e28774933"
+        var first = archived(runtime: .antigravity, command: "agy", sessionName: "first")
+        first.record.harnessSessionID = id
+        var second = archived(runtime: .antigravity, command: "agy", sessionName: "second")
+        second.record.harnessSessionID = id
+        let missing = archived(runtime: .antigravity, command: "agy", sessionName: "missing")
+        let resolver = FakeBatchResolver()
+        let (engine, _, tmux) = makeEngine(archives: [first, second, missing], resolver: resolver)
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(resolver.calls.count == 1)
+        #expect(resolver.calls.first?.map(\.harness) == ["antigravity"])
+        for row in engine.rows where row.archived.id != missing.id {
+            guard case .blocked = row.state else { Issue.record("Duplicate identity must block"); continue }
+        }
+        #expect(engine.rows.first { $0.archived.id == missing.id }?.state == .missingHistory)
+        await engine.restoreAll()
+        #expect(tmux.createdSpecs.isEmpty)
+    }
+
+    @Test func localAntigravityHistoryResolvesBeforeIndexingAndExcludesChildren() async throws {
+        let fixture = try NativeHistoryFixture()
+        defer { fixture.remove() }
+        let rootID = "00000000-0000-4000-8000-000000000001"
+        let childID = "00000000-0000-4000-8000-000000000002"
+        let malformedChildID = "00000000-0000-4000-8000-000000000003"
+        let whitespaceChildID = "00000000-0000-4000-8000-000000000004"
+        let unrelatedID = "00000000-0000-4000-8000-000000000005"
+        try fixture.add(rootID)
+        try fixture.add(childID, parentID: rootID)
+        try fixture.add(malformedChildID, parentID: "malformed-parent")
+        try fixture.add(whitespaceChildID, parentID: " ")
+        // An invalid backing store in another workspace must never be opened.
+        try fixture.add(unrelatedID, backingID: "wrong-cascade", workspace: fixture.root.appendingPathComponent("Other"))
+        let databaseURL = fixture.root.appendingPathComponent("restore.db")
+        let resolver = HolyArchiveRestoreResolver(databaseURL: databaseURL,
+            registry: .init(providers: [fixture.provider]))
+        let near = try #require(HolyArchiveDate.parse("2026-11-23T17:25:57Z"))
+        let lane = archived(runtime: .antigravity, workingDirectory: fixture.project.path,
+            command: "agy", lastActivityAt: near)
+        #expect(lane.record.effectiveHarnessSessionID == nil)
+        let (engine, adapter, tmux) = makeEngine(archives: [lane], resolver: resolver,
+            environment: FakeEnvironment(existingDirectories: [fixture.project.path], availableExecutables: ["agy"]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        let row = try #require(engine.rows.first)
+        guard case .exactResume(providerSessionID: rootID) = row.state else {
+            Issue.record("A sole unclaimed root candidate must resolve under the current Restore assignment law")
+            return
+        }
+        let repository = try HolyArchiveRepository(databaseURL: databaseURL)
+        let candidates = try repository.resolveCandidates(projectPath: fixture.project.path, harness: .antigravity, near: near)
+        #expect(candidates.map(\.id) == [rootID])
+        #expect(candidates.first?.resumeCommand == "'agy' '--conversation' '\(rootID)'")
+        #expect(try repository.session(id: childID)?.isChild == true)
+        #expect(try repository.session(id: malformedChildID)?.isChild == true)
+        #expect(try repository.session(id: whitespaceChildID)?.isChild == true)
+        #expect(try repository.session(id: unrelatedID) == nil)
+        await engine.restoreAll()
+        let spec = try #require(tmux.createdSpecs.first)
+        #expect(spec.runtime == .antigravity)
+        #expect(spec.providerSessionID == rootID)
+        #expect(spec.command == "'agy' '--conversation' '\(rootID)'")
+        #expect(spec.initialInput == nil)
+        #expect(adapter.attachedSpecsByArchiveID[lane.id]?.providerSessionID == rootID)
+    }
+
+    @Test(arguments: [120, 121])
+    func antigravityTimestampCollisionsPreserveTheAmbiguityBoundary(distance: Int) async throws {
+        let fixture = try NativeHistoryFixture()
+        defer { fixture.remove() }
+        let firstID = "00000000-0000-4000-8000-000000000001"
+        let secondID = "00000000-0000-4000-8000-000000000002"
+        let near = try #require(HolyArchiveDate.parse("2026-11-23T17:25:57Z"))
+        try fixture.add(firstID, modifiedAt: near.ISO8601Format())
+        try fixture.add(secondID, modifiedAt: near.addingTimeInterval(TimeInterval(distance)).ISO8601Format())
+        let resolver = HolyArchiveRestoreResolver(databaseURL: fixture.root.appendingPathComponent("restore.db"),
+            registry: .init(providers: [fixture.provider]))
+        let lane = archived(runtime: .antigravity, workingDirectory: fixture.project.path,
+            command: "agy", lastActivityAt: near)
+        let (engine, _, tmux) = makeEngine(archives: [lane], resolver: resolver,
+            environment: FakeEnvironment(existingDirectories: [fixture.project.path], availableExecutables: ["agy"]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        guard case let .ambiguous(candidates) = engine.rows.first?.state else {
+            Issue.record("Timestamp proximity must not silently select a root conversation")
+            return
+        }
+        #expect(candidates.map(\.id) == [firstID, secondID])
+        let outcome = await resolver.resolve(.init(workingDirectory: fixture.project.path,
+            harness: "antigravity", nearUnixSeconds: Int(near.timeIntervalSince1970)))
+        guard case let .resolved(resolution) = outcome else {
+            Issue.record("Expected native Antigravity resolution")
+            return
+        }
+        #expect(resolution.confidence == (distance == 120 ? .ambiguous : .exact))
+        #expect(resolution.providerSessionID == (distance == 120 ? nil : firstID))
+        await engine.restoreAll()
+        #expect(tmux.createdSpecs.isEmpty)
+    }
+
+    @Test func remoteAntigravityWithoutIdentityNeverSearchesLocalHistory() async throws {
+        var lane = archived(runtime: .antigravity, command: "agy")
+        lane.record.launchSpec.transport = .init(kind: .ssh, sshDestination: "fixture-studio")
+        let resolver = FakeBatchResolver()
+        let (engine, _, tmux) = makeEngine(archives: [lane], resolver: resolver)
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(resolver.calls.isEmpty)
+        guard case .blocked = engine.rows.first?.state else {
+            Issue.record("A remote row must not consult local history")
+            return
+        }
+        await engine.restoreAll()
+        #expect(tmux.createdSpecs.isEmpty)
+    }
+
     private static let coldBootReason = "Saved layout — the holy tmux server was not running at launch."
     /// The default archive last-activity instant, unix seconds.
-    private static let lastActivity = 1_785_261_280
+    nonisolated private static let lastActivity = 1_785_261_280
 
     private func archived(
         title: String = "Lane",
@@ -295,7 +559,7 @@ struct HolyRestoreEngineTests {
 
     private func makeEngine(
         archives: [HolyArchivedSession],
-        resolver: FakeBatchResolver,
+        resolver: any HolyRestoreBatchResolving,
         tmux: FakeTmux = FakeTmux(),
         environment: FakeEnvironment? = nil
     ) -> (HolyRestoreEngine, FakeAdapter, FakeTmux) {
@@ -305,7 +569,7 @@ struct HolyRestoreEngineTests {
             tmux: tmux,
             environment: environment ?? FakeEnvironment(
                 existingDirectories: ["/tmp/lane-a", "/tmp/lane-b"],
-                availableExecutables: ["claude", "codex", "opencode"]
+                availableExecutables: ["claude", "codex", "opencode", "agy"]
             ),
             adapter: adapter
         )
@@ -321,9 +585,18 @@ struct HolyRestoreEngineTests {
         })
     }
 
+    /// Launch-oriented tests model the user's explicit picker action.
+    private func selectFirstSuggestions(_ engine: HolyRestoreEngine) {
+        for row in engine.rows {
+            if case let .ambiguous(candidates) = row.state, let first = candidates.first {
+                engine.pickCandidates(rowID: row.id, candidateIDs: [first.id])
+            }
+        }
+    }
+
     // MARK: - Plan + preflight
 
-    @Test func preflightMapsADecisiveAssignmentToExactResumeRow() async throws {
+    @Test func preflightAssignsTheSoleUnclaimedCandidate() async throws {
         let resolver = FakeBatchResolver(candidatesByCwd: ["/tmp/lane-a": [candidate("aaa-111")]])
         let (engine, _, _) = makeEngine(archives: [archived()], resolver: resolver)
 
@@ -414,6 +687,7 @@ struct HolyRestoreEngineTests {
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
         await engine.restoreAll()
 
         // The server PATH is the pane's PATH, so the bare name resolves there.
@@ -431,17 +705,16 @@ struct HolyRestoreEngineTests {
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
         await engine.restoreAll()
 
         #expect(tmux.createdSpecs.compactMap(\.command) == ["'claude' '--resume' 'aaa-111'"])
     }
 
     @Test func anExecutableFoundOnlyInAToolDirectoryIsPinnedIntoTheRestoredCommand() async throws {
-        // Erik's field failure, end to end: codex is absent from the tmux
-        // server's PATH and lives under nvm. The row must still restore, and
-        // the command must carry the absolute path — a bare `codex` would die
-        // in the pane with "command not found" after a green preflight.
-        let codexPath = "/Users/erik/.nvm/versions/node/v22.16.0/bin/codex"
+        // Exercise restore end to end when the runtime is absent from the tmux server PATH.
+        // The resolved absolute executable must reach the launch command.
+        let codexPath = "/Users/operator/.nvm/versions/node/v22.16.0/bin/codex"
         let resolver = FakeBatchResolver(candidatesByCwd: ["/tmp/lane-b": [candidate("ccc-333")]])
         let tmux = FakeTmux()
         tmux.serverGlobalPathValue = "/opt/homebrew/bin:/usr/bin:/bin"
@@ -463,6 +736,7 @@ struct HolyRestoreEngineTests {
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
 
         #expect(try row(engine, sessionName: "holy-codex").state
             == .exactResume(providerSessionID: "ccc-333"))
@@ -511,7 +785,7 @@ struct HolyRestoreEngineTests {
     @Test func anUnreachableServerFallsThroughInsteadOfBlocking() async throws {
         // No server running yet (a cold boot restores before anything exists).
         // A nil server PATH is a fall-through, never a verdict.
-        let codexPath = "/Users/erik/.nvm/versions/node/v22.16.0/bin/codex"
+        let codexPath = "/Users/operator/.nvm/versions/node/v22.16.0/bin/codex"
         let resolver = FakeBatchResolver(candidatesByCwd: ["/tmp/lane-b": [candidate("ccc-333")]])
         let tmux = FakeTmux()
         tmux.serverGlobalPathValue = nil
@@ -534,6 +808,7 @@ struct HolyRestoreEngineTests {
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
 
         #expect(environment.serverPathObservations == [nil])
         #expect(try row(engine, sessionName: "holy-codex").state
@@ -600,7 +875,7 @@ struct HolyRestoreEngineTests {
         }
     }
 
-    @Test func rosterOwnedHolySessionIsAlreadyRestored() async throws {
+    @Test func rosterMembershipAloneDoesNotProveTheTargetSurvived() async throws {
         let archive = archived()
         let resolver = FakeBatchResolver()
         let (engine, adapter, _) = makeEngine(archives: [archive], resolver: resolver)
@@ -609,21 +884,21 @@ struct HolyRestoreEngineTests {
         engine.buildPlan()
         await engine.runPreflight()
 
-        #expect((try #require(engine.rows.first)).state == .alreadyRestored)
-        #expect(resolver.calls.isEmpty)
+        #expect((try #require(engine.rows.first)).state == .missingHistory)
+        #expect(resolver.calls.count == 1)
     }
 
     // MARK: - Assignment uniqueness (the e3565698 field failure)
 
-    @Test func eriksSameCwdSwarmNeverRestoresTheSameConversationTwice_e3565698() async throws {
+    @Test func operatorSameCwdSwarmNeverRestoresTheSameConversationTwice_e3565698() async throws {
         // Field failure 2026-08-06: holy-shell-12 and holy-shell-9, both in
-        // /Users/erik/Custom-Coding, were each resolved independently to the
+        // /Users/operator/Custom-Coding, were each resolved independently to the
         // nearest end timestamp in that cwd — and BOTH "restored"
         // conversation e3565698…. Global unique assignment makes the
         // collision impossible by construction: each row pairs with the
         // conversation hugging its own last activity, and no id is spent
         // twice.
-        let cwd = "/Users/erik/Custom-Coding"
+        let cwd = "/Users/operator/Custom-Coding"
         let lane12 = archived(
             title: "holy-shell-12",
             workingDirectory: cwd,
@@ -651,6 +926,10 @@ struct HolyRestoreEngineTests {
 
         engine.buildPlan()
         await engine.runPreflight()
+        await engine.restoreAll()
+        #expect(tmux.createdSpecs.isEmpty)
+        engine.pickCandidates(rowID: lane12.id, candidateIDs: ["e3565698-repro"])
+        engine.pickCandidates(rowID: lane9.id, candidateIDs: ["41d7e2aa-sibling"])
 
         #expect(try row(engine, sessionName: "holy-shell-12").state
             == .exactResume(providerSessionID: "e3565698-repro"))
@@ -664,7 +943,7 @@ struct HolyRestoreEngineTests {
         #expect(Set(commands).count == 2, "Two rows restored the same conversation: \(commands)")
     }
 
-    @Test func codexRebootRowsWithoutIdentityUseConfidenceOracle() async throws {
+    @Test func codexRebootRowsWithoutIdentityResumeTheSoleUnclaimedHistoryCandidate() async throws {
         let lane = archived(runtime: .codex, command: "codex", createIfMissing: false)
         #expect(lane.record.harnessSessionID == nil)
         let resolver = FakeBatchResolver(candidatesByCwd: ["/tmp/lane-a": [
@@ -699,9 +978,7 @@ struct HolyRestoreEngineTests {
         #expect(engine.rows.count == 2)
         // Missing history's explicit fallback is an empty shell; it must
         // never launch a provider or spend an ambiguous conversation.
-        #expect(tmux.createdSpecs.count == 1)
-        #expect(tmux.createdSpecs.first?.runtime == .shell)
-        #expect(tmux.createdSpecs.first?.command == nil)
+        #expect(tmux.createdSpecs.isEmpty)
     }
 
     @Test func storedCodexIdentityWinsOverNearestArchiveConversation() async throws {
@@ -767,7 +1044,7 @@ struct HolyRestoreEngineTests {
         #expect(resolver.calls == [[.init(cwd: "/tmp/lane-a", harness: "claude", near: Self.lastActivity)]])
     }
 
-    @Test func duplicateStoredIDsGrantTheFirstRowAndResolveTheSecond() async throws {
+    @Test func duplicateStoredIDsBlockBothRows() async throws {
         // Two archives claiming one conversation is a capture pathology, not
         // a license to resume it twice. Sheet order arbitrates: the first
         // row keeps the identity, the second falls back to the resolver.
@@ -784,10 +1061,10 @@ struct HolyRestoreEngineTests {
         engine.buildPlan()
         await engine.runPreflight()
 
-        #expect(try row(engine, sessionName: "holy-dup-1").state
-            == .exactResume(providerSessionID: "dup-conv"))
-        #expect(try row(engine, sessionName: "holy-dup-2").state
-            == .exactResume(providerSessionID: "fallback-conv"))
+        #expect(resolver.calls.isEmpty)
+        for row in engine.rows {
+            guard case .blocked = row.state else { Issue.record("Duplicate saved identities must both block"); continue }
+        }
     }
 
     @Test func nearTieCandidatesLeftUnclaimedDemoteToThePicker() async throws {
@@ -841,19 +1118,19 @@ struct HolyRestoreEngineTests {
             return
         }
 
-        engine.pickCandidate(rowID: first.id, candidateID: "bb-pick")
+        engine.pickCandidates(rowID: first.id, candidateIDs: ["bb-pick"])
         #expect(try row(engine, sessionName: "holy-amb-1").state
             == .exactResume(providerSessionID: "bb-pick"))
 
         // The same conversation cannot be picked into a second row.
-        engine.pickCandidate(rowID: second.id, candidateID: "bb-pick")
+        engine.pickCandidates(rowID: second.id, candidateIDs: ["bb-pick"])
         guard case .ambiguous = (try row(engine, sessionName: "holy-amb-2")).state else {
             Issue.record("Expected the second row to stay ambiguous after a duplicate pick")
             return
         }
 
         // A different candidate remains pickable.
-        engine.pickCandidate(rowID: second.id, candidateID: "cc-pick")
+        engine.pickCandidates(rowID: second.id, candidateIDs: ["cc-pick"])
         #expect(try row(engine, sessionName: "holy-amb-2").state
             == .exactResume(providerSessionID: "cc-pick"))
     }
@@ -967,7 +1244,7 @@ struct HolyRestoreEngineTests {
         await engine.restoreSelected()
 
         #expect(tmux.createCount(forSessionName: "holy-shell-fast") == 1)
-        #expect(try row(engine, sessionName: "holy-shell-fast").phase == .restored(attached: true))
+        #expect(try row(engine, sessionName: "holy-shell-fast").phase == .shellRecreated(attached: true))
         // The provider row was skipped honestly, not restored blind.
         #expect(tmux.createCount(forSessionName: "holy-lane-claude-11111111") == 0)
 
@@ -979,22 +1256,26 @@ struct HolyRestoreEngineTests {
 
     // MARK: - Restore execution
 
-    @Test func restoreCreatesDetachedSessionWithExactResumeCommand() async throws {
+    @Test func restoreCreatesAndAdoptsSessionWithExactResumeCommand() async throws {
         let resolver = FakeBatchResolver(candidatesByCwd: ["/tmp/lane-a": [candidate("aaa-111")]])
         let (engine, adapter, tmux) = makeEngine(archives: [archived()], resolver: resolver)
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
         await engine.restoreAll()
 
         #expect(tmux.createdSpecs.count == 1)
-        let spec = tmux.createdSpecs[0]
+        let spec = try #require(tmux.createdSpecs.first)
         #expect(spec.command == "'claude' '--resume' 'aaa-111'")
         #expect(spec.initialInput == nil)
-        #expect((try #require(engine.rows.first)).phase == .restored(attached: false))
-        #expect(adapter.attachedArchiveIDs.isEmpty)
-        let persisted = adapter.persistedSpecsByArchiveID[(try #require(engine.rows.first)).id]?.last
-        #expect(persisted?.command == "'claude' '--resume' 'aaa-111'")
+        let row = try #require(engine.rows.first)
+        #expect(row.phase == .restored(attached: true))
+        #expect(adapter.attachedArchiveIDs == [row.id])
+        let adopted = try #require(adapter.attachedSpecsByArchiveID[row.id])
+        #expect(adopted.command == "'claude' '--resume' 'aaa-111'")
+        #expect(adopted.providerSessionID == "aaa-111")
+        #expect(adopted.tmux?.createIfMissing == false)
     }
 
     @Test func adoptedAttachOnlyArchiveStillPlansACreateSpec() async throws {
@@ -1011,11 +1292,12 @@ struct HolyRestoreEngineTests {
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
         await engine.restoreAll()
 
         #expect(tmux.createdSpecs.count == 1)
-        #expect(tmux.createdSpecs[0].tmux?.createIfMissing == true)
-        #expect((try #require(engine.rows.first)).phase == .restored(attached: false))
+        #expect((try #require(tmux.createdSpecs.first)).tmux?.createIfMissing == true)
+        #expect((try #require(engine.rows.first)).phase == .restored(attached: true))
     }
 
     @Test func restoreNeverReResolvesAfterLaunching() async throws {
@@ -1027,6 +1309,7 @@ struct HolyRestoreEngineTests {
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
         #expect(resolver.calls.count == 1)
 
         await engine.restoreSelected()
@@ -1041,6 +1324,7 @@ struct HolyRestoreEngineTests {
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
         await engine.restoreSelected()
 
         #expect((try #require(engine.rows.first)).phase == .restored(attached: true))
@@ -1049,17 +1333,19 @@ struct HolyRestoreEngineTests {
 
     @Test func retryAdoptsTheAlreadyLiveSessionInsteadOfDuplicating() async throws {
         let resolver = FakeBatchResolver(candidatesByCwd: ["/tmp/lane-a": [candidate("aaa-111")]])
-        let (engine, _, tmux) = makeEngine(archives: [archived()], resolver: resolver)
+        let (engine, adapter, tmux) = makeEngine(archives: [archived()], resolver: resolver)
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
         await engine.restoreAll()
         #expect(tmux.createCount(forSessionName: "holy-lane-claude-11111111") == 1)
 
         await engine.restoreAll()
 
         #expect(tmux.createCount(forSessionName: "holy-lane-claude-11111111") == 1)
-        #expect((try #require(engine.rows.first)).phase == .restored(attached: false))
+        #expect((try #require(engine.rows.first)).phase == .restored(attached: true))
+        #expect(adapter.attachedArchiveIDs.count == 1)
     }
 
     @Test func liveSessionAtRestoreTimeIsAdoptedNotRecreated() async throws {
@@ -1081,7 +1367,7 @@ struct HolyRestoreEngineTests {
         await engine.restoreSelected()
 
         #expect(tmux.createdSpecs.isEmpty)
-        #expect((try #require(engine.rows.first)).phase == .restored(attached: true))
+        #expect((try #require(engine.rows.first)).phase == .existingAttached(attached: true))
         #expect(adapter.attachedArchiveIDs == [(try #require(engine.rows.first)).id])
     }
 
@@ -1113,12 +1399,13 @@ struct HolyRestoreEngineTests {
 
         engine.buildPlan()
         await engine.runPreflight()
+        selectFirstSuggestions(engine)
         await engine.restoreAll()
 
         #expect(resolver.calls.count == 1)
         #expect(tmux.createdSpecs.count == 10)
         #expect(tmux.maxObservedConcurrentCreates <= HolyRestoreEngine.maxConcurrentRestores)
-        #expect(engine.rows.allSatisfy { $0.phase == .restored(attached: false) })
+        #expect(engine.rows.allSatisfy { $0.phase == .restored(attached: true) })
     }
 
     // MARK: - Ambiguity and honest non-resumes
@@ -1135,12 +1422,12 @@ struct HolyRestoreEngineTests {
         await engine.restoreAll()
         #expect(tmux.createdSpecs.isEmpty)
 
-        engine.pickCandidate(rowID: (try #require(engine.rows.first)).id, candidateID: "bbb")
+        engine.pickCandidates(rowID: (try #require(engine.rows.first)).id, candidateIDs: ["bbb"])
         #expect((try #require(engine.rows.first)).state == .exactResume(providerSessionID: "bbb"))
 
         await engine.restoreAll()
         #expect(tmux.createdSpecs.count == 1)
-        #expect(tmux.createdSpecs[0].command == "'claude' '--resume' 'bbb'")
+        #expect((try #require(tmux.createdSpecs.first)).command == "'claude' '--resume' 'bbb'")
     }
 
     @Test func missingHistoryRecreatesAnHonestShellNeverAFreshConversation() async throws {
@@ -1151,12 +1438,14 @@ struct HolyRestoreEngineTests {
         await engine.runPreflight()
         #expect((try #require(engine.rows.first)).state == .missingHistory)
         await engine.restoreAll()
+        #expect(tmux.createdSpecs.isEmpty)
+        await engine.recreateShell(rowID: try #require(engine.rows.first?.id))
 
         #expect(tmux.createdSpecs.count == 1)
-        let spec = tmux.createdSpecs[0]
+        let spec = try #require(tmux.createdSpecs.first)
         #expect(spec.runtime == .shell)
         #expect(spec.command == nil)
-        #expect((try #require(engine.rows.first)).phase == .restored(attached: false))
+        #expect((try #require(engine.rows.first)).phase == .shellRecreated(attached: true))
     }
 
     @Test func shellRowsRecreateTheExplicitCommandOnlyWithoutTheResolver() async throws {
@@ -1172,8 +1461,8 @@ struct HolyRestoreEngineTests {
         await engine.restoreAll()
 
         #expect(tmux.createdSpecs.count == 1)
-        #expect(tmux.createdSpecs[0].command == "htop")
-        #expect(tmux.createdSpecs[0].initialInput == nil)
+        #expect((try #require(tmux.createdSpecs.first)).command == "htop")
+        #expect((try #require(tmux.createdSpecs.first)).initialInput == nil)
         #expect(resolver.calls.isEmpty)
     }
 }

@@ -74,8 +74,10 @@ enum HolyArchivePresentation {
         switch harness {
         case .claudeCode: "active"
         case .codex: "decision"
+        case .antigravity: "ready"
         case .droid: "ready"
         case .opencode: "dream"
+        case .shoggoth: "dream"
         case .cursor: "muted"
         }
     }
@@ -84,9 +86,11 @@ enum HolyArchivePresentation {
         switch harness {
         case .claudeCode: "claude"
         case .codex: "codex"
+        case .antigravity: "agy"
         case .droid: "droid"
         case .cursor: "cursor"
         case .opencode: "opencode"
+        case .shoggoth: "shoggoth"
         }
     }
 
@@ -98,7 +102,11 @@ enum HolyArchivePresentation {
 
     static func sourceDetail(for session: HolyArchiveSession) -> String {
         let source = session.archiveSource
-        guard source.isRemote else { return source.hostLabel }
+        guard source.isRemote else {
+            return session.isRetainedFromAgentSessions
+                ? "\(source.hostLabel) · retained from agent-sessions"
+                : source.hostLabel
+        }
         var parts = [source.hostLabel]
         if let destination = source.sshDestination { parts.append(destination) }
         if let fetchedAt = source.fetchedAt {
@@ -155,9 +163,7 @@ enum HolyArchivePresentation {
             .joined(separator: " ")
     }
 
-    /// The TUI clips projects at 12 characters; here the column fits the
-    /// whole name and the user narrows it by dragging (Erik, 2026-09-02:
-    /// "never cut off project").
+    /// Project columns fit the full name by default; the user can narrow them by dragging.
     static func projectLabel(_ session: HolyArchiveSession) -> String {
         session.projectName
     }
@@ -204,6 +210,11 @@ enum HolyArchivePresentation {
 
     /// widgets.py: `PARENT SESSION` (+ sub-agent count) or `SUB-AGENT` + agent.
     static func typeLine(for session: HolyArchiveSession, childCount: Int) -> String {
+        if session.retainedTextConversationID != nil {
+            // Not a sub-agent: predecessor messages of the parent conversation
+            // that Holy's own transcript does not hold word for word.
+            return "retained text · agent-sessions"
+        }
         if session.isChild {
             return "sub-agent · \(session.childType ?? "unknown")"
         }
@@ -289,7 +300,7 @@ enum HolyArchivePresentation {
             case "find_sessions": listed = true
             case "search_sessions":
                 let query = (call.arguments["query"] as? String)?.holyArchiveNilIfBlank
-                let phrase = query.map { "searched \u{201C}\($0)\u{201D}" } ?? "searched the archive"
+                let phrase = query.map { "searched \u{201C}\($0)\u{201D}" } ?? "searched the library"
                 if !searches.contains(phrase) { searches.append(phrase) }
             case "get_session", "get_messages", "get_chunks":
                 if let id = call.arguments["session_id"] as? String, !sessions.contains(id) { sessions.append(id) }

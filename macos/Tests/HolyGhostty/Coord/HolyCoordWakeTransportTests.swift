@@ -67,6 +67,75 @@ struct HolyCoordWakeTransportTests {
         #expect(HolyCoordWakeHostTransport.budget == HolyTmuxLifecycleService.defaultKillTimeout)
     }
 
+    @Test(arguments: [false, true]) func reloadFieldsTravelThroughTheSameLocalAndRemoteNotifyPaths(commandless: Bool) async throws {
+        for runtime in [HolySessionRuntime.antigravity, .codex, .opencode] {
+            for remote in [false, true] {
+                var spec = HolySessionLaunchSpec.localTmuxClientShell(title: "worker", workingDirectory: "/repo")
+                spec.runtime = runtime
+                let commands: [HolySessionRuntime: String] = [.antigravity: "agy --model gemini-4-carbon", .codex: "codex --model gpt-6-astra",
+                                                              .opencode: "opencode --standalone --auto"]
+                let resumes: [HolySessionRuntime: String] = [.antigravity: "--conversation", .codex: "resume", .opencode: "--session"]
+                let session = runtime == .opencode ? "ses_d8613e73effe43hu5aPKhDjRe5" : "fb3764c3-3308-4e1c-ae86-b69bb5d41cc6"
+                spec.command = commandless ? nil : commands[runtime]
+                if remote { spec.transport = .init(kind: .ssh, sshDestination: "studio") }
+                let target = HolyCoordWakeDeliveryTarget(sessionID: UUID(), launchSpec: spec, pane: "%5", runtime: runtime,
+                    expectedPID: 4242, expectedPIDStart: "start", expectedSession: session,
+                    instruction: "read the ledger", requestID: "wrq-42")
+                let local = HolyCoordWakeInvocationBox()
+                let remoteBox = HolyCoordWakeRemoteBox()
+                let transport = HolyCoordWakeHostTransport(localRunner: { invocation, budget in
+                    local.store(invocation, budget)
+                    return .init(stdout: #"{"status":"submitted","evidence":"reloaded"}"#, stderr: "", exitCode: 0)
+                }, remoteTarget: { _ in ("studio", ["socket": "holy"]) }, remoteMutation: { route, operation, key in
+                    remoteBox.store(route, operation, key)
+                    return .init(values: ["status": "applied", "evidence": "reloaded"])
+                }, remoteRead: { _, _ in throw HolyHostLinkFailure(code: "unused", stage: "test") })
+                #expect(await transport.deliver(target) == .submitted(evidence: "reloaded", sentAtMilliseconds: nil))
+                let fields: [String: String]
+                if remote {
+                    let (_, operation, key) = try #require(remoteBox.take())
+                    #expect(operation.kind == .sessionNotify && key == "host_link_notify_wrq-42")
+                    fields = operation.arguments
+                    #expect(local.take() == nil)
+                } else {
+                    let invocation = try #require(local.take()).0
+                    let tokens = try #require(HolyFreshLeadLaunchPlan.shellSplit(invocation.arguments[1]))
+                    let json = try #require(tokens.last)
+                    let object = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+                    fields = object.compactMapValues { $0 as? String }
+                    #expect(remoteBox.take() == nil)
+                }
+                #expect(fields["working_directory"] == "/repo")
+                let bootstrap = try #require(fields["bootstrap_command"])
+                #expect(bootstrap.contains(try #require(resumes[runtime])) && bootstrap.contains(session))
+                #expect(bootstrap.contains("read the ledger"))
+                #expect(!bootstrap.contains("ssh studio"))
+                #expect(!bootstrap.contains("send-keys"))
+            }
+        }
+    }
+
+    @Test func invalidReloadInputsNeverReachEitherTransport() async {
+        let transport = HolyCoordWakeHostTransport(localRunner: { _, _ in
+            Issue.record("invalid reload reached local runner"); throw HolyMannaBoardClientError.localBinaryMissing
+        }, remoteTarget: { _ in
+            Issue.record("invalid reload reached Host Link"); throw HolyHostLinkFailure(code: "unexpected", stage: "test")
+        })
+        for runtime in [HolySessionRuntime.antigravity, .codex, .opencode] {
+            for remote in [false, true] {
+                for (directory, command) in [("relative", "codex"), ("/repo", "unsupported-runtime")] {
+                    var spec = HolySessionLaunchSpec.localTmuxClientShell(title: "worker", workingDirectory: directory)
+                    spec.command = command
+                    if remote { spec.transport = .init(kind: .ssh, sshDestination: "studio") }
+                    let target = HolyCoordWakeDeliveryTarget(sessionID: UUID(), launchSpec: spec, pane: "%5", runtime: runtime,
+                        expectedPID: 1, expectedPIDStart: "start", expectedSession: "fb3764c3-3308-4e1c-ae86-b69bb5d41cc6",
+                        instruction: "read ledger", requestID: "wrq-1")
+                    guard case .notSent = await transport.deliver(target) else { Issue.record("invalid reload was not refused"); continue }
+                }
+            }
+        }
+    }
+
     private static func localTarget() -> HolyCoordWakeDeliveryTarget {
         var spec = HolySessionLaunchSpec.localTmuxClientShell(title: "worker", workingDirectory: "/tmp")
         spec.tmux = .init(socketName: "holy", sessionName: "worker")
@@ -174,7 +243,7 @@ struct HolyCoordWakeTransportTests {
                 if operation.arguments["mode"] == "store" { return .init(values: ["status": "ready", "store": "fedcba9876543210fedcba9876543210"]) }
                 return .init(values: ["status": "submitted", "evidence": "send record wrq-42: frame written", "record": "written"])
             })
-        var spec = HolySessionLaunchSpec.localTmuxClientShell(title: "worker", workingDirectory: "/home/erik/repo")
+        var spec = HolySessionLaunchSpec.localTmuxClientShell(title: "worker", workingDirectory: "/home/operator/repo")
         spec.transport = .init(kind: .ssh, hostLabel: "Studio", sshDestination: "studio")
         spec.tmux = .init(socketName: "holy", sessionName: "worker")
         let target = HolyCoordWakeDeliveryTarget(sessionID: UUID(), launchSpec: spec, pane: "%7", runtime: .claude, expectedPID: 7, expectedPIDStart: "x",

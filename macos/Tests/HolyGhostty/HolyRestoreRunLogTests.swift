@@ -2,11 +2,8 @@ import Foundation
 import Testing
 @testable import Ghostty
 
-// A restore pass leaves a receipt (mn-3c4b23): when, what asked for it,
-// which archives, and what became of each. The engine hands one record per
-// pass to the adapter; the store keeps it in its own file; Session History
-// renders it. On 2026-09-26 Erik restored about 38 sessions and history
-// showed nothing.
+// Each restore pass persists one receipt containing its trigger, archives, and per-session
+// outcomes. Session History reads that durable record from the store.
 
 // MARK: - Fakes
 
@@ -42,6 +39,9 @@ private final class ScriptedTmux: HolyRestoreTmuxControlling, @unchecked Sendabl
     }
 
     func serverGlobalPath(socketName: String?) async -> String? { nil }
+    func observeRecovery(spec: HolySessionLaunchSpec, attempt: HolyRestoreAttempt) async -> HolyRestoreObservation {
+        .init(outcome: .confirmed, reason: "Scripted intentional shell evidence")
+    }
 }
 
 private struct ScriptedEnvironment: HolyRestoreEnvironmentProbing {
@@ -59,6 +59,12 @@ private struct ScriptedEnvironment: HolyRestoreEnvironmentProbing {
 
 @MainActor
 private final class RecordingAdapter: HolyRestoreWorkspaceAdapting {
+    func rosterOwnsConversation(_ id: String, spec: HolySessionLaunchSpec) -> Bool { false }
+    func launchSibling(_ spec: HolySessionLaunchSpec) -> UUID? {
+        Issue.record("Unexpected sibling launch in this fixture")
+        return nil
+    }
+
     var fresh: [HolyArchivedSession]
     var older: [HolyArchivedSession]
     private(set) var recordedRuns: [HolyRestoreRunRecord] = []
@@ -83,6 +89,7 @@ private final class RecordingAdapter: HolyRestoreWorkspaceAdapting {
     func deleteArchives(archiveIDs: [UUID]) {}
 
     func recordRestoreRun(_ run: HolyRestoreRunRecord) {
+        recordedRuns.removeAll { $0.id == run.id }
         recordedRuns.append(run)
     }
 }
@@ -158,16 +165,20 @@ struct HolyRestoreRunRecordingTests {
         #expect(adapter.recordedRuns.count == 1)
         let run = try #require(adapter.recordedRuns.first)
         #expect(run.trigger == .restoreAll)
-        #expect(run.attach == false)
+        #expect(run.attach == true)
         #expect(run.requestedCount == 3)
-        #expect(run.restoredCount == 1)
+        #expect(run.restoredCount == 0)
+        #expect(run.shellCount == 1)
         #expect(run.failedCount == 1)
+        #expect(run.unconfirmedCount == 0)
         #expect(run.skippedCount == 1)
         #expect(run.finishedAt >= run.startedAt)
         #expect(Set(run.archiveIDs) == Set(engine.rows.map(\.id)))
 
         let byTitle = Dictionary(uniqueKeysWithValues: run.rows.map { ($0.title, $0) })
-        #expect(byTitle["Egora"]?.outcome == .restored(attached: false))
+        #expect(byTitle["Egora"]?.outcome == .shellRecreated(attached: true))
+        #expect(run.attachedCount == 1)
+        #expect(adapter.attachedArchiveIDs == [try #require(byTitle["Egora"]).archiveID])
         #expect(byTitle["Egora"]?.workingDirectory == "/tmp/a")
         #expect(byTitle["Egora"]?.runtime == "shell")
         #expect(byTitle["SubDub"]?.outcome == .failed("tmux: server refused"))
@@ -178,6 +189,7 @@ struct HolyRestoreRunRecordingTests {
         }
         #expect(reason.contains("last known directory /tmp/gone"))
         #expect(run.errors.map(\.title) == ["SubDub"])
+        #expect(run.errors.map(\.reason) == ["tmux: server refused"])
     }
 
     @Test func restoreSelectedRecordsAttachedOutcomesAndOnlyTheSelectedRows() async throws {
@@ -198,14 +210,14 @@ struct HolyRestoreRunRecordingTests {
         #expect(run.trigger == .restoreSelected)
         #expect(run.attach == true)
         #expect(run.rows.map(\.title) == ["Two"])
-        #expect(run.rows.first?.outcome == .restored(attached: true))
+        #expect(run.rows.first?.outcome == .shellRecreated(attached: true))
         #expect(run.attachedCount == 1)
         #expect(adapter.attachedArchiveIDs == [two.id])
     }
 
     @Test func retryAttachAndShutdownGroupEachRecordTheirOwnTrigger() async throws {
         let older = shellArchive(title: "Older", sessionName: "holy-c", workingDirectory: "/tmp/c")
-        let (engine, adapter, _) = makeEngine(
+        let (engine, adapter, tmux) = makeEngine(
             fresh: [shellArchive(title: "Fresh", sessionName: "holy-a", workingDirectory: "/tmp/a")],
             older: [older]
         )
@@ -219,9 +231,13 @@ struct HolyRestoreRunRecordingTests {
         await engine.restoreCrashGroup(key: section.key)
 
         #expect(adapter.recordedRuns.map(\.trigger) == [.retry, .attach, .restoreShutdownGroup])
-        #expect(adapter.recordedRuns[0].rows.first?.outcome == .restored(attached: false))
-        #expect(adapter.recordedRuns[1].rows.first?.outcome == .restored(attached: true))
+        #expect(adapter.recordedRuns.allSatisfy { $0.attach })
+        #expect(adapter.recordedRuns[0].rows.first?.outcome == .shellRecreated(attached: true))
+        #expect(adapter.recordedRuns[1].rows.first?.outcome == .shellRecreated(attached: true))
         #expect(adapter.recordedRuns[2].rows.map(\.title) == ["Older"])
+        #expect(adapter.recordedRuns[2].rows.first?.outcome == .shellRecreated(attached: true))
+        #expect(adapter.attachedArchiveIDs == [fresh.id, older.id])
+        #expect(tmux.createdSessionNames == ["holy-a", "holy-c"])
     }
 
     @Test func aPassWithNothingRequestedRecordsNothing() async {
@@ -249,7 +265,7 @@ struct HolyRestoreRunLogFileTests {
                 trigger: .restoreAll, attach: false,
                 rows: [
                     .init(archiveID: UUID(), sourceSessionID: UUID(), title: "Egora", runtime: "claude",
-                          workingDirectory: "/tmp/egora", providerSessionID: "a1b2c3d4-e5f6", outcome: .restored(attached: false)),
+                          workingDirectory: "/tmp/egora", providerSessionID: "a1b2c3d4-e5f6", outcome: .shellRecreated(attached: false)),
                     .init(archiveID: UUID(), sourceSessionID: UUID(), title: "SubDub", runtime: "codex",
                           workingDirectory: nil, providerSessionID: nil, outcome: .failed("tmux did not report the restored session after creation.")),
                     .init(archiveID: UUID(), sourceSessionID: UUID(), title: "Yed Prior", runtime: "shell",
@@ -261,7 +277,7 @@ struct HolyRestoreRunLogFileTests {
                 trigger: .attach, attach: true,
                 rows: [
                     .init(archiveID: UUID(), sourceSessionID: UUID(), title: "One", runtime: "shell",
-                          workingDirectory: "/tmp/one", providerSessionID: nil, outcome: .restored(attached: true)),
+                          workingDirectory: "/tmp/one", providerSessionID: nil, outcome: .shellRecreated(attached: true)),
                 ]
             ),
         ]
@@ -286,26 +302,26 @@ struct HolyRestoreRunSignageTests {
 
     @Test func titleCarriesTheHonestCountsAndOnlyTheNonzeroOnes() {
         let mixed = run(rows: [
-            row("A", .restored(attached: false)),
-            row("B", .restored(attached: true)),
+            row("A", .conversationResumed(attached: false)),
+            row("B", .conversationResumed(attached: true)),
             row("C", .failed("boom")),
             row("D", .skipped("blocked")),
         ])
         let title = HolySessionHistorySheet.restoreRunTitle(mixed)
         #expect(title.hasPrefix(started.formatted(date: .abbreviated, time: .shortened)))
-        #expect(title.hasSuffix("Restore All · 2 of 4 restored · 1 attached · 1 failed · 1 skipped"))
+        #expect(title.hasSuffix("Restore All · 2 of 4 conversations confirmed · 1 attached · 1 failed · 1 skipped"))
 
-        let clean = run(rows: [row("A", .restored(attached: false))], trigger: .restoreShutdownGroup)
-        #expect(HolySessionHistorySheet.restoreRunTitle(clean).hasSuffix("Restore this shutdown · 1 of 1 restored"))
+        let clean = run(rows: [row("A", .conversationResumed(attached: false))], trigger: .restoreShutdownGroup)
+        #expect(HolySessionHistorySheet.restoreRunTitle(clean).hasSuffix("Restore this shutdown · 1 of 1 conversations confirmed"))
     }
 
     @Test func rowLineNamesOutcomeConversationAndDirectory() {
         #expect(HolySessionHistorySheet.restoreRunRowLine(
-            row("Egora", .restored(attached: false), id: "a1b2c3d4-e5f6-7890", dir: "/tmp/egora")
-        ) == "Egora · restored headless · conversation a1b2c3d4… · /tmp/egora")
+            row("Egora", .conversationResumed(attached: false), id: "a1b2c3d4-e5f6-7890", dir: "/tmp/egora")
+        ) == "Egora · conversation confirmed · conversation a1b2c3d4… · /tmp/egora")
         #expect(HolySessionHistorySheet.restoreRunRowLine(
-            row("SubDub", .failed("tmux: server refused"))
-        ) == "SubDub · failed: tmux: server refused")
+            row("SubDub", .unconfirmed("tmux: server refused"))
+        ) == "SubDub · unconfirmed: tmux: server refused")
         #expect(HolySessionHistorySheet.restoreRunRowLine(
             row("Yed Prior", .skipped("remote session — restore is local-only"))
         ) == "Yed Prior · skipped: remote session — restore is local-only")

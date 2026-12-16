@@ -4,25 +4,26 @@ socket_name="$1"
 requested_session="$2"
 requested_session_id="${4:-}"
 include_git_metadata="$3"
+prepend_session_id="${5:-0}"
 sep=$'\x1f'
-tmux_cmd=(tmux)
+rec_sep=$'\x1e'
+# Characters a field may not carry into the newline- and separator-framed row.
+row_breaks=$'[\n\r\x1f]'
+tmux_cmd=(tmux -N)
 if [[ -n "$socket_name" ]]; then
-  tmux_cmd+=(-L "$socket_name")
+  if [[ "$socket_name" == /* ]]; then
+    tmux_cmd+=(-S "$socket_name")
+  else
+    tmux_cmd+=(-L "$socket_name")
+  fi
 fi
 
-sanitize() {
-  local value="$1"
-  value=${value//$'\n'/ }
-  value=${value//$'\r'/ }
-  value=${value//$'\x1f'/ }
-  printf '%s' "$value"
-}
-
+# Sets REPLY instead of printing. Every session row trims several fields, and
+# a command substitution for each would fork a shell every time.
 trimmed_value() {
-  local value="$1"
-  value="${value#"${value%%[![:space:]]*}"}"
-  value="${value%"${value##*[![:space:]]}"}"
-  printf '%s' "$value"
+  REPLY="$1"
+  REPLY="${REPLY#"${REPLY%%[![:space:]]*}"}"
+  REPLY="${REPLY%"${REPLY##*[![:space:]]}"}"
 }
 
 option_value() {
@@ -39,7 +40,8 @@ pane_value() {
 
 project_candidate() {
   local value lowered
-  value=$(trimmed_value "$1")
+  trimmed_value "$1"
+  value="$REPLY"
   [[ -z "$value" ]] && return 1
   [[ "$value" == */* ]] && return 1
   live_agent_status_title "$value" && return 1
@@ -60,7 +62,8 @@ project_candidate() {
 
 live_agent_status_title() {
   local value first
-  value=$(trimmed_value "$1")
+  trimmed_value "$1"
+  value="$REPLY"
   [[ -z "$value" ]] && return 1
 
   first="${value[1,1]}"
@@ -75,7 +78,8 @@ live_agent_status_title() {
 
 generic_directory_name() {
   local value lowered
-  value=$(trimmed_value "$1")
+  trimmed_value "$1"
+  value="$REPLY"
   lowered="${value:l}"
   case "$lowered" in
     custom-coding|custom_coding|projects|repos|repositories|workspace|workspaces)
@@ -87,74 +91,97 @@ generic_directory_name() {
 
 generated_holy_title() {
   local value lowered
-  value=$(trimmed_value "$1")
+  trimmed_value "$1"
+  value="$REPLY"
   [[ -z "$value" ]] && return 0
   lowered="${value:l}"
   [[ "$lowered" == "shell" ]] && return 0
   [[ "$lowered" =~ '^shell[[:space:]]+[0-9]+$' ]] && return 0
-  [[ "$lowered" == "claude" || "$lowered" == "codex" || "$lowered" == "opencode" ]] && return 0
+  [[ "$lowered" == "claude" || "$lowered" == "codex" || "$lowered" == "opencode" || "$lowered" == "shoggoth" || "$lowered" == "holy-shoggoth" || "$lowered" == "holy shoggoth" ]] && return 0
   [[ "$lowered" == "local" || "$lowered" == "mac" || "$lowered" == "local mac" || "$lowered" == "this mac" || "$lowered" == "localhost" ]] && return 0
   return 1
 }
 
-inferred_runtime() {
-  local configured lowered candidate
-  configured=$(trimmed_value "$1")
-  shift
-
-  if [[ -n "$configured" && "$configured" != "shell" ]]; then
-    printf '%s' "$configured"
-    return
+runtime_from_executable() {
+  local candidate="$1" executable
+  local -a words
+  words=(${(z)candidate})
+  (( ${#words} )) || return 1
+  executable=${(Q)words[1]}
+  executable=${executable:t}
+  # Native executables or the explicit node script, never arbitrary arguments.
+  if [[ "$executable" == "node" || "$executable" == "bun" ]]; then
+    (( ${#words} >= 2 )) || return 1
+    executable=${(Q)words[2]}
+    executable=${executable:t:r}
   fi
+  case "$executable" in
+    agy) printf antigravity ;;
+    holy-shoggoth|holy-shoggoth.py|shoggoth) printf shoggoth ;;
+    claude|codex|opencode) printf '%s' "$executable" ;;
+    *) return 1 ;;
+  esac
+}
 
-  for candidate in "$@"; do
-    lowered="$(trimmed_value "$candidate")"
-    lowered="${lowered:l}"
-    [[ -z "$lowered" ]] && continue
-
-    if [[ "$lowered" == *"opencode"* || "$lowered" == *"open code"* ]]; then
-      printf '%s' "opencode"
-      return
-    fi
-
-    if [[ "$lowered" == *"codex"* || "$lowered" == *"openai codex"* ]]; then
-      printf '%s' "codex"
-      return
-    fi
-
-    if [[ "$lowered" == *"claude"* ]]; then
-      printf '%s' "claude"
+inferred_runtime() {
+  local configured="$1" pane_command="$2" process_context="$3" candidate detected
+  # The closest live runtime wins over stale metadata. Names, titles and
+  # arbitrary prompt arguments cannot identify a runtime.
+  for candidate in "${(@f)process_context}" "$pane_command"; do
+    if detected=$(runtime_from_executable "$candidate"); then
+      printf '%s' "$detected"
       return
     fi
   done
-
   printf '%s' "$configured"
 }
 
-process_tree_commands() {
-  local root_pid="$1"
-  local -a frontier next_frontier children
-  local pid child command depth
+typeset -g process_table_loaded=0
+typeset -gA proc_tree_by_root
+typeset -gA repo_root_by_dir
+typeset -gA git_metadata_by_root
 
-  [[ -z "$root_pid" ]] && return 0
-  frontier=("$root_pid")
-
-  for depth in 1 2 3 4; do
-    next_frontier=()
-
-    for pid in "${frontier[@]}"; do
-      children=($(pgrep -P "$pid" 2>/dev/null || true))
-      for child in "${children[@]}"; do
-        command=$(ps -p "$child" -o command= 2>/dev/null | head -n 1)
-        command=$(trimmed_value "$command")
-        [[ -n "$command" ]] && printf '%s
-' "$command"
-        next_frontier+=("$child")
-      done
-    done
-
-    (( ${#next_frontier[@]} == 0 )) && break
-    frontier=("${next_frontier[@]}")
+# Loads the commands of each given pane process and four levels of descendants,
+# nearest first. zsh reads a pipe one byte per system call, so the host's whole
+# process table stays inside awk and only the matched trees reach this shell.
+load_process_trees() {
+  (( process_table_loaded )) && return 0
+  process_table_loaded=1
+  local tree_dump tree_line root_pid
+  # Only argv[0] and a script runtime's argv[1] identify an agent, so awk keeps
+  # a 512-byte command prefix rather than multi-kilobyte prompts. The C locale
+  # makes arguments that are not valid UTF-8 ordinary bytes instead of errors.
+  tree_dump=$(ps -axo pid=,ppid=,command= 2>/dev/null | LC_ALL=C awk -v roots="${(j:,:)@}" '
+    {
+      pid = $1
+      children[$2] = children[$2] " " pid
+      sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]*/, "")
+      command[pid] = substr($0, 1, 512)
+    }
+    END {
+      root_count = split(roots, root_pids, ",")
+      for (i = 1; i <= root_count; i++) {
+        root = root_pids[i]
+        if (root in walked) continue
+        walked[root] = 1
+        frontier = root
+        for (depth = 0; depth <= 4 && frontier != ""; depth++) {
+          next_frontier = ""
+          pid_count = split(frontier, pids, " ")
+          for (j = 1; j <= pid_count; j++) {
+            if (command[pids[j]] != "") print root "\t" command[pids[j]]
+            next_frontier = next_frontier children[pids[j]]
+          }
+          frontier = next_frontier
+        }
+      }
+    }
+  ')
+  for tree_line in "${(@f)tree_dump}"; do
+    [[ -z "$tree_line" ]] && continue
+    # Unquoted on purpose: zsh reads $'..' literally inside double quotes.
+    root_pid=${tree_line%%$'\t'*}
+    proc_tree_by_root[$root_pid]+=${tree_line#*$'\t'}$'\n'
   done
 }
 
@@ -175,7 +202,8 @@ path_component_candidate() {
 
 inferred_working_directory() {
   local working_directory directory_name candidate raw_candidate base_directory
-  working_directory=$(trimmed_value "$1")
+  trimmed_value "$1"
+  working_directory="$REPLY"
   shift
 
   directory_name="${working_directory:t}"
@@ -197,16 +225,32 @@ inferred_working_directory() {
   printf '%s' "$working_directory"
 }
 
-repository_name_for_directory() {
-  local working_directory repository_root
-  working_directory=$(trimmed_value "$1")
+resolve_repository_root() {
+  REPLY=""
+  local working_directory
+  trimmed_value "$1"
+  working_directory="$REPLY"
   [[ -z "$working_directory" ]] && return 1
 
-  repository_root=$(git -C "$working_directory" rev-parse --show-toplevel 2>/dev/null) || return 1
-  repository_root=$(trimmed_value "$repository_root")
-  [[ -z "$repository_root" ]] && return 1
+  if (( ${+repo_root_by_dir[$working_directory]} )); then
+    REPLY="${repo_root_by_dir[$working_directory]}"
+    [[ -n "$REPLY" ]]
+    return
+  fi
 
-  printf '%s' "${repository_root:t}"
+  local repository_root
+  repository_root=$(git -C "$working_directory" rev-parse --show-toplevel 2>/dev/null || true)
+  trimmed_value "$repository_root"
+  repo_root_by_dir[$working_directory]="$REPLY"
+  [[ -n "$REPLY" ]]
+}
+
+repository_name_for_directory() {
+  resolve_repository_root "$1" || return 1
+  if [[ "$REPLY" == */.dev/worktrees/manna-mn-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] ]]; then
+    REPLY="${REPLY%/.dev/worktrees/manna-mn-*}"
+  fi
+  printf '%s' "${REPLY:t}"
 }
 
 fallback_session_title() {
@@ -215,7 +259,8 @@ fallback_session_title() {
   local pane_title="$3"
   local window_name="$4"
 
-  working_directory=$(trimmed_value "$1")
+  trimmed_value "$1"
+  working_directory="$REPLY"
 
   if repository_name=$(repository_name_for_directory "$working_directory"); then
     printf '%s' "$repository_name"
@@ -242,37 +287,70 @@ fallback_session_title() {
 }
 
 git_metadata() {
+  REPLY=""
   local working_directory="$1"
+  local empty_git="${sep}${sep}0${sep}0${sep}0${sep}0${sep}0${sep}0${sep}0"
   if [[ "$include_git_metadata" != "1" || -z "$working_directory" ]]; then
-    printf '%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s'       "" "$sep"       "" "$sep"       0 "$sep"       0 "$sep"       0 "$sep"       0 "$sep"       0 "$sep"       0 "$sep"       0
+    REPLY="$empty_git"
     return
   fi
 
-  local repository_root branch upstream_counts ahead_count behind_count status_output staged_count unstaged_count untracked_count conflicted_count detached_flag
+  local repository_root branch upstream_counts ahead_count behind_count status_output expanded_output staged_count unstaged_count untracked_count conflicted_count detached_flag has_untracked_dir normal_lines expanded_lines
 
-  repository_root=$(git -C "$working_directory" rev-parse --show-toplevel 2>/dev/null) || {
-    printf '%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s'       "" "$sep"       "" "$sep"       0 "$sep"       0 "$sep"       0 "$sep"       0 "$sep"       0 "$sep"       0 "$sep"       0
+  if ! resolve_repository_root "$working_directory"; then
+    REPLY="$empty_git"
     return
-  }
+  fi
+  repository_root="$REPLY"
 
-  branch=$(git -C "$working_directory" symbolic-ref --short -q HEAD 2>/dev/null || true)
+  if (( ${+git_metadata_by_root[$repository_root]} )); then
+    REPLY="${git_metadata_by_root[$repository_root]}"
+    return
+  fi
+
+  branch=$(git -C "$repository_root" symbolic-ref --short -q HEAD 2>/dev/null || true)
   detached_flag=0
   if [[ -z "$branch" ]]; then
     detached_flag=1
   fi
 
-  upstream_counts=$(git -C "$working_directory" rev-list --left-right --count @{upstream}...HEAD 2>/dev/null || true)
-  behind_count=$(awk '{print $1}' <<<"$upstream_counts")
-  ahead_count=$(awk '{print $2}' <<<"$upstream_counts")
-  behind_count=${behind_count:-0}
-  ahead_count=${ahead_count:-0}
+  upstream_counts=$(git -C "$repository_root" rev-list --left-right --count @{upstream}...HEAD 2>/dev/null || true)
+  behind_count=0
+  ahead_count=0
+  if [[ -n "$upstream_counts" ]]; then
+    read -r behind_count ahead_count <<<"$upstream_counts"
+    behind_count=${behind_count:-0}
+    ahead_count=${ahead_count:-0}
+  fi
 
   staged_count=0
   unstaged_count=0
   untracked_count=0
   conflicted_count=0
+  has_untracked_dir=0
+  normal_lines=0
 
-  status_output=$(git -C "$working_directory" status --porcelain=v1 --untracked-files=all 2>/dev/null || true)
+  status_output=$(git -C "$repository_root" status --porcelain=v1 --untracked-files=normal 2>/dev/null || true)
+  while IFS= read -r status_line; do
+    [[ -z "$status_line" ]] && continue
+    ((normal_lines++))
+    if [[ "$status_line" == '?? '*/ || "$status_line" == '?? '*'/\"' ]]; then
+      has_untracked_dir=1
+    fi
+  done <<<"$status_output"
+
+  if (( has_untracked_dir && normal_lines <= 500 )); then
+    expanded_output=$(git -C "$repository_root" status --porcelain=v1 --untracked-files=all 2>/dev/null || true)
+    expanded_lines=0
+    while IFS= read -r status_line; do
+      [[ -z "$status_line" ]] && continue
+      ((expanded_lines++))
+    done <<<"$expanded_output"
+    if (( expanded_lines <= 500 )); then
+      status_output="$expanded_output"
+    fi
+  fi
+
   while IFS= read -r status_line; do
     [[ -z "$status_line" ]] && continue
 
@@ -298,60 +376,108 @@ git_metadata() {
     fi
   done <<<"$status_output"
 
-  printf '%s%s%s%s%s%s%s%s%s'     "$(sanitize "$repository_root")" "$sep"     "$(sanitize "$branch")" "$sep"     "$(sanitize "$detached_flag")" "$sep"     "$(sanitize "$ahead_count")" "$sep"     "$(sanitize "$behind_count")" "$sep"     "$(sanitize "$staged_count")" "$sep"     "$(sanitize "$unstaged_count")" "$sep"     "$(sanitize "$untracked_count")" "$sep"     "$(sanitize "$conflicted_count")"
+  REPLY="${repository_root//$~row_breaks/ }${sep}${branch//$~row_breaks/ }${sep}${detached_flag}${sep}${ahead_count}${sep}${behind_count}${sep}${staged_count}${sep}${unstaged_count}${sep}${untracked_count}${sep}${conflicted_count}"
+  git_metadata_by_root[$repository_root]="$REPLY"
 }
 
-inventory=$("${tmux_cmd[@]}" list-sessions -F $'#{session_name}\t#{session_attached}\t#{session_windows}\t#{session_id}' 2>&1)
+clean_format_prefix=$'#{s|[\n\r\x1e]| |:'
+session_fields=(
+  session_name session_attached session_windows session_id @holy_title @holy_runtime
+  @holy_objective pane_title window_name pane_current_command pane_pid
+  @holy_working_directory pane_current_path @holy_command @holy_task_title
+  @holy_task_source @holy_note_v1 @holy_note_updated_at_v1 @holy_today_pin_v1
+  @holy_today_pin_updated_at_v1 @holy_title_v1 @holy_title_updated_at_v1
+  @holy_model_label @holy_model_source @holy_lead_v1 @holy_lead_updated_at_v1
+  @holy_parent_lead_v1 @holy_parent_lead_updated_at_v1
+)
+session_format=""
+for field in "${session_fields[@]}"; do
+  session_format+="${clean_format_prefix}${field}}${rec_sep}"
+done
+session_format+=END
+
+inventory=$("${tmux_cmd[@]}" list-sessions -F "$session_format" 2>&1)
 inventory_status=$?
 if (( inventory_status != 0 )); then
   printf '%s' "$inventory" >&2
   exit "$inventory_status"
 fi
 
-while IFS=$'\t' read -r session_name attached windows session_id; do
-  [[ -z "$session_name" ]] && continue
-  [[ -n "$requested_session" && "$session_name" != "$requested_session" ]] && continue
-  [[ -n "$requested_session_id" && "$session_id" != "$requested_session_id" ]] && continue
-  session_target="$session_id:"
-  title=$(option_value "$session_target" @holy_title)
-  runtime=$(option_value "$session_target" @holy_runtime)
-  objective=$(option_value "$session_target" @holy_objective)
+# Match before reading the process table: one session needs only its own tree,
+# and a request that matches nothing needs none.
+matched_rows=()
+pane_pids=()
+for raw_session_line in "${(@f)inventory}"; do
+  row_fields=("${(@ps:\x1e:)raw_session_line}")
+  (( ${#row_fields[@]} < 25 )) && continue
+  [[ -z "${row_fields[1]}" ]] && continue
+  [[ -n "$requested_session" && "${row_fields[1]}" != "$requested_session" ]] && continue
+  [[ -n "$requested_session_id" && "${row_fields[4]}" != "$requested_session_id" ]] && continue
+  matched_rows+=("$raw_session_line")
+  [[ -n "${row_fields[11]}" ]] && pane_pids+=("${row_fields[11]}")
+done
+(( ${#matched_rows[@]} )) || exit 0
+load_process_trees "${pane_pids[@]}"
+
+for raw_session_line in "${matched_rows[@]}"; do
+  row_fields=("${(@ps:\x1e:)raw_session_line}")
+  session_name="${row_fields[1]}"
+  attached="${row_fields[2]}"
+  windows="${row_fields[3]}"
+  session_id="${row_fields[4]}"
+  title="${row_fields[5]}"
+  runtime="${row_fields[6]}"
+  objective="${row_fields[7]}"
+  pane_title="${row_fields[8]}"
+  window_name="${row_fields[9]}"
+  pane_command="${row_fields[10]}"
+  pane_pid="${row_fields[11]}"
+  metadata_working_directory="${row_fields[12]}"
+  working_directory="${row_fields[13]}"
+  command="${row_fields[14]}"
+  task_title="${row_fields[15]}"
+  task_source="${row_fields[16]}"
+  note_v1="${row_fields[17]}"
+  note_updated_at_v1="${row_fields[18]}"
+  today_pin_v1="${row_fields[19]}"
+  today_pin_updated_at_v1="${row_fields[20]}"
+  title_v1="${row_fields[21]}"
+  title_updated_at_v1="${row_fields[22]}"
+  model_label="${row_fields[23]}"
+  model_source="${row_fields[24]}"
+  lead_v1="${row_fields[25]}"
+  lead_updated_at_v1="${row_fields[26]}"
+  parent_lead_v1="${row_fields[27]}"
+  parent_lead_updated_at_v1="${row_fields[28]}"
+
   holy_session_options=0
-  [[ -n "$title$runtime$objective" ]] && holy_session_options=1
-  pane_title=$(pane_value "$session_target" '#{pane_title}')
-  window_name=$(pane_value "$session_target" '#{window_name}')
-  pane_command=$(pane_value "$session_target" '#{pane_current_command}')
-  pane_pid=$(pane_value "$session_target" '#{pane_pid}')
-  process_context=$(process_tree_commands "$pane_pid" | tr '
-' ' ')
-  metadata_working_directory=$(option_value "$session_target" @holy_working_directory)
-  [[ -n "$metadata_working_directory" ]] && holy_session_options=1
-  working_directory=$(pane_value "$session_target" '#{pane_current_path}')
+  [[ -n "$title$runtime$objective$metadata_working_directory" ]] && holy_session_options=1
+  process_context="${proc_tree_by_root[$pane_pid]:-}"
   if [[ -n "$working_directory" ]]; then
     working_directory=$(inferred_working_directory "$working_directory" "$pane_title" "$window_name" "$session_name")
   else
     working_directory="$metadata_working_directory"
     working_directory=$(inferred_working_directory "$working_directory" "$pane_title" "$window_name" "$session_name")
   fi
-  command=$(option_value "$session_target" @holy_command)
-  runtime=$(inferred_runtime "$runtime" "$pane_command" "$process_context" "$window_name" "$pane_title" "$title" "$command" "$session_name")
+  runtime=$(inferred_runtime "$runtime" "$pane_command" "$process_context")
   if generated_holy_title "$title"; then
     title=""
   fi
   if [[ -z "$title" ]]; then
-    title=$(fallback_session_title "$working_directory" "$session_name" "$pane_title" "$window_name")
+    title=$(fallback_session_title "$working_directory" "$session_name" "$pane_title" "$window_name" || true)
   fi
-  task_title=$(option_value "$session_target" @holy_task_title)
-  task_source=$(option_value "$session_target" @holy_task_source)
-  note_v1=$(option_value "$session_target" @holy_note_v1)
-  note_updated_at_v1=$(option_value "$session_target" @holy_note_updated_at_v1)
-  today_pin_v1=$(option_value "$session_target" @holy_today_pin_v1)
-  today_pin_updated_at_v1=$(option_value "$session_target" @holy_today_pin_updated_at_v1)
-  title_v1=$(option_value "$session_target" @holy_title_v1)
-  title_updated_at_v1=$(option_value "$session_target" @holy_title_updated_at_v1)
-  [[ -n "$command$task_title$task_source$note_v1$note_updated_at_v1$today_pin_v1$today_pin_updated_at_v1" ]] && holy_session_options=1
-  git_fields=$(git_metadata "$working_directory")
+  [[ -n "$command$task_title$task_source$note_v1$note_updated_at_v1$today_pin_v1$today_pin_updated_at_v1$lead_v1$lead_updated_at_v1$parent_lead_v1$parent_lead_updated_at_v1" ]] && holy_session_options=1
+  git_metadata "$working_directory"
+  git_fields="$REPLY"
 
-  printf '%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s'     "$(sanitize "$session_name")" "$sep"     "$(sanitize "$attached")" "$sep"     "$(sanitize "$windows")" "$sep"     "$(sanitize "$title")" "$sep"     "$(sanitize "$runtime")" "$sep"     "$(sanitize "$objective")" "$sep"     "$(sanitize "$working_directory")" "$sep"     "$(sanitize "$command")" "$sep"     "$(sanitize "$task_title")" "$sep"     "$(sanitize "$task_source")" "$sep"     "$git_fields"
-  printf '%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n'     "$sep" "$(sanitize "$note_v1")"     "$sep" "$(sanitize "$note_updated_at_v1")"     "$sep" "$(sanitize "$today_pin_v1")"     "$sep" "$(sanitize "$today_pin_updated_at_v1")"     "$sep" "$holy_session_options"     "$sep" "$(sanitize "$title_v1")"     "$sep" "$(sanitize "$title_updated_at_v1")"
-done <<<"$inventory"
+  if [[ "$prepend_session_id" == "1" ]]; then
+    printf '%s\t' "$session_id"
+  fi
+  identity_fields=("$session_name" "$attached" "$windows" "$title" "$runtime" "$objective"
+    "$working_directory" "$command" "$task_title" "$task_source")
+  register_fields=("$note_v1" "$note_updated_at_v1" "$today_pin_v1" "$today_pin_updated_at_v1"
+    "$holy_session_options" "$title_v1" "$title_updated_at_v1" "$model_label" "$model_source"
+    "$lead_v1" "$lead_updated_at_v1" "$parent_lead_v1" "$parent_lead_updated_at_v1")
+  output_fields=("${(@)identity_fields//$~row_breaks/ }" "$git_fields" "${(@)register_fields//$~row_breaks/ }")
+  printf '%s\n' "${(pj:\x1f:)output_fields}"
+done

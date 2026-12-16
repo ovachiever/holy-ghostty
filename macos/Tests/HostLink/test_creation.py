@@ -16,22 +16,41 @@ import types
 import unittest
 import uuid
 
+from private_home import tmux_socket_path, unlink_tmux_socket
 from test_agent import AgentProcess, TmuxFixture, agent, helper_source, AGENT
 from test_operations import operation_result, operation_start
+
+
+def creation_fields(home="/"):
+    return {"runtime": "shell", "command": "printf 'started\\n' >> launches; sleep 600", "initial_input": "", "directory": home,
+               "title": "Creation title", "objective": "Objective", "task_title": "Task", "task_source": "source",
+               "transport_target": "fixture", "note": base64.b64encode(b"persisted note").decode(), "note_stamp": "100",
+               "journal_timeout_ms": "5000", "environment": {"HOME": home}}
 
 
 def creation(helper, fixture, home, number=1):
     context = operation_result(helper, number, "session.createContext", {})
     args = {"socket": fixture.name, "name": "created", "uid": context["uid"], "host_boot_id": context["host_boot_id"],
             "creation_id": str(uuid.uuid4()), "holy_session_id": str(uuid.uuid4())}
-    payload = {"runtime": "shell", "command": "printf 'started\\n' >> launches; sleep 600", "initial_input": "", "directory": home,
-               "title": "Creation title", "objective": "Objective", "task_title": "Task", "task_source": "source",
-               "transport_target": "fixture", "note": base64.b64encode(b"persisted note").decode(), "note_stamp": "100",
-               "journal_timeout_ms": "5000", "environment": {"HOME": home}}
+    payload = creation_fields(home)
     return args, json.dumps(payload, sort_keys=True).encode()
 
 
 class CreationTests(unittest.TestCase):
+    def test_parent_lead_payload_is_optional_validated_and_never_unstamped(self):
+        body = creation_fields()
+        self.assertNotIn("parent_lead", agent.creation_payload(json.dumps(body).encode()))
+        for value in ("none", "", "ses_d8613e73effe43hu5aPKhDjRe5", "a" * 128):
+            accepted = dict(body, parent_lead=value, parent_lead_stamp="5")
+            self.assertEqual(agent.creation_payload(json.dumps(accepted).encode())["parent_lead"], value)
+        for refused in ({"parent_lead": "lead"}, {"parent_lead": "a" * 129, "parent_lead_stamp": "5"},
+                        {"parent_lead": "lead; kill-server", "parent_lead_stamp": "5"},
+                        {"parent_lead": "lead", "parent_lead_stamp": "x"},
+                        {"parent_lead": "lead", "parent_lead_stamp": str(1 << 63)}):
+            with self.assertRaises(agent.LinkError) as error:
+                agent.creation_payload(json.dumps(dict(body, **refused)).encode())
+            self.assertEqual(error.exception.code, "invalid_metadata")
+
     def test_confirmed_dead_cleanup_does_not_block_next_creation_after_restart(self):
         fixture = TmuxFixture()
         with tempfile.TemporaryDirectory(prefix="holy-p4-cleanup-block-") as folder:
@@ -315,6 +334,7 @@ class CreationPayloadTests(unittest.TestCase):
         while time.monotonic() < deadline:
             result = subprocess.run(self.prefix + ["list-sessions"], env=self.env, capture_output=True, timeout=2)
             if result.returncode != 0:
+                unlink_tmux_socket(self.socket, self.env)
                 return
             time.sleep(.02)
         self.fail("private fixture did not exit naturally")
@@ -330,6 +350,7 @@ class CreationPayloadTests(unittest.TestCase):
         payload = dict(runtime="shell", command=self.command, initial_input="", directory=str(self.home),
             title="Board 'track' ; $HOME #{pid}", objective="Claim and build mn-5db142", task_title="", task_source="",
             transport_target="fixture", note=base64.b64encode(b"mn-5db142").decode(), note_stamp="100",
+            parent_lead="antigravity-58fbbcdc545b4e53", parent_lead_stamp="200",
             journal_timeout_ms="5000", environment={"HOME": str(self.home), "HOLY_FIXTURE_TEXT": self.brief})
         operation = types.SimpleNamespace(request={"args": args},
             collector=types.SimpleNamespace(tmux=self.tmux, environment=self.env))
@@ -346,9 +367,25 @@ class CreationPayloadTests(unittest.TestCase):
         command = subprocess.check_output(self.prefix + ["show-option", "-qv", "-t", result["session_id"],
             "@holy_command"], env=self.env, timeout=2).decode().removesuffix("\n")
         self.assertEqual(command, self.command)
+        for option, expected in (("@holy_parent_lead_v1", "antigravity-58fbbcdc545b4e53"),
+                                 ("@holy_parent_lead_updated_at_v1", "200")):
+            self.assertEqual(subprocess.check_output(self.prefix + ["show-option", "-qv", "-t", result["session_id"],
+                option], env=self.env, timeout=2).decode().strip(), expected)
         environment = subprocess.check_output(self.prefix + ["show-environment", "-t", result["session_id"],
             "HOLY_FIXTURE_TEXT"], env=self.env, timeout=2).decode().removesuffix("\n")
         self.assertEqual(environment, "HOLY_FIXTURE_TEXT=" + self.brief)
+        # The normal managed creation path preserves identity as metadata,
+        # but reserves no left-hand title block in the footer.
+        for name, expected in (("status-left", ""), ("status-left-length", "0"), ("status-right-length", "512")):
+            actual = subprocess.check_output(self.prefix + ["show-option", "-gqv", name],
+                env=self.env, timeout=2).decode().removesuffix("\n")
+            self.assertEqual(actual, expected)
+        right = subprocess.check_output(self.prefix + ["show-option", "-gqv", "status-right"],
+            env=self.env, timeout=2).decode()
+        self.assertIn("@holy_usage_compact_v1", right)
+        self.assertIn("@holy_usage_tiny_v1", right)
+        self.assertIn("%H:%M", right)
+        self.assertNotIn("pane_title", right)
 
     def test_board_sized_creation_on_a_fresh_managed_server(self):
         args, body = self.payload()
@@ -364,6 +401,42 @@ class CreationPayloadTests(unittest.TestCase):
                 body=json.dumps(changed).encode())
         self.assertEqual(conflict.exception.code, "conflict")
         self.assertFalse((self.home / "MUST_NOT_RUN").exists())
+
+    def test_remote_server_raises_inherited_256_descriptor_limit(self):
+        # Lower only the helper's soft limit. The actual creation owner must
+        # raise it before tmux forks, and later panes must inherit that limit.
+        self.helper.close()
+        source = self.source.replace(b'    sys.exit(main())',
+            b'    import resource\n    resource.setrlimit(resource.RLIMIT_NOFILE, (256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))\n    sys.exit(main())')
+        self.helper = AgentProcess(environment=self.env, source=source)
+        args, body = self.payload()
+        result = operation_result(self.helper, 2, "session.create", args,
+                                  operation_id=str(uuid.uuid4()), order=1, body=body)
+        self.assert_started_once(result)
+        observed = self.home / "inherited-limit"
+        program = "import pathlib,resource; pathlib.Path(" + repr(str(observed)) + ").write_text(str(resource.getrlimit(resource.RLIMIT_NOFILE)[0]))"
+        subprocess.check_call(self.prefix + ["new-window", "-d", "-t", "=board-worker",
+            shlex.join([sys.executable, "-c", program])], env=self.env)
+        deadline = time.monotonic() + 5
+        while not observed.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(observed.read_text(), "65536")
+
+    def test_managed_model_refresh_removes_legacy_title_space(self):
+        args, body = self.payload()
+        result = operation_result(self.helper, 2, "session.create", args,
+            operation_id=str(uuid.uuid4()), order=1, body=body)
+        self.assert_started_once(result)
+        frames = self.helper.inventory([self.socket], number="3")
+        row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+        target = dict(socket=self.socket, server_epoch=row["server_epoch"], session_id=row["session_id"],
+            created=row["session_created"], uid=str(os.getuid()), label="fixture model")
+        # Every mutation is confined to the UUID socket created above.
+        subprocess.check_call(self.prefix + ["has-session", "-t", "=board-worker"], env=self.env)
+        subprocess.check_call(self.prefix + ["set-option", "-g", "status-left", "legacy title"], env=self.env)
+        subprocess.check_call(self.prefix + ["set-option", "-g", "status-left-length", "68"], env=self.env)
+        operation_result(self.helper, 4, "modelLabel.update", target, operation_id=str(uuid.uuid4()), order=2)
+        self.assert_started_once(result)
 
     def test_board_sized_creation_preserves_an_existing_session(self):
         subprocess.check_call([self.tmux, "-L", self.socket, "-f", "/dev/null", "new-session", "-d",
@@ -457,6 +530,7 @@ class AttachmentLocaleTests(unittest.TestCase):
         while time.monotonic() < deadline:
             result = subprocess.run(self.prefix + ["has-session"], env=self.env, capture_output=True, timeout=2)
             if result.returncode != 0:
+                unlink_tmux_socket(self.socket, self.env)
                 return
             time.sleep(.02)
         self.fail("private fixture did not exit naturally")
@@ -505,3 +579,14 @@ class AttachmentLocaleTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(("HOLY_ATTACH_REFUSED: " + reason).encode(), result.stderr)
                 self.assertEqual(self.run_tmux("list-clients"), b"")
+
+
+class AttachmentLocaleTeardownTests(unittest.TestCase):
+    def test_finished_fixture_leaves_no_socket_file(self):
+        case = AttachmentLocaleTests("test_exact_attachment_in_c_locale_and_utf8_direct_and_bundled")
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        path = tmux_socket_path(case.socket, case.env)
+        self.assertTrue(path.is_socket())
+        self.assertTrue(case.doCleanups())
+        self.assertFalse(path.exists())

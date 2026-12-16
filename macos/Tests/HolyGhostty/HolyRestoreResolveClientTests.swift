@@ -15,14 +15,14 @@ struct HolyRestoreResolveClientTests {
         // racing its own full 2.5GB reindex into 90s timeouts) must stay
         // impossible by construction.
         let query = HolyRestoreResolveQuery(
-            workingDirectory: "/Users/erik/Custom-Coding/holy-ghostty",
+            workingDirectory: "/Users/operator/Custom-Coding/holy-ghostty",
             harness: "claude",
             nearUnixSeconds: 1_785_261_280
         )
 
         #expect(query.arguments == [
             "resolve",
-            "--cwd", "/Users/erik/Custom-Coding/holy-ghostty",
+            "--cwd", "/Users/operator/Custom-Coding/holy-ghostty",
             "--harness", "claude",
             "--near", "1785261280",
             "--no-reindex",
@@ -57,7 +57,7 @@ struct HolyRestoreResolveClientTests {
         let payload = """
         {"matched": true, "id": "ae3d63af-e0b6-40b2-8dfa-cbc64d2e456c", \
         "harness": "claude-code", "runtime": "claude", \
-        "project_path": "/Users/erik/Custom-Coding/holy-ghostty", \
+        "project_path": "/Users/operator/Custom-Coding/holy-ghostty", \
         "resume_command": "claude --resume ae3d63af-e0b6-40b2-8dfa-cbc64d2e456c", \
         "confidence": "exact", \
         "candidates": [{"id": "ae3d63af-e0b6-40b2-8dfa-cbc64d2e456c", \
@@ -164,13 +164,13 @@ struct HolyRestoreResolveClientTests {
 
     @Test func batchStdinPayloadMatchesThePinnedEnvelopeByteForByte() throws {
         let query = HolyRestoreResolveBatchQuery(requests: [
-            .init(cwd: "/Users/erik/Custom-Coding", harness: "claude", near: 1_785_261_280),
+            .init(cwd: "/Users/operator/Custom-Coding", harness: "claude", near: 1_785_261_280),
             .init(cwd: "/tmp/other", harness: "codex", near: 42),
         ])
 
         let payload = try #require(query.stdinPayload())
         let rendered = try #require(String(bytes: payload, encoding: .utf8))
-        #expect(rendered == #"{"requests":[{"cwd":"\/Users\/erik\/Custom-Coding","harness":"claude","near":1785261280},{"cwd":"\/tmp\/other","harness":"codex","near":42}]}"#)
+        #expect(rendered == #"{"requests":[{"cwd":"\/Users\/operator\/Custom-Coding","harness":"claude","near":1785261280},{"cwd":"\/tmp\/other","harness":"codex","near":42}]}"#)
     }
 
     @Test func batchPayloadParsesEveryPinnedField() throws {
@@ -179,19 +179,19 @@ struct HolyRestoreResolveClientTests {
         // a nonexistent cwd still gets a full result with empty candidates.
         let payload = """
         {"results": [\
-        {"cwd": "/Users/erik/Custom-Coding", "harness": "claude-code", "runtime": "claude", \
+        {"cwd": "/Users/operator/Custom-Coding", "harness": "claude-code", "runtime": "claude", \
         "candidates": [\
         {"id": "e3565698-4bd2-449b-9f84-000000000001", "timestamp_end": 1785261280, \
         "preview": "lane twelve", "resume_command": "claude --resume e3565698-4bd2-449b-9f84-000000000001"}, \
         {"id": "41d7e2aa-0000-0000-0000-000000000002", "timestamp_end": 1785261100, "preview": "lane nine"}]}, \
-        {"cwd": "/Users/erik/does-not-exist", "harness": "claude-code", "runtime": "claude", "candidates": []}]}
+        {"cwd": "/Users/operator/does-not-exist", "harness": "claude-code", "runtime": "claude", "candidates": []}]}
         """
 
         let resolution = try #require(HolyRestoreBatchResolution.parse(Data(payload.utf8)))
         #expect(resolution.results.count == 2)
 
         let first = resolution.results[0]
-        #expect(first.cwd == "/Users/erik/Custom-Coding")
+        #expect(first.cwd == "/Users/operator/Custom-Coding")
         #expect(first.harness == "claude-code")
         #expect(first.runtime == "claude")
         #expect(first.error == nil)

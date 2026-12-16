@@ -20,15 +20,74 @@ private actor HostsDiscoveryInspections {
 }
 
 struct HolyHostsDiscoveryTests {
+    @Test func localCensusServerPIDSurvivesRichInspectionAndObservationCopy() async throws {
+        let census = row("worker") + "\u{1F}12345"
+        // Field 11 in rich discovery is a git path, never a server PID.
+        let detail = row("worker") + "\u{1F}" + Array(repeating: "0", count: 14).joined(separator: "\u{1F}")
+        let sessions = try await HolyRemoteTmuxDiscoveryService.localDiscoveryForTesting(
+            host: .init(sshDestination: "localhost", tmuxSocketName: "holy-test-census")
+        ) { _, name in .output(name == nil ? census : detail) }
+        let session = try #require(sessions.first)
+        #expect(session.serverPID == 12345)
+        #expect(session.observed(at: .now).serverPID == 12345)
+        let script = await HolyRemoteTmuxDiscoveryService.identityDiscoveryScriptForTesting(socketName: "holy-test-census")
+        #expect(script.contains("${sep}#{pid}"))
+        #expect(!script.contains("display-message"), "The census must not add a second tmux subprocess")
+    }
+
+    @Test func availableSourcesSkipUnusedDefaultAndPublishCompletion() async throws {
+        let snapshots = HostsDiscoverySnapshots()
+        let fixtures: [String: Reply] = ["holy": .output(row("same")), "research": .output(row("same"))]
+        let result = try await HolyRemoteTmuxDiscoveryService.localHostsDiscoveryForTesting(
+            host: .init(sshDestination: "localhost"), inventory: fixtures, details: fixtures,
+            sources: .init(scopes: ["holy", "research"], issues: [:]),
+            onProgress: { await snapshots.append($0, $1) })
+        #expect(result.count == 2)
+        #expect(Set(result.map(\.id)).count == 2)
+        #expect(Set(result.compactMap(\.tmuxSocketName)) == ["holy", "research"])
+        let final = try #require(await snapshots.entries.last?.progress)
+        #expect(final.isFinished && final.checkedSocketCount == 2)
+        #expect(final.scopeIssues.isEmpty)
+    }
+
+    @Test func noAvailableSourcesIsACompletedEmptyPresentation() async throws {
+        let snapshots = HostsDiscoverySnapshots()
+        let result = try await HolyRemoteTmuxDiscoveryService.localHostsDiscoveryForTesting(
+            host: .init(sshDestination: "localhost"), inventory: [:], details: [:],
+            sources: .init(scopes: [], issues: [:]), onProgress: { await snapshots.append($0, $1) })
+        #expect(result.isEmpty)
+        #expect(await snapshots.entries.last?.progress.isFinished == true)
+    }
+
+    @Test @MainActor func mannaWorktreeSuppliesRepositoryTitleNoteAndObjective() throws {
+        let configuration = try TemporaryConfig("shell-integration = none\nwindow-vsync = false\n")
+        let ghostty = Ghostty.App(configPath: configuration.temporaryFile.path)
+        let supervisor = HolySessionSupervisor(ghostty: ghostty, seedDefaultSession: false, saveWorkspace: { _, _, _, _ in })
+        let store = HolyWorkspaceStore(sessionSupervisor: supervisor)
+        for title in ["", "manna-mn-a1b2c3", "manna-worker-mn-a1b2c3-12345678", "My title"] {
+            var spec = HolySessionLaunchSpec.localTmuxClientShell(title: title, workingDirectory: "/repo/project/.dev/worktrees/manna-mn-a1b2c3")
+            spec = store.discoveredTmuxLaunchSpec(spec, synchronizedMetadata: .init())
+            #expect(spec.title == (title == "My title" ? title : "Project"))
+            #expect(spec.note == "mn-a1b2c3")
+            #expect(spec.objective == "Claim and build mn-a1b2c3")
+        }
+        let original = HolySessionLaunchSpec.localTmuxClientShell(title: "manna-mn-a1b2c3", workingDirectory: "/repo/project/.dev/worktrees/manna-mn-a1b2c3")
+        let edited = store.discoveredTmuxLaunchSpec(original, synchronizedMetadata: .init(
+            note: .init(value: nil, updatedAtMilliseconds: 100, isPresent: true),
+            title: .init(value: "My worker", updatedAtMilliseconds: 100, isPresent: true)))
+        #expect(edited.title == "My worker" && edited.titleUpdatedAtMilliseconds == 100)
+        #expect(edited.note == nil && edited.noteUpdatedAtMilliseconds == 100)
+    }
+
     typealias Reply = HolyRemoteTmuxDiscoveryService.HostsTestReply
 
-    private func row(_ name: String, runtime: String = "", cwd: String = "/Users/erik/Custom-Coding") -> String {
+    private func row(_ name: String, runtime: String = "", cwd: String = "/Users/operator/Custom-Coding") -> String {
         [name, "0", "1", "", runtime, "", cwd, "", "", ""].joined(separator: "\u{1F}")
     }
 
     private var studioInventory: String {
         let workers = (1...6).map {
-            row("holy-worker-vsi-\($0)", cwd: "/Users/erik/Custom-Coding/versova-supply-intelligence")
+            row("holy-worker-vsi-\($0)", cwd: "/Users/operator/Custom-Coding/acme-supply-intelligence")
         }
         let placeholders = (1...5).map { row("holy-shell-\($0)") }
         let adopted = [row("adopted-research", runtime: "future-runtime")]
@@ -92,7 +151,7 @@ struct HolyHostsDiscoveryTests {
         let vsi = unknown.sessions.filter { $0.sessionName.hasPrefix("holy-worker-vsi-") }
         #expect(vsi.count == 6)
         #expect(vsi.allSatisfy { $0.hostsDisplayTitle == $0.sessionName })
-        #expect(vsi.allSatisfy { $0.unclassifiedHostsDetail == "/Users/erik/Custom-Coding/versova-supply-intelligence" })
+        #expect(vsi.allSatisfy { $0.unclassifiedHostsDetail == "/Users/operator/Custom-Coding/acme-supply-intelligence" })
         #expect(unknown.sessions.contains { $0.sessionName == "adopted-research" })
         #expect(sessions.contains { $0.shouldHideFromDiscovery })
     }
@@ -113,13 +172,13 @@ struct HolyHostsDiscoveryTests {
             onProgress: { await snapshots.append($0, $1) }
         )
         let entries = await snapshots.entries
-        #expect(entries.map { $0.sessions.count } == [0, 1, 2, 2, 2])
+        #expect(entries.map { $0.sessions.count } == [0, 1, 2, 2, 2, 2])
         #expect(!entries[1].progress.inventoryComplete)
         #expect(entries[2].progress.inventoryComplete)
         #expect(entries[2].sessions.allSatisfy { $0.runtime == nil })
         #expect(entries[2].sessions.allSatisfy { $0.isMetadataComplete == false }, "A census row still waits for its inspection")
         #expect(sessions.allSatisfy { $0.isMetadataComplete })
-        #expect(entries.map(\.progress.inspectedDetailCount) == [0, 0, 0, 1, 2])
+        #expect(entries.map(\.progress.inspectedDetailCount) == [0, 0, 0, 1, 2, 2])
         #expect(entries.last?.progress.detailCount == 2)
         #expect(Set(sessions.map(\.id)).count == 2)
         #expect(Set(sessions.compactMap(\.runtime)) == [.claude, .codex])
@@ -128,10 +187,11 @@ struct HolyHostsDiscoveryTests {
             #expect(list.count == entry.sessions.count)
             #expect(list.sessions.count == entry.sessions.count)
         }
-        let partial = entries[1].progress.summary(sessionCount: 1, isBusy: true, error: nil)
-        #expect(partial.contains("Showing 1 of 1 discovered so far"))
-        #expect(partial.contains("Inventory incomplete: checked 1 of 2"))
-        #expect(entries[2].progress.summary(sessionCount: 2, isBusy: true, error: nil).contains("Reading session details"))
+        let partial = HolyHostsActivity(isBusy: true, progress: entries[1].progress).statusLine(sessionCount: 1)
+        #expect(partial.isBusy)
+        #expect(entries.last?.progress.isFinished == true)
+        #expect(entries.last?.progress.checkedSocketCount == 2)
+
     }
 
     @Test func detailTimeoutPreservesThe43RowInventoryAndReportsIncomplete() async throws {
@@ -148,9 +208,11 @@ struct HolyHostsDiscoveryTests {
         } catch { failure = error.localizedDescription }
         let latest = try #require(await snapshots.entries.last)
         #expect(latest.sessions.count == 43)
-        let message = latest.progress.summary(sessionCount: 43, isBusy: false, error: failure)
-        #expect(message.contains("Discovery incomplete"))
-        #expect(message.contains("timed out after 30 seconds"))
+        let activity = HolyHostsActivity(progress: latest.progress, error: failure)
+        #expect(activity.statusLine(sessionCount: 43).tone == .danger)
+        #expect(!activity.statusLine(sessionCount: 43).isBusy)
+        #expect(activity.technicalDetails().contains { $0.value.contains("timed out after 30 seconds") })
+
     }
 
     @Test func secondLocalSocketFailureRetainsPartialInventoryAndItsCause() async throws {
@@ -282,7 +344,7 @@ struct HolyHostsDiscoveryTests {
         #expect(Set(names).count == 43)
         #expect(Set(names) == Set(rows.map { $0.components(separatedBy: "\u{1F}")[0] }))
         let entries = await snapshots.entries
-        #expect(entries.count == 1 + 1 + 43)
+        #expect(entries.count == 46)
         #expect(entries.last?.sessions.count == 43)
     }
 
@@ -300,7 +362,7 @@ struct HolyHostsDiscoveryTests {
             onProgress: { await snapshots.append($0, $1) }
         )
         let entries = await snapshots.entries
-        #expect(entries.map { $0.sessions.count } == [0, 43, 43], "Start, census, and one repaint for 43 inspections")
+        #expect(entries.map { $0.sessions.count } == [0, 43, 43, 43], "Start, census, one detail repaint, and completion")
         #expect(entries[1].sessions.allSatisfy { $0.isMetadataComplete == false })
         let final = try #require(entries.last)
         #expect(final.sessions.allSatisfy { $0.isMetadataComplete }, "The final update carries every inspection")
@@ -488,12 +550,14 @@ struct HolyHostsDiscoveryTests {
         let merged = progress.merging([current], retaining: [retained, gone])
 
         #expect(Set(merged.map(\.sessionName)) == ["adopted", "holy-new"])
-        #expect(merged.first { $0.sessionName == "adopted" } == retained, "An unobserved server keeps its rows as they were")
+        var staleRetained = retained
+        staleRetained.isStale = true
+        #expect(merged.first { $0.sessionName == "adopted" } == staleRetained, "An unobserved server keeps its details and is labeled stale")
         let line = HolyHostsActivity(isBusy: false, progress: progress, error: nil,
                                      lastCompletedAt: .init(timeIntervalSince1970: 0))
             .statusLine(sessionCount: merged.count)
         #expect(line.tone == .warning)
-        #expect(line.text.contains("1 tmux server unavailable"), "A retained observation stays labeled")
+        #expect(line.text.contains("partial results"), "A retained observation stays labeled")
     }
 
     @Test func invalidHostLinkRouteIsRejectedBeforeLaunch() async throws {

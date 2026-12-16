@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import OSLog
 import SwiftUI
 import GhosttyKit
@@ -14,10 +15,15 @@ final class HolyWorkspaceWindow: NSWindow {
     enum Mode: CaseIterable {
         case board
         case archive
+        /// The War Plan popup. It floats over the other two and over the
+        /// terminal, and is modal over all of them while it is up.
+        case warPlan
     }
 
     weak var holyWorkspaceController: HolyWorkspaceWindowController?
     private var presentedModes: Set<Mode> = []
+    /// What held the keyboard under the popup, to hand it back.
+    private weak var responderUnderWarPlan: NSResponder?
     var terminalResponder: (() -> Ghostty.SurfaceView?)?
     var boardCopyText: (() -> String?)?
     var copyPasteboard: NSPasteboard = .general
@@ -34,11 +40,30 @@ final class HolyWorkspaceWindow: NSWindow {
     func setMode(_ mode: Mode, presented: Bool) {
         if presented {
             guard presentedModes.insert(mode).inserted else { return }
-            if firstResponder is Ghostty.SurfaceView {
+            if mode == .warPlan {
+                // Whatever is underneath gives up the keyboard, so nothing
+                // typed at the popup lands in a pane or a search field
+                // behind it. A face's editor is remembered and gets it back.
+                responderUnderWarPlan = Self.restorableResponder(firstResponder, in: self)
+                _ = makeFirstResponder(nil)
+            } else if firstResponder is Ghostty.SurfaceView {
                 _ = makeFirstResponder(nil)
             }
         } else {
-            guard presentedModes.remove(mode) != nil, !modeOwnsKeyboard else { return }
+            guard presentedModes.remove(mode) != nil else { return }
+            if mode == .warPlan {
+                let underneath = responderUnderWarPlan
+                responderUnderWarPlan = nil
+                if modeOwnsKeyboard {
+                    // The Board or the Library is still up: its editor, if
+                    // one had the keyboard, has it again.
+                    if let view = underneath as? NSView, view.window === self, attachedSheet == nil {
+                        _ = makeFirstResponder(view)
+                    }
+                    return
+                }
+            }
+            guard !modeOwnsKeyboard else { return }
             // The selected pane must be mounted again. Recheck after the view
             // update so a Board/Archive switch never restores terminal focus.
             DispatchQueue.main.async { [weak self] in
@@ -47,6 +72,18 @@ final class HolyWorkspaceWindow: NSWindow {
                 Ghostty.moveFocus(to: surface)
             }
         }
+    }
+
+    /// The responder to give the keyboard back to when the popup closes: a
+    /// view of this window that is not a terminal pane. A field editor
+    /// stands for the field it is editing, since the editor itself is
+    /// detached the moment focus leaves.
+    static func restorableResponder(_ responder: NSResponder?, in window: NSWindow) -> NSResponder? {
+        guard let responder, responder !== window, !(responder is Ghostty.SurfaceView) else { return nil }
+        if let editor = responder as? NSTextView, editor.isFieldEditor, let field = editor.delegate as? NSView {
+            return field
+        }
+        return responder as? NSView
     }
 
     /// Native text responders get copy: first. Only an unhandled copy reaches
@@ -59,6 +96,7 @@ final class HolyWorkspaceWindow: NSWindow {
 
     private var canCopyBoardRow: Bool {
         presentedModes.contains(.board) && !presentedModes.contains(.archive)
+            && !presentedModes.contains(.warPlan)
             && attachedSheet == nil && boardCopyText?() != nil
     }
 
@@ -125,9 +163,8 @@ final class HolyWorkspaceWindow: NSWindow {
         return NSApp.sendAction(action, to: nil, from: self)
     }
 
-    /// mn-7afa94: ⌘P "has never worked" while its handler exists and is
-    /// wired. Log every ⌘-key that reaches this override so a single press
-    /// answers whether the event arrives at all and who consumed it.
+    /// Log Command-key routing at the window boundary so diagnostics distinguish a missing
+    /// handler from a key consumed by the responder chain.
     static let keyDebugLogger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "com.mitchellh.ghostty",
         category: "HolyKeyDebug"
@@ -150,9 +187,8 @@ final class HolyWorkspaceWindow: NSWindow {
 
         let superHandled = super.performKeyEquivalent(with: event)
         if event.modifierFlags.contains(.command) {
-            // superHandled says whether a VIEW consumed the key before the
-            // main menu could; fr names who holds keyboard focus at that
-            // instant (mn-7afa94 / archive-paste hunt).
+            // superHandled records whether a view consumed the key before the main menu; fr
+            // identifies the responder holding keyboard focus.
             let responder = firstResponder.map { String(describing: type(of: $0)) } ?? "nil"
             Self.keyDebugLogger.error(
                 "performKeyEquivalent key=\(event.charactersIgnoringModifiers ?? "?", privacy: .public) flags=\(event.modifierFlags.rawValue) handledByWorkspace=false superHandled=\(superHandled) fr=\(responder, privacy: .public) controllerWired=\(self.holyWorkspaceController != nil)"
@@ -162,6 +198,11 @@ final class HolyWorkspaceWindow: NSWindow {
     }
 
     override func performClose(_ sender: Any?) {
+        if let closeButton = standardWindowButton(.closeButton),
+           sender as AnyObject === closeButton {
+            super.performClose(sender)
+            return
+        }
         if holyWorkspaceController?.closeSelectedSessionIfAvailable() == true {
             return
         }
@@ -176,13 +217,17 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
     let boardModeStore: HolyMannaBoardModeStore
     let archiveModeStore: HolyArchiveModeStore
     private var modifierEventMonitor: Any?
+    private var workerSessionObservation: AnyCancellable?
 
     init(
         ghostty: Ghostty.App,
         initialConfig: Ghostty.SurfaceConfiguration? = nil,
         seedDefaultSession: Bool? = nil,
         workspaceStore suppliedWorkspaceStore: HolyWorkspaceStore? = nil,
-        archiveDatabaseURL: URL = HolyDatabasePaths.archiveDatabaseURL
+        archiveDatabaseURL: URL = HolyDatabasePaths.archiveDatabaseURL,
+        archiveRegistry: HolyArchiveProviderRegistry = .init(),
+        boardClient: HolyMannaBoardClient = .init(),
+        frameAutosaveName: String? = "HolyGhosttyWorkspaceWindow"
     ) {
         let resolvedSeedDefaultSession = seedDefaultSession ?? (initialConfig == nil)
         let workspaceStore = suppliedWorkspaceStore ?? HolyWorkspaceStore(
@@ -197,17 +242,37 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
             defer: false
         )
         self.boardModeStore = HolyMannaBoardModeStore(
+            client: boardClient,
             workerLauncher: { spec in
+                let live = workspaceStore.sessions.map(\.record.launchSpec)
+                let uncertain = workspaceStore.archivedSessions.map(\.record.launchSpec)
+                    .filter { $0.tmux?.pendingCreateID != nil }
+                if (live + uncertain).contains(where: { HolyMannaWorkerDispatch.matchesPriorAntigravityLaunch($0, request: spec) }) {
+                    throw HolyMannaAskError.unavailable("This Antigravity assignment already has a session or unresolved launch. Reconnect that existing row to reconcile it before starting another worker.")
+                }
                 guard let session = workspaceStore.createSession(with: spec, origin: .directLaunch),
                       session.surfaceView.error == nil else {
                     throw HolyMannaAskError.unavailable("The terminal surface could not be created.")
                 }
                 return session.id
             },
+            parentLeadResolver: { appointedLead, context in
+                HolyRosterSections(store: workspaceStore, layout: .lead).parentage.launchToken(
+                    appointedLead: appointedLead, boardRoot: context.boardRoot, remoteHost: context.remoteHost
+                )
+            },
+            hasUnresolvedWorkerSession: { sessionID in
+                workspaceStore.sessions.contains { $0.id == sessionID }
+                    || workspaceStore.archivedSessions.contains {
+                        $0.sourceSessionID == sessionID && $0.record.launchSpec.tmux?.pendingCreateID != nil
+                    }
+            },
             usageAssessmentProvider: { workspaceStore.claudeUsageAssessment },
-            presentationChanged: { [weak window] in window?.setMode(.board, presented: $0) }
+            presentationChanged: { [weak window] in window?.setMode(.board, presented: $0) },
+            warPlanPresentationChanged: { [weak window] in window?.setMode(.warPlan, presented: $0) }
         )
         self.archiveModeStore = HolyArchiveModeStore(
+            registry: archiveRegistry,
             databaseURL: archiveDatabaseURL,
             remoteHostsProvider: { workspaceStore.remoteHosts },
             resumeHandler: { session in
@@ -216,6 +281,8 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
             },
             presentationChanged: { [weak window] in window?.setMode(.archive, presented: $0) }
         )
+        // The Claim & build sheet's "Open in Board" replaces the Library.
+        boardModeStore.boardDoorOpening = { [weak archiveModeStore] in archiveModeStore?.dismiss() }
         window.terminalResponder = { [weak workspaceStore] in workspaceStore?.selectedSession?.surfaceView }
         window.boardCopyText = { [weak boardModeStore] in boardModeStore?.selectedRowCopyText }
 
@@ -227,7 +294,9 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
         window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenPrimary, .managed]
-        window.setFrameAutosaveName("HolyGhosttyWorkspaceWindow")
+        if let frameAutosaveName {
+            window.setFrameAutosaveName(frameAutosaveName)
+        }
 
         let hostingController = NSHostingController(
             rootView: HolyWorkspaceRootView(
@@ -237,21 +306,27 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
             )
                 .environmentObject(ghostty)
         )
-        // The hosting view must not drive the window's size: the workspace
-        // root is geometry-driven, so its fitting size is tiny, and letting
-        // it size the window collapsed the frame to minSize and saved that
-        // (Erik, 2026-09-02). The saved frame, else the default, decides.
+        // The geometry-driven hosting view must not determine window size. Use the saved
+        // frame or the default frame instead of its minimal fitting size.
         hostingController.sizingOptions = []
         window.contentViewController = hostingController
-        if !window.setFrameUsingName("HolyGhosttyWorkspaceWindow") {
+        if let frameAutosaveName, window.setFrameUsingName(frameAutosaveName) {
+            // Restored from saved frame.
+        } else {
             window.setContentSize(NSSize(width: 1580, height: 980))
             window.center()
         }
 
         super.init(window: window)
+        workerSessionObservation = workspaceStore.$sessions.combineLatest(workspaceStore.$archivedSessions)
+            // Published emits before assignment. Reconcile after the workspace
+            // has installed both rows, outside SwiftUI's rendering pass.
+            .receive(on: RunLoop.main)
+            .sink { [weak boardModeStore] _ in boardModeStore?.reconcileWorkerSessions() }
         window.holyWorkspaceController = self
         window.delegate = self
         Self.retain(self)
+        HolyWarPlanMenuKey.shared.observeMenuTracking()
         // BaseTerminalController supplies this for stock windows. Workspace
         // windows have their own controller, so visible unfocused panes need
         // the same modifier updates to refresh a stationary link hover.
@@ -259,6 +334,7 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
             guard let self, let window = self.window else { return event }
             self.updateRosterModifiers(event)
             guard !self.boardModeStore.isPresented,
+                  !self.boardModeStore.isWarPlanPresented,
                   !self.archiveModeStore.isPresented else { return event }
             return Self.forwardModifierEvent(
                 event,
@@ -336,6 +412,7 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
         NSApp.activate(ignoringOtherApps: true)
 
         if !boardModeStore.isPresented,
+           !boardModeStore.isWarPlanPresented,
            !archiveModeStore.isPresented,
            let selected = workspaceStore.selectedSession {
             Ghostty.moveFocus(to: selected.surfaceView)
@@ -383,6 +460,12 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
 
     @discardableResult
     func closeSelectedSessionIfAvailable() -> Bool {
+        // File ▸ Close with the popup up closes the popup, never the
+        // session or the window behind it.
+        if boardModeStore.isWarPlanPresented {
+            boardModeStore.dismissWarPlan()
+            return true
+        }
         guard !boardModeStore.isPresented,
               !archiveModeStore.isPresented,
               let selected = workspaceStore.selectedSession else { return false }
@@ -405,7 +488,8 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
     }
 
     func toggleCommandPalette() {
-        guard !boardModeStore.isPresented, !archiveModeStore.isPresented else { return }
+        guard !boardModeStore.isPresented, !boardModeStore.isWarPlanPresented,
+              !archiveModeStore.isPresented else { return }
         workspaceStore.commandPaletteIsShowing.toggle()
     }
 
@@ -432,6 +516,31 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
 
         let relevantFlags = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
+        if boardModeStore.isWarPlanPresented, window?.attachedSheet == nil {
+            switch Self.warPlanKey(key, keyCode: event.keyCode, flags: relevantFlags) {
+            case .toggle:
+                // A held key repeats; one press is one toggle.
+                if !event.isARepeat { toggleWarPlan(nil) }
+                return true
+            case .close:
+                boardModeStore.dismissWarPlan()
+                return true
+            case .search:
+                boardModeStore.requestWarPlanSearchFocus()
+                return true
+            case .leaveForFace:
+                // ⌘B and ⌘L are asked for by name: the popup steps aside
+                // and the key does what it always does.
+                boardModeStore.dismissWarPlan()
+            case .swallow:
+                // Session keys act on a pane the popup is covering.
+                let editing = window?.firstResponder is NSTextView || window?.firstResponder is NSTextField
+                return !editing
+            case .pass:
+                return false
+            }
+        }
+
         if event.keyCode == HolyWorkspaceKeyCode.delete, relevantFlags == .command {
             // Preserve editing shortcuts in notes, search, and presented sheets.
             guard window?.attachedSheet == nil,
@@ -445,10 +554,17 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
             return true
         }
 
-        if key == "a", relevantFlags == [.command, .shift] {
+        // L for Library, the Archive face under the name people see.
+        if key == "l", relevantFlags == .command {
             boardModeStore.dismiss()
             archiveModeStore.toggle()
             workspaceStore.commandPaletteIsShowing = false
+            return true
+        }
+
+        if Self.holdsWarPlanKey(key, flags: relevantFlags, sheetAttached: window?.attachedSheet != nil) {
+            // A held key repeats; one press is one toggle.
+            if !event.isARepeat { toggleWarPlan(nil) }
             return true
         }
 
@@ -490,16 +606,12 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
             return true
         }
 
-        if key == "w", relevantFlags == .command {
-            return closeSelectedSessionIfAvailable()
-        }
-
         if key == "q", relevantFlags == .option {
             return killSelectedTmuxSessionIfAvailable()
         }
 
-        // P for Panel — sits beside ⌘⇧P (palette) as the workspace P-family.
-        if key == "p", relevantFlags == .command {
+        // I for Inbox.
+        if key == "i", relevantFlags == .command {
             workspaceStore.toggleInboxPanel()
             return true
         }
@@ -507,8 +619,60 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
         return false
     }
 
+    /// Bare ⌘W belongs to War Plan and detaches
+    /// nothing. The workspace takes the key before Ghostty's default
+    /// `close_surface` binding can carry it to File ▸ Close, which detaches
+    /// the selected session. A presented sheet keeps the key.
+    static func holdsWarPlanKey(_ key: String, flags: NSEvent.ModifierFlags, sheetAttached: Bool) -> Bool {
+        key == "w" && flags == .command && !sheetAttached
+    }
+
+    /// What a key does while the War Plan popup is up and no sheet is.
+    enum WarPlanKey: Equatable {
+        /// ⌘W: the key that opened the popup closes it.
+        case toggle
+        /// Escape. A search field that holds the keyboard takes it first.
+        case close
+        /// ⌘F and ⌘K.
+        case search
+        /// ⌘B and ⌘L: the popup closes and the key goes on to its face.
+        case leaveForFace
+        /// A key that would kill, cycle or reassign the session the popup
+        /// is covering: it does nothing, unless a field is being edited.
+        case swallow
+        /// Everything else is the menu's or the field's.
+        case pass
+    }
+
+    static func warPlanKey(_ key: String, keyCode: UInt16, flags: NSEvent.ModifierFlags) -> WarPlanKey {
+        if keyCode == HolyWorkspaceKeyCode.escape, flags.isEmpty { return .close }
+        if keyCode == HolyWorkspaceKeyCode.delete, flags == .command { return .swallow }
+        if keyCode == HolyWorkspaceKeyCode.tab, flags.contains(.control) { return .swallow }
+        if flags == .command {
+            switch key {
+            case "w": return .toggle
+            case "f", "k": return .search
+            case "b", "l": return .leaveForFace
+            case "i": return .swallow
+            default:
+                if let slot = Int(key), (1...HolyPaneLayout.maxSlotCount).contains(slot) { return .swallow }
+            }
+        }
+        if key == "q", flags == .option { return .swallow }
+        return .pass
+    }
+
+    /// First-responder target of View ▸ War Plan, and what bare ⌘W does
+    /// from the terminal, the Board or the Library: open the popup on the
+    /// wave plan of the board in focus, or close it when it is up. The
+    /// face underneath stays exactly as it was.
+    @objc func toggleWarPlan(_ sender: Any?) {
+        workspaceStore.commandPaletteIsShowing = false
+        boardModeStore.toggleWarPlan(context: .focused(session: workspaceStore.selectedSession))
+    }
+
     /// First-responder target of the View ▸ Inbox Panel menu item. The menu
-    /// carries the same ⌘P equivalent for discoverability; the key itself is
+    /// carries the same ⌘I equivalent for discoverability; the key itself is
     /// consumed by `handleWorkspaceKeyEquivalent` before menu dispatch, so
     /// both paths land on the same toggle.
     @objc func toggleInboxPanel(_ sender: Any?) {
@@ -523,22 +687,135 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
         workspaceStore.commandPaletteIsShowing = false
     }
 
-    /// First-responder target of View > Archive Mode. Archive is a third
-    /// full-width workspace face, mutually exclusive with Board and terminal
-    /// focus, and resumes conversations directly into this controller's roster.
+    /// First-responder target of View > Library Mode. The Library is the
+    /// Archive store's face: a third full-width workspace face, mutually
+    /// exclusive with Board and terminal focus, that resumes conversations
+    /// directly into this controller's roster.
     @objc func toggleArchiveMode(_ sender: Any?) {
         boardModeStore.dismiss()
         archiveModeStore.toggle()
         workspaceStore.commandPaletteIsShowing = false
     }
 
-    /// First-responder target of View ▸ Restore Sessions…. The durable
-    /// entry to the crash-restore sheet: unlike the cold-boot banner it
-    /// survives dismissal and relaunches, so a missed banner never strands
-    /// the user. Enabled whenever any cold-boot archive exists, fresh or
-    /// older (`validateMenuItem`).
+    /// First-responder target of View ▸ Restore Sessions… Always enabled
+    /// while a workspace exists: opens the unified Restore screen over fresh
+    /// interruptions, earlier batches, and Session History.
     @objc func presentCrashRestore(_ sender: Any?) {
         workspaceStore.presentRestore()
+    }
+
+    // MARK: - Hosts menu first-responder targets
+
+    @objc func createRemoteSSHHost(_ sender: Any?) {
+        workspaceStore.createAndPresentManageHosts()
+    }
+
+    @objc func importHostsFromSSHConfig(_ sender: Any?) {
+        workspaceStore.importRemoteHostsFromSSHConfig()
+        workspaceStore.presentManageHosts()
+    }
+
+    @objc func importHostsFromTailscale(_ sender: Any?) {
+        workspaceStore.importRemoteHostsFromTailscale()
+        workspaceStore.presentManageHosts()
+    }
+
+    @objc func presentManageHosts(_ sender: Any?) {
+        workspaceStore.presentManageHosts()
+    }
+
+    @objc func presentAttachSessions(_ sender: Any?) {
+        workspaceStore.presentRemoteHosts()
+    }
+
+    // MARK: - Session and App menu first-responder targets
+
+    @objc func createNewDefaultSession(_ sender: Any?) {
+        _ = workspaceStore.createSessionFromDefaultLaunchProfile()
+    }
+
+    @objc func presentShellFolderLaunchSheet(_ sender: Any?) {
+        workspaceStore.presentShellFolderLaunchSheet()
+    }
+
+    @objc func presentNewLeadFolderPicker(_ sender: Any?) {
+        workspaceStore.presentNewLeadFolderPicker()
+    }
+
+    @objc func presentHarnessLaunchMenuItem(_ sender: NSMenuItem?) {
+        guard let sender else { return }
+        if let rawKind = sender.representedObject as? String,
+           let kind = HolyHarnessKind(rawValue: rawKind) {
+            workspaceStore.presentHarnessLaunchSheet(kind)
+            return
+        }
+        let harnesses = workspaceStore.supportedHarnesses
+        if sender.tag >= 0, sender.tag < harnesses.count {
+            workspaceStore.presentHarnessLaunchSheet(harnesses[sender.tag].kind)
+            return
+        }
+        if let match = harnesses.first(where: { $0.menuTitle == sender.title || $0.displayName == sender.title }) {
+            workspaceStore.presentHarnessLaunchSheet(match.kind)
+        }
+    }
+
+    @objc func launchSessionHostMenuItem(_ sender: NSMenuItem?) {
+        guard let uuidString = sender?.representedObject as? String,
+              let id = UUID(uuidString: uuidString),
+              let profile = workspaceStore.launchProfiles.first(where: { $0.id == id }) else {
+            return
+        }
+        _ = workspaceStore.createSession(using: profile)
+    }
+
+    @objc func selectDefaultSessionHostMenuItem(_ sender: NSMenuItem?) {
+        guard let uuidString = sender?.representedObject as? String,
+              let id = UUID(uuidString: uuidString),
+              let profile = workspaceStore.launchProfiles.first(where: { $0.id == id }) else {
+            return
+        }
+        workspaceStore.setDefaultLaunchProfile(profile)
+    }
+
+    @objc func duplicateSelectedRosterSession(_ sender: Any?) {
+        duplicateSelectedSession()
+    }
+
+    @objc func reattachSelectedRosterSession(_ sender: Any?) {
+        guard let selected = workspaceStore.selectedSession,
+              workspaceStore.canReattachSession(selected) else { return }
+        workspaceStore.reattach(selected)
+    }
+
+    @objc func detachSelectedRosterSession(_ sender: Any?) {
+        closeSelectedSession()
+    }
+
+    @objc func killSelectedRosterSession(_ sender: Any?) {
+        _ = killSelectedTmuxSessionIfAvailable()
+    }
+
+    @objc func presentWorkerSweep(_ sender: Any?) {
+        workspaceStore.workerSweepPresented = true
+    }
+
+    @objc func presentSessionHistory(_ sender: Any?) {
+        workspaceStore.presentHistory()
+    }
+
+    @objc func presentClaudeUsage(_ sender: Any?) {
+        guard workspaceStore.claudeUsageGuardInstalled else { return }
+        workspaceStore.claudeUsagePresented = true
+    }
+
+    @objc func toggleKeepAwakeWhileRemoteAttached(_ sender: Any?) {
+        let next = !workspaceStore.keepAwakeWhileRemoteAttached
+        for controller in Self.all {
+            controller.workspaceStore.keepAwakeWhileRemoteAttached = next
+        }
+        if !Self.all.contains(where: { $0 === self }) {
+            workspaceStore.keepAwakeWhileRemoteAttached = next
+        }
     }
 
     func handleSessionCycleKey(_ event: NSEvent) -> Bool {
@@ -547,13 +824,9 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
             return false
         }
 
-        // Plain Tab and Shift-Tab belong to the PANE: shell completion,
-        // and Claude Code's own Shift-Tab mode cycle. The original plain-Tab
-        // binding was a zombie — written in July against a controller that
-        // deallocated at launch, it never fired until the retention fix
-        // (b5825fac0) resurrected it and Tab stopped completing (Erik,
-        // 2026-08-11). Session cycling is ⌃Tab / ⌃⇧Tab, the tab-strip
-        // convention, which no terminal program expects to receive.
+        // Plain Tab and Shift-Tab belong to the pane for shell completion and runtime
+        // shortcuts. Session cycling uses Control-Tab and Control-Shift-Tab so the app does
+        // not intercept those terminal keys.
         let relevantFlags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if relevantFlags == .control {
             return workspaceStore.cycleSelectedSession(.next)
@@ -575,10 +848,8 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
         workspaceStore.selectSession(surfaceView.id)
     }
 
-    /// A frame restored from another display arrangement can leave the
-    /// title bar above the menu bar, where nothing can grab it (Erik,
-    /// 2026-09-02: a 920×620 frame saved on a 2560×1410 screen came back on
-    /// a shorter one). AppKit's own constraint keeps the title bar on screen.
+    /// A frame restored onto a shorter display can leave its title bar off screen. AppKit
+    /// constrains the frame to keep the title bar reachable.
     private func constrainToVisibleScreen() {
         guard let window, let screen = window.screen ?? NSScreen.main else { return }
         let constrained = window.constrainFrameRect(window.frame, to: screen)
@@ -605,6 +876,8 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
         HolyWorkspaceWindow.keyDebugLogger.error(
             "lifecycle: workspace windowWillClose — sessions=\(self.workspaceStore.sessions.count)"
         )
+        window?.delegate = nil
+        window?.windowController = nil
         Self.release(self)
     }
 
@@ -642,7 +915,7 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
     /// these controllers, so every instance deallocated moments after launch
     /// — silently killing the workspace key family (⌘P, ⌘W, ⌘1-9), both
     /// View-menu entries, and every `.preferred` lookup. Found via the
-    /// mn-7afa94 instrumentation: `controllerWired=false` on every ⌘-key.
+    /// instrumentation: `controllerWired=false` on every ⌘-key.
     /// The registry holds them for their window's lifetime.
     private static var strongRegistry: [HolyWorkspaceWindowController] = []
 
@@ -668,13 +941,175 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
 // MARK: NSMenuItemValidation
 
 extension HolyWorkspaceWindowController: NSMenuItemValidation {
-    /// Menu auto-enablement would light every item whose action a responder
-    /// implements; Restore Sessions… must instead track whether there is
-    /// anything to restore. Every other item keeps the default behavior.
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(presentCrashRestore(_:)) {
-            return !workspaceStore.crashRestoreBatch.isEmpty
+        switch menuItem.action {
+        case #selector(duplicateSelectedRosterSession(_:)),
+             #selector(detachSelectedRosterSession(_:)):
+            return workspaceStore.selectedSession != nil
+
+        case #selector(reattachSelectedRosterSession(_:)):
+            guard let selected = workspaceStore.selectedSession else { return false }
+            return workspaceStore.canReattachSession(selected)
+
+        case #selector(killSelectedRosterSession(_:)):
+            guard let selected = workspaceStore.selectedSession else { return false }
+            return workspaceStore.canKillTmuxSession(selected)
+
+        case #selector(presentClaudeUsage(_:)):
+            return workspaceStore.claudeUsageGuardInstalled
+
+        case #selector(toggleKeepAwakeWhileRemoteAttached(_:)):
+            menuItem.state = workspaceStore.keepAwakeWhileRemoteAttached ? .on : .off
+            return true
+
+        default:
+            return true
         }
-        return true
+    }
+}
+
+enum HolySessionMenuBuilder {
+    @MainActor
+    static func populateHarnessesMenu(_ menu: NSMenu, from store: HolyWorkspaceStore?) {
+        menu.removeAllItems()
+        let harnesses = store?.supportedHarnesses ?? HolyHarnessCatalog.all
+        for (index, harness) in harnesses.enumerated() {
+            let item = NSMenuItem(
+                title: harness.menuTitle,
+                action: #selector(HolyWorkspaceWindowController.presentHarnessLaunchMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.tag = index
+            item.representedObject = harness.kind.rawValue
+            menu.addItem(item)
+        }
+    }
+
+    @MainActor
+    static func populateHostsMenu(_ menu: NSMenu, from store: HolyWorkspaceStore?) {
+        menu.removeAllItems()
+        let profiles = store?.launchProfiles ?? []
+        let defaultID = store?.defaultLaunchProfile?.id
+        guard !profiles.isEmpty else {
+            let placeholder = NSMenuItem(title: "No Hosts Available", action: nil, keyEquivalent: "")
+            placeholder.isEnabled = false
+            menu.addItem(placeholder)
+            return
+        }
+
+        for profile in profiles {
+            let item = NSMenuItem(
+                title: profile.name,
+                action: #selector(HolyWorkspaceWindowController.launchSessionHostMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = profile.id.uuidString
+            item.state = (profile.id == defaultID) ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+        let defaultSubmenuItem = NSMenuItem(title: "Default Host", action: nil, keyEquivalent: "")
+        let defaultSubmenu = NSMenu(title: "Default Host")
+        for profile in profiles {
+            let item = NSMenuItem(
+                title: profile.name,
+                action: #selector(HolyWorkspaceWindowController.selectDefaultSessionHostMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = profile.id.uuidString
+            item.state = (profile.id == defaultID) ? .on : .off
+            defaultSubmenu.addItem(item)
+        }
+        defaultSubmenuItem.submenu = defaultSubmenu
+        menu.addItem(defaultSubmenuItem)
+    }
+
+    @MainActor
+    private static func makeSectionHeader(_ title: String) -> NSMenuItem {
+        if #available(macOS 14.0, *) {
+            return .sectionHeader(title: title)
+        }
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
+    }
+
+    @MainActor
+    static func makeNewPullDownMenu(from store: HolyWorkspaceStore) -> NSMenu {
+        let menu = NSMenu(title: "New")
+        menu.autoenablesItems = false
+
+        menu.addItem(
+            HolyBlockMenuItem(title: "New Lead in Folder…") { [weak store] in
+                store?.presentNewLeadFolderPicker()
+            }
+        )
+        menu.addItem(.separator())
+
+        menu.addItem(makeSectionHeader("Harnesses"))
+        for harness in store.supportedHarnesses {
+            menu.addItem(
+                HolyBlockMenuItem(title: harness.menuTitle) { [weak store] in
+                    store?.presentHarnessLaunchSheet(harness.kind)
+                }
+            )
+        }
+
+        menu.addItem(.separator())
+        menu.addItem(
+            HolyBlockMenuItem(title: "New Shell in Folder…") { [weak store] in
+                store?.presentShellFolderLaunchSheet()
+            }
+        )
+
+        let profiles = store.launchProfiles
+        let defaultID = store.defaultLaunchProfile?.id
+        if !profiles.isEmpty {
+            if profiles.count > 1 {
+                menu.addItem(.separator())
+                menu.addItem(makeSectionHeader("New Shell On"))
+                for profile in profiles {
+                    menu.addItem(
+                        HolyBlockMenuItem(title: profile.name) { [weak store] in
+                            _ = store?.createSession(using: profile)
+                        }
+                    )
+                }
+            }
+
+            menu.addItem(.separator())
+            menu.addItem(makeSectionHeader("Default Host"))
+            for profile in profiles {
+                let item = HolyBlockMenuItem(title: profile.name) { [weak store] in
+                    store?.setDefaultLaunchProfile(profile)
+                }
+                item.state = (profile.id == defaultID) ? .on : .off
+                menu.addItem(item)
+            }
+        }
+
+        return menu
+    }
+}
+
+@MainActor
+final class HolyBlockMenuItem: NSMenuItem {
+    private let handler: @MainActor () -> Void
+
+    init(title: String, handler: @escaping @MainActor () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(invokeHandler(_:)), keyEquivalent: "")
+        self.target = self
+        self.isEnabled = true
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc func invokeHandler(_ sender: Any?) {
+        handler()
     }
 }

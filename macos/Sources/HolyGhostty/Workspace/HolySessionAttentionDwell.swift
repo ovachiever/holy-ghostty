@@ -1,7 +1,7 @@
 import Foundation
 
-/// A selected row is navigation, not evidence of attention. The mn-a0406e
-/// work order specifies a 1-2 second continuous dwell; use its upper bound.
+/// Selection alone is navigation, not evidence of attention. Require a continuous two-second
+/// dwell before acknowledging attention.
 struct HolySessionAttentionDwell {
     static let requiredDuration: TimeInterval = 2
     private var sessionID: UUID?

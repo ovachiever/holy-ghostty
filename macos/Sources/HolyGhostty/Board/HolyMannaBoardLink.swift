@@ -1,6 +1,6 @@
 import Foundation
 
-/// The canonical `manna locate <id> --json` contract (agent-do mn-67ea8d).
+/// The canonical `manna locate <id> --json` contract.
 /// These are locations, not derived board states. Only a chosen holder is read.
 struct HolyMannaBoardLinkResolution: Decodable, Sendable {
     let success: Bool

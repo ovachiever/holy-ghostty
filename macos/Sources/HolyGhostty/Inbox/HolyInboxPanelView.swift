@@ -38,7 +38,7 @@ enum HolyInboxBadge {
 // MARK: - Right panel host
 
 /// The single right-hand region. Enum-driven: the archive surface
-/// (mn-fe1b48) adds a case to HolyWorkspaceRightPanel and a branch here —
+/// adds a case to HolyWorkspaceRightPanel and a branch here —
 /// never a second panel.
 struct HolyWorkspaceRightPanelHost: View {
     @ObservedObject var store: HolyWorkspaceStore
@@ -71,8 +71,7 @@ struct HolyInboxPanelView: View {
     @State private var lensText = ""
 
     /// The right dock has exactly two GitHub scopes: the global sweep and
-    /// the focused repository. The sweep is the default and sits first
-    /// (Erik, 2026-09-02): what needs you across everything, then here.
+    /// the focused repository. The sweep is the default and sits first: what needs you across everything, then here.
     enum Tab: String, CaseIterable {
         case all
         case project
@@ -95,7 +94,8 @@ struct HolyInboxPanelView: View {
                 .frame(height: 0.5)
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+                VStack(alignment: .leading, spacing: 0) {
                     switch tab {
                     case .project:
                         projectSections
@@ -103,6 +103,7 @@ struct HolyInboxPanelView: View {
                         globalGitHubSections
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 8)
             }
             .scrollIndicators(.hidden)
@@ -337,7 +338,8 @@ struct HolyInboxPanelView: View {
 
     private var sectionList: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(engine.sections) { section in
                     sectionHeader(section)
                     if isExpanded(section) {
@@ -352,15 +354,14 @@ struct HolyInboxPanelView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, 8)
         }
         .scrollIndicators(.hidden)
     }
 
-    /// `visibleCount` is the count of what THIS TAB will actually render —
-    /// a header must never advertise rows its body filters away (Erik
-    /// 2026-08-12: "Yours, open" said 10 globally while the vms.io tab
-    /// showed its 2).
+    /// visibleCount must equal the rows rendered by the active tab. Headers must apply the
+    /// same repository and visibility filters as their bodies.
     private func sectionHeader(
         _ section: HolyInboxSection,
         visibleCount: Int? = nil
@@ -548,7 +549,7 @@ struct HolyInboxRowView: View {
                         .multilineTextAlignment(.leading)
 
                     // The stage line: whose move it is, in words. Verb
-                    // leads; tint reinforces only when the ball is Erik's
+                    // leads; tint reinforces only when the ball is the operator's
                     // (words + position law — color never carries alone).
                     if let stage = row.stage {
                         (Text(stage.verb).fontWeight(.semibold)
@@ -701,6 +702,6 @@ struct HolyInboxToggleButton: View {
                 ? HolyGhosttyTheme.halo
                 : HolyGhosttyTheme.textSecondary
         )
-        .help("GitHub attention (⌘P)")
+        .help("GitHub attention (⌘I)")
     }
 }

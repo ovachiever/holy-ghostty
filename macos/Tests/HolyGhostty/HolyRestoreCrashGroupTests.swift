@@ -189,6 +189,12 @@ private struct StubEnvironment: HolyRestoreEnvironmentProbing {
 
 @MainActor
 private final class BatchAdapter: HolyRestoreWorkspaceAdapting {
+    func rosterOwnsConversation(_ id: String, spec: HolySessionLaunchSpec) -> Bool { false }
+    func launchSibling(_ spec: HolySessionLaunchSpec) -> UUID? {
+        Issue.record("Unexpected sibling launch in this fixture")
+        return nil
+    }
+
     var fresh: [HolyArchivedSession]
     var older: [HolyArchivedSession]
     private(set) var attachedArchiveIDs: [UUID] = []
@@ -384,10 +390,13 @@ struct HolyRestoreCrashGroupEngineTests {
 
         await engine.restoreCrashGroup(key: .stamped(bootA))
 
-        // Crash A's two parents, headless: no helper, no fresh row, no
-        // crash B, no attach.
+        // Crash A's two parents are recreated and attached immediately;
+        // no helper, fresh row, or crash B row is adopted.
         #expect(tmux.createdSessionNames.sorted() == ["holy-a-0", "holy-a-1"])
-        #expect(adapter.attachedArchiveIDs.isEmpty)
+        let parents = engine.olderCrashSections.first { $0.key == .stamped(bootA) }?.parentRows ?? []
+        #expect(parents.count == 2)
+        #expect(Set(adapter.attachedArchiveIDs) == Set(parents.map(\.id)))
+        #expect(parents.allSatisfy { $0.phase == .shellRecreated(attached: true) })
         #expect(engine.restoringCrashGroupKey == nil)
     }
 

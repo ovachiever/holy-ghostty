@@ -10,14 +10,14 @@ import sys
 # Bundled -c launches prepend this function. Direct development/test execution
 # imports the same sibling module; no host installation or fallback transport.
 if "host_server_epoch" not in globals():
-    from holy_host_identity import host_server_epoch
+    from holy_host_identity import host_server_epoch, host_socket_is_valid, host_socket_arguments
 
 
 def attach():
     target = json.loads(sys.argv[1])
     if set(target) != {"socket", "server_epoch", "session_id", "created", "viewer_id"} or any(not isinstance(value, str) or "\x00" in value for value in target.values()):
         raise ValueError("invalid attachment identity")
-    if not target["socket"] or "/" in target["socket"] or not re.fullmatch(r"\$[0-9]+", target["session_id"]) \
+    if not host_socket_is_valid(target["socket"]) or not re.fullmatch(r"\$[0-9]+", target["session_id"]) \
             or not target["created"].isdecimal() or not re.fullmatch(r"[a-f0-9]{64}", target["server_epoch"]) \
             or not re.fullmatch(r"[A-Fa-f0-9-]{36}", target["viewer_id"]):
         raise ValueError("invalid attachment identity")
@@ -28,15 +28,16 @@ def attach():
         raise ValueError("tmux is unavailable")
     # Pane SSH pins LC_ALL=C for diagnostics. Without -u, tmux replaces the
     # identity's tab separators (and non-ASCII socket paths) with underscores.
-    prefix = [binary, "-u", "-N", "-L", target["socket"]]
+    prefix = [binary, "-u", "-N"] + host_socket_arguments(target["socket"])
     def read(fmt):
         return subprocess.check_output(prefix + ["display-message", "-p", "-t", target["session_id"] + ":", fmt],
             stderr=subprocess.PIPE, timeout=5).decode("utf-8").removesuffix("\n")
-    values = read("#{pid}\t#{start_time}\t#{uid}\t#{session_id}\t#{session_created}").split("\t")
-    if len(values) != 5 or not all(value.isdecimal() for value in values[:3] + values[4:]) \
-            or values[3] != target["session_id"] or values[4] != target["created"] or values[2] != str(os.getuid()):
+    values = read("#{pid}\t#{start_time}\t#{uid}\t#{session_id}\t#{session_created}\t#{socket_path}").split("\t", 5)
+    if len(values) != 6 or not all(value.isdecimal() for value in values[:3] + values[4:5]) \
+            or values[3] != target["session_id"] or values[4] != target["created"] or values[2] != str(os.getuid()) or not values[5]:
         raise ValueError("session identity changed")
-    path = read("#{socket_path}")
+    path = values[5]
+    values = values[:5]
     info = os.stat(path)
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
         raise ValueError("socket identity changed")

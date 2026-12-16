@@ -12,6 +12,12 @@ import Testing
 // codex invisible, so every Codex row blocked while Claude (homebrew, on the
 // server's PATH) restored fine.
 struct HolyRestoreExecutableDiscoveryTests {
+    @Test func shoggothSearchIncludesUserWrapperAndBundledCLI() {
+        let paths = HolyRestoreExecutableSearch.wellKnownCandidates(name: "holy-shoggoth", home: "/fixture", nvmVersionDirectoryNames: [])
+        #expect(paths.contains("/fixture/.local/bin/holy-shoggoth"))
+        #expect(paths.contains("/Applications/Holy Ghostty.app/Contents/Resources/holy-shoggoth.py"))
+    }
+
     // MARK: - Layer ordering and argv pinning
 
     @Test func serverPathHitWinsAndKeepsTheBareName() {
@@ -50,7 +56,7 @@ struct HolyRestoreExecutableDiscoveryTests {
             runtime: .opencode,
             providerSessionID: "ses_4f2",
             executablePath: discovery.pinnedArgvPath
-        ) == ["/usr/local/bin/opencode", "--session", "ses_4f2"])
+        ) == ["/usr/local/bin/opencode", "--standalone", "--session", "ses_4f2"])
     }
 
     @Test func totalMissCarriesNoPathAndNothingToPin() {
@@ -73,9 +79,9 @@ struct HolyRestoreExecutableDiscoveryTests {
     }
 
     @Test func serverPathResolutionMissesWhenNoDirectoryHoldsTheBinary() {
-        // Erik's real server PATH: homebrew and friends, no nvm anywhere. This
-        // is exactly why codex has to fall through to the next layer.
-        let serverPath = "/Users/erik/go/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        // A login-shell PATH can include Homebrew while omitting nvm-managed binaries.
+        // Discovery must resolve the runtime executable before launching the pane.
+        let serverPath = "/Users/operator/go/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         #expect(HolyRestoreExecutableSearch.resolve(
             name: "codex",
             inSearchPath: serverPath,
@@ -140,7 +146,7 @@ struct HolyRestoreExecutableDiscoveryTests {
     ) -> String? {
         HolyRestoreExecutableSearch.wellKnownCandidates(
             name: name,
-            home: "/Users/erik",
+            home: "/Users/operator",
             nvmVersionDirectoryNames: nvmVersions
         )
         .first { installed.contains($0) }
@@ -153,8 +159,8 @@ struct HolyRestoreExecutableDiscoveryTests {
         #expect(firstHit(
             name: "codex",
             nvmVersions: ["v22.14.0", "v24.19.0", "v22.16.0"],
-            installed: ["/Users/erik/.nvm/versions/node/v22.16.0/bin/codex"]
-        ) == "/Users/erik/.nvm/versions/node/v22.16.0/bin/codex")
+            installed: ["/Users/operator/.nvm/versions/node/v22.16.0/bin/codex"]
+        ) == "/Users/operator/.nvm/versions/node/v22.16.0/bin/codex")
     }
 
     @Test func newestInstalledNvmVersionWinsWhenSeveralCarryTheBinary() {
@@ -162,11 +168,11 @@ struct HolyRestoreExecutableDiscoveryTests {
             name: "codex",
             nvmVersions: ["v22.14.0", "v24.19.0", "v22.16.0"],
             installed: [
-                "/Users/erik/.nvm/versions/node/v22.14.0/bin/codex",
-                "/Users/erik/.nvm/versions/node/v22.16.0/bin/codex",
-                "/Users/erik/.nvm/versions/node/v24.19.0/bin/codex",
+                "/Users/operator/.nvm/versions/node/v22.14.0/bin/codex",
+                "/Users/operator/.nvm/versions/node/v22.16.0/bin/codex",
+                "/Users/operator/.nvm/versions/node/v24.19.0/bin/codex",
             ]
-        ) == "/Users/erik/.nvm/versions/node/v24.19.0/bin/codex")
+        ) == "/Users/operator/.nvm/versions/node/v24.19.0/bin/codex")
     }
 
     @Test func nothingInstalledAnywhereYieldsNoCandidateHit() {
@@ -180,7 +186,7 @@ struct HolyRestoreExecutableDiscoveryTests {
     @Test func versionManagerDirectoriesAreSearchedBeforeSystemDirectories() {
         let candidates = HolyRestoreExecutableSearch.wellKnownCandidates(
             name: "codex",
-            home: "/Users/erik",
+            home: "/Users/operator",
             nvmVersionDirectoryNames: ["v22.16.0"]
         )
         func rank(_ suffix: String) -> Int {
@@ -203,7 +209,7 @@ struct HolyRestoreExecutableDiscoveryTests {
     @Test func noNvmInstallStillProducesTheSystemCandidates() {
         let candidates = HolyRestoreExecutableSearch.wellKnownCandidates(
             name: "claude",
-            home: "/Users/erik",
+            home: "/Users/operator",
             nvmVersionDirectoryNames: []
         )
         #expect(candidates.contains("/opt/homebrew/bin/claude"))
@@ -231,7 +237,7 @@ struct HolyRestoreExecutableDiscoveryTests {
     }
 
     @Test func onlyTheRequestedVariableIsRead() {
-        let output = "PATHOLOGICAL=/nope\nHOME=/Users/erik\nPATH=/real/bin\n"
+        let output = "PATHOLOGICAL=/nope\nHOME=/Users/operator\nPATH=/real/bin\n"
         #expect(HolyTmuxServerEnvironment.parseGlobalValue(
             fromShowEnvironmentOutput: output,
             variable: "PATH"

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Everything the delivery program re-checks on the host immediately before
-/// it touches the runtime's inbox socket. The process, session and pane come
+/// it touches the runtime's inbox socket or respawns its pane. The process, session and pane come
 /// from Coord's dispatch receipt, never from an earlier listing.
 struct HolyCoordWakeDeliveryTarget: Equatable, Sendable {
     let sessionID: UUID
@@ -22,10 +22,10 @@ struct HolyCoordWakeDeliveryTarget: Equatable, Sendable {
 /// from it and are never implied here: whether the runtime accepted the frame
 /// (it returns no receipt), the worker's own acknowledgment, and resolution.
 enum HolyCoordWakeDeliveryResult: Equatable, Sendable {
-    /// The host's send record shows this request's frame written to the
-    /// recipient's inbox socket. A socket write, nothing more.
+    /// The host recorded a socket write or conversation reload. This does
+    /// not establish that the runtime or worker accepted the instruction.
     case submitted(evidence: String, sentAtMilliseconds: Int64?)
-    /// Positive non-delivery: the host refused before the socket was opened,
+    /// Positive non-delivery: the host refused before the transport was touched,
     /// or its send record is sealed unsent for this request.
     case notSent(reason: String)
     /// The transport may have been touched and nothing establishes what
@@ -98,12 +98,44 @@ final class HolyCoordWakeHostTransport: HolyCoordWakeTransport, @unchecked Senda
     }
 
     func deliver(_ target: HolyCoordWakeDeliveryTarget) async -> HolyCoordWakeDeliveryResult {
+        var deliveryFields = Self.deliveryFields(target)
+        if HolyCoordWakeReadinessPolicy.reloadRuntimes.contains(target.runtime) {
+            guard let directory = target.launchSpec.workingDirectory, directory.hasPrefix("/"),
+                  !directory.contains("\0") else {
+                return .notSent(reason: "conversation reload requires an absolute working directory")
+            }
+            let reloadSpec: HolySessionLaunchSpec? = switch target.runtime {
+            case .antigravity:
+                HolyFreshLeadFollowUp.antigravityReloadSpec(from: target.launchSpec,
+                    conversationID: target.expectedSession, prompt: target.instruction)
+            case .codex:
+                HolyFreshLeadFollowUp.codexReloadSpec(from: target.launchSpec,
+                    sessionID: target.expectedSession, prompt: target.instruction)
+            case .opencode:
+                HolyFreshLeadFollowUp.opencodeReloadSpec(from: target.launchSpec,
+                    sessionID: target.expectedSession, prompt: target.instruction)
+            case .claude, .shoggoth, .shell:
+                nil
+            }
+            guard var localEquivalent = reloadSpec else {
+                return .notSent(reason: "could not construct conversation reload command")
+            }
+            localEquivalent.transport = .init(kind: .local)
+            let bootstrap = HolyTmuxCommandBuilder.paneBootstrapCommand(for: localEquivalent)
+            guard !bootstrap.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !bootstrap.contains("\0"), bootstrap.utf8.count <= 32768,
+                  !bootstrap.contains("Antigravity not started: launch helper or project directory missing.") else {
+                return .notSent(reason: "conversation reload bootstrap unavailable")
+            }
+            deliveryFields["working_directory"] = directory
+            deliveryFields["bootstrap_command"] = bootstrap
+        }
         let transport = target.launchSpec.transport.normalized
         if transport.isRemote {
             do {
                 let (route, arguments) = try await remoteTarget(target.launchSpec)
                 var request = arguments
-                request.merge(Self.deliveryFields(target)) { _, new in new }
+                request.merge(deliveryFields) { _, new in new }
                 let result = try await remoteMutation(route, .init(kind: .sessionNotify, arguments: request,
                     budgetMilliseconds: Int(Self.budget * 1000)), "host_link_notify_" + target.requestID)
                 return Self.interpret(result.values, delivering: true)
@@ -118,8 +150,8 @@ final class HolyCoordWakeHostTransport: HolyCoordWakeTransport, @unchecked Senda
                 return .unknown(evidence: "host link: \(error)")
             }
         }
-        var fields: [String: Any] = Self.deliveryFields(target)
-        fields["tmux_prefix"] = ["tmux"] + (target.launchSpec.tmux?.normalized.socketName.map { ["-L", $0] } ?? [])
+        var fields: [String: Any] = deliveryFields
+        fields["tmux_prefix"] = ["tmux"] + (target.launchSpec.tmux?.normalized.socketName.map { HolyTmuxSource.arguments($0) } ?? [])
         guard let invocation = Self.localInvocation(fields, label: "deliver \(target.requestID)") else {
             // Nothing was started.
             return .notSent(reason: "bundled_delivery_program_unavailable")

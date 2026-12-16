@@ -15,6 +15,16 @@ BASE.mkdir(parents=True, exist_ok=True)
 PROCESS_HOME = Path(tempfile.mkdtemp(prefix="python-", dir=BASE))
 
 
+def tmux_socket_path(name, env):
+    return Path(env.get("TMUX_TMPDIR", "/tmp")) / f"tmux-{os.getuid()}" / name
+
+
+def unlink_tmux_socket(name, env):
+    """A tmux server leaves its socket file behind on exit. Holy's source scan
+    then has to stat and connect to every dead one."""
+    tmux_socket_path(name, env).unlink(missing_ok=True)
+
+
 def environment(home, original=None):
     result = dict(os.environ if original is None else original)
     home = str(home)

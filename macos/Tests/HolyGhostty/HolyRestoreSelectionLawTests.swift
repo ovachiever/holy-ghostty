@@ -2,9 +2,9 @@ import Foundation
 import Testing
 @testable import Ghostty
 
-// The selection law: a small fresh batch (<= freshPreselectionLimit) opens
-// fully selected, a big one opens with nothing selected, and older rows
-// never preselect. Select All / Select None act on caller-visible rows.
+// The selection law: fresh parent rows open fully selected at every batch
+// size; helpers and older rows never preselect.
+// Select All / Select None act on caller-visible rows.
 // Restore All is scoped to the fresh batch; Restore Selected follows
 // selection wherever it lives. "Restore Selected (N)" must always be true.
 
@@ -55,6 +55,12 @@ private struct StubEnvironment: HolyRestoreEnvironmentProbing {
 
 @MainActor
 private final class BatchAdapter: HolyRestoreWorkspaceAdapting {
+    func rosterOwnsConversation(_ id: String, spec: HolySessionLaunchSpec) -> Bool { false }
+    func launchSibling(_ spec: HolySessionLaunchSpec) -> UUID? {
+        Issue.record("Unexpected sibling launch in this fixture")
+        return nil
+    }
+
     var fresh: [HolyArchivedSession]
     var older: [HolyArchivedSession]
     private(set) var attachedArchiveIDs: [UUID] = []
@@ -138,32 +144,25 @@ struct HolyRestoreSelectionLawTests {
 
     // MARK: - Preselection law
 
-    @Test func smallFreshBatchOpensFullySelected() {
-        let (engine, _, _) = makeEngine(freshCount: HolyRestoreEngine.freshPreselectionLimit)
+    @Test(arguments: [1, 12, 13, 64])
+    func freshBatchOpensFullySelectedRegardlessOfSize(count: Int) {
+        let (engine, _, _) = makeEngine(freshCount: count)
 
         engine.buildPlan()
 
-        #expect(engine.selectedCount == HolyRestoreEngine.freshPreselectionLimit)
+        #expect(engine.selectedCount == count)
         #expect(engine.freshRows.allSatisfy { $0.isSelected })
     }
 
-    @Test func bigFreshBatchOpensWithNothingSelected() {
-        let (engine, _, _) = makeEngine(freshCount: HolyRestoreEngine.freshPreselectionLimit + 1)
-
-        engine.buildPlan()
-
-        #expect(engine.selectedCount == 0)
-        #expect(engine.rows.allSatisfy { !$0.isSelected })
-    }
-
-    @Test func olderRowsNeverPreselectEvenWhenTheFreshBatchIsSmall() {
-        let (engine, _, _) = makeEngine(freshCount: 2, olderCount: 40)
+    @Test(arguments: [2, 64])
+    func olderRowsNeverPreselectRegardlessOfFreshBatchSize(freshCount: Int) {
+        let (engine, _, _) = makeEngine(freshCount: freshCount, olderCount: 40)
 
         engine.buildPlan()
 
         #expect(engine.freshRows.allSatisfy { $0.isSelected })
         #expect(engine.olderRows.allSatisfy { !$0.isSelected })
-        #expect(engine.selectedCount == 2)
+        #expect(engine.selectedCount == freshCount)
     }
 
     // MARK: - Honest counts

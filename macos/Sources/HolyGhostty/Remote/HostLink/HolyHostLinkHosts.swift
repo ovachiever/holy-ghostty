@@ -6,14 +6,16 @@ import Foundation
 struct HolyHostLinkHostRequest: Sendable, Equatable {
     let id: UUID
     let route: String
-    let scopes: [String]
+    var scopes: [String]
     let configurationRevision: Date
+    var discoversSources = false
 }
 
 struct HolyHostLinkHostsInventory: Sendable {
     let observation: HolyHostLinkObservation
     let panes: [HolyHostLinkPane]
     let scopes: [String]
+    var sourceIssues: [String: String] = [:]
 
     var completeScopes: Set<String> {
         Set(scopes.filter { observation.snapshot?.coverage[$0]?.isComplete == true })
@@ -23,7 +25,7 @@ struct HolyHostLinkHostsInventory: Sendable {
         Dictionary(uniqueKeysWithValues: scopes.compactMap { scope in
             guard let coverage = observation.snapshot?.coverage[scope] else { return (scope, "socket_not_observed") }
             return coverage.isComplete ? nil : (scope, coverage.reason ?? coverage.status)
-        })
+        }).merging(sourceIssues) { _, source in source }
     }
 }
 
@@ -45,6 +47,7 @@ actor HolyHostLinkHostsAdapter {
         let token = UUID()
         var cache = HolyHostLinkInventoryCache()
         var parsedRevision: UUID?
+        var knownScopes = Set<String>()
     }
     let registry: HolyHostLinkRegistry
     private var entries: [UUID: Entry] = [:]
@@ -55,7 +58,7 @@ actor HolyHostLinkHostsAdapter {
 
     /// One refresh owns its observer only during census, and its demand through
     /// enrichment. Successful scopes remain useful when a sibling is absent.
-    func discover(_ request: HolyHostLinkHostRequest, timeout: TimeInterval,
+    func discover(_ request: HolyHostLinkHostRequest, timeout: TimeInterval, knownSources: Set<String> = [],
                   onProgress: @escaping Progress) async throws -> Discovery {
         if let entry = entries[request.id], entry.request != request {
             await remove(hostID: request.id)
@@ -66,9 +69,38 @@ actor HolyHostLinkHostsAdapter {
         if let old = refreshes[request.id] { await registry.release(owner: old.owner) }
         refreshes[request.id] = (token, owner)
         do {
+            var request = request
+            var sourceIssues: [String: String] = [:]
+            if request.discoversSources {
+                // Hold the route across enumeration and inventory. All reads
+                // use the existing owned link, including its initial handshake.
+                let initial = try await registry.read(route: request.route, owner: owner, scopes: request.scopes,
+                    budgetMilliseconds: Int(timeout * 1000), retryBlocked: true)
+                let known = knownSources.union(entries[request.id]?.knownScopes ?? [])
+                let encoded = String(data: try JSONEncoder().encode(known.sorted()), encoding: .utf8)!
+                let reply = try await registry.perform(route: request.route,
+                    operation: .init(kind: .sourcesDiscover, arguments: ["known": encoded], budgetMilliseconds: Int(timeout * 1000)))
+                let sources = try JSONDecoder().decode(HolyTmuxSources.self, from: Data(try reply.require("sources").utf8))
+                guard entries[request.id]?.token == token, refreshes[request.id]?.owner == owner else { throw retired() }
+                request.scopes = Array(Set(sources.scopes)).sorted()
+                sourceIssues = sources.issues
+                entries[request.id]?.knownScopes.formUnion(sources.scopes)
+                if request.scopes.isEmpty {
+                    guard sourceIssues.isEmpty else {
+                        throw HolyHostLinkFailure(code: "source_discovery_incomplete", stage: "inventory", evidence: Self.describe(sourceIssues))
+                    }
+                    let empty = HolyHostLinkHostsInventory(observation: initial, panes: [], scopes: [])
+                    await onProgress(empty)
+                    await finishRefresh(request.id, owner: owner)
+                    return .init(inventory: empty, inspections: [], completedScopes: [], issues: [:])
+                }
+            }
+            let resolvedRequest = request
+            let enumerationIssues = sourceIssues
             let before = try await registry.read(route: request.route, owner: owner, scopes: request.scopes,
                 budgetMilliseconds: Int(timeout * 1000), retryBlocked: true) { observation in
-                    guard let inventory = await self.consume(observation, request: request, token: token, owner: owner) else { return }
+                    guard var inventory = await self.consume(observation, request: resolvedRequest, token: token, owner: owner) else { return }
+                    inventory.sourceIssues = enumerationIssues
                     await onProgress(inventory)
                 }
             await registry.stopObserving(owner: owner)
@@ -79,21 +111,48 @@ actor HolyHostLinkHostsAdapter {
                 throw HolyHostLinkFailure(code: "observation_incomplete", stage: "inventory", evidence: Self.describe(inventory.issues))
             }
             var inspections: [Inspection] = []
-            var issues = inventory.issues
+            var issues = inventory.issues.merging(sourceIssues) { _, source in source }
             var completed = Set<String>()
             for scope in scopes.sorted() {
                 do {
                     var scopeRows: [Inspection] = []
                     let sessions = Dictionary(grouping: evidence.completePanes.filter { $0.identity.socket == scope }, by: \.identity)
-                    for identity in sessions.keys.sorted(by: { $0.sessionID < $1.sessionID }) {
+                    guard let samplePane = sessions.values.first?.first else {
+                        completed.insert(scope)
+                        continue
+                    }
+                    let sortedIdentities = sessions.keys.sorted(by: { $0.sessionID < $1.sessionID })
+                    do {
                         try Task.checkCancellation()
-                        guard let pane = sessions[identity]?.first else { throw HolyHostLinkWireError.invalidSnapshot }
-                        let result = try await registry.perform(route: request.route,
-                            operation: .init(kind: .sessionInspect, arguments: [
-                                "socket": identity.socket, "server_epoch": identity.serverEpoch,
-                                "session_id": identity.sessionID, "created": identity.created, "uid": pane["socket_owner"],
+                        let batch = try await registry.perform(route: request.route,
+                            operation: .init(kind: .sessionsInspect, arguments: [
+                                "socket": scope,
+                                "server_epoch": samplePane.identity.serverEpoch,
+                                "uid": samplePane["socket_owner"],
                             ], budgetMilliseconds: Int(timeout * 1000)))
-                        scopeRows.append(.init(identity: identity, name: pane["session_name"], output: try result.require("stdout")))
+                        let rawSessions = Data((try batch.require("sessions")).utf8)
+                        guard let outputs = try JSONSerialization.jsonObject(with: rawSessions) as? [String: String] else {
+                            throw HolyHostLinkWireError.invalidSnapshot
+                        }
+                        for identity in sortedIdentities {
+                            try Task.checkCancellation()
+                            guard let pane = sessions[identity]?.first,
+                                  let output = outputs[identity.sessionID] else {
+                                throw HolyHostLinkWireError.invalidSnapshot
+                            }
+                            scopeRows.append(.init(identity: identity, name: pane["session_name"], output: output))
+                        }
+                    } catch let failure as HolyHostLinkFailure where failure.code == "invalid_request" {
+                        for identity in sortedIdentities {
+                            try Task.checkCancellation()
+                            guard let pane = sessions[identity]?.first else { throw HolyHostLinkWireError.invalidSnapshot }
+                            let result = try await registry.perform(route: request.route,
+                                operation: .init(kind: .sessionInspect, arguments: [
+                                    "socket": identity.socket, "server_epoch": identity.serverEpoch,
+                                    "session_id": identity.sessionID, "created": identity.created, "uid": pane["socket_owner"],
+                                ], budgetMilliseconds: Int(timeout * 1000)))
+                            scopeRows.append(.init(identity: identity, name: pane["session_name"], output: try result.require("stdout")))
+                        }
                     }
                     inspections += scopeRows
                     completed.insert(scope)

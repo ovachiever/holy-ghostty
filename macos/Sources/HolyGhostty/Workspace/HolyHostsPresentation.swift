@@ -74,23 +74,12 @@ struct HolyHostsRow: Identifiable, Equatable {
     }
 
     private static func runtimeRank(_ runtime: HolySessionRuntime?) -> Int {
-        switch runtime {
-        case .claude: return 0
-        case .codex: return 1
-        case .opencode: return 2
-        case .shell: return 3
-        case nil: return 4
+        guard let runtime,
+              let index = HolySessionRuntime.rosterOrder.firstIndex(of: runtime) else {
+            return HolySessionRuntime.rosterOrder.count
         }
+        return index
     }
-}
-
-/// What a refresh of one connection is doing, and how the last one ended.
-struct HolyHostsActivity: Equatable {
-    var isBusy = false
-    var progress: HolyHostsDiscoveryProgress?
-    var error: String?
-    /// When a refresh last finished with at least one tmux server answering.
-    var lastCompletedAt: Date?
 }
 
 /// What the Hosts sheet shows.
@@ -251,100 +240,5 @@ final class HolyHostsPresentation: ObservableObject {
     func setImportMessage(_ message: String?) {
         guard message != importMessage else { return }
         importMessage = message
-    }
-}
-
-// MARK: - Status line
-
-/// The one line that says how fresh a list is. It always occupies the same
-/// place and height, so a refresh starting or ending never moves a row.
-struct HolyHostsStatusLine: Equatable {
-    enum Tone: Equatable {
-        case normal
-        case warning
-        case danger
-    }
-
-    let text: String
-    let tone: Tone
-    let isBusy: Bool
-}
-
-extension HolyHostsActivity {
-    func statusLine(sessionCount: Int) -> HolyHostsStatusLine {
-        let sessions = sessionCount == 1 ? "1 session" : "\(sessionCount) sessions"
-        let updated = lastCompletedAt.map { " · updated \($0.formatted(date: .omitted, time: .standard))" } ?? ""
-
-        if isBusy {
-            guard let progress else {
-                return .init(text: "Looking for sessions…", tone: .normal, isBusy: true)
-            }
-            if progress.coreInventoryOnly {
-                return .init(
-                    text: "\(sessions) · \(progress.linkStatus ?? "Reading the remote inventory.")",
-                    tone: progress.failure == nil ? .normal : .danger, isBusy: true
-                )
-            }
-            if progress.detailCount > 0, progress.inventoryComplete || progress.inspectedDetailCount > 0 {
-                return .init(
-                    text: "\(sessions) · reading details, \(progress.inspectedDetailCount) of \(progress.detailCount)",
-                    tone: .normal, isBusy: true
-                )
-            }
-            if sessionCount == 0, lastCompletedAt == nil {
-                return .init(text: "Looking for sessions…", tone: .normal, isBusy: true)
-            }
-            return .init(
-                text: "\(sessions) · checking tmux servers, \(progress.inspectedSocketCount) of \(progress.socketCount)",
-                tone: .normal, isBusy: true
-            )
-        }
-
-        if error != nil {
-            let retained = sessionCount == 1 ? "1 retained session" : "\(sessionCount) retained sessions"
-            let last = lastCompletedAt.map { " · last updated \($0.formatted(date: .omitted, time: .standard))" } ?? ""
-            return .init(text: "Refresh failed · showing \(retained)\(last)", tone: .danger, isBusy: false)
-        }
-        if let progress {
-            if progress.isStale {
-                let retained = sessionCount == 1 ? "1 retained session" : "\(sessionCount) retained sessions"
-                return .init(
-                    text: "Showing \(retained) · \(progress.linkStatus ?? "the inventory is stale")\(updated)",
-                    tone: .warning, isBusy: false
-                )
-            }
-            if !progress.scopeIssues.isEmpty {
-                let unavailable = progress.scopeIssues.count == 1
-                    ? "1 tmux server unavailable" : "\(progress.scopeIssues.count) tmux servers unavailable"
-                return .init(text: "\(sessions) · \(unavailable)\(updated)", tone: .warning, isBusy: false)
-            }
-            if progress.journalIssue != nil {
-                return .init(text: "\(sessions) · host journal needs attention\(updated)", tone: .warning, isBusy: false)
-            }
-        }
-        return .init(text: "\(sessions)\(updated)", tone: .normal, isBusy: false)
-    }
-
-    /// Everything behind the status line, for the details popover.
-    func technicalDetails() -> [(label: String, value: String)] {
-        var details: [(String, String)] = []
-        details.append(("Last completed", lastCompletedAt.map {
-            $0.formatted(date: .abbreviated, time: .standard)
-        } ?? "Not yet in this launch"))
-        if let progress {
-            details.append(("tmux servers", "\(progress.inspectedSocketCount) of \(progress.socketCount) answered"))
-            if progress.detailCount > 0 {
-                details.append(("Details", "\(progress.inspectedDetailCount) of \(progress.detailCount) sessions inspected"))
-            }
-            if !progress.scopeIssues.isEmpty {
-                details.append(("Unavailable", HolyHostLinkHostsAdapter.describe(progress.scopeIssues)))
-            }
-            if let linkStatus = progress.linkStatus { details.append(("Link", linkStatus)) }
-            if let failure = progress.failure { details.append(("Link failure", failure)) }
-            if let journalIssue = progress.journalIssue { details.append(("Host journal", journalIssue)) }
-            if progress.isStale { details.append(("Freshness", "The remote inventory is not current.")) }
-        }
-        if let error { details.append(("Last error", error)) }
-        return details
     }
 }

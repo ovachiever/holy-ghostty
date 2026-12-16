@@ -24,6 +24,7 @@ actor HolyHostLinkRegistry {
         var lastReadUptime: TimeInterval?
         var proofs: [String: Proof] = [:]
         var enrichment: OperationFlight?
+        var interactive: OperationFlight?
         var mutation: OperationFlight?
         var viewer: OperationFlight?
     }
@@ -174,10 +175,20 @@ actor HolyHostLinkRegistry {
         while true {
             try Task.checkCancellation()
             guard let entry = entries[route], entry.token == token else { throw retired() }
-            if let flight = operation.isViewerRead ? entry.viewer : (operation.isMutation ? entry.mutation : entry.enrichment) {
+            let existingFlight: OperationFlight?
+            if operation.isViewerRead {
+                existingFlight = entry.viewer
+            } else if operation.isInteractiveRead {
+                existingFlight = entry.interactive
+            } else if operation.isMutation {
+                existingFlight = entry.mutation
+            } else {
+                existingFlight = entry.enrichment
+            }
+            if let flight = existingFlight {
                 if !operation.isMutation, flight.operation == operation { return try await flight.task.value }
                 _ = try? await flight.task.value
-                clearOperation(route: route, token: token, id: flight.id, mutation: operation.isMutation, viewer: operation.isViewerRead)
+                clearOperation(route: route, token: token, id: flight.id, operation: operation)
                 continue
             }
             let remaining = Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000)
@@ -189,6 +200,8 @@ actor HolyHostLinkRegistry {
             let flight = OperationFlight(id: id, operation: operation, task: task)
             if operation.isViewerRead {
                 entries[route]?.viewer = flight
+            } else if operation.isInteractiveRead {
+                entries[route]?.interactive = flight
             } else if operation.isMutation {
                 entries[route]?.mutation = flight
             } else {
@@ -198,20 +211,22 @@ actor HolyHostLinkRegistry {
                 let result = try await withTaskCancellationHandler {
                     try await task.value
                 } onCancel: { task.cancel() }
-                clearOperation(route: route, token: token, id: id, mutation: operation.isMutation, viewer: operation.isViewerRead)
+                clearOperation(route: route, token: token, id: id, operation: operation)
                 return result
             } catch {
-                clearOperation(route: route, token: token, id: id, mutation: operation.isMutation, viewer: operation.isViewerRead)
+                clearOperation(route: route, token: token, id: id, operation: operation)
                 throw error
             }
         }
     }
 
-    private func clearOperation(route: String, token: UUID, id: UUID, mutation: Bool, viewer: Bool) {
+    private func clearOperation(route: String, token: UUID, id: UUID, operation: HolyHostLinkOperation) {
         guard entries[route]?.token == token else { return }
-        if viewer, entries[route]?.viewer?.id == id { entries[route]?.viewer = nil }
-        if mutation, entries[route]?.mutation?.id == id { entries[route]?.mutation = nil }
-        if !mutation && !viewer, entries[route]?.enrichment?.id == id { entries[route]?.enrichment = nil }
+        if operation.isViewerRead, entries[route]?.viewer?.id == id { entries[route]?.viewer = nil }
+        else if operation.isInteractiveRead, entries[route]?.interactive?.id == id { entries[route]?.interactive = nil }
+        else if operation.isMutation, entries[route]?.mutation?.id == id { entries[route]?.mutation = nil }
+        else if !operation.isMutation && !operation.isViewerRead && !operation.isInteractiveRead,
+                entries[route]?.enrichment?.id == id { entries[route]?.enrichment = nil }
     }
 
     @discardableResult
@@ -220,6 +235,7 @@ actor HolyHostLinkRegistry {
         guard let entry = entries.removeValue(forKey: route) else { return nil }
         entry.flight?.task.cancel()
         entry.enrichment?.task.cancel()
+        entry.interactive?.task.cancel()
         entry.viewer?.task.cancel()
         entry.mutation?.task.cancel()
         let task = Task { await entry.link.stop(); return await entry.link.metrics() }

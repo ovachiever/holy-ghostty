@@ -38,7 +38,7 @@ final class HolyHostLinkOperationsAdapter: Sendable {
         guard HolyHostLinkLaunch.isValidDestination(route), let name = tmux.normalized.sessionName else {
             throw HolyHostLinkFailure(code: "missing_target", stage: "admission")
         }
-        let scope = tmux.socketName ?? "default"
+        let scope = tmux.normalized.socketName ?? "default"
         let request = HolyHostLinkHostRequest(id: UUID(), route: route, scopes: [scope], configurationRevision: .now)
         let evidence = try await hosts.evidence(request, timeout: 10,
             minimumInterval: HolyHostLinkRegistry.observationReuseInterval)
@@ -61,11 +61,12 @@ final class HolyHostLinkOperationsAdapter: Sendable {
         }
     }
 
-    func persistedLaunchSpec(sessionID: UUID) throws -> Data? {
+    func persistedLaunchSpec(sessionID: UUID, includingArchived: Bool = false) throws -> Data? {
         let database = try HolyDatabase.open(at: databaseURL, readOnly: true)
         defer { database.close() }
         var result: Data?
-        try database.query("SELECT launch_spec_json FROM sessions WHERE id = ? AND archived_at IS NULL AND purge_pending_at IS NULL",
+        let activeFilter = includingArchived ? "" : " AND archived_at IS NULL"
+        try database.query("SELECT launch_spec_json FROM sessions WHERE id = ? AND purge_pending_at IS NULL" + activeFilter,
                            bindings: [.text(sessionID.uuidString)]) { statement in
             guard let text = sqlite3_column_text(statement, 0) else { throw CocoaError(.coderValueNotFound) }
             result = Data(String(cString: text).utf8)

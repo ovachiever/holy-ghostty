@@ -27,14 +27,64 @@ enum HolyAgentStateBridge {
     /// protocol. Bumping it lets the installer replace an older Holy-owned
     /// helper/plugin without treating a modified current generation as ours.
     ///
-    /// Generations 8 and 9 change only the helper's body. In 8, a working
+    /// Generations 8 and 9 changed only the helper's body. In 8, a working
     /// report that is not a prompt is progress and renews the claim. In 9,
     /// the lifecycle register is written by tmux's compare-and-set, so a
     /// hook can no longer replace a value committed after it last read the
     /// register; 8 did not pass independent review. Hook commands, the
     /// Codex notify adapter and the wire format are byte-for-byte what
-    /// generation 7 installed, so no harness has anything new to trust.
-    static let generationVersion = 9
+    /// generation 7 installed. Generation 10 adds native ownership admission
+    /// and bounded stdin metadata; its changed Codex handlers require native
+    /// approval again. Generation 11 preserves Antigravity model publication
+    /// and admits ended root conversation handover atomically. The installer
+    /// never edits the native approval store. Generation 12 admits Shoggoth
+    /// process ownership and its explicit exit/fork lifecycle. Generation 13
+    /// adds the owned Antigravity adapter and guarded schedule metadata.
+    /// Generation 14 guarantees `/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin` on `PATH` inside `agent-state-hook.sh` under GUI `launchd`.
+    /// Generation 15 admits native Manna workers before Holy metadata exists.
+    /// Generation 16 routes Codex daemon callbacks to their unique live client pane.
+    /// Generation 17 replaces the OpenCode v1 plugin with a v2 one and admits OpenCode process ownership.
+    /// Generation 18 isolates OpenCode root sessions and routes shared-service callbacks to foreground clients.
+    /// Generation 19 skips dead OpenCode routing sockets, admits proven shell wrappers, and renews tool progress.
+    static let generationVersion = 19
+    /// Release-scoped capability input for readiness diagnostics.
+    /// These describe evidence paths, not installation/trust or field health.
+    static var nativeCapabilities: [[String: Any]] { [
+        ["runtime": "claude", "executable": "claude", "eventSource": "claude", "release": "2.1.337",
+         "identity": "native-session-id-and-process-incarnation", "model": "native-status-line",
+         "events": ["SessionStart", "UserPromptSubmit", "Notification:permission_prompt", "PostToolUse",
+                    "PostToolUseFailure", "PermissionDenied", "Stop", "StopFailure", "SessionEnd"],
+         "derivations": ["Stop-as-finished-until-continuation", "tool-failure-is-progress-not-turn-failure"],
+         "unavailable": ["committed-AskUserQuestion-display", "general-user-interruption", "permission-answer-correlation"],
+         "requiresCommandHashApproval": false],
+        ["runtime": "codex", "executable": "codex", "eventSource": "codex", "release": "0.157.1",
+         "identity": "native-session-id-and-process-incarnation", "model": "native-session-start-and-user-prompt-model",
+         "events": ["SessionStart", "UserPromptSubmit", "PostToolUse",
+                    "Interrupt", "SessionEnd", "notify:agent-turn-complete"],
+         "derivations": ["model-at-last-native-selection-event"],
+         "unavailable": ["committed-question-or-permission-display", "final-turn-failure", "idle-model-selection-before-next-request"],
+         "requiresCommandHashApproval": true],
+        ["runtime": "antigravity", "executable": "agy", "eventSource": "gemini", "release": "1.5.26",
+         "identity": "native-session-id-and-process-incarnation", "model": "native-PreInvocation-modelName",
+         "events": ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"],
+         "derivations": ["PreInvocation-as-prompt", "Stop-as-finished-until-continuation"],
+         "unavailable": ["committed-question-or-permission-display", "native-session-end"],
+         "integrationOwner": "holy-ghostty", "requiresCommandHashApproval": false],
+        // Shared-service events require one verified foreground client; ambiguous panes are refused.
+        ["runtime": "opencode", "executable": "opencode", "eventSource": "opencode", "release": "2.5.1",
+         "identity": "native-session-id-and-process-incarnation", "model": "native-session-context-model",
+         "events": ["session.prompt", "session.context", "tool.execute.after", "session.created", "session.execution.started",
+                    "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted",
+                    "session.deleted", "permission.asked", "permission.replied",
+                    "form.created", "form.replied", "form.cancelled"],
+         "derivations": ["opened-conversation-from-private-client-arguments"],
+         "unavailable": ["idle-model-selection-before-next-request", "native-session-end"],
+         "requiresCommandHashApproval": false],
+        ["runtime": "shoggoth", "executable": "holy-shoggoth", "eventSource": "shoggoth", "release": "bundled CLI",
+         "identity": "native-session-id-and-process-incarnation", "model": "backend-model-and-frame",
+         "events": ["prompt", "turn-complete", "exit"], "derivations": [],
+         "unavailable": ["backend-authentication-and-live-events"], "requiresCommandHashApproval": false],
+    ] }
     static let openCodePluginFileName = "holy-agent-state.ts"
     static let codexNotifyAdapterFileName = "holy-codex-turn-complete.py"
     static let helperOwnershipMarkerPrefix =
@@ -92,7 +142,8 @@ enum HolyAgentStateBridge {
         _ contents: String,
         helperURL: URL
     ) -> Bool {
-        if contents == openCodePlugin(helperURL: helperURL) {
+        if contents == openCodePlugin(helperURL: helperURL)
+            || alternateHelperURL(for: helperURL).map({ contents == openCodePlugin(helperURL: $0) }) == true {
             return true
         }
         return isPriorGenerationMarker(
@@ -242,18 +293,201 @@ enum HolyAgentStateBridge {
         ]
     }
 
+    static let shoggothOwnershipMarkerPrefix = "# Holy Shoggoth wrapper generation "
+
+    static func shoggothFiles(helperURL: URL, resourceDirectory: String? = nil) -> [String: String] {
+        let marker = shoggothOwnershipMarkerPrefix + String(generationVersion)
+        let resources = resourceDirectory ?? "/Applications/Holy Ghostty.app/Contents/Resources"
+        let launcher = #"""
+        #!/bin/sh
+        \#(marker)
+        set -eu
+        if [ -n "${HOLY_SHOGGOTH_SCRIPT:-}" ]; then
+          [ -f "$HOLY_SHOGGOTH_SCRIPT" ] || { echo "Holy Shoggoth: configured script is missing" >&2; exit 127; }
+          exec python3 "$HOLY_SHOGGOTH_SCRIPT" "$@"
+        fi
+        for script in \#(HolyHostStateMirror.quote(resources + "/holy-shoggoth.py")) \
+          "$HOME/Applications/Holy Ghostty.app/Contents/Resources/holy-shoggoth.py" \
+          "$HOME/Custom-Coding/holy-ghostty/scripts/holy-shoggoth.py"; do
+          if [ -f "$script" ]; then exec python3 "$script" "$@"; fi
+        done
+        echo "Holy Shoggoth: install the bundled CLI or set HOLY_SHOGGOTH_SCRIPT" >&2
+        exit 127
+        """# + "\n"
+        let helper = "#!/bin/sh\n" + marker + "\nexec " + HolyHostStateMirror.quote(helperURL.path) + " \"$@\"\n"
+        return [".local/bin/holy-shoggoth": launcher, ".local/bin/shoggoth": launcher,
+                ".local/share/holy-ghostty/holy-agent-state": helper]
+    }
+
+    static let antigravityAdapterFileName = "antigravity-state-hook.py"
+    static let antigravityAdapterOwnershipMarkerPrefix =
+        "# Generated by Holy Ghostty. Owner: com.holyghostty.antigravity-state.v"
+    private static let applicationSupportHelperSuffix =
+        "/Library/Application Support/Holy Ghostty/agent-state-hook.sh"
+    private static let xdgDataShareHelperSuffix =
+        "/.local/share/holy-ghostty/agent-state-hook.sh"
+
+    static func alternateHelperURL(for helperURL: URL) -> URL? {
+        for candidate in [helperURL.standardizedFileURL.path, helperURL.path] {
+            if candidate.hasSuffix(applicationSupportHelperSuffix) {
+                let rawHome = String(candidate.dropLast(applicationSupportHelperSuffix.count))
+                guard !rawHome.isEmpty else { continue }
+                let homeURL = URL(fileURLWithPath: rawHome, isDirectory: true).standardizedFileURL
+                guard !homeURL.path.isEmpty, homeURL.path != "/" else { continue }
+                return homeURL
+                    .appendingPathComponent(".local/share/holy-ghostty", isDirectory: true)
+                    .appendingPathComponent("agent-state-hook.sh")
+            }
+            if candidate.hasSuffix(xdgDataShareHelperSuffix) {
+                let rawHome = String(candidate.dropLast(xdgDataShareHelperSuffix.count))
+                guard !rawHome.isEmpty else { continue }
+                let homeURL = URL(fileURLWithPath: rawHome, isDirectory: true).standardizedFileURL
+                guard !homeURL.path.isEmpty, homeURL.path != "/" else { continue }
+                return homeURL
+                    .appendingPathComponent("Library/Application Support/Holy Ghostty", isDirectory: true)
+                    .appendingPathComponent("agent-state-hook.sh")
+            }
+        }
+        return nil
+    }
+
+    static func antigravityAdapterURL(helperURL: URL) -> URL {
+        helperURL.deletingLastPathComponent().appendingPathComponent(antigravityAdapterFileName)
+    }
+
+    static func mergingAntigravityHooks(
+        _ settings: [String: Any], helperURL: URL, removing: Bool = false
+    ) throws -> [String: Any] {
+        var result = settings
+        let command = "/usr/bin/python3 " + shellQuote(antigravityAdapterURL(helperURL: helperURL).path)
+        var allowedCommands: Set<String> = [command]
+        if let alt = alternateHelperURL(for: helperURL) {
+            allowedCommands.insert("/usr/bin/python3 " + shellQuote(antigravityAdapterURL(helperURL: alt).path))
+        }
+        if let existing = result["holy-ghostty"] {
+            guard let group = existing as? [String: Any],
+                  let commands = antigravityCommands(group), !commands.isEmpty,
+                  commands.allSatisfy({ allowedCommands.contains($0) }) else {
+                throw HolyAgentStateBridgeError.malformedHookHandlers("holy-ghostty")
+            }
+        }
+        if let legacy = result["holy-and-agent-do"] as? [String: Any],
+           legacy["enabled"] as? Bool == false,
+           let commands = antigravityCommands(legacy), !commands.isEmpty,
+           commands.allSatisfy({ $0.contains("gemini-hook-bridge.py") }) {
+            result.removeValue(forKey: "holy-and-agent-do")
+        }
+        result.removeValue(forKey: "holy-ghostty")
+        if !removing {
+            let handler: [String: Any] = ["type": "command", "command": command, "timeout": 15]
+            result["holy-ghostty"] = [
+                "SessionStart": [handler], "PreInvocation": [handler], "Stop": [handler],
+                "PreToolUse": [["matcher": ".*", "hooks": [handler]]],
+                "PostToolUse": [["matcher": "*", "hooks": [handler]]],
+            ]
+        }
+        return result
+    }
+
+    private static func antigravityCommands(_ group: [String: Any]) -> [String]? {
+        var commands: [String] = []
+        for (event, value) in group where event != "enabled" {
+            guard let handlers = value as? [[String: Any]] else { return nil }
+            for handler in handlers {
+                if let command = handler["command"] as? String {
+                    commands.append(command)
+                } else {
+                    guard let nested = handler["hooks"] as? [[String: Any]], !nested.isEmpty else { return nil }
+                    for item in nested {
+                        guard let command = item["command"] as? String else { return nil }
+                        commands.append(command)
+                    }
+                }
+            }
+        }
+        return commands
+    }
+
+    static func isOwnedAntigravityAdapter(_ contents: String, helperURL: URL) -> Bool {
+        let current = antigravityAdapter(helperURL: helperURL)
+        if contents == current { return true }
+        guard isPriorGenerationMarker(in: contents, lineIndex: 1,
+                                      markerPrefix: antigravityAdapterOwnershipMarkerPrefix) else { return false }
+        var lines = contents.split(separator: "\n", omittingEmptySubsequences: false)
+        lines[1] = Substring(antigravityAdapterOwnershipMarkerPrefix + String(generationVersion))
+        return lines.joined(separator: "\n") == current
+    }
+
+    static func antigravityAdapter(helperURL: URL) -> String {
+        #"""
+        #!/usr/bin/python3
+        \#(antigravityAdapterOwnershipMarkerPrefix)\#(generationVersion)
+        import json, subprocess, sys
+        HELPER = \#(pythonStringLiteral(helperURL.path))
+
+        def main():
+            output = {}
+            try:
+                raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    return output
+                payload = json.loads(raw)
+                event = payload.get("hookEventName")
+                if event in ("PreToolUse", "Stop"):
+                    output = {"decision": "allow"}
+                mapping = {
+                    "SessionStart": ("idle", "session-start", "SessionStart"),
+                    "PreInvocation": ("working", "user-prompt", "UserPromptSubmit"),
+                    "PreToolUse": ("working", "tool-use", "PreToolUse"),
+                    "PostToolUse": ("working", "tool-complete", "PostToolUse"),
+                    "Stop": ("finished", "turn-finished", "Stop"),
+                }
+                if event not in mapping:
+                    return output
+                lifecycle, reason, native_event = mapping[event]
+                if event == "PreInvocation" and payload.get("lastUserInput", "").startswith(
+                        "Initialize this terminal binding only; no assignment is admitted."):
+                    lifecycle, reason, native_event = "idle", "session-start", "SessionStart"
+                    output = {"terminationBehavior": "terminate"}
+                if event == "Stop" and payload.get("fullyIdle") is False:
+                    return output
+                metadata = {"session_id": payload.get("conversationId"), "hook_event_name": native_event}
+                for source, target in (("modelName", "model"), ("cwd", "cwd")):
+                    if source in payload:
+                        metadata[target] = payload[source]
+                tool = payload.get("toolCall") or {}
+                if event == "PostToolUse" and (payload.get("toolName") or tool.get("name")) == "schedule" and not payload.get("error"):
+                    args = tool.get("args") or {}
+                    if isinstance(args, str):
+                        args = json.loads(args)
+                    if isinstance(args, dict):
+                        metadata["watcher"] = {key: args[key] for key in ("delaySeconds", "stop") if key in args}
+                subprocess.run([HELPER, "gemini", lifecycle, reason, "--native"],
+                               input=json.dumps(metadata).encode(), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10, check=False)
+            except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+                pass
+            return output
+
+        if __name__ == "__main__":
+            print(json.dumps(main(), separators=(",", ":")))
+        """# + "\n"
+    }
+
     /// Canonical adapter payload for an on-host remote transaction. The
     /// receiver merges `desiredRoot` into user JSON locally, so existing
     /// settings never leave that host. Relative paths are protocol assertions,
     /// not destinations the receiver may substitute.
-    static func remoteInstallationManifest(helperURL: URL) throws -> Data {
+    static func remoteInstallationManifest(helperURL: URL, runtime: String? = nil, resourceDirectory: String? = nil) throws -> Data {
         let adapterURL = helperURL.deletingLastPathComponent()
             .appendingPathComponent(codexNotifyAdapterFileName)
         let claudeRoot = try mergingClaudeSettings([:], helperURL: helperURL)
         let codexRoot = try mergingCodexHooks([:], helperURL: helperURL)
-        let manifest: [String: Any] = [
+        let antigravityRoot = try mergingAntigravityHooks([:], helperURL: helperURL)
+        var manifest: [String: Any] = [
             "protocolVersion": 1,
             "generationVersion": generationVersion,
+            "nativeCapabilities": nativeCapabilities,
             "lifecycleValues": HolyAgentLifecycleState.allCases.map(\.rawValue),
             "helper": [
                 "relativePath": ".local/share/holy-ghostty/agent-state-hook.sh",
@@ -275,6 +509,11 @@ enum HolyAgentStateBridge {
                     "relativePath": ".codex/hooks.json",
                     "desiredRoot": codexRoot,
                     "manualTrust": true,
+                ],
+                [
+                    "id": "antigravity", "source": "gemini",
+                    "relativePath": ".gemini/config/hooks.json",
+                    "desiredRoot": antigravityRoot, "manualTrust": false,
                 ],
             ],
             "guardedTextDocuments": [
@@ -309,113 +548,275 @@ enum HolyAgentStateBridge {
                     "ownershipMarkerLine": 1,
                     "acceptPriorGeneration": false,
                 ],
+                [
+                    "id": "antigravity",
+                    "relativePath": ".local/share/holy-ghostty/\(antigravityAdapterFileName)",
+                    "mode": 0o700, "content": antigravityAdapter(helperURL: helperURL),
+                    "ownershipMarkerPrefix": antigravityAdapterOwnershipMarkerPrefix,
+                    "ownershipMarkerLine": 1, "acceptPriorGeneration": false,
+                ],
             ],
         ]
+        let shoggoth = shoggothFiles(helperURL: helperURL, resourceDirectory: resourceDirectory).sorted { $0.key < $1.key }.map { path, content -> [String: Any] in
+            ["id": "shoggoth", "relativePath": path, "mode": 0o700, "content": content,
+             "ownershipMarkerPrefix": shoggothOwnershipMarkerPrefix, "ownershipMarkerLine": 1,
+             "acceptPriorGeneration": true]
+        }
+        manifest["exactFiles"] = (manifest["exactFiles"] as? [[String: Any]] ?? []) + shoggoth
+        if let runtime {
+            let runtime = runtime == "gemini" ? "antigravity" : runtime
+            guard ["claude", "codex", "opencode", "shoggoth", "antigravity"].contains(runtime) else {
+                throw HolyAgentStateBridgeError.malformedHookGroups("Unsupported runtime repair")
+            }
+            manifest["selectedRuntime"] = runtime
+            manifest["hookDocuments"] = (manifest["hookDocuments"] as? [[String: Any]])?
+                .filter { $0["source"] as? String == (runtime == "antigravity" ? "gemini" : runtime) }
+            manifest["guardedTextDocuments"] = runtime == "codex" ? manifest["guardedTextDocuments"] : []
+            manifest["exactFiles"] = (manifest["exactFiles"] as? [[String: Any]])?
+                .filter { $0["id"] as? String == (runtime == "codex" ? "codex-notify" : runtime) }
+        }
         return try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
     }
 
-    /// OpenCode provides structured session events directly. The plugin first
-    /// binds itself to the session that receives a human chat message, then
-    /// ignores events for other sessions (including background agents) so a
-    /// shared server cannot paint the wrong terminal pane.
+    /// An OpenCode v2 plugin, discovered by file name with no configuration.
+    ///
+    /// `opencode --standalone` runs it in a private child server that inherits
+    /// the pane's environment. The shared background service loads it too;
+    /// the helper resolves each root to one proven foreground client.
+    ///
+    /// The pane shows the root conversation last prompted in it. Subagents are
+    /// sessions of their own and never take the pane, but a question one of
+    /// them asks blocks the same person, so it is reported on its root.
     static func openCodePlugin(helperURL: URL) -> String {
         let helperLiteral = javascriptStringLiteral(helperURL.path)
         return #"""
         \#(openCodePluginOwnershipMarker)
-        import type { Plugin } from "@opencode-ai/plugin"
+        import { Plugin } from "@opencode/plugin"
 
         const helperPath = \#(helperLiteral)
 
-        export const holyAgentStatePlugin: Plugin = async () => {
-          let activeSessionID: string | undefined
-          let lastLifecycle: string | undefined
-          let pendingTerminalError = false
+        // `opencode --auto` answers its own requests within milliseconds. Only a
+        // request still open after this pause is waiting for a person.
+        const unansweredRequestMilliseconds = 250
 
-          async function publish(
-            lifecycle: "working" | "needs-user" | "finished" | "failed" | "idle" | "ended",
-            reason: string,
-            sessionID: string,
-          ) {
-            if (!sessionID || sessionID !== activeSessionID) return
-            if (lastLifecycle === lifecycle) return
-            const child = Bun.spawn(
-              [helperPath, "opencode", lifecycle, reason, sessionID],
-              { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
-            )
-            const exitCode = await child.exited
-            if (exitCode === 0) lastLifecycle = lifecycle
-          }
+        // Reloads and project contexts share a server, but each root owns its
+        // lifecycle and outstanding questions. The queue preserves event order.
+        type SessionRecord = {
+          cwd: string,
+          running: boolean,
+          outcome: [string, string, string, object?],
+          requests: Map<string, string>,
+        }
+        const state = ((globalThis as any)[Symbol.for("com.holyghostty.agent-state.v\#(generationVersion)")] ??= {
+          sessions: new Map<string, SessionRecord>(),
+          standaloneActive: undefined,
+          answered: new Set<string>(),
+          parents: new Map<string, string | undefined>(),
+          queue: Promise.resolve(),
+        })
 
-          return {
-            "chat.message": async (input) => {
-              activeSessionID = input.sessionID
-              lastLifecycle = undefined
-              pendingTerminalError = false
-              await publish("working", "user-prompt", input.sessionID)
-            },
+        function enqueue(step: () => Promise<unknown>) {
+          state.queue = state.queue.then(step).catch(() => {})
+        }
 
-            event: async ({ event }) => {
-              const value = event as any
-              const type = value?.type as string | undefined
-              const properties = value?.properties ?? {}
-              const sessionID =
-                properties.sessionID ??
-                properties.sessionId ??
-                properties.info?.id
-              if (!sessionID || sessionID !== activeSessionID) return
+        async function publish(sessionID: string, lifecycle: string, reason: string, event: string, fields = {}) {
+          const payload = { session_id: sessionID, cwd: state.sessions.get(sessionID)?.cwd, hook_event_name: event, ...fields }
+          const child = Bun.spawn([helperPath, "opencode", lifecycle, reason, "--native"], {
+            stdin: new TextEncoder().encode(JSON.stringify(payload)),
+            stdout: "ignore",
+            stderr: "ignore",
+          })
+          await child.exited
+        }
 
-              switch (type) {
-                case "session.status": {
-                  const status = properties.status?.type
-                  if (status === "busy" || status === "retry") {
-                    pendingTerminalError = false
-                    await publish("working", `session-${status}`, sessionID)
-                  } else if (status === "idle") {
-                    if (pendingTerminalError) {
-                      await publish("failed", "session-error", sessionID)
-                    } else {
-                      await publish("finished", "session-idle", sessionID)
-                    }
-                    pendingTerminalError = false
-                  }
-                  break
+        // OpenCode names an unselected variant "default"; that is not an effort.
+        function selection(model: any) {
+          if (!model?.id) return {}
+          const effort = model.variant && model.variant !== "default" ? { effort: { level: model.variant } } : {}
+          return { model: model.id, ...effort }
+        }
+
+        export default Plugin.define({
+          id: "holy.agent-state",
+          async setup(ctx: any) {
+            const isStandalone = Boolean(process.env.TMUX_PANE) && process.argv.includes("--stdio")
+            const isSharedService = process.argv.includes("serve") && process.argv.includes("--service")
+            if (!isStandalone && !isSharedService) return
+
+            async function rootOf(sessionID: string): Promise<string> {
+              if (!state.parents.has(sessionID)) {
+                state.parents.set(sessionID, (await ctx.session.get({ sessionID })).parentID)
+              }
+              const parentID = state.parents.get(sessionID)
+              return parentID ? rootOf(parentID) : sessionID
+            }
+
+            // Only a private client switches its single pane between roots.
+            async function bind(sessionID: string) {
+              if ((await rootOf(sessionID)) !== sessionID) return false
+              if (isStandalone && state.standaloneActive && state.standaloneActive !== sessionID) {
+                await publish(state.standaloneActive, "ended", "session-ended", "SessionEnd")
+                state.sessions.delete(state.standaloneActive)
+              }
+              if (isStandalone) state.standaloneActive = sessionID
+              if (!state.sessions.has(sessionID)) state.sessions.set(sessionID, {
+                cwd: ctx.location.directory, running: false,
+                outcome: ["finished", "session-idle", "Stop"], requests: new Map(),
+              })
+              return true
+            }
+
+            // Opening an existing conversation emits no event. The private
+            // client's own arguments name it; the session store must agree.
+            async function reportOpenedSession() {
+              const client = Bun.spawn(["/bin/ps", "-ww", "-o", "command=", "-p", String(process.ppid)], {
+                stdout: "pipe",
+                stderr: "ignore",
+              })
+              const command = (await new Response(client.stdout).text()).trim()
+              const sessionID = command.match(/^\S+(?: --[a-z-]+)* (?:--session|-s)[= ](ses_[A-Za-z0-9]+)(?= |$)/)?.[1]
+              if (!sessionID || state.standaloneActive) return
+              const session = await ctx.session.get({ sessionID })
+              if (session.location.directory !== ctx.location.directory || !(await bind(sessionID))) return
+              await publish(sessionID, "idle", "session-start", "SessionStart", selection(session.model))
+            }
+
+            // The helper lets only an answer or a prompt clear a question.
+            async function resume(rootID: string, record: SessionRecord) {
+              if (record.running) await publish(rootID, "working", "question-answered", "Notification")
+              else await publish(rootID, ...record.outcome)
+            }
+
+            // A child's question survives its root's completion until answered.
+            async function finish(sessionID: string, lifecycle: string, reason: string, fields = {}) {
+              const rootID = await rootOf(sessionID)
+              const record = state.sessions.get(rootID) as SessionRecord | undefined
+              if (!record) return
+              const asking = record.requests.size > 0
+              for (const [id, owner] of record.requests) if (owner === sessionID) record.requests.delete(id)
+              const open = record.requests.size > 0
+              if (sessionID === rootID) {
+                record.running = false
+                record.outcome = [lifecycle, reason, "Stop", fields]
+                if (!open) await publish(rootID, lifecycle, reason, "Stop", fields)
+              } else if (asking && !open) await resume(rootID, record)
+            }
+
+            function asked(id: string, sessionID: string, reason: string) {
+              enqueue(async () => {
+                if (!state.answered.has(id)) await Bun.sleep(unansweredRequestMilliseconds)
+                if (state.answered.has(id)) return
+                const rootID = await rootOf(sessionID)
+                const record = state.sessions.get(rootID)
+                if (!record) return
+                record.requests.set(id, sessionID)
+                await publish(rootID, "needs-user", reason, "Notification")
+              })
+            }
+
+            function answered(id: string) {
+              state.answered.add(id)
+              enqueue(async () => {
+                for (const [rootID, record] of state.sessions) {
+                  if (record.requests.delete(id) && record.requests.size === 0) await resume(rootID, record)
                 }
-                case "session.idle":
-                  if (pendingTerminalError) {
-                    await publish("failed", "session-error", sessionID)
-                  } else {
-                    await publish("finished", "session-idle", sessionID)
-                  }
-                  pendingTerminalError = false
+              })
+            }
+
+            function receive(type: string, data: any) {
+              switch (type) {
+                case "session.created":
+                  state.parents.set(data.sessionID, data.parentID)
+                  enqueue(async () => {
+                    if ((isStandalone && state.standaloneActive) || state.sessions.has(data.sessionID)
+                        || !(await bind(data.sessionID))) return
+                    await publish(data.sessionID, "idle", "session-start", "SessionStart", selection(data.model))
+                  })
+                  break
+                case "session.execution.started":
+                  enqueue(async () => {
+                    if (!state.sessions.has(data.sessionID) && isSharedService) await bind(data.sessionID)
+                    const record = state.sessions.get(data.sessionID)
+                    if (!record || record.running) return
+                    record.running = true
+                    await publish(data.sessionID, "working", "session-busy", "UserPromptSubmit")
+                  })
                   break
                 case "permission.asked":
-                case "permission.updated":
-                  await publish("needs-user", "permission", sessionID)
+                  asked(data.id, data.sessionID, "permission")
                   break
-                case "question.asked":
-                  await publish("needs-user", "question", sessionID)
+                case "form.created":
+                  asked(data.form.id, data.form.sessionID, "question")
                   break
                 case "permission.replied":
-                case "question.replied":
-                case "question.rejected":
-                  await publish("working", "input-resolved", sessionID)
+                  answered(data.requestID)
                   break
-                case "session.error":
-                  // OpenCode may retry after publishing this event. Wait for
-                  // the committed idle transition; a retry/busy status clears
-                  // the pending error instead of falsely asking for the user.
-                  pendingTerminalError = true
+                case "form.replied":
+                case "form.cancelled":
+                  answered(data.id)
+                  break
+                case "session.execution.succeeded":
+                  enqueue(() => finish(data.sessionID, "finished", "session-idle"))
+                  break
+                case "session.execution.failed":
+                  enqueue(() => finish(data.sessionID, "failed", "session-error"))
+                  break
+                case "session.execution.interrupted":
+                  enqueue(() => finish(data.sessionID, "finished", "session-interrupted", { is_interrupt: true }))
                   break
                 case "session.deleted":
-                  await publish("ended", "session-ended", sessionID)
-                  activeSessionID = undefined
-                  lastLifecycle = undefined
-                  pendingTerminalError = false
+                  enqueue(async () => {
+                    if (!state.sessions.has(data.sessionID)) return
+                    await publish(data.sessionID, "ended", "session-ended", "SessionEnd")
+                    state.sessions.delete(data.sessionID)
+                    if (state.standaloneActive === data.sessionID) state.standaloneActive = undefined
+                  })
                   break
               }
-            },
-          }
-        }
+            }
+
+            // Hooks only enqueue: reporting never delays a prompt or a model call.
+            await ctx.session.hook("prompt", async ({ sessionID }: any) => {
+              enqueue(async () => {
+                if (!(await bind(sessionID))) return
+                const record = state.sessions.get(sessionID)
+                record.requests.clear()
+                record.running = true
+                await publish(sessionID, "working", "user-prompt", "UserPromptSubmit")
+              })
+            })
+
+            // Runs before every model request, so it also renews the working claim.
+            await ctx.session.hook("context", async ({ sessionID, model }: any) => {
+              enqueue(async () => {
+                if (!state.sessions.has(sessionID) && (!isStandalone || !state.standaloneActive)) await bind(sessionID)
+                const record = state.sessions.get(sessionID)
+                if (!record) return
+                record.running = true
+                await publish(sessionID, "working", "model-context", "UserPromptSubmit", selection(model))
+              })
+            })
+
+            if (typeof ctx.tool?.hook === "function") {
+              await ctx.tool.hook("execute.after", async (event: any) => {
+                enqueue(async () => {
+                  const rootID = await rootOf(event.sessionID)
+                  const record = state.sessions.get(rootID)
+                  if (record?.running && record.requests.size === 0) {
+                    await publish(rootID, "working", "tool-complete", "PostToolUse")
+                  }
+                })
+              })
+            }
+
+            const controller = new AbortController()
+            void (async () => {
+              for await (const { type, data } of ctx.event.subscribe({ signal: controller.signal })) receive(type, data)
+            })().catch(() => {})
+            if (isStandalone) enqueue(reportOpenedSession)
+            return () => controller.abort()
+          },
+        })
         """# + "\n"
     }
 
@@ -446,10 +847,18 @@ enum HolyAgentStateBridge {
     /// overlap of hooks ends as if they had run one after another, and the
     /// register only moves forward in time. No path writes it without the
     /// comparison: where the comparison cannot be made, the hook fails.
+    static let admissionScript: String = {
+        do {
+            return try HolyHostLinkLaunch.bundledProgram("holy_host_hook") + "\nraise SystemExit(hook_main())\n"
+        } catch {
+            return "raise SystemExit('Holy agent state: bundled ownership admission missing')\n"
+        }
+    }()
+
     static let helperScript = #"""
     #!/bin/sh
     \#(helperOwnershipMarker)
-    # Publishes lifecycle metadata only; never reads hook stdin.
+    # Publishes bounded lifecycle metadata. --native reads only allowlisted hook fields.
 
     metadata_field_is_valid() {
       value=$1
@@ -491,19 +900,62 @@ enum HolyAgentStateBridge {
     # These hooks are user-global, but this transport belongs only to a Holy
     # managed tmux pane. In a normal terminal or headless harness run it is a
     # quiet no-op, and it must never emit Holy's reserved OSC into that tty.
-    [ -n "${TMUX_PANE:-}" ] || exit 0
-    # tmux names a pane `%` and a number. The pane is quoted into a tmux
-    # command further down, so nothing else is accepted as one.
-    case "$TMUX_PANE" in
-      %|%*[!0123456789]*) exit 0 ;;
-      %*) ;;
-      *) exit 0 ;;
-    esac
+    [ -n "${TMUX:-}" ] || [ "$source" = "opencode" ] || exit 0
+    PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; export PATH
     command -v tmux >/dev/null 2>&1 || exit 0
-    holy_owner=$(tmux display-message -p -t "$TMUX_PANE" '#{@holy_agent_state_owner_v1}' 2>/dev/null || true)
-    holy_runtime=$(tmux display-message -p -t "$TMUX_PANE" '#{@holy_runtime}' 2>/dev/null || true)
-    if [ "$holy_owner" != "holy" ] && [ -z "$holy_runtime" ]; then
-      exit 0
+    ownership="1"
+    new_incarnation=0
+    manna_adopt=0
+    # Daemon admission must run before consulting the inherited pane. Every
+    # other adapter retains the existing quiet no-op outside Holy panes.
+    if [ "$source" != "codex" ] && [ "$source" != "opencode" ]; then
+      # tmux names a pane `%` and a number. The pane is quoted into a tmux
+      # command further down, so nothing else is accepted as one.
+      case "$TMUX_PANE" in
+        %|%*[!0123456789]*) exit 0 ;;
+        %*) ;;
+        *) exit 0 ;;
+      esac
+      holy_owner=$(tmux display-message -p -t "$TMUX_PANE" '#{@holy_agent_state_owner_v1}' 2>/dev/null || true)
+      holy_runtime=$(tmux display-message -p -t "$TMUX_PANE" '#{@holy_runtime}' 2>/dev/null || true)
+      if [ "$holy_owner" != "holy" ] && [ -z "$holy_runtime" ]; then
+        pane_meta=$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}|#{pane_current_path}' 2>/dev/null || true)
+        pane_session=${pane_meta%%|*}
+        pane_directory=${pane_meta#*|}
+        if printf '%s\n' "$pane_session" | LC_ALL=C grep -Eiq '^manna-worker-mn-[0-9a-f]{6}(-[0-9a-f]+)?$'; then
+          manna_adopt=1
+        else
+          case "$pane_directory" in
+            */.dev/worktrees/manna-mn-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]|*/.dev/worktrees/manna-mn-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/*) manna_adopt=1 ;;
+            *) exit 0 ;;
+          esac
+        fi
+      fi
+    fi
+    case "$source" in
+      claude|codex|gemini|opencode|shoggoth)
+        admission=$(python3 -c \#(HolyHostStateMirror.quote(admissionScript)) "$source" "$identity" "$reason" "$lifecycle") || exit 1
+        ownership=$(printf '%s\n' "$admission" | head -n 1)
+        new_incarnation=$(printf '%s\n' "$admission" | sed -n '2p')
+        identity=$(printf '%s\n' "$admission" | sed -n '3p')
+        native_event_ms=$(printf '%s\n' "$admission" | sed -n '4p')
+        TMUX_PANE=$(printf '%s\n' "$admission" | sed -n '5p'); export TMUX_PANE
+        resolved_tmux=$(printf '%s\n' "$admission" | sed -n '6p')
+        if [ -n "$resolved_tmux" ]; then TMUX=$resolved_tmux; export TMUX; fi
+        if [ "$raw_session" = "--native" ]; then session=$identity; fi
+        [ -n "$ownership" ] || exit 1
+        ;;
+    esac
+    case "$TMUX_PANE" in
+      %|%*[!0123456789]*) exit 1 ;;
+      %*) ;;
+      *) exit 1 ;;
+    esac
+    if [ "$manna_adopt" = "1" ] && [ "$ownership" = "1" ]; then
+      holy_runtime=$source
+      [ "$source" != "gemini" ] || holy_runtime=antigravity
+      tmux set-option -pq -t "$TMUX_PANE" @holy_agent_state_owner_v1 holy || exit 1
+      tmux set-option -pq -t "$TMUX_PANE" @holy_runtime "$holy_runtime" || exit 1
     fi
     # OSC written directly by a pane is consumed by tmux. Enable the pane's
     # documented passthrough path before emitting the DCS-wrapped notification
@@ -521,15 +973,20 @@ enum HolyAgentStateBridge {
     case "$now_ms" in
       ''|*[!0-9]*) exit 70 ;;
     esac
+    now_ms=${native_event_ms:-$now_ms}
 
     # Conversation identity is independent of latest lifecycle and turn tokens.
-    if [ -n "$identity" ]; then
+    if [ "$ownership" = "1" ] && [ -n "$identity" ]; then
       identity_wire="v1|$source|idle|$now_ms|$now_ms-identity|$identity|identity"
       tmux set-option -pq -t "$TMUX_PANE" @holy_harness_identity_v1 "$identity_wire" || exit 1
     fi
     mirror_state() {
       python3 -c \#(HolyHostStateMirror.quote(HolyHostStateMirror.script)) snapshot "" '["tmux"]' \#(HolyHostStateMirror.quote(HolyHostStateMirror.busyTimeoutSecondsArgument)) "$TMUX_PANE"
     }
+    if [ "$reason" = "metadata" ]; then
+      mirror_state || exit 1
+      exit 0
+    fi
 
     # A working report that is not a prompt is progress: the harness sends
     # one for each tool it completes. Each is its own event, even when
@@ -537,7 +994,7 @@ enum HolyAgentStateBridge {
     # timestamp follows the latest completion instead of freezing at the
     # first.
     progress=0
-    if [ "$lifecycle" = "working" ] && [ "$reason" != "user-prompt" ]; then
+    if [ "$lifecycle" = "working" ] && [ "$reason" != "user-prompt" ] && [ "$reason" != "question-answered" ]; then
       progress=1
     fi
 
@@ -612,6 +1069,23 @@ enum HolyAgentStateBridge {
       case "$previous_ms" in
         ''|*[!0-9]*) previous_ms="" ;;
       esac
+      # A late startup notification is metadata, not permission to erase a
+      # question or work already reported by this same native incarnation.
+      if [ "$reason" = "session-start" ] && [ -n "$previous" ] \
+        && { [ "$new_incarnation" -eq 0 ] || [ "$previous_session" = "$identity" ]; }; then
+        mirror_state || exit 1
+        exit 0
+      fi
+      # Another parallel tool finishing is not proof that the user answered
+      # a question. Only a prompt or the native answer event can clear it.
+      if [ "$progress" -eq 1 ]; then
+        case "$previous_lifecycle" in
+          needs-user|ended)
+            mirror_state || exit 1
+            exit 0
+            ;;
+        esac
+      fi
       same_fact=0
       if [ "$previous_source" = "$source" ] \
         && [ "$previous_lifecycle" = "$lifecycle" ] \
@@ -681,7 +1155,7 @@ enum HolyAgentStateBridge {
         wire="v1|$source|$lifecycle|$now_ms|$event_token|$session|$reason"
       fi
 
-      verdict=$(tmux if-shell -F -t "$TMUX_PANE" "#{==:#{@holy_agent_state_v1},$previous}" \
+      verdict=$(tmux if-shell -F -t "$TMUX_PANE" "#{&&:$ownership,#{==:#{@holy_agent_state_v1},$previous}}" \
         "set-option -p -t '$TMUX_PANE' @holy_agent_state_v1 '$wire' ; display-message -p HOLY_APPLIED" \
         "display-message -p HOLY_CONFLICT" 2>/dev/null || true)
       case "$verdict" in
@@ -708,19 +1182,44 @@ enum HolyAgentStateBridge {
       printf 'Holy agent state: %s; nothing was written.\n' "$refusal" >&2
     fi
 
+    persist_durable() {
+      # A later prompt may already occupy latest. The completed event must
+      # still reach its independent durable register, without replacing a
+      # newer finish/use or writing through a changed native owner.
+      durable_attempt=0
+      while [ "$durable_attempt" -lt 3 ]; do
+        durable_attempt=$((durable_attempt + 1))
+        durable_previous=$(tmux show-options -pqv -t "$TMUX_PANE" "$1" 2>/dev/null || true)
+        register_is_comparable "$durable_previous" || return 1
+        if [ -n "$durable_previous" ]; then
+          durable_ms=$(printf '%s' "$durable_previous" | cut -d '|' -f 4)
+          case "$durable_ms" in ''|*[!0-9]*) return 1 ;; esac
+          [ "${#durable_ms}" -le 16 ] || return 1
+          if [ "$durable_ms" -ge "$now_ms" ] && [ "$durable_previous" != "$wire" ]; then
+            return 1
+          fi
+        fi
+        durable_verdict=$(tmux if-shell -F -t "$TMUX_PANE" "#{&&:$ownership,#{==:#{$1},$durable_previous}}" \
+          "set-option -p -t '$TMUX_PANE' '$1' '$wire' ; display-message -p HOLY_DURABLE" \
+          "display-message -p HOLY_SUPERSEDED" 2>/dev/null || true)
+        [ "$durable_verdict" = "HOLY_DURABLE" ] && return 0
+        [ "$durable_verdict" = "HOLY_SUPERSEDED" ] || return 1
+      done
+      return 1
+    }
     finish_persisted=1
     use_persisted=1
     if [ "$lifecycle" = "finished" ]; then
       finish_persisted=0
       if [ "$latest_persisted" -eq 1 ] \
-        && tmux set-option -pq -t "$TMUX_PANE" @holy_agent_last_finished_v1 "$wire" 2>/dev/null; then
+        && persist_durable @holy_agent_last_finished_v1; then
         finish_persisted=1
       fi
     fi
     if [ "$reason" = "user-prompt" ]; then
       use_persisted=0
       if [ "$latest_persisted" -eq 1 ] \
-        && tmux set-option -pq -t "$TMUX_PANE" @holy_agent_last_used_v1 "$wire" 2>/dev/null; then
+        && persist_durable @holy_agent_last_used_v1; then
         use_persisted=1
       fi
     fi
@@ -764,13 +1263,14 @@ enum HolyAgentStateBridge {
         /// producer, which lives inline in the hook command so no second
         /// installed artifact is needed.
         var command: String?
+        var timeout: Int = 5
     }
 
     /// Marker embedded in the inline watcher program; ownership detection
     /// keys on it so merges stay idempotent and uninstall strips the hook.
     static let watcherHookCommandMarker = "holy-watcher-v1"
 
-    /// Inline producer for the `@holy_watcher_v1` pane register (mn-f4d77b).
+    /// Inline producer for the `@holy_watcher_v1` pane register.
     /// A committed ScheduleWakeup means this session will reawaken itself;
     /// the program reads ONLY delaySeconds and stop from the tool input on
     /// stdin — never the loop prompt — and either arms the register with the
@@ -822,7 +1322,7 @@ enum HolyAgentStateBridge {
         .init(event: "Stop", matcher: nil, lifecycle: .finished, reasonCode: "turn-finished"),
         .init(event: "Notification", matcher: "idle_prompt", lifecycle: .finished, reasonCode: "idle-finished"),
         .init(event: "PostToolUse", matcher: nil, lifecycle: .working, reasonCode: "tool-complete"),
-        // Watcher eye (mn-f4d77b): a scheduled /loop wakeup arms the
+        // Watcher eye: a scheduled /loop wakeup arms the
         // @holy_watcher_v1 register with its fire time; stop clears it.
         .init(
             event: "PostToolUse",
@@ -832,6 +1332,8 @@ enum HolyAgentStateBridge {
             command: claudeWatcherHookCommand
         ),
         .init(event: "StopFailure", matcher: nil, lifecycle: .failed, reasonCode: "turn-failed"),
+        .init(event: "PostToolUseFailure", matcher: nil, lifecycle: .working, reasonCode: "tool-failed"),
+        .init(event: "PermissionDenied", matcher: nil, lifecycle: .working, reasonCode: "permission-denied"),
         .init(event: "SessionEnd", matcher: nil, lifecycle: .ended, reasonCode: "session-ended"),
     ]
 
@@ -842,6 +1344,10 @@ enum HolyAgentStateBridge {
         // matching hook. A sibling hook may answer or allow the request, so
         // neither event is committed evidence that the user is needed.
         .init(event: "PostToolUse", matcher: nil, lifecycle: .working, reasonCode: "tool-complete"),
+        // Release 0.157.1 includes model in session/prompt hook payloads.
+        // Pre/PostModelRequest in newer documentation are not in this release.
+        .init(event: "Interrupt", matcher: nil, lifecycle: .idle, reasonCode: "interrupted", timeout: 3),
+        .init(event: "SessionEnd", matcher: nil, lifecycle: .ended, reasonCode: "session-ended", timeout: 3),
     ]
 
     private static func mergingHooks(
@@ -937,7 +1443,7 @@ enum HolyAgentStateBridge {
                         lifecycle: specification.lifecycle,
                         reasonCode: specification.reasonCode
                     ),
-                    "timeout": 5,
+                    "timeout": specification.timeout,
                 ],
             ],
         ]
@@ -947,15 +1453,9 @@ enum HolyAgentStateBridge {
         return group
     }
 
-    /// Command-substitution argument appended to every stdin-backed lifecycle
-    /// hook command.
-    /// It reads ONLY `session_id` from the hook's stdin JSON and hands it to
-    /// the helper as the optional session argument — the helper itself still
-    /// never reads stdin, so transcript leakage stays impossible by
-    /// construction. Any failure (no stdin, malformed JSON, missing python)
-    /// collapses to an empty argument, which the helper treats as "no id".
-    /// The exact bytes are ownership law: local and remote recognizers strip
-    /// this suffix verbatim, so it must never drift between them.
+    /// Prior-generation session capture, retained byte-for-byte only for
+    /// ownership recognition during upgrade/removal. New commands use the
+    /// helper's bounded native-stdin allowlist and require normal reapproval.
     static let hookSessionIDCaptureArgument =
         #""$(/usr/bin/python3 -c 'import json,sys;print(json.load(sys.stdin).get("session_id") or "")' 2>/dev/null)""#
 
@@ -970,12 +1470,26 @@ enum HolyAgentStateBridge {
             source,
             lifecycle.rawValue,
             reasonCode,
-            hookSessionIDCaptureArgument,
+            "--native",
         ]
         return elements.joined(separator: " ")
     }
 
     static func isOwnedHookCommand(
+        _ command: String,
+        helperURL: URL,
+        source: String
+    ) -> Bool {
+        if isOwnedHookCommandExact(command, helperURL: helperURL, source: source) {
+            return true
+        }
+        if let alt = alternateHelperURL(for: helperURL) {
+            return isOwnedHookCommandExact(command, helperURL: alt, source: source)
+        }
+        return false
+    }
+
+    private static func isOwnedHookCommandExact(
         _ command: String,
         helperURL: URL,
         source: String
@@ -989,6 +1503,8 @@ enum HolyAgentStateBridge {
         let captureSuffix = " \(hookSessionIDCaptureArgument)"
         if remainder.hasSuffix(captureSuffix) {
             remainder = String(remainder.dropLast(captureSuffix.count))
+        } else if remainder.hasSuffix(" --native") {
+            remainder = String(remainder.dropLast(" --native".count))
         }
         // Keep empty fields so irregular internal whitespace reads as foreign,
         // matching the remote Python's `split(" ")` — Holy never generates

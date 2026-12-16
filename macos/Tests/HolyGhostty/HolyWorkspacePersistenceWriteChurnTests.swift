@@ -188,6 +188,51 @@ struct HolyWorkspacePersistenceWriteChurnTests {
         }
     }
 
+    /// 2026-11-15: every flush after another connection commits distrusts the
+    /// cache and re-reads each session's stored snapshot. The row is still
+    /// read and compared; identical JSON text is not decoded a second time,
+    /// and text another writer changed is decoded and repaired as before.
+    @MainActor
+    @Test func unchangedSnapshotTextIsReadButNotDecodedTwice() throws {
+        try withTemporaryDirectory { directory in
+            let writer = try makeWriter(in: directory)
+            let snapshot = fixtureSnapshot()
+            var live = snapshot.sessions.map { liveState(for: $0.id, round: 0) }
+            let sessionID = snapshot.sessions[0].id
+            live[0].gitSnapshot = gitSnapshot(branch: "live-main")
+            let input = HolyWorkspaceSaveInput(snapshot: snapshot, liveSessionStates: live)
+            try writer.save(input)
+            let other = try HolyDatabase.open(at: writer.databaseURL)
+            // Any commit from another connection moves data_version.
+            try other.execute("CREATE TABLE IF NOT EXISTS churn_probe (value INTEGER);")
+
+            // First distrusted flush reads the row and remembers its text.
+            try other.execute("INSERT INTO churn_probe (value) VALUES (1);")
+            let first = try writer.save(input)
+            #expect(first.gitSnapshotsCompared > 0)
+            #expect(first.gitSnapshotsInserted == 0)
+            let remembered = try #require(writer.saveCacheForTesting.decodedChangedFiles[sessionID])
+
+            // Second distrusted flush: same text, same remembered value.
+            try other.execute("INSERT INTO churn_probe (value) VALUES (1);")
+            let second = try writer.save(input)
+            #expect(second.gitSnapshotsCompared > 0)
+            #expect(second.gitSnapshotsInserted == 0)
+            #expect(writer.saveCacheForTesting.decodedChangedFiles[sessionID]?.json == remembered.json)
+
+            // Another writer rewrites the stored text: decoded afresh, found
+            // different from the live snapshot, repaired with a new row.
+            try other.execute("UPDATE git_snapshots SET changed_files_json = '[]';")
+            let repaired = try writer.save(input)
+            #expect(repaired.gitSnapshotsInserted > 0)
+            // The repaired row now reads equal: nothing further to insert.
+            try other.execute("INSERT INTO churn_probe (value) VALUES (1);")
+            let settled = try writer.save(input)
+            #expect(settled.gitSnapshotsInserted == 0)
+            #expect(writer.saveCacheForTesting.decodedChangedFiles[sessionID]?.files == live[0].gitSnapshot?.changedFiles)
+        }
+    }
+
     // MARK: - Deliverable 3: crash restore inputs stay durable
 
     @MainActor

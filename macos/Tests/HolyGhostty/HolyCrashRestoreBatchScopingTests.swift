@@ -117,7 +117,7 @@ struct HolyCrashRestoreBatchScopingTests {
             archived(recoveryReason: nil, archivedAt: now),
             archived(recoveryReason: "Managed worktree was missing at launch.", archivedAt: now),
             archived(
-                transport: .init(kind: .ssh, hostLabel: "MacBook", sshDestination: "erik@mb"),
+                transport: .init(kind: .ssh, hostLabel: "MacBook", sshDestination: "operator@mb"),
                 archivedAt: now
             ),
         ]
@@ -139,26 +139,32 @@ struct HolyCrashRestoreBatchScopingTests {
 
     // MARK: - Banner predicate matrix
 
+    struct BannerCase {
+        let dismissed: Bool
+        let presented: Bool
+        let freshParentCount: Int
+        let expected: Bool
+    }
+
     @Test(arguments: [
         // (dismissed, presented, freshParentCount, expected)
-        (false, false, 1, true),
-        (false, false, 54, true),
+        BannerCase(dismissed: false, presented: false, freshParentCount: 1, expected: true),
+        BannerCase(dismissed: false, presented: false, freshParentCount: 54, expected: true),
         // Zero parents means zero alarm, even when helper shells were swept
         // in the same boot batch: nothing a human named was lost.
-        (false, false, 0, false),
-        (true, false, 5, false),
-        (false, true, 5, false),
-        (true, true, 5, false),
-    ] as [(Bool, Bool, Int, Bool)])
+        BannerCase(dismissed: false, presented: false, freshParentCount: 0, expected: false),
+        BannerCase(dismissed: true, presented: false, freshParentCount: 5, expected: false),
+        BannerCase(dismissed: false, presented: true, freshParentCount: 5, expected: false),
+        BannerCase(dismissed: true, presented: true, freshParentCount: 5, expected: false),
+    ])
     func bannerOffersExactlyWhenFreshParentRowsExistUndismissedUnpresented(
-        _ matrix: (Bool, Bool, Int, Bool)
+        _ matrix: BannerCase
     ) {
-        let (dismissed, presented, freshParentCount, expected) = matrix
         #expect(HolyWorkspaceStore.shouldOfferCrashRestore(
-            bannerDismissed: dismissed,
-            restorePresented: presented,
-            freshParentCount: freshParentCount
-        ) == expected)
+            bannerDismissed: matrix.dismissed,
+            restorePresented: matrix.presented,
+            freshParentCount: matrix.freshParentCount
+        ) == matrix.expected)
     }
 
     // MARK: - Durable entry-point enablement

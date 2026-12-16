@@ -128,7 +128,36 @@ def related_children(connection, parent):
     ).fetchall()
 
 def child_counts(connection, parents):
-    return {row["id"]: len(related_children(connection, row)) for row in parents}
+    if not parents:
+        return {}
+    ids = [row["id"] for row in parents]
+    explicit = {}
+    for offset in range(0, len(ids), 400):
+        batch = ids[offset:offset + 400]
+        placeholders = ",".join("?" for _ in batch)
+        for parent_id, count in connection.execute(
+            "SELECT parent_id, COUNT(*) FROM archive_sessions WHERE parent_id IN (" + placeholders + ") GROUP BY parent_id",
+            batch,
+        ):
+            explicit[parent_id] = int(count)
+    has_any_children = connection.execute("SELECT 1 FROM archive_sessions WHERE is_child = 1 LIMIT 1").fetchone() is not None
+    counts = {}
+    for parent in parents:
+        pid = parent["id"]
+        if pid in explicit:
+            counts[pid] = explicit[pid]
+        elif not has_any_children or not parent["project_path"]:
+            counts[pid] = 0
+        else:
+            window = 24 * 60 * 60 if parent["harness"] == "opencode" else 2 * 60 * 60
+            activity = parent["timestamp_end"] if parent["timestamp_end"] is not None else parent["timestamp"]
+            counts[pid] = int(connection.execute(
+                "SELECT COUNT(*) FROM archive_sessions s "
+                "WHERE s.is_child = 1 AND s.harness = ? AND s.project_path = ? "
+                "AND ABS(COALESCE(s.timestamp_end, s.timestamp) - ?) < ?",
+                [parent["harness"], parent["project_path"], activity, window],
+            ).fetchone()[0])
+    return counts
 
 def find_database(request):
     home = os.path.expanduser("~")
@@ -250,35 +279,51 @@ def semantic_matches(connection, request, clauses, parameters):
     if query_norm <= 0:
         return {}
     suffix = (" AND " + " AND ".join(clauses)) if clauses else ""
-    rows = connection.execute(
-        "SELECT c.session_id, c.content, c.embedding FROM archive_chunks c "
+    cursor = connection.execute(
+        "SELECT c.rowid, c.session_id, c.embedding FROM archive_chunks c "
         "JOIN archive_sessions s ON s.id = c.session_id "
         "WHERE c.embedding IS NOT NULL" + suffix,
         parameters,
-    ).fetchall()
+    )
     minimum_cosine = float(request.get("minimum_cosine", 0.35))
-    matches = {}
+    best = {}
     expected_bytes = len(query_vector) * 4
-    for row in rows:
-        blob = bytes(row["embedding"])
+    unpack_fmt = "<%df" % len(query_vector)
+    for chunk_rowid, session_id, embedding in cursor:
+        blob = bytes(embedding)
         if len(blob) != expected_bytes:
             continue
-        vector = struct.unpack("<%df" % len(query_vector), blob)
+        vector = struct.unpack(unpack_fmt, blob)
         vector_norm = math.sqrt(sum(value * value for value in vector))
         if vector_norm <= 0:
             continue
         score = sum(left * right for left, right in zip(vector, query_vector)) / (vector_norm * query_norm)
         if score < minimum_cosine:
             continue
-        previous = matches.get(row["session_id"])
-        if previous is not None and score <= previous["raw_score"]:
+        previous = best.get(session_id)
+        if previous is not None and score <= previous[0]:
             continue
-        matches[row["session_id"]] = {
+        best[session_id] = (score, int(chunk_rowid))
+    if not best:
+        return {}
+    rowids = [item[1] for item in best.values()]
+    snippets_by_rowid = {}
+    for offset in range(0, len(rowids), 400):
+        batch = rowids[offset:offset + 400]
+        placeholders = ",".join("?" for _ in batch)
+        for chunk_rowid, snippet in connection.execute(
+            "SELECT rowid, SUBSTR(COALESCE(content, ''), 1, 1200) FROM archive_chunks WHERE rowid IN (" + placeholders + ")",
+            batch,
+        ):
+            snippets_by_rowid[int(chunk_rowid)] = str(snippet or "")
+    return {
+        session_id: {
             "raw_score": score,
-            "snippet": str(row["content"] or "")[:1200],
+            "snippet": snippets_by_rowid.get(chunk_rowid, ""),
             "source": "semantic",
         }
-    return matches
+        for session_id, (score, chunk_rowid) in best.items()
+    }
 
 def normalized_scores(matches, floor):
     if not matches:

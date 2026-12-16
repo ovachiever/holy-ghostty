@@ -907,7 +907,7 @@ private enum TrackBoard {
         launcher: (@MainActor (HolySessionLaunchSpec) throws -> UUID)? = nil
     ) async throws -> HolyMannaBoardModeStore {
         let client = HolyMannaBoardClient { _, _ in .init(stdout: json, stderr: "", exitCode: 0) }
-        let store = HolyMannaBoardModeStore(client: client, workerLauncher: launcher, prewarmer: QuietPrewarmer())
+        let store = HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, workerLauncher: launcher, prewarmer: QuietPrewarmer())
         store.prepare(context: .init(boardRoot: root, remoteHost: nil))
         for _ in 0 ..< 400 where store.state == nil && store.boardFailure == nil {
             try await Task.sleep(for: .milliseconds(5))

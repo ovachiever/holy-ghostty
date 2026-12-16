@@ -1,7 +1,7 @@
 import Foundation
 
 /// Which pane the single right-hand region hosts. There is one right-hand
-/// region, ever: the archive surface (mn-fe1b48) adds a case here instead of
+/// region, ever: the archive surface adds a case here instead of
 /// a second panel.
 enum HolyWorkspaceRightPanel: String, Codable, Equatable, Sendable {
     case inbox
@@ -77,7 +77,7 @@ struct HolyInboxStage: Equatable, Hashable, Sendable {
 
 /// One admission-tested row: addressed to the human, actionable, and cleared
 /// by its source when reality changes (the Row Law). Rows never linger after
-/// Erik acted — a source that cannot self-clear does not get rows.
+/// the operator acted — a source that cannot self-clear does not get rows.
 struct HolyInboxRow: Equatable, Sendable, Identifiable {
     /// Stable across polls so the panel can diff ("gh:org/repo#7", "alert:12").
     let id: String

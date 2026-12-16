@@ -14,16 +14,22 @@ enum HolyAgentStateBridgeInstallOutcome: Equatable {
 
 enum HolyAgentStateBridgeInstallerError: Error, LocalizedError {
     case foreignHelper
+    case foreignShoggothWrapper
     case foreignOpenCodePlugin
+    case foreignAntigravityAdapter
     case foreignCodexNotifyAdapter
     case invalidJSONObject(URL)
 
     var errorDescription: String? {
         switch self {
+        case .foreignShoggothWrapper:
+            "Holy Shoggoth wrapper path already contains a different file"
         case .foreignHelper:
             "Holy's agent-state helper path already contains a different file"
         case .foreignOpenCodePlugin:
             "OpenCode's Holy agent-state plugin path already contains a different file"
+        case .foreignAntigravityAdapter:
+            "Antigravity’s Holy state adapter path already contains a different file"
         case .foreignCodexNotifyAdapter:
             "Codex's Holy turn-complete adapter path already contains a different file"
         case let .invalidJSONObject(url):
@@ -39,6 +45,15 @@ struct HolyAgentStateBridgePaths {
     let codexConfigURL: URL
     let codexNotifyAdapterURL: URL
     let openCodePluginURL: URL
+
+    var antigravityHooksURL: URL {
+        claudeSettingsURL.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".gemini/config/hooks.json")
+    }
+
+    var antigravityAdapterURL: URL {
+        HolyAgentStateBridge.antigravityAdapterURL(helperURL: helperURL)
+    }
 }
 
 /// Explicit, ownership-safe installation of Holy's harness adapters.
@@ -48,6 +63,240 @@ struct HolyAgentStateBridgePaths {
 /// hook trust store is deliberately outside this installer; Codex must ask the
 /// user to trust the exact commands through `/hooks`.
 enum HolyAgentStateBridgeInstaller {
+    /// Idempotently installs or upgrades Holy-owned lifecycle hooks for runtimes
+    /// that require no native command-hash approval (`antigravity`, `claude`, and `opencode`).
+    /// Any foreign user-modified helper or hook file is left untouched without throwing.
+    static func ensureAutoInstalledRuntimes(paths: HolyAgentStateBridgePaths = currentUserPaths()) {
+        for runtime in ["antigravity", "claude", "opencode"] {
+            try? install(runtime: runtime, paths: paths)
+        }
+        upgradeExistingAlternateOwnedFiles(paths: paths)
+    }
+
+    private static func upgradeExistingAlternateOwnedFiles(
+        paths: HolyAgentStateBridgePaths,
+        fileManager: FileManager = .default
+    ) {
+        guard let altHelper = HolyAgentStateBridge.alternateHelperURL(for: paths.helperURL) else {
+            return
+        }
+        if let existingHelper = try? contentsIfPresent(at: altHelper, fileManager: fileManager),
+           HolyAgentStateBridge.isOwnedHelperScript(existingHelper) {
+            upgradeOwnedExecutableIfNeeded(
+                at: altHelper,
+                desiredData: Data(HolyAgentStateBridge.helperScript.utf8),
+                fileManager: fileManager
+            )
+        }
+        let altAdapter = HolyAgentStateBridge.antigravityAdapterURL(helperURL: altHelper)
+        if let existingAdapter = try? contentsIfPresent(at: altAdapter, fileManager: fileManager),
+           HolyAgentStateBridge.isOwnedAntigravityAdapter(existingAdapter, helperURL: altHelper) {
+            upgradeOwnedExecutableIfNeeded(
+                at: altAdapter,
+                desiredData: Data(HolyAgentStateBridge.antigravityAdapter(helperURL: altHelper).utf8),
+                fileManager: fileManager
+            )
+        }
+    }
+
+    private static func upgradeOwnedExecutableIfNeeded(
+        at url: URL,
+        desiredData: Data,
+        fileManager: FileManager
+    ) {
+        let resolved = resolvedWriteURL(url, fileManager: fileManager)
+        guard fileManager.fileExists(atPath: resolved.path) else { return }
+        let currentData = try? Data(contentsOf: resolved)
+        let currentMode = try? fileManager.attributesOfItem(atPath: resolved.path)[.posixPermissions] as? Int
+        let needsWrite = currentData != desiredData
+        let needsMode = currentMode != 0o700
+        guard needsWrite || needsMode else { return }
+        if needsWrite {
+            try? write(desiredData, to: url, permissions: 0o700, fileManager: fileManager)
+        }
+        if (try? fileManager.attributesOfItem(atPath: resolved.path)[.posixPermissions] as? Int) != 0o700 {
+            try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: resolved.path)
+        }
+    }
+
+    /// Repair exactly one runtime through the existing transaction and ownership
+    /// checks. Shared helper bytes are common; other runtime config is not read.
+    static func install(runtime: String, paths: HolyAgentStateBridgePaths) throws {
+        let runtime = runtime == "gemini" ? "antigravity" : runtime
+        guard ["claude", "codex", "opencode", "shoggoth", "antigravity"].contains(runtime) else {
+            throw HolyAgentStateBridgeError.malformedHookGroups("Unsupported runtime repair")
+        }
+        let manager = FileManager.default
+        if let helper = try contentsIfPresent(at: paths.helperURL, fileManager: manager),
+           !HolyAgentStateBridge.isOwnedHelperScript(helper) {
+            throw HolyAgentStateBridgeInstallerError.foreignHelper
+        }
+        var writes: [(URL, Data, Int)] = [(paths.helperURL, Data(HolyAgentStateBridge.helperScript.utf8), 0o700)]
+        if runtime == "claude" {
+            let settings = try loadJSONObject(at: paths.claudeSettingsURL, fileManager: manager)
+            let merged = try HolyAgentStateBridge.mergingClaudeSettings(settings, helperURL: paths.helperURL)
+            writes.append((paths.claudeSettingsURL, try canonicalJSON(merged) + Data("\n".utf8), 0o600))
+        } else if runtime == "codex" {
+            if let adapter = try contentsIfPresent(at: paths.codexNotifyAdapterURL, fileManager: manager),
+               !HolyAgentStateBridge.isOwnedCodexNotifyAdapter(adapter, helperURL: paths.helperURL) {
+                throw HolyAgentStateBridgeInstallerError.foreignCodexNotifyAdapter
+            }
+            let hooks = try loadJSONObject(at: paths.codexHooksURL, fileManager: manager)
+            let merged = try HolyAgentStateBridge.mergingCodexHooks(hooks, helperURL: paths.helperURL)
+            let config = try contentsIfPresent(at: paths.codexConfigURL, fileManager: manager) ?? ""
+            let mergedConfig = try HolyAgentStateBridge.mergingCodexConfiguration(config, adapterURL: paths.codexNotifyAdapterURL)
+            writes += [(paths.codexHooksURL, try canonicalJSON(merged) + Data("\n".utf8), 0o600),
+                       (paths.codexConfigURL, Data(mergedConfig.utf8), 0o600),
+                       (paths.codexNotifyAdapterURL, Data(HolyAgentStateBridge.codexNotifyAdapter(helperURL: paths.helperURL).utf8), 0o700)]
+        } else if runtime == "antigravity" {
+            writes += try antigravityWrites(paths: paths, fileManager: manager)
+        } else if runtime == "opencode" {
+            if let plugin = try contentsIfPresent(at: paths.openCodePluginURL, fileManager: manager),
+               !HolyAgentStateBridge.isOwnedOpenCodePlugin(plugin, helperURL: paths.helperURL) {
+                throw HolyAgentStateBridgeInstallerError.foreignOpenCodePlugin
+            }
+            writes.append((paths.openCodePluginURL, Data(HolyAgentStateBridge.openCodePlugin(helperURL: paths.helperURL).utf8), 0o600))
+        }
+        if runtime == "shoggoth" {
+            writes += try shoggothWrites(paths: paths, fileManager: manager)
+        }
+        let allCurrent = writes.allSatisfy { url, data, mode in
+            let resolved = resolvedWriteURL(url, fileManager: manager)
+            guard (try? Data(contentsOf: resolved)) == data else { return false }
+            if mode & 0o100 != 0 {
+                guard manager.isExecutableFile(atPath: resolved.path) else { return false }
+                if runtime == "shoggoth" || url == paths.antigravityAdapterURL {
+                    guard (try? manager.attributesOfItem(atPath: resolved.path)[.posixPermissions] as? Int) == mode else {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+        if allCurrent { return }
+        let snapshots = try writes.map { try FileSnapshot(url: resolvedWriteURL($0.0, fileManager: manager), fileManager: manager) }
+        do {
+            for (url, data, mode) in writes {
+                let resolved = resolvedWriteURL(url, fileManager: manager)
+                let needsPermissions = (mode & 0o100 != 0) && (!manager.isExecutableFile(atPath: resolved.path)
+                    || ((runtime == "shoggoth" || url == paths.antigravityAdapterURL)
+                        && (try? manager.attributesOfItem(atPath: resolved.path)[.posixPermissions] as? Int) != mode))
+                if (try? Data(contentsOf: resolved)) != data {
+                    try write(data, to: url, permissions: mode, fileManager: manager)
+                }
+                if needsPermissions || ((try? Data(contentsOf: resolved)) == data
+                    && (runtime == "shoggoth" || url == paths.antigravityAdapterURL)
+                    && (try? manager.attributesOfItem(atPath: resolved.path)[.posixPermissions] as? Int) != mode) {
+                    try manager.setAttributes([.posixPermissions: mode], ofItemAtPath: resolved.path)
+                }
+            }
+            let helper = resolvedWriteURL(paths.helperURL, fileManager: manager)
+            if !manager.isExecutableFile(atPath: helper.path) {
+                let mode = (try manager.attributesOfItem(atPath: helper.path)[.posixPermissions] as? Int) ?? 0o700
+                try manager.setAttributes([.posixPermissions: mode | 0o100], ofItemAtPath: helper.path)
+            }
+        } catch {
+            for snapshot in snapshots.reversed() { try? snapshot.restore(fileManager: manager) }
+            throw error
+        }
+    }
+
+    /// Preserve disable/setup for existing adapters without removing the common
+    /// helper or another runtime's configuration.
+    static func remove(runtime: String, paths: HolyAgentStateBridgePaths) throws {
+        let manager = FileManager.default
+        var writes: [(URL, Data?)] = []
+        switch runtime {
+        case "claude", "codex":
+            let url = runtime == "claude" ? paths.claudeSettingsURL : paths.codexHooksURL
+            var object = try loadJSONObject(at: url, fileManager: manager)
+            removeOwnedHooks(from: &object, helperURL: paths.helperURL, source: runtime)
+            if manager.fileExists(atPath: url.path) { writes.append((url, try canonicalJSON(object) + Data("\n".utf8))) }
+            if runtime == "codex" {
+                let config = try contentsIfPresent(at: paths.codexConfigURL, fileManager: manager) ?? ""
+                let removed = try HolyAgentStateBridge.removingCodexConfiguration(config, adapterURL: paths.codexNotifyAdapterURL)
+                if removed != config { writes.append((paths.codexConfigURL, Data(removed.utf8))) }
+                if let adapter = try contentsIfPresent(at: paths.codexNotifyAdapterURL, fileManager: manager),
+                   HolyAgentStateBridge.isOwnedCodexNotifyAdapter(adapter, helperURL: paths.helperURL) {
+                    writes.append((paths.codexNotifyAdapterURL, nil))
+                }
+            }
+        case "antigravity", "gemini":
+            writes += try antigravityRemovals(paths: paths, fileManager: manager)
+        case "shoggoth":
+            writes += try shoggothWrites(paths: paths, fileManager: manager).compactMap { url, _, _ in
+                manager.fileExists(atPath: url.path) ? (url, nil) : nil
+            }
+        case "opencode":
+            if let plugin = try contentsIfPresent(at: paths.openCodePluginURL, fileManager: manager),
+               HolyAgentStateBridge.isOwnedOpenCodePlugin(plugin, helperURL: paths.helperURL) {
+                writes.append((paths.openCodePluginURL, nil))
+            }
+        default:
+            throw HolyAgentStateBridgeError.malformedHookGroups("Unsupported runtime removal")
+        }
+        let snapshots = try writes.map { try FileSnapshot(url: resolvedWriteURL($0.0, fileManager: manager), fileManager: manager) }
+        do {
+            for (url, data) in writes {
+                if let data { try write(data, to: url, permissions: 0o600, fileManager: manager) } else {
+                    try manager.removeItem(at: resolvedWriteURL(url, fileManager: manager))
+                }
+            }
+        } catch {
+            for snapshot in snapshots.reversed() { try? snapshot.restore(fileManager: manager) }
+            throw error
+        }
+    }
+
+    private static func antigravityWrites(
+        paths: HolyAgentStateBridgePaths, fileManager: FileManager
+    ) throws -> [(URL, Data, Int)] {
+        if let adapter = try contentsIfPresent(at: paths.antigravityAdapterURL, fileManager: fileManager),
+           !HolyAgentStateBridge.isOwnedAntigravityAdapter(adapter, helperURL: paths.helperURL) {
+            throw HolyAgentStateBridgeInstallerError.foreignAntigravityAdapter
+        }
+        let hooks = try loadJSONObject(at: paths.antigravityHooksURL, fileManager: fileManager)
+        let merged = try HolyAgentStateBridge.mergingAntigravityHooks(hooks, helperURL: paths.helperURL)
+        return [(paths.antigravityHooksURL, try canonicalJSON(merged) + Data("\n".utf8), 0o600),
+                (paths.antigravityAdapterURL, Data(HolyAgentStateBridge.antigravityAdapter(helperURL: paths.helperURL).utf8), 0o700)]
+    }
+
+    private static func antigravityRemovals(
+        paths: HolyAgentStateBridgePaths, fileManager: FileManager
+    ) throws -> [(URL, Data?)] {
+        var writes: [(URL, Data?)] = []
+        if fileManager.fileExists(atPath: paths.antigravityHooksURL.path) {
+            let hooks = try loadJSONObject(at: paths.antigravityHooksURL, fileManager: fileManager)
+            let removed = try HolyAgentStateBridge.mergingAntigravityHooks(hooks, helperURL: paths.helperURL, removing: true)
+            writes.append((paths.antigravityHooksURL, try canonicalJSON(removed) + Data("\n".utf8)))
+        }
+        if let adapter = try contentsIfPresent(at: paths.antigravityAdapterURL, fileManager: fileManager),
+           HolyAgentStateBridge.isOwnedAntigravityAdapter(adapter, helperURL: paths.helperURL) {
+            writes.append((paths.antigravityAdapterURL, nil))
+        }
+        return writes
+    }
+
+    private static func shoggothWrites(
+        paths: HolyAgentStateBridgePaths, fileManager: FileManager
+    ) throws -> [(URL, Data, Int)] {
+        let home = paths.claudeSettingsURL.deletingLastPathComponent().deletingLastPathComponent()
+        return try HolyAgentStateBridge.shoggothFiles(helperURL: paths.helperURL,
+            resourceDirectory: Bundle.main.resourceURL?.path).sorted { $0.key < $1.key }.map { path, content in
+            let url = home.appendingPathComponent(path)
+            if let existing = try contentsIfPresent(at: url, fileManager: fileManager), existing != content {
+                let lines = existing.split(separator: "\n", omittingEmptySubsequences: false)
+                guard lines.count > 1, lines[0] == "#!/bin/sh",
+                      lines[1].hasPrefix(HolyAgentStateBridge.shoggothOwnershipMarkerPrefix),
+                      let generation = Int(lines[1].dropFirst(HolyAgentStateBridge.shoggothOwnershipMarkerPrefix.count)),
+                      (1..<HolyAgentStateBridge.generationVersion).contains(generation) else {
+                    throw HolyAgentStateBridgeInstallerError.foreignShoggothWrapper
+                }
+            }
+            return (url, Data(content.utf8), 0o700)
+        }
+    }
+
     static func currentUserInstallationState() -> HolyAgentStateBridgeInstallationState {
         do {
             return try installationState(paths: currentUserPaths())
@@ -129,7 +378,21 @@ enum HolyAgentStateBridgeInstaller {
             codex,
             helperURL: paths.helperURL
         )
-        let filesAreCurrent = helper == HolyAgentStateBridge.helperScript
+        let shoggoth = try shoggothWrites(paths: paths, fileManager: fileManager)
+        let shoggothCurrent = shoggoth.allSatisfy { url, data, _ in
+            (try? Data(contentsOf: url)) == data && fileManager.isExecutableFile(atPath: url.path)
+        }
+        let antigravity: [(URL, Data, Int)]
+        do {
+            antigravity = try antigravityWrites(paths: paths, fileManager: fileManager)
+        } catch {
+            return .blocked(error.localizedDescription)
+        }
+        let antigravityCurrent = antigravity.allSatisfy { url, data, mode in
+            (try? Data(contentsOf: url)) == data && (url != paths.antigravityAdapterURL
+                || (try? fileManager.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int) == mode)
+        }
+        let filesAreCurrent = antigravityCurrent && shoggothCurrent && helper == HolyAgentStateBridge.helperScript
             && plugin == HolyAgentStateBridge.openCodePlugin(helperURL: paths.helperURL)
             && adapter == HolyAgentStateBridge.codexNotifyAdapter(helperURL: paths.helperURL)
         let claudeHooksAreCurrent = try canonicalJSON(claude) == canonicalJSON(desiredClaude)
@@ -141,7 +404,10 @@ enum HolyAgentStateBridgeInstaller {
             return .installed
         }
 
-        let hasOwnedFootprint = helper != nil
+        let antigravityHooks = try loadJSONObject(at: paths.antigravityHooksURL, fileManager: fileManager)
+        let hasOwnedFootprint = fileManager.fileExists(atPath: paths.antigravityAdapterURL.path)
+            || antigravityHooks["holy-ghostty"] != nil
+            || helper != nil
             || plugin != nil
             || adapter != nil
             || containsOwnedHooks(
@@ -196,6 +462,8 @@ enum HolyAgentStateBridgeInstaller {
             adapterURL: paths.codexNotifyAdapterURL
         )
 
+        let shoggoth = try shoggothWrites(paths: paths, fileManager: fileManager)
+        let antigravity = try antigravityWrites(paths: paths, fileManager: fileManager)
         let writeURLs = [
             paths.helperURL,
             paths.claudeSettingsURL,
@@ -203,12 +471,18 @@ enum HolyAgentStateBridgeInstaller {
             paths.codexConfigURL,
             paths.codexNotifyAdapterURL,
             paths.openCodePluginURL,
-        ]
+        ] + shoggoth.map { $0.0 } + antigravity.map { $0.0 }
         let snapshots = try writeURLs.map {
             try FileSnapshot(url: resolvedWriteURL($0, fileManager: fileManager), fileManager: fileManager)
         }
 
         do {
+            for (url, data, mode) in shoggoth + antigravity {
+                try write(data, to: url, permissions: mode, fileManager: fileManager)
+                if url != paths.antigravityHooksURL {
+                    try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: resolvedWriteURL(url, fileManager: fileManager).path)
+                }
+            }
             try write(
                 Data(HolyAgentStateBridge.helperScript.utf8),
                 to: paths.helperURL,
@@ -248,6 +522,8 @@ enum HolyAgentStateBridgeInstaller {
         paths: HolyAgentStateBridgePaths,
         fileManager: FileManager = .default
     ) throws {
+        let shoggoth = try shoggothWrites(paths: paths, fileManager: fileManager)
+        let antigravity = try antigravityRemovals(paths: paths, fileManager: fileManager)
         let touchedURLs = [
             paths.helperURL,
             paths.claudeSettingsURL,
@@ -255,7 +531,7 @@ enum HolyAgentStateBridgeInstaller {
             paths.codexConfigURL,
             paths.codexNotifyAdapterURL,
             paths.openCodePluginURL,
-        ]
+        ] + shoggoth.map { $0.0 } + antigravity.map { $0.0 }
         let snapshots = try touchedURLs.map {
             try FileSnapshot(url: resolvedWriteURL($0, fileManager: fileManager), fileManager: fileManager)
         }
@@ -277,6 +553,14 @@ enum HolyAgentStateBridgeInstaller {
             source: HolyAgentStateSource.codex
         )
         do {
+            for (url, data) in antigravity {
+                if let data { try write(data, to: url, permissions: 0o600, fileManager: fileManager) } else {
+                    try fileManager.removeItem(at: resolvedWriteURL(url, fileManager: fileManager))
+                }
+            }
+            for (url, _, _) in shoggoth where fileManager.fileExists(atPath: url.path) {
+                try fileManager.removeItem(at: resolvedWriteURL(url, fileManager: fileManager))
+            }
             try writeJSON(claude, to: paths.claudeSettingsURL, fileManager: fileManager)
             try writeJSON(codex, to: paths.codexHooksURL, fileManager: fileManager)
             if codexConfig != desiredCodexConfig {
@@ -376,7 +660,7 @@ enum HolyAgentStateBridgeInstaller {
         }
     }
 
-    private static func currentUserPaths(fileManager: FileManager = .default) -> HolyAgentStateBridgePaths {
+    static func currentUserPaths(fileManager: FileManager = .default) -> HolyAgentStateBridgePaths {
         let home = fileManager.homeDirectoryForCurrentUser
         let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? home.appendingPathComponent("Library/Application Support", isDirectory: true)

@@ -1,5 +1,6 @@
 """Bridge transaction faults execute only in private fixture HOME directories."""
 import json
+from contextlib import closing
 import fcntl
 import os
 from pathlib import Path
@@ -266,3 +267,263 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(read["exists"], "true")
             finally:
                 helper.close()
+
+
+class ShoggothBridgeTests(unittest.TestCase):
+    def test_selected_setup_and_readiness_use_wrappers_without_model_or_auth_calls(self):
+        from unittest.mock import patch
+        from test_readiness import bridge
+        with tempfile.TemporaryDirectory(prefix="holy-shoggoth-bridge-") as home:
+            home = str(Path(home).resolve())
+            with closing(AgentProcess(environment=dict(os.environ, HOME=home))) as helper:
+                args, body = request(helper, home)
+                document = json.loads(body)
+                manifest = document["manifest"]
+                manifest.update(selectedRuntime="shoggoth", hookDocuments=[], guardedTextDocuments=[], exactFiles=[],
+                    nativeCapabilities=[dict(runtime="shoggoth", executable="holy-shoggoth", release="bundled CLI", unavailable=["backend-authentication-and-live-events"])])
+                for relative in (".local/bin/holy-shoggoth", ".local/bin/shoggoth", ".local/share/holy-ghostty/holy-agent-state"):
+                    manifest["exactFiles"].append(dict(id="shoggoth", relativePath=relative, mode=0o700,
+                        content="#!/bin/sh\n# Holy Shoggoth wrapper generation 1\nexit 0\n",
+                        ownershipMarkerPrefix="# Holy Shoggoth wrapper generation ", ownershipMarkerLine=1, acceptPriorGeneration=True))
+                installed = operation_result(helper, 2, "bridge.install", args, operation_id=str(uuid.uuid4()), order=1,
+                    body=json.dumps(document).encode())
+                self.assertEqual(json.loads(installed["stdout"])["state"], "installed")
+                probe = dict(manifest=manifest, directory=home, budgetMs=16000,
+                    readinessExecutables={"holy-shoggoth": home + "/.local/bin/holy-shoggoth"})
+                calls = []
+                def help_only(argv, *_args, **_kwargs):
+                    calls.append(argv)
+                    return 0, b"usage: holy-shoggoth --session --loom"
+                with patch.object(bridge, "readiness_run", side_effect=help_only):
+                    row = bridge.readiness_snapshot(probe, home)["runtimes"][0]
+                self.assertEqual(calls, [[home + "/.local/bin/holy-shoggoth", "--help"]])
+                self.assertEqual(row["integration"]["state"], "healthy")
+                self.assertEqual(row["binary"]["code"], "cli_help_verified")
+                self.assertEqual(row["authentication"]["state"], "unavailable")
+                self.assertEqual(row["hooks"]["state"], "unavailable")
+                Path(home + "/.local/bin/shoggoth").write_text("foreign")
+                refused = operation_result(helper, 3, "bridge.install", args, operation_id=str(uuid.uuid4()), order=2,
+                    body=json.dumps(document).encode())
+                self.assertFalse(json.loads(refused["stdout"])["ok"])
+                self.assertEqual(Path(home + "/.local/bin/shoggoth").read_text(), "foreign")
+
+
+class OpenCodeBridgeTests(unittest.TestCase):
+    PLUGIN = ".config/opencode/plugins/holy-agent-state.ts"
+
+    def run_bridge(self, home, action="install", generation=2, environment=None, content=None):
+        home = str(Path(home).resolve())
+        # The suite's own private home names an XDG folder; this one uses the defaults.
+        environment = {"XDG_CONFIG_HOME": "", "OPENCODE_CONFIG_DIR": "", **(environment or {})}
+        with closing(AgentProcess(environment=dict(os.environ, HOME=home, **environment))) as helper:
+            args, body = request(helper, home, action=action, generation=generation)
+            document = json.loads(body)
+            document["manifest"].update(selectedRuntime="opencode", hookDocuments=[], guardedTextDocuments=[],
+                exactFiles=[dict(id="opencode", relativePath=self.PLUGIN, mode=0o600,
+                    content=content or "// opencode fixture v%d\nexport default {}\n" % generation,
+                    ownershipMarkerPrefix="// opencode fixture v", ownershipMarkerLine=0, acceptPriorGeneration=True)])
+            identity = {} if action == "inspect" else {"operation_id": str(uuid.uuid4()), "order": 1}
+            operation = "bridge.probe" if action == "inspect" else "bridge." + action
+            result = operation_result(helper, 2, operation, args, **identity,
+                                      body=json.dumps(document).encode())
+            return json.loads(result["stdout"])
+
+    def test_selected_setup_replaces_the_previous_plugin_and_removal_leaves_other_configuration(self):
+        with tempfile.TemporaryDirectory(prefix="holy-opencode-bridge-") as home:
+            plugin = Path(home) / self.PLUGIN
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text("// opencode fixture v1\nexport const previousPluginInterface = 1\n")
+            plugin.chmod(0o600)
+            foreign = {Path(home) / ".config/opencode/opencode.json": '{"model":"keep"}',
+                       plugin.parent / "someone-else.ts": "export default 1\n",
+                       Path(home) / ".claude/settings.json": '{"keep":true}'}
+            for path, text in foreign.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            self.assertEqual(self.run_bridge(home)["state"], "installed")
+            self.assertEqual(plugin.read_text(), "// opencode fixture v2\nexport default {}\n")
+            self.assertEqual(plugin.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(self.run_bridge(home, action="remove")["ok"])
+            self.assertFalse(plugin.exists())
+            self.assertEqual({path: path.read_text() for path in foreign}, foreign)
+
+    def test_current_generation_alternate_helper_is_owned_but_edits_are_not(self):
+        with tempfile.TemporaryDirectory(prefix="holy-opencode-bridge-") as home:
+            home = str(Path(home).resolve())
+            plugin = Path(home) / self.PLUGIN
+            plugin.parent.mkdir(parents=True)
+            remote = home + "/.local/share/holy-ghostty/agent-state-hook.sh"
+            local = home + "/Library/Application Support/Holy Ghostty/agent-state-hook.sh"
+            expected = '// opencode fixture v2\nconst helperPath = ' + json.dumps(remote) + '\n'
+            alternate = expected.replace(remote, local)
+            plugin.write_text(alternate)
+            inspected = self.run_bridge(home, action="inspect", content=expected)
+            self.assertTrue(inspected["ok"], inspected)
+            self.assertEqual(plugin.read_text(), alternate)
+            self.assertEqual(self.run_bridge(home, content=expected)["state"], "installed")
+            self.assertEqual(plugin.read_text(), expected)
+            plugin.write_text(alternate + "// custom\n")
+            refused = self.run_bridge(home, content=expected)
+            self.assertFalse(refused["ok"])
+            self.assertEqual(plugin.read_text(), alternate + "// custom\n")
+
+    def test_a_foreign_plugin_or_custom_configuration_folder_is_never_written(self):
+        with tempfile.TemporaryDirectory(prefix="holy-opencode-bridge-") as home:
+            plugin = Path(home) / self.PLUGIN
+            for variable in ("OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME"):
+                with self.subTest(variable=variable):
+                    reply = self.run_bridge(home, environment={variable: home + "/elsewhere"})
+                    self.assertEqual((reply["ok"], reply["outcome"]), (False, "not_applied"))
+                    self.assertIn("Custom CLI configuration", reply["message"])
+                    self.assertFalse(plugin.exists())
+                    self.assertFalse((Path(home) / "elsewhere").exists())
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text("export default 1\n")
+            reply = self.run_bridge(home)
+            self.assertFalse(reply["ok"])
+            self.assertIn("contains a different file", reply["message"])
+            self.assertEqual(plugin.read_text(), "export default 1\n")
+
+
+class AntigravityBridgeTests(unittest.TestCase):
+    def test_install_upgrade_remove_preserves_foreign_groups_and_retires_disabled_legacy(self):
+        with tempfile.TemporaryDirectory(prefix="holy-agy-bridge-") as home:
+            home = str(Path(home).resolve())
+            config = Path(home) / ".gemini/config/hooks.json"
+            config.parent.mkdir(parents=True)
+            foreign = {"agent-do": {"Stop": [{"command": "keep-agent-do"}]},
+                       "personal-hooks": {"enabled": False, "PreInvocation": [{"command": "keep-personal"}]}}
+            legacy = {"enabled": False, "SessionStart": [{"command": "python3 /old/gemini-hook-bridge.py"}]}
+            config.write_text(json.dumps(dict(foreign, **{"holy-and-agent-do": legacy})))
+            config.chmod(0o640)
+            with closing(AgentProcess(environment=dict(os.environ, HOME=home))) as helper:
+                args, body = request(helper, home)
+                document = json.loads(body)
+                adapter = Path(home) / ".local/share/holy-ghostty/antigravity-state-hook.py"
+                command = "/usr/bin/python3 '" + str(adapter) + "'"
+                handler = {"type": "command", "command": command}
+                group = {event: [handler] for event in ("SessionStart", "PreInvocation", "Stop")}
+                group.update(PreToolUse=[{"matcher": ".*", "hooks": [handler]}],
+                             PostToolUse=[{"matcher": "*", "hooks": [handler]}])
+                spec = document["manifest"]
+                spec.update(selectedRuntime="antigravity", hookDocuments=[{
+                    "source": "gemini", "relativePath": ".gemini/config/hooks.json",
+                    "desiredRoot": {"holy-ghostty": group}, "manualTrust": False}], exactFiles=[{
+                        "relativePath": ".local/share/holy-ghostty/antigravity-state-hook.py", "mode": 0o700,
+                        "content": "#!/usr/bin/python3\n# fixture-agy v1\nprint('{}')\n",
+                        "ownershipMarkerPrefix": "# fixture-agy v", "ownershipMarkerLine": 1,
+                        "acceptPriorGeneration": False}])
+                for generation in (1, 2):
+                    if generation == 2:
+                        adapter.chmod(0o600)
+                    spec["generationVersion"] = generation
+                    spec["helper"]["content"] = "#!/bin/sh\n# fixture v%d\nexit 0\n" % generation
+                    spec["exactFiles"][0]["content"] = "#!/usr/bin/python3\n# fixture-agy v%d\nprint('{}')\n" % generation
+                    response = operation_result(helper, generation + 1, "bridge.install", args,
+                        operation_id=str(uuid.uuid4()), order=generation, body=json.dumps(document).encode())
+                    self.assertEqual(json.loads(response["stdout"])["state"], "installed", response)
+                    self.assertEqual(json.loads(config.read_text()), dict(foreign, **{"holy-ghostty": group}))
+                    self.assertEqual(adapter.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+                document["action"] = "remove"
+                response = operation_result(helper, 4, "bridge.remove", dict(args, action_id=str(uuid.uuid4())),
+                    operation_id=str(uuid.uuid4()), order=3, body=json.dumps(document).encode())
+                self.assertEqual(json.loads(response["stdout"])["state"], "not-installed")
+                self.assertEqual(json.loads(config.read_text()), foreign)
+                self.assertFalse(adapter.exists())
+
+    def test_active_legacy_and_foreign_named_groups_are_not_removed(self):
+        from test_readiness import bridge
+        helper = "/fixture/.local/share/holy-ghostty/agent-state-hook.sh"
+        for legacy in ({"enabled": True, "Stop": [{"command": "gemini-hook-bridge.py"}]},
+                       {"enabled": False, "Stop": [{"command": "personal-command"}]}):
+            root = {"holy-and-agent-do": legacy, "agent-do": {"arbitrary": "keep"}}
+            self.assertEqual(bridge.merge_hook_document(root, {}, helper, "gemini", [], True), root)
+        with self.assertRaises(bridge.Blocked):
+            bridge.merge_hook_document({"holy-ghostty": {"Stop": [{"command": "foreign"}]}}, {}, helper, "gemini", [], True)
+
+    def test_sibling_application_support_and_local_share_hooks_migrate_without_stacking_or_accepting_foreign(self):
+        from test_readiness import bridge
+        app_helper = "/Users/studio/Library/Application Support/Holy Ghostty/agent-state-hook.sh"
+        xdg_helper = "/Users/studio/.local/share/holy-ghostty/agent-state-hook.sh"
+        other_helper = "/Users/other/Library/Application Support/Holy Ghostty/agent-state-hook.sh"
+
+        self.assertEqual(bridge.alternate_helper_path(xdg_helper), app_helper)
+        self.assertEqual(bridge.alternate_helper_path(app_helper), xdg_helper)
+        self.assertEqual(bridge.alternate_helper_path("/Users/studio/foo/../.local/share/holy-ghostty/agent-state-hook.sh"), app_helper)
+        self.assertIsNone(bridge.alternate_helper_path("/tmp/Holy/agent-state-hook.sh"))
+        self.assertIsNone(bridge.alternate_helper_path("/.local/share/holy-ghostty/agent-state-hook.sh"))
+        self.assertIsNone(bridge.alternate_helper_path("/Library/Application Support/Holy Ghostty/agent-state-hook.sh"))
+
+        # owned_hook accepts both sibling helper paths for the same home, while rejecting another home or foreign command.
+        lifecycles = {"idle", "working", "finished"}
+        app_claude_cmd = "'" + app_helper + "' claude working user-prompt --native"
+        xdg_claude_cmd = "'" + xdg_helper + "' claude working user-prompt --native"
+        other_claude_cmd = "'" + other_helper + "' claude working user-prompt --native"
+        self.assertTrue(bridge.owned_hook(app_claude_cmd, xdg_helper, "claude", lifecycles))
+        self.assertTrue(bridge.owned_hook(xdg_claude_cmd, app_helper, "claude", lifecycles))
+        self.assertFalse(bridge.owned_hook(other_claude_cmd, xdg_helper, "claude", lifecycles))
+        self.assertFalse(bridge.owned_hook("echo " + app_claude_cmd, xdg_helper, "claude", lifecycles))
+
+        existing_claude = {"hooks": {"UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": app_claude_cmd}, {"type": "command", "command": "keep-foreign"}]}
+        ]}}
+        desired_claude = {"hooks": {"UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": xdg_claude_cmd}]}
+        ]}}
+        merged_claude = bridge.merge_hook_document(existing_claude, desired_claude, xdg_helper, "claude", lifecycles, False)
+        commands = [h["command"] for g in merged_claude["hooks"]["UserPromptSubmit"] for h in g["hooks"]]
+        self.assertEqual(commands, [xdg_claude_cmd, "keep-foreign"])
+
+        # merge_antigravity_document upgrades Application Support -> .local/share (and vice versa),
+        # while still requiring canonical command in desired["holy-ghostty"] and rejecting foreign existing commands.
+        app_agy_cmd = "/usr/bin/python3 '/Users/studio/Library/Application Support/Holy Ghostty/antigravity-state-hook.py'"
+        xdg_agy_cmd = "/usr/bin/python3 '/Users/studio/.local/share/holy-ghostty/antigravity-state-hook.py'"
+        other_agy_cmd = "/usr/bin/python3 '/Users/other/Library/Application Support/Holy Ghostty/antigravity-state-hook.py'"
+        existing_agy = {"agent-do": {"Stop": [{"command": "keep-agent-do"}]},
+                        "holy-ghostty": {"Stop": [{"type": "command", "command": app_agy_cmd}]}}
+        desired_agy = {"holy-ghostty": {"Stop": [{"type": "command", "command": xdg_agy_cmd}]}}
+        merged_agy = bridge.merge_antigravity_document(existing_agy, desired_agy, xdg_helper, False)
+        self.assertEqual(merged_agy["holy-ghostty"], desired_agy["holy-ghostty"])
+        self.assertEqual(merged_agy["agent-do"], existing_agy["agent-do"])
+        removed_agy = bridge.merge_antigravity_document(existing_agy, desired_agy, xdg_helper, True)
+        self.assertEqual(removed_agy, {"agent-do": existing_agy["agent-do"]})
+
+        with self.assertRaises(bridge.Blocked) as non_canonical_desired:
+            bridge.merge_antigravity_document({}, {"holy-ghostty": {"Stop": [{"type": "command", "command": app_agy_cmd}]}}, xdg_helper, False)
+        self.assertEqual(non_canonical_desired.exception.code, "invalid-manifest")
+
+        with self.assertRaises(bridge.Blocked) as foreign_existing:
+            bridge.merge_antigravity_document({"holy-ghostty": {"Stop": [{"type": "command", "command": other_agy_cmd}]}}, desired_agy, xdg_helper, False)
+        self.assertEqual(foreign_existing.exception.code, "invalid-hooks")
+
+        # End-to-end AgentProcess inspect + install when hooks on disk point to Application Support.
+        with tempfile.TemporaryDirectory(prefix="holy-dual-role-bridge-") as raw_home:
+            home = str(Path(raw_home).resolve())
+            agy_config = Path(home) / ".gemini/config/hooks.json"
+            agy_config.parent.mkdir(parents=True)
+            local_adapter = Path(home) / "Library/Application Support/Holy Ghostty/antigravity-state-hook.py"
+            local_cmd = "/usr/bin/python3 '" + str(local_adapter) + "'"
+            agy_config.write_text(json.dumps({"holy-ghostty": {"Stop": [{"type": "command", "command": local_cmd}]}}))
+            with closing(AgentProcess(environment=dict(os.environ, HOME=home))) as proc:
+                args, body = request(proc, home, action="inspect")
+                document = json.loads(body)
+                remote_adapter = Path(home) / ".local/share/holy-ghostty/antigravity-state-hook.py"
+                remote_cmd = "/usr/bin/python3 '" + str(remote_adapter) + "'"
+                handler = {"type": "command", "command": remote_cmd}
+                group = {"Stop": [handler]}
+                document["manifest"].update(selectedRuntime="antigravity", hookDocuments=[{
+                    "source": "gemini", "relativePath": ".gemini/config/hooks.json",
+                    "desiredRoot": {"holy-ghostty": group}, "manualTrust": False}], exactFiles=[{
+                        "relativePath": ".local/share/holy-ghostty/antigravity-state-hook.py", "mode": 0o700,
+                        "content": "#!/usr/bin/python3\n# fixture-agy v1\nprint('{}')\n",
+                        "ownershipMarkerPrefix": "# fixture-agy v", "ownershipMarkerLine": 1,
+                        "acceptPriorGeneration": False}])
+                probed = operation_result(proc, 2, "bridge.probe", args, body=json.dumps(document).encode())
+                self.assertEqual(json.loads(probed["stdout"])["state"], "partial", probed)
+                document["action"] = "install"
+                install_args = dict(args, action_id=str(uuid.uuid4()))
+                installed = operation_result(proc, 3, "bridge.install", install_args,
+                    operation_id=str(uuid.uuid4()), order=1, body=json.dumps(document).encode())
+                self.assertEqual(json.loads(installed["stdout"])["state"], "installed", installed)
+                self.assertEqual(json.loads(agy_config.read_text()), {"holy-ghostty": group})

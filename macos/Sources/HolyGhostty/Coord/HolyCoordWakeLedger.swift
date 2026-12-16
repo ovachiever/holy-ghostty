@@ -130,12 +130,14 @@ final class HolyCoordWakeCLILedger: HolyCoordWakeLedger, @unchecked Sendable {
     /// pane. The Host Link helper strips the same names (`COORD_CONSUMER_STRIP`).
     static let strippedEnvironment = [
         "MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "MANNA_OPERATOR", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
-        "CLAUDE_THREAD_ID", "CLAUDE_AGENT_ID", "CLAUDECODE", "CODEX_THREAD_ID", "TMUX", "TMUX_PANE",
+        "CLAUDE_THREAD_ID", "CLAUDE_AGENT_ID", "CLAUDECODE", "CODEX_THREAD_ID",
+        "OPENCODE_SESSION_ID", "OPENCODE", "OPENCODE_CLIENT", "TMUX", "TMUX_PANE",
         "AGENT_DO_COORD_SESSION", "AGENT_DO_COORD_PID", "AGENT_DO_COORD_PID_START", "AGENT_DO_COORD_RUNTIME",
-        "AGENT_DO_COORD_MODEL",
+        "AGENT_DO_COORD_MODEL", "AGENT_DO_COORD_WAKE_RUNTIMES",
     ]
     /// Coord's runtime label for a participant that is no agent harness (`RUNTIMES`).
     static let consumerRuntime = "other"
+    static let deliverableRuntimesHeader = "claude,antigravity,codex,opencode"
 
     private let identity: Identity
     private let localRunner: LocalRunner
@@ -192,7 +194,8 @@ final class HolyCoordWakeCLILedger: HolyCoordWakeLedger, @unchecked Sendable {
             executablePath: "/usr/bin/env",
             arguments: strippedEnvironment.flatMap { ["-u", $0] } + [
                 "AGENT_DO_COORD_SESSION=" + consumer, "AGENT_DO_COORD_PID=" + String(processID),
-                "AGENT_DO_COORD_PID_START=" + processStart, "AGENT_DO_COORD_RUNTIME=" + consumerRuntime, binary,
+                "AGENT_DO_COORD_PID_START=" + processStart, "AGENT_DO_COORD_RUNTIME=" + consumerRuntime,
+                "AGENT_DO_COORD_WAKE_RUNTIMES=" + deliverableRuntimesHeader, binary,
             ] + verb.arguments,
             currentDirectoryPath: root, environment: [:], stdin: nil,
             displayCommand: "agent-do " + verb.arguments.joined(separator: " "))

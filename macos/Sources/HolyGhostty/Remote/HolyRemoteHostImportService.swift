@@ -62,22 +62,27 @@ actor HolyRemoteHostImportService {
 
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             logger.error("Failed to run tailscale status: \(error.localizedDescription, privacy: .public)")
             return []
         }
 
+        let pipeGroup = DispatchGroup()
+        var stderrData = Data()
+        pipeGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stderrData = stderr.fileHandleForReading.readDataToEndOfFile()
+            pipeGroup.leave()
+        }
+        let stdoutData = stdout.fileHandleForReading.readDataToEndOfFile()
+        pipeGroup.wait()
+        process.waitUntilExit()
+
         guard process.terminationStatus == 0 else {
-            let stderrText = String(
-                bytes: stderr.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? ""
+            let stderrText = String(bytes: stderrData, encoding: .utf8) ?? ""
             logger.error("tailscale status failed: \(stderrText, privacy: .public)")
             return []
         }
-
-        let stdoutData = stdout.fileHandleForReading.readDataToEndOfFile()
 
         do {
             let jsonData = sanitizedTailscaleJSON(from: stdoutData)

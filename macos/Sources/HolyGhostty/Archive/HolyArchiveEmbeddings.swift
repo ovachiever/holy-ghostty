@@ -29,14 +29,12 @@ enum HolyArchiveEmbeddingError: LocalizedError {
 }
 
 enum HolyArchiveEmbeddingProviderFactory {
-    /// `environment` defaults to the process environment with the login
-    /// shell's exports laid under it, so a Dock launch finds the same keys an
-    /// `open` from a terminal would. A provider built before that capture
-    /// finishes still converges: its lookup asks again at embed time.
+    /// Saved app keys take precedence; the lookup also supports legacy shell
+    /// exports. An explicit environment remains available to callers/tests.
     static func makeConfigured(
         defaults: UserDefaults = .standard,
-        environment: [String: String] = HolyLoginShellEnvironment.snapshot(),
-        keyLookup: HolyLoginShellEnvironment.Lookup = .shared
+        environment: [String: String] = [:],
+        keyLookup: HolyLoginShellEnvironment.Lookup = HolyArchiveProviderCredentials.lookup
     ) -> (any HolyArchiveEmbeddingProviding)? {
         let provider = defaults.string(forKey: "holy.archive.embedding.provider")?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "openai"
@@ -79,7 +77,7 @@ struct HolyArchiveEmbeddingKey: Sendable {
         return await lookup.value(variable)
     }
 
-    var missingMessage: String { HolyLoginShellEnvironment.missingVariableMessage(variable) }
+    var missingMessage: String { HolyArchiveProviderCredentials.missingKeyMessage(variable) }
 }
 
 struct HolyOpenAIEmbeddingProvider: HolyArchiveEmbeddingProviding {
@@ -94,7 +92,7 @@ struct HolyOpenAIEmbeddingProvider: HolyArchiveEmbeddingProviding {
         apiKey: String?,
         model: String = "text-embedding-3-small",
         endpoint: URL = URL(string: "https://api.openai.com/v1/embeddings")!,
-        keyLookup: HolyLoginShellEnvironment.Lookup = .shared
+        keyLookup: HolyLoginShellEnvironment.Lookup = HolyArchiveProviderCredentials.lookup
     ) {
         self.apiKey = apiKey
         self.model = model
@@ -154,7 +152,7 @@ struct HolyVoyageEmbeddingProvider: HolyArchiveEmbeddingProviding {
         apiKey: String?,
         model: String = "voyage-3.5",
         endpoint: URL = URL(string: "https://api.voyageai.com/v1/embeddings")!,
-        keyLookup: HolyLoginShellEnvironment.Lookup = .shared
+        keyLookup: HolyLoginShellEnvironment.Lookup = HolyArchiveProviderCredentials.lookup
     ) {
         self.apiKey = apiKey
         self.model = model
@@ -206,7 +204,7 @@ struct HolyCohereEmbeddingProvider: HolyArchiveEmbeddingProviding {
         apiKey: String?,
         model: String = "embed-v4.0",
         endpoint: URL = URL(string: "https://api.cohere.com/v2/embed")!,
-        keyLookup: HolyLoginShellEnvironment.Lookup = .shared
+        keyLookup: HolyLoginShellEnvironment.Lookup = HolyArchiveProviderCredentials.lookup
     ) {
         self.apiKey = apiKey
         self.model = model

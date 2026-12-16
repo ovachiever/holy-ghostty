@@ -672,7 +672,7 @@ struct HolyArchiveModeTests {
             let answer = await agent.runTurn(chatID: chat.id, userText: "Read the large transcript")
 
             #expect(answer.text == "Budget respected")
-            #expect(answer.citedSessionIDs == [session.id])
+            #expect(answer.citedSessionIDs.isEmpty)
             #expect(await model.allowToolsHistory() == [true, false])
             let persisted = try repository.researchMessages(chatID: chat.id)
             let toolOutputs = persisted.filter { $0.role == .tool }
@@ -695,7 +695,7 @@ struct HolyArchiveModeTests {
                 content: "Retrieved evidence", citedSessionIDs: ["known-session"])
             let switched = await agent.runTurn(chatID: chat.id, userText: "Now use Claude",
                                    modelName: "claude-test", reasoningEffort: "max", provider: .anthropic)
-            #expect(switched.citedSessionIDs == ["known-session"])
+            #expect(switched.citedSessionIDs.isEmpty)
             let loaded = try repository.chat(id: chat.id)
             let saved = try #require(loaded)
             #expect(saved.backend == "anthropic")
@@ -742,6 +742,37 @@ struct HolyArchiveModeTests {
             let persisted = try repository.researchMessages(chatID: chat.id)
             #expect(persisted.contains { $0.role == .tool && $0.citedSessionIDs == [session.id] })
             #expect(persisted.last?.content.contains("state was rolled back") == true)
+        }
+    }
+
+    @Test func legacyClaudeStateReplaysConversationAndEvidenceBeforeContinuing() async throws {
+        try await withRepositoryAsync { repository, _, _ in
+            let model = SelectionResearchModel()
+            let tools = HolyArchiveResearchTools(
+                repository: repository, search: HolyArchiveHybridSearch(repository: repository, embedder: nil)
+            )
+            let agent = HolyArchiveResearchAgent(repository: repository, tools: tools, model: model)
+            var chat = try await agent.startChat(model: "claude-test", reasoningEffort: "default")
+            chat.backend = "anthropic"
+            chat.stateJSON = #"{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"legacy-signed-thinking"}]}]}"#
+            try repository.saveChat(chat)
+            _ = try repository.appendResearchMessage(chatID: chat.id, role: .user, content: "Original question")
+            _ = try repository.appendResearchMessage(chatID: chat.id, role: .tool, content: "Durable evidence", citedSessionIDs: ["found-session"])
+            let answer = await agent.runTurn(chatID: chat.id, userText: "Continue")
+            #expect(answer.text == "Recorded answer")
+            #expect(answer.citedSessionIDs.isEmpty)
+            let first = try #require(await model.history().first)
+            #expect(first.input.contains("Original question"))
+            #expect(first.input.contains("Durable evidence"))
+            #expect(!first.input.contains("legacy-signed-thinking"))
+            let saved = try #require(try repository.chat(id: chat.id))
+            #expect(HolyArchiveAnthropicResearchModel.canContinue(
+                stateJSON: saved.stateJSON, instructions: HolyArchiveResearchAgent.systemPrompt, tools: HolyArchiveResearchTools.definitions
+            ))
+            _ = await agent.runTurn(chatID: chat.id, userText: "Continue again")
+            let history = await model.history()
+            #expect(history.count == 2)
+            #expect(!history[1].input.contains("Original question"))
         }
     }
 
@@ -821,6 +852,62 @@ struct HolyArchiveModeTests {
         }
         let coordinate = HolyArchiveTranscriptFind.lineAndColumn(at: lastRange.lowerBound, in: text)
         #expect(coordinate.line == 2)
+    }
+
+    @Test func transcriptDocumentMapsUnicodeAndOverlappingFindToNativeOffsets() throws {
+        let messages = [
+            HolyArchiveMessage(id: "one", sessionID: "s", role: .user,
+                               content: "🪐 Banana\nBANANA café", timestamp: nil, sequence: 0),
+            HolyArchiveMessage(id: "two", sessionID: "s", role: .assistant,
+                               content: "e\u{301} and 🧑🏽‍💻", timestamp: nil, sequence: 1)
+        ]
+        let document = HolyArchiveTranscriptDocument(sessionID: "s", projectPath: "/café", messages: messages, isLoading: false)
+        let text = document.text as NSString
+        #expect(document.entries.map { text.substring(with: $0.body) } == messages.map(\.content))
+        let matches = document.matches(for: "ana")
+        #expect(matches.count == 4)
+        #expect(matches.map { text.substring(with: $0).lowercased() } == ["ana", "ana", "ana", "ana"])
+        #expect(matches.allSatisfy { document.messageID(intersecting: $0) == "one" })
+        #expect(document.matches(for: "cafe").count == 1)
+        #expect(document.matches(for: "e").contains { document.messageID(intersecting: $0) == "two" })
+        #expect(document.matches(for: "ASSISTANT").isEmpty, "Find searches message bodies, not role labels")
+        #expect(document.matches(for: "").isEmpty)
+    }
+
+    @Test func transcriptDocumentVisibilityUsesIntersectionsAndHandlesEmptyMessages() {
+        let messages = ["", "body", "last"].enumerated().map { index, content in
+            HolyArchiveMessage(id: "m\(index)", sessionID: "s", role: .user,
+                               content: content, timestamp: nil, sequence: index)
+        }
+        let document = HolyArchiveTranscriptDocument(sessionID: "s", projectPath: "/s", messages: messages, isLoading: false)
+        #expect(document.messageID(intersecting: NSRange(location: 0, length: 1)) == nil)
+        #expect(document.messageID(intersecting: NSRange(location: NSNotFound, length: 0)) == nil)
+        #expect(document.messageID(intersecting: document.entries[0].heading) == "m0")
+        #expect(document.messageID(intersecting: document.entries[1].body) == "m1")
+        let separator = NSRange(location: NSMaxRange(document.entries[1].body), length: 2)
+        #expect(document.messageID(intersecting: separator) == nil)
+        #expect(document.messageID(intersecting: NSRange(location: separator.location, length: 3)) == "m2")
+        #expect(document.messageID(intersecting: NSRange(location: document.entries[1].body.location, length: 100)) == "m1")
+        #expect(document.messageID(intersecting: NSRange(location: NSMaxRange(document.entries[2].body), length: 10)) == nil)
+    }
+
+    @Test func transcriptDocumentHandlesLoadingEmptyAndFiveThousandMessages() {
+        let empty = HolyArchiveTranscriptDocument(sessionID: "s", projectPath: "/s", messages: [], isLoading: true)
+        #expect(empty.text.hasSuffix("loading…"))
+        #expect(empty.entries.isEmpty)
+        #expect(empty.messageID(intersecting: NSRange(location: 0, length: 100)) == nil)
+        #expect(HolyArchiveTranscriptDocument(sessionID: "s", projectPath: "/s", messages: [], isLoading: false)
+            .text.hasSuffix("(no messages found)"))
+        let messages = (0..<5_000).map { index in
+            HolyArchiveMessage(id: "m\(index)", sessionID: "s", role: .assistant,
+                               content: "message \(index) 🪐\n" + String(repeating: "body ", count: 40), timestamp: nil, sequence: index)
+        }
+        let document = HolyArchiveTranscriptDocument(sessionID: "s", projectPath: "/s", messages: messages, isLoading: false)
+        #expect(document.entries.count == 5_000)
+        for index in [0, 499, 1_999, 4_999] {
+            #expect(document.messageID(intersecting: document.entries[index].body) == "m\(index)")
+        }
+        #expect(document.matches(for: "message 4999").count == 1)
     }
 
     @Test func embeddingBlobIsLittleWidthFloat32RoundTrip() throws {
@@ -966,7 +1053,7 @@ struct HolyArchiveModeTests {
             ], to: codexURL)
 
             let claudeDirectory = root.appendingPathComponent(
-                ".claude/projects/-Users-erik-Documents-Codex-you-re-looking-at-a-screenshot",
+                ".claude/projects/-Users-operator-Documents-Codex-you-re-looking-at-a-screenshot",
                 isDirectory: true
             )
             try FileManager.default.createDirectory(at: claudeDirectory, withIntermediateDirectories: true)
@@ -1007,28 +1094,28 @@ struct HolyArchiveModeTests {
     }
 
     @Test func projectIdentityKeepsRealUmbrellaDirectoriesButRejectsRootAndCaches() {
-        let home = URL(fileURLWithPath: "/Users/erik", isDirectory: true)
+        let home = URL(fileURLWithPath: "/Users/operator", isDirectory: true)
         let umbrella = HolyArchiveProjectIdentity(
-            candidatePath: "/Users/erik/Custom_Coding",
+            candidatePath: "/Users/operator/Custom_Coding",
             homeDirectory: home
         )
-        #expect(umbrella.path == "/Users/erik/Custom_Coding")
+        #expect(umbrella.path == "/Users/operator/Custom_Coding")
         #expect(umbrella.name == "Custom_Coding")
         #expect(HolyArchiveProjectIdentity(
-            candidatePath: "/Users/erik",
+            candidatePath: "/Users/operator",
             homeDirectory: home
-        ).name == "erik")
+        ).name == "operator")
         #expect(HolyArchiveProjectIdentity(candidatePath: "/", homeDirectory: home).path == nil)
         #expect(HolyArchiveProjectIdentity(
-            candidatePath: "/Users/erik/.cache/opensession/0.0.6",
+            candidatePath: "/Users/operator/.cache/opensession/0.0.6",
             homeDirectory: home
         ).path == nil)
         #expect(HolyArchiveProjectIdentity(
-            candidatePath: "/Users/erik/.codex/sessions/slug",
+            candidatePath: "/Users/operator/.codex/sessions/slug",
             homeDirectory: home
         ).path == nil)
         #expect(HolyArchiveProjectIdentity(
-            candidatePath: "/Users/erik/Documents/Codex/2026-09-05/you-re-looking-at-a-screenshot",
+            candidatePath: "/Users/operator/Documents/Codex/2026-09-05/you-re-looking-at-a-screenshot",
             homeDirectory: home
         ).path == nil)
     }
@@ -1150,71 +1237,220 @@ struct HolyArchiveModeTests {
         }
     }
 
-    @Test func openCodeProviderReadsLiveDatabaseWithMillisecondTimestamps() throws {
+    // MARK: - OpenCode 2.x
+
+    @Test func openCodeProviderReadsPromptsFromMessagesAndRepliesFromParts() throws {
         try withRepository { _, _, root in
-            let storage = root.appendingPathComponent(".local/share/opencode", isDirectory: true)
-            try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-            let databaseURL = storage.appendingPathComponent("opencode.db")
-            do {
-                let database = try HolyDatabase.open(at: databaseURL)
-                try database.execute(
-                    "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, model TEXT, agent TEXT, time_created REAL, time_updated REAL);"
-                )
-                try database.execute(
-                    "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created REAL, data TEXT);"
-                )
-                try database.execute(
-                    "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created REAL, data TEXT);"
-                )
-                try database.execute(
-                    "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
-                    bindings: [
-                        .text("ses_live"), .text("ses_parent"), .text("/repo/opencode"),
-                        .text("OpenCode title"), .text(#"{"id":"stored-model"}"#),
-                        .text("build"), .double(1_700_000_000_000), .double(1_700_000_060_000),
-                    ]
-                )
-                try database.execute(
-                    "INSERT INTO message VALUES (?, ?, ?, ?);",
-                    bindings: [
-                        .text("msg-user"), .text("ses_live"), .double(1_700_000_000_000),
-                        .text(#"{"role":"user"}"#),
-                    ]
-                )
-                try database.execute(
-                    "INSERT INTO message VALUES (?, ?, ?, ?);",
-                    bindings: [
-                        .text("msg-assistant"), .text("ses_live"), .double(1_700_000_060_000),
-                        .text(#"{"role":"assistant","model":{"id":"observed-model"},"agent":"review"}"#),
-                    ]
-                )
-                try database.execute(
-                    "INSERT INTO part VALUES (?, ?, ?, ?, ?);",
-                    bindings: [
-                        .text("part-user"), .text("msg-user"), .text("ses_live"),
-                        .double(1_700_000_000_000), .text(#"{"type":"text","text":"Build OpenCode archive support"}"#),
-                    ]
-                )
-                try database.execute(
-                    "INSERT INTO part VALUES (?, ?, ?, ?, ?);",
-                    bindings: [
-                        .text("part-assistant"), .text("msg-assistant"), .text("ses_live"),
-                        .double(1_700_000_060_000), .text(#"{"type":"text","text":"OpenCode support built"}"#),
-                    ]
+            let store = try HolyOpenCodeStoreFixture(home: root)
+            try store.session(
+                "ses_live", directory: "/repo/opencode", title: "OpenCode title", parent: "ses_parent",
+                model: #"{"id":"gpt-6-astra-pro","providerID":"openai","variant":"xhigh"}"#,
+                agent: "build", tokens: (700, 90, 10), created: 1_700_000_000_000, updated: 1_700_000_060_000
+            )
+            // Inserted out of order, and the reply's clock precedes the
+            // prompt's: only `seq` orders messages, only `ordinal` orders parts.
+            try store.message(
+                "msg_2", session: "ses_live", type: "assistant", seq: 3, created: 1_699_999_999_000,
+                data: #"{"agent":"review","model":{"id":"observed-model","providerID":"openai"},"content":[]}"#
+            )
+            try store.message(
+                "msg_1", session: "ses_live", type: "user", seq: 1, created: 1_700_000_000_500,
+                data: #"{"time":{"created":1700000000500},"text":"Build OpenCode archive support"}"#
+            )
+            for (seq, type) in [(0, "system"), (2, "synthetic"), (4, "compaction"), (5, "idle")] {
+                try store.message(
+                    "msg_\(type)", session: "ses_live", type: type, seq: Int64(seq), created: 1_700_000_000_000,
+                    data: #"{"text":"not conversation","summary":"not conversation"}"#
                 )
             }
+            try store.part("msg_2", session: "ses_live", ordinal: 4, type: "text", data: #"{"type":"text","text":"and indexed"}"#)
+            try store.part("msg_2", session: "ses_live", ordinal: 3, type: "tool", data: #"{"type":"tool","id":"c2","name":"bash","state":{"output":"noise"}}"#)
+            try store.part("msg_2", session: "ses_live", ordinal: 2, type: "tool", data: #"{"type":"tool","id":"c1","name":"read","state":{}}"#)
+            try store.part("msg_2", session: "ses_live", ordinal: 5, type: "tool", data: #"{"type":"tool","id":"c3","name":"bash","state":{}}"#)
+            try store.part("msg_2", session: "ses_live", ordinal: 1, type: "text", data: #"{"type":"text","text":"OpenCode support built"}"#)
+            try store.part("msg_2", session: "ses_live", ordinal: 0, type: "reasoning", data: #"{"type":"reasoning","text":"private thought"}"#)
 
             let provider = HolyOpenCodeArchiveProvider(homeDirectory: root)
             let sessionURL = try #require(provider.discoverSessionFiles().first)
-            let parsed = try #require(try provider.parseSession(at: sessionURL))
-            #expect(parsed.0.id == "ses_live")
-            #expect(parsed.0.parentID == "ses_parent")
-            #expect(parsed.0.model == "stored-model")
-            #expect(parsed.0.extra["agent"] == "build")
-            #expect(parsed.0.createdAt.timeIntervalSince1970 == 1_700_000_000)
-            #expect(parsed.0.modifiedAt?.timeIntervalSince1970 == 1_700_000_060)
-            #expect(parsed.1.map(\.content) == ["Build OpenCode archive support", "OpenCode support built"])
+            let (session, messages) = try #require(try provider.parseSession(at: sessionURL))
+            #expect(messages.map(\.id) == ["msg_1", "msg_2"])
+            #expect(messages.map(\.role) == [.user, .assistant])
+            #expect(messages.map(\.content) == ["Build OpenCode archive support", "OpenCode support built\nand indexed"])
+            #expect(messages.map(\.sequence) == [0, 1])
+            #expect(messages.first?.timestamp?.timeIntervalSince1970 == 1_700_000_000.5)
+            #expect(session.id == "ses_live")
+            #expect(session.title == "OpenCode title")
+            #expect(session.firstPrompt == "Build OpenCode archive support")
+            #expect(session.lastResponse == "OpenCode support built\nand indexed")
+            #expect(session.projectPath == "/repo/opencode")
+            #expect(session.parentID == "ses_parent")
+            #expect(session.isChild)
+            #expect(session.model == "gpt-6-astra-pro")
+            #expect(session.extra["agent"] == "build")
+            #expect(session.toolCalls == ["bash", "read"])
+            #expect(session.tokensUsed == 800)
+            #expect(session.messageCount == 2)
+            #expect(session.turnCount == 1)
+            #expect(session.createdAt.timeIntervalSince1970 == 1_700_000_000)
+            #expect(session.modifiedAt?.timeIntervalSince1970 == 1_700_000_060)
+            #expect(session.resumeCommand == "opencode --standalone --session ses_live")
         }
+    }
+
+    /// Conversations 2.x carried over from 1.x hold their replies inline in
+    /// `session_message.data.content` and have no `session_part` rows.
+    @Test func openCodeProviderReadsRepliesCarriedInlineByTheMessage() throws {
+        try withRepository { _, _, root in
+            let store = try HolyOpenCodeStoreFixture(home: root)
+            try store.session("ses_carried", directory: "/repo/carried", title: nil)
+            try store.message("msg_1", session: "ses_carried", type: "user", seq: 1, data: #"{"text":"Explain the failure"}"#)
+            try store.message(
+                "msg_2", session: "ses_carried", type: "assistant", seq: 2,
+                data: #"{"agent":"plan","model":{"id":"carried-model"},"content":[{"type":"reasoning","text":"private"},{"type":"tool","id":"c1","name":"grep","state":{}}]}"#
+            )
+            try store.message(
+                "msg_3", session: "ses_carried", type: "assistant", seq: 3,
+                data: #"{"agent":"plan","model":{"id":"carried-model"},"content":[{"type":"text","text":"The lock was held"}]}"#
+            )
+            let provider = HolyOpenCodeArchiveProvider(homeDirectory: root)
+            let sessionURL = try #require(provider.discoverSessionFiles().first)
+            let (session, messages) = try #require(try provider.parseSession(at: sessionURL))
+            #expect(messages.map(\.content) == ["Explain the failure", "The lock was held"])
+            // A tool-only reply has no text to show, but its tool still counts.
+            #expect(session.toolCalls == ["grep"])
+            #expect(session.model == "carried-model")
+            #expect(session.extra["agent"] == "plan")
+            #expect(session.title == "Explain the failure")
+            #expect(session.tokensUsed == nil)
+            #expect(!session.isChild)
+        }
+    }
+
+    @Test func openCodeProviderIgnoresVersionOneStores() throws {
+        try withRepository { _, _, root in
+            let provider = HolyOpenCodeArchiveProvider(homeDirectory: root)
+            let legacy = provider.sessionsDirectory.appendingPathComponent("storage/message/ses_old", isDirectory: true)
+            try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+            try Data(#"{"id":"msg_old","role":"user"}"#.utf8).write(to: legacy.appendingPathComponent("msg_old.json"))
+            let url = provider.sessionsDirectory.appendingPathComponent("storage/sessions/ses_old.opencode")
+
+            func expectNothing() throws {
+                #expect(try provider.discoverSessionFiles().isEmpty)
+                #expect(try provider.discoverSessionFiles(forProjectPath: "/repo/old") == [])
+                #expect(try provider.parseSession(at: url) == nil)
+                #expect(throws: CocoaError.self) { try provider.modificationDate(for: url) }
+            }
+            try expectNothing()
+            do {
+                let database = try HolyDatabase.open(at: provider.sessionsDirectory.appendingPathComponent("opencode.db"))
+                try database.execute("CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_updated INTEGER);")
+                try database.execute("INSERT INTO session VALUES ('ses_old', '/repo/old', 1700000000000);")
+            }
+            try expectNothing()
+        }
+    }
+
+    @Test func openCodeProviderReportsAnUnreadableStoreInsteadOfAnEmptyOne() throws {
+        try withRepository { _, _, root in
+            let provider = HolyOpenCodeArchiveProvider(homeDirectory: root)
+            try FileManager.default.createDirectory(at: provider.sessionsDirectory, withIntermediateDirectories: true)
+            try Data(repeating: 0x41, count: 4_096).write(to: provider.sessionsDirectory.appendingPathComponent("opencode.db"))
+            #expect(throws: (any Error).self) { try provider.discoverSessionFiles() }
+        }
+    }
+
+    @Test func shoggothIndexesActiveLoomBranchAndResolvesResume() async throws {
+        try await withRepositoryAsync { repository, databaseURL, root in
+            let provider = HolyShoggothArchiveProvider(homeDirectory: root)
+            try FileManager.default.createDirectory(at: provider.sessionsDirectory, withIntermediateDirectories: true)
+            let id = "87b13f67-37e1-4f6c-a332-aabdc68806b3"
+            let url = provider.sessionsDirectory.appendingPathComponent("\(id).jsonl")
+            let rows = shoggothFixture(id: id)
+            try writeJSONLines(rows, to: url)
+            #expect(try provider.discoverSessionFiles().map(\.lastPathComponent) == ["\(id).jsonl"])
+            #expect(HolyArchiveProviderRegistry(homeDirectory: root).provider(for: .shoggoth) != nil)
+            let indexer = HolyArchiveIndexer(repository: repository, registry: .init(providers: [provider]))
+            let receipt = await indexer.indexPaths(provider: provider, paths: [url], progress: nil)
+            #expect(receipt.failures.isEmpty)
+            #expect(receipt.sessionsIndexed == 1)
+            let session = try #require(try repository.session(id: id))
+            let messages = try repository.messages(sessionID: id)
+            #expect(messages.map(\.role) == [.user, .assistant])
+            #expect(messages[1].content.hasPrefix("chosen moon garden"))
+            #expect(messages[1].content.contains("Reality Frame: oracle"))
+            #expect(messages[1].content.contains("Backend: studio-base"))
+            #expect(messages[1].content.contains("Model: base-model"))
+            #expect(messages[1].content.contains("Loom branches — selected 2 of 3"))
+            #expect(messages[1].content.contains("Alternate Loom branch 1 (unchosen):\nobsidian dragon"))
+            #expect(messages[1].content.contains("Alternate Loom branch 3 (unchosen):\nsilver orchard"))
+            #expect(!messages.contains { $0.content.contains("abandoned tangent") })
+            #expect(session.projectPath == "/projects/shoggoth workspace")
+            #expect(session.extra["frame"] == "oracle")
+            #expect(session.model == "base-model")
+            #expect(session.lastResponse == "chosen moon garden")
+            let search = HolyArchiveHybridSearch(repository: repository, embedder: nil)
+            for query in ["obsidian dragon", "silver orchard", "moon garden", "seed question"] {
+                let response = try await search.search("harness:shoggoth \(query)", limit: 10)
+                #expect(response.results.map(\.session.id) == [id])
+            }
+            let spec = try #require(HolyArchiveResumeLaunchSpec.make(for: session))
+            #expect(spec.runtime == .shoggoth)
+            #expect(spec.workingDirectory == "/projects/shoggoth workspace")
+            #expect(spec.providerSessionID == id)
+            #expect(spec.command == HolyRestoreCommandBuilder.renderedResumeCommand(
+                runtime: .shoggoth, providerSessionID: id
+            ))
+            #expect(session.resumeCommand == "holy-shoggoth --session \(id)")
+            let resolver = HolyArchiveRestoreResolver(databaseURL: databaseURL, registry: .init(providers: [provider]))
+            let outcome = await resolver.resolve(.init(
+                workingDirectory: "/projects/shoggoth workspace", harness: "shoggoth",
+                nearUnixSeconds: Int(session.activityAt.timeIntervalSince1970)
+            ))
+            guard case let .resolved(resolution) = outcome else {
+                Issue.record("Shoggoth restore failed: \(outcome)")
+                return
+            }
+            #expect(resolution.providerSessionID == id)
+            #expect(resolution.runtime == "holy-shoggoth")
+        }
+    }
+
+    @Test func shoggothHonorsAbsentEmptyAndBrokenHeads() throws {
+        try withRepository { _, _, root in
+            let provider = HolyShoggothArchiveProvider(homeDirectory: root)
+            try FileManager.default.createDirectory(at: provider.sessionsDirectory, withIntermediateDirectories: true)
+            let id = "87b13f67-37e1-4f6c-a332-aabdc68806b3"
+            let url = provider.sessionsDirectory.appendingPathComponent("\(id).jsonl")
+            let rows = shoggothFixture(id: id).filter { $0["type"] as? String != "head" }
+            try writeJSONLines(rows, to: url)
+            let latest = try #require(try provider.parseSession(at: url))
+            #expect(latest.1.last?.content.hasPrefix("abandoned tangent") == true)
+            try writeJSONLines(rows + [["type": "head", "active_turn_id": NSNull()]], to: url)
+            #expect(try provider.parseSession(at: url)?.1.isEmpty == true)
+            try writeJSONLines(rows + [["type": "head", "active_turn_id": "missing"]], to: url)
+            #expect(throws: (any Error).self) { try provider.parseSession(at: url) }
+            let cycle: [String: Any] = ["type": "turn", "turn_id": "cycle", "parent_turn_id": "cycle", "text": "loop"]
+            try writeJSONLines(rows + [cycle], to: url)
+            #expect(throws: (any Error).self) { try provider.parseSession(at: url) }
+        }
+    }
+
+    private func shoggothFixture(id: String) -> [[String: Any]] {
+        let candidates = ["obsidian dragon", "chosen moon garden", "silver orchard"]
+        return [
+            ["schema": "holy-shoggoth-session/1", "type": "session_start", "session_id": id,
+             "cwd": "/projects/shoggoth workspace", "frame": "salon", "backend": "studio-base",
+             "model": "base-model", "created_at": "2026-12-05T12:00:00Z"],
+            ["type": "turn", "turn_id": "user", "parent_turn_id": NSNull(), "role": "user",
+             "text": "seed question", "frame": "salon"],
+            ["type": "turn", "turn_id": "initial", "parent_turn_id": "user", "role": "shoggoth",
+             "text": candidates[0], "candidates": candidates, "selected_index": 0],
+            ["type": "turn", "turn_id": "chosen", "parent_turn_id": "user", "role": "shoggoth",
+             "text": candidates[1], "frame": "oracle", "candidates": candidates, "selected_index": 1],
+            ["type": "head", "active_turn_id": "chosen"],
+            ["type": "turn", "turn_id": "abandoned", "parent_turn_id": "initial", "role": "shoggoth",
+             "text": "abandoned tangent"],
+        ]
     }
 
     private func withRepository<T>(
@@ -1449,6 +1685,15 @@ private actor SelectionResearchModel: HolyArchiveResearchModeling {
         let data = try JSONSerialization.data(withJSONObject: request.input)
         requests.append(.init(model: request.model, effort: request.reasoningEffort,
                               previous: request.previousResponseID, input: try #require(String(data: data, encoding: .utf8))))
+        if request.model.hasPrefix("claude-") {
+            let body = try HolyArchiveAnthropicResearchModel.body(request, option: .init(
+                id: request.model, title: request.model, efforts: ["default", "low", "max"]
+            ))
+            return try HolyArchiveAnthropicResearchModel.response([
+                "id": "response-\(requests.count)", "stop_reason": "end_turn",
+                "content": [["type": "text", "text": "Recorded answer"]],
+            ], requestBody: body)
+        }
         return .init(responseID: "response-\(requests.count)", text: "Recorded answer", toolCalls: [])
     }
     func history() -> [Recorded] { requests }
@@ -1487,4 +1732,72 @@ private actor TitleResearchModel: HolyArchiveResearchModeling {
     }
 
     func titleRequest() -> HolyArchiveResearchRequest? { recordedTitleRequest }
+}
+
+/// An `opencode.db` with the 2.5.1 schema of the three tables Holy reads,
+/// copied from a live store; foreign keys and unread tables are left out.
+struct HolyOpenCodeStoreFixture {
+    private let database: HolyDatabase
+
+    init(home: URL) throws {
+        let directory = HolyOpenCodeArchiveProvider(homeDirectory: home).sessionsDirectory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        database = try HolyDatabase.open(at: directory.appendingPathComponent("opencode.db"))
+        try database.execute("""
+        CREATE TABLE session_v2 (
+          id text PRIMARY KEY, project_id text NOT NULL, workspace_id text, parent_id text, fork_session_id text,
+          slug text NOT NULL, directory text NOT NULL, path text, title text, version text NOT NULL,
+          cost real DEFAULT 0 NOT NULL, tokens_input integer DEFAULT 0 NOT NULL, tokens_output integer DEFAULT 0 NOT NULL,
+          tokens_reasoning integer DEFAULT 0 NOT NULL, agent text, model text,
+          time_created integer NOT NULL, time_updated integer NOT NULL, time_archived integer,
+          time_idle integer, idle_outcome text, time_busy integer);
+        """)
+        try database.execute("""
+        CREATE TABLE session_message (
+          id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL,
+          time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+        """)
+        try database.execute("""
+        CREATE TABLE session_part (
+          message_id text NOT NULL, session_id text NOT NULL, ordinal integer NOT NULL, type text NOT NULL, call_id text,
+          time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL,
+          PRIMARY KEY (message_id, ordinal));
+        """)
+    }
+
+    func session(
+        _ id: String, directory: String, title: String?, parent: String? = nil, model: String? = nil, agent: String? = nil,
+        tokens: (input: Int64, output: Int64, reasoning: Int64) = (0, 0, 0),
+        created: Int64 = 1_700_000_000_000, updated: Int64 = 1_700_000_060_000
+    ) throws {
+        func optional(_ value: String?) -> HolyDatabaseBinding { value.map { .text($0) } ?? .null }
+        try database.execute(
+            """
+            INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, tokens_input, tokens_output,
+              tokens_reasoning, agent, model, time_created, time_updated)
+            VALUES (?, 'project', ?, 'slug', ?, ?, '2.5.1', ?, ?, ?, ?, ?, ?, ?);
+            """,
+            bindings: [
+                .text(id), optional(parent), .text(directory), optional(title),
+                .int64(tokens.input), .int64(tokens.output), .int64(tokens.reasoning),
+                optional(agent), optional(model), .int64(created), .int64(updated),
+            ]
+        )
+    }
+
+    func message(
+        _ id: String, session: String, type: String, seq: Int64, created: Int64 = 1_700_000_000_000, data: String
+    ) throws {
+        try database.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?);",
+            bindings: [.text(id), .text(session), .text(type), .int64(seq), .int64(created), .int64(created), .text(data)]
+        )
+    }
+
+    func part(_ message: String, session: String, ordinal: Int64, type: String, data: String) throws {
+        try database.execute(
+            "INSERT INTO session_part VALUES (?, ?, ?, ?, NULL, 1700000000000, 1700000000000, ?);",
+            bindings: [.text(message), .text(session), .int64(ordinal), .text(type), .text(data)]
+        )
+    }
 }

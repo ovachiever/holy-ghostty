@@ -1,4 +1,5 @@
 import hashlib
+import base64
 import types
 import json
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,24 +15,90 @@ import threading
 import time
 import unittest
 import uuid
+from unittest import mock
 
-from private_home import BASE, PROCESS_HOME
+from private_home import BASE, PROCESS_HOME, tmux_socket_path, unlink_tmux_socket
 
 ROOT = Path(__file__).resolve().parents[3]
 AGENT = ROOT / "macos/Sources/HolyGhostty/Remote/HostLink/holy_host_agent.py"
 BOOTSTRAP = AGENT.with_name("holy_host_bootstrap.py")
+def reap_program():
+    embedded = {name: AGENT.with_name(name).read_text() for name in ("holy_host_roster.py", "holy_host_journal.py", "holy_worker_reap_policy.json", "holy_host_agent.py", "holy_host_identity.py")}
+    return "HOLY_REAP_EMBEDDED = " + repr(embedded) + "\n" + AGENT.with_name("holy_host_reap.py").read_text()
+
+
 def helper_source():
     source = AGENT.with_name("holy_host_journal.py").read_bytes() + b"\n"
+    source += b"REAP_PROGRAM = __import__('base64').b64decode('" + base64.b64encode(reap_program().encode()) + b"').decode('utf-8')\n"
     source += b"JOURNAL_PROGRAM = " + repr(AGENT.with_name("holy_host_journal.py").read_text()).encode() + b"\n"
-    for name, symbol in (("holy_host_archive.py", "ARCHIVE_PROGRAM"), ("holy_host_bridge.py", "BRIDGE_PROGRAM"), ("holy_host_inspect.zsh", "INSPECT_PROGRAM"), ("holy_managed_tmux.conf", "CREATE_MANAGED_CONFIG")):
+    for name, symbol in (("holy_host_archive.py", "ARCHIVE_PROGRAM"), ("holy_host_bridge.py", "BRIDGE_PROGRAM"), ("holy_host_inspect.zsh", "INSPECT_PROGRAM"), ("holy_managed_tmux.conf", "CREATE_MANAGED_CONFIG"), ("holy_host_antigravity.py", "ANTIGRAVITY_PROGRAM")):
         source += symbol.encode() + b" = " + repr(AGENT.with_name(name).read_text()).encode() + b"\n"
-    return source + AGENT.with_name("holy_host_identity.py").read_bytes() + b"\n" + AGENT.with_name("holy_host_create.py").read_bytes() + b"\n" \
-        + AGENT.with_name("holy_host_notify.py").read_bytes() + b"\n" + AGENT.read_bytes()
+    return source + AGENT.with_name("holy_host_roster.py").read_bytes() + b"\n" + AGENT.with_name("holy_host_identity.py").read_bytes() + b"\n" + AGENT.with_name("holy_host_create.py").read_bytes() + b"\n" \
+        + AGENT.with_name("holy_host_notify.py").read_bytes() + b"\n" \
+        + AGENT.with_name("holy_host_hook.py").read_bytes() + b"\n" \
+        + AGENT.with_name("holy_host_restore.py").read_bytes() + b"\n" + AGENT.read_bytes()
 
 
 agent = types.ModuleType("holy_host_agent")
 exec(compile(helper_source(), str(AGENT), "exec"), agent.__dict__)
 
+
+class SourceDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(prefix="holy-sources-")
+        self.root = Path(self.folder.name)
+        self.sockets = []
+        self.collector = agent.Collector("unused", "fixture", types.SimpleNamespace())
+
+    def tearDown(self):
+        for item in self.sockets:
+            item.close()
+        self.folder.cleanup()
+
+    def bind(self, name):
+        item = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sockets.append(item)
+        previous = os.getcwd()
+        try:
+            os.chdir(self.root)
+            item.bind(name)
+            item.listen(4)
+        finally:
+            os.chdir(previous)
+        return str(self.root / name)
+
+    def test_named_sources_and_aliases_are_discovered_without_tmux_commands(self):
+        path = self.bind("research")
+        (self.root / "z-alias").symlink_to(path)
+        (self.root / "ordinary-file").write_text("not a socket")
+        result = self.collector.sources([str(self.root), str(self.root)])
+        self.assertEqual(result, {"scopes": [os.path.realpath(path)], "issues": {}})
+
+    def test_unused_locations_are_normal_empty(self):
+        self.assertEqual(self.collector.sources([str(self.root / "unused")]), {"scopes": [], "issues": {}})
+
+    def test_unused_socket_is_quiet_but_lost_known_source_remains_required(self):
+        path = self.bind("unused")
+        self.sockets[-1].close()
+        self.assertEqual(self.collector.sources([str(self.root)]), {"scopes": [], "issues": {}})
+        self.assertEqual(self.collector.sources([str(self.root)], known=[path])["scopes"], [path])
+
+    def test_directory_denial_is_not_empty(self):
+        with mock.patch.object(agent.os, "listdir", side_effect=PermissionError("denied")):
+            result = self.collector.sources([str(self.root)])
+        self.assertEqual(result["scopes"], [])
+        self.assertIn("denied", result["issues"][str(self.root)])
+
+    def test_source_operation_is_read_only_and_rejects_arguments(self):
+        request = {"op": "sources.discover", "args": {}, "budget_ms": 1000}
+        agent.Operation.validate(request)
+        self.assertIn("sources.discover", agent.Operation.READS)
+        self.assertNotIn("sources.discover", agent.Operation.WRITES)
+        with self.assertRaises(agent.LinkError):
+            agent.Operation.validate(dict(request, args={"root": "/"}))
+        with self.assertRaises(agent.LinkError):
+            agent.Operation.validate(dict(request, args={"known": '["relative/socket"]'}))
+        agent.Operation.validate(dict(request, args={"known": '["/custom/socket"]'}))
 
 
 class TmuxFixture:
@@ -42,12 +110,34 @@ class TmuxFixture:
         self.home = Path(tempfile.mkdtemp(prefix="tmux-", dir=BASE))
         self.env = dict(agent.clean_environment(), HOME=str(self.home), ZDOTDIR=str(self.home))
         self.run("-f", "/dev/null", "new-session", "-d", "-s", "test", "sleep 600")
+        self.wait_for_command("test", "sleep")
+
+    def wait_for_command(self, session, command):
+        # new-session returns before exec. A shell-to-sleep transition is a
+        # real inventory change, not a failure of unchanged-delta suppression.
+        deadline = time.monotonic() + 5
+        while self.run("display-message", "-p", "-t", session, "#{pane_current_command}").decode().strip() != command:
+            if time.monotonic() >= deadline:
+                raise AssertionError("private pane did not reach its expected command")
+            time.sleep(0.01)
 
     def run(self, *args):
         return subprocess.check_output([self.tmux, "-L", self.name, *args], env=self.env, timeout=5)
 
     def close(self):
-        self.run("kill-server")  # Only this UUID-named, test-created server.
+        try:
+            self.run("kill-server")  # Only this UUID-named, test-created server.
+        finally:
+            unlink_tmux_socket(self.name, self.env)
+
+
+class TmuxFixtureTests(unittest.TestCase):
+    def test_close_leaves_no_socket_file(self):
+        fixture = TmuxFixture()
+        path = tmux_socket_path(fixture.name, fixture.env)
+        self.assertTrue(path.is_socket())
+        fixture.close()
+        self.assertFalse(path.exists())
 
 
 class AgentProcess:
@@ -91,17 +181,19 @@ class AgentProcess:
             if value["kind"] == kind:
                 return value
 
-    def inventory(self, scopes, number="1", budget=30000, journal_timeout=None):
+    def inventory(self, scopes, number="1", budget=30000, journal_timeout=None, base_snapshot_id=None):
         args = {"scopes": scopes}
         if journal_timeout is not None:
             args["journal_timeout_ms"] = journal_timeout
+        if base_snapshot_id is not None:
+            args["base_snapshot_id"] = base_snapshot_id
         self.send("request", request_id=number, op="inventory.read", args=args, budget_ms=budget)
         frames, digest = [], hashlib.sha256()
         while True:
             value, raw = self.frame()
             if value["kind"].startswith("snapshot_"):
                 frames.append(value)
-            if value["kind"] in ("snapshot_chunk", "snapshot_row_part"):
+            if value["kind"] in ("snapshot_chunk", "snapshot_row_part", "snapshot_removed"):
                 digest.update(raw)
             if value["kind"] == "snapshot_end":
                 assert value["sha256"] == digest.hexdigest()
@@ -156,7 +248,7 @@ class CodecAndChildrenTests(unittest.TestCase):
     def test_slow_reader_overload_and_cancel_remain_bounded(self):
         # Only the collector is synthetic. Production admission, queueing,
         # encoding, input/output and cancellation all execute unchanged.
-        prefix = helper_source().decode().split('if __name__ == "__main__":')[0]
+        prefix = helper_source().decode().rsplit('if __name__ == "__main__":', 1)[0]
         source = prefix + '''
 class OutputFixture(Collector):
     def collect(self, scope, cancel, budget, consume):
@@ -276,6 +368,59 @@ sys.exit(main())
         self.assertEqual(children.counts(), {"started": "10", "reaped": "10", "live": "0"})
 
 
+class DefaultSocketMetadataTests(unittest.TestCase):
+    def test_default_socket_writes_all_metadata_with_exact_identity(self):
+        # Inject only the tmux namespace at the collector boundary. The real
+        # default socket, census, identity fence, CAS and journal all execute.
+        # No command can reach the operator's default tmux server.
+        tmux = shutil.which("tmux")
+        self.assertIsNotNone(tmux)
+        with tempfile.TemporaryDirectory(prefix="hg-d-") as folder:
+            environment = dict(agent.clean_environment(), TMUX_TMPDIR=folder)
+            def run(*args):
+                return subprocess.check_output([tmux, "-L", "default", *args], env=environment, timeout=5)
+            run("-f", "/dev/null", "new-session", "-d", "-s", "manna-worker-mn-123456", "sleep 60")
+            try:
+                children = agent.Children()
+                collector = agent.Collector(tmux, agent.boot_identity(children), children)
+                collector.environment = environment
+                rows = []
+                collector.collect("default", threading.Event(), 5, rows.append)
+                row = rows[0]
+                self.assertEqual(row["socket_id"], "default")
+                args = dict(socket="default", server_epoch=row["server_epoch"], session_id=row["session_id"],
+                            created=row["session_created"], uid=row["socket_owner"],
+                            title=base64.b64encode(b"Worker title").decode(), title_stamp="100",
+                            note=base64.b64encode(b"mn-123456").decode(), note_stamp="101",
+                            pin="1", pin_stamp="102", lead="1", lead_stamp="103",
+                            parent_lead="antigravity-58fbbcdc545b4e53", parent_lead_stamp="106",
+                            seen="v1|seen|104|105", journal_timeout_ms="5000")
+                def mutate(arguments):
+                    operation = agent.Operation(dict(request_id="1", op="metadata.compareAndSet",
+                        args=arguments, budget_ms=5000), collector, lambda: None, agent.FRAME_BYTES)
+                    raw = bytearray()
+                    try:
+                        while True:
+                            kind, value = operation.output.get(timeout=6)
+                            if kind == "error":
+                                return value
+                            if kind == "result_part":
+                                raw.extend(base64.b64decode(value["data"]))
+                            if kind == "result_end":
+                                return json.loads(raw)
+                    finally:
+                        operation.close()
+                self.assertEqual(mutate(args)["status"], "applied")
+                for key, field in (("title", "title"), ("note", "note"), ("today_pin", "pin"),
+                                   ("lead", "lead"), ("parent_lead", "parent_lead"), ("seen", "seen")):
+                    self.assertEqual(run("show-option", "-v", "-t", row["session_id"],
+                                         "@holy_" + key + "_v1").decode().strip(), args[field])
+                refused = mutate(dict(args, server_epoch="0" * 64))
+                self.assertEqual(refused["code"], "identity_changed")
+            finally:
+                run("kill-server")
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.fixture = TmuxFixture()
@@ -301,9 +446,9 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(end["children"]["live"], "0")
             current = int(end["children"]["started"])
             if previous is not None:
-                self.assertEqual(current - previous, 3)
+                self.assertEqual(current - previous, 2)
             previous = current
-        print("P1 real tmux: 20 collections, 3 panes, 60 inventory CLI calls, seconds=%.3f" % (time.monotonic() - start))
+        print("P1 real tmux: 20 collections, 3 panes, 40 inventory CLI calls, seconds=%.3f" % (time.monotonic() - start))
 
     def test_unavailable_scope_never_becomes_empty_complete(self):
         frames = self.helper.inventory(["holy-p1-missing-" + uuid.uuid4().hex[:12]])
@@ -315,10 +460,14 @@ class AgentTests(unittest.TestCase):
         value = "line one\nline two\t\\雪 #($(touch SHOULD_NOT_EXIST))"
         self.fixture.run("set-option", "-t", "test", "@holy_title", value)
         self.fixture.run("set-option", "-t", "test", "@holy_note_v1", "v1:bm90ZQ==")
+        self.fixture.run("set-option", "-p", "-t", "test", "@holy_model_label", "gemini-4-carbon-high")
+        self.fixture.run("set-option", "-p", "-t", "test", "@holy_model_source", "gemini")
         frames = self.helper.inventory([self.fixture.name])
         row = next(frame["rows"][0] for frame in frames if "rows" in frame and isinstance(frame["rows"], list))
         self.assertEqual(row["@holy_title"], value)
         self.assertEqual(row["@holy_note_v1"], "v1:bm90ZQ==")
+        self.assertEqual(row["@holy_model_label"], "gemini-4-carbon-high")
+        self.assertEqual(row["@holy_model_source"], "gemini")
 
     def test_rename_during_census_invalidates_coverage(self):
         fixture = self.fixture
@@ -356,6 +505,41 @@ class AgentTests(unittest.TestCase):
         self.helper.until("cancel_result")
         frames = self.helper.inventory([self.fixture.name], "2")
         self.assertEqual(frames[-1]["coverage"][0]["status"], "complete")
+
+    def test_delta_inventory_skips_unchanged_rows_and_emits_updates_and_removals(self):
+        self.fixture.run("new-session", "-d", "-s", "second", "sleep 600")
+        self.fixture.wait_for_command("second", "sleep")
+        first = self.helper.inventory([self.fixture.name, "holy-p1-missing-delta"], "1")
+        self.assertNotIn("mode", first[0])
+        self.assertEqual(int(first[-1]["rows"]), 2)
+
+        # Unchanged poll sends zero row chunks even alongside an unavailable socket.
+        second = self.helper.inventory([self.fixture.name, "holy-p1-missing-delta"], "2", base_snapshot_id="1")
+        self.assertEqual(second[0].get("mode"), "delta")
+        self.assertEqual(second[0].get("base_snapshot_id"), "1")
+        self.assertEqual(second[-1]["chunks"], "0")
+        self.assertEqual(second[-1]["rows"], "0")
+        self.assertEqual(second[-1]["removed"], "0")
+
+        # Updating one session emits only that session's changed row.
+        self.fixture.run("set-option", "-t", "second", "@holy_title", "Updated Title")
+        third = self.helper.inventory([self.fixture.name, "holy-p1-missing-delta"], "3", base_snapshot_id="2")
+        self.assertEqual(third[0].get("mode"), "delta")
+        self.assertEqual(third[-1]["rows"], "1")
+        self.assertEqual(third[-1]["removed"], "0")
+        changed_rows = [row for frame in third if frame["kind"] == "snapshot_chunk" for row in frame["rows"]]
+        self.assertEqual(len(changed_rows), 1)
+        self.assertEqual(changed_rows[0]["session_name"], "second")
+        self.assertEqual(changed_rows[0]["@holy_title"], "Updated Title")
+
+        # Killing one session emits one removed key and zero row chunks.
+        self.fixture.run("kill-session", "-t", "second")
+        fourth = self.helper.inventory([self.fixture.name, "holy-p1-missing-delta"], "4", base_snapshot_id="3")
+        self.assertEqual(fourth[0].get("mode"), "delta")
+        self.assertEqual(fourth[-1]["rows"], "0")
+        self.assertEqual(fourth[-1]["removed"], "1")
+        removed = [item for frame in fourth if frame["kind"] == "snapshot_removed" for item in frame["removed"]]
+        self.assertEqual(len(removed), 1)
 
     def test_eof_exits_helper_and_preserves_session(self):
         self.helper.process.stdin.close()

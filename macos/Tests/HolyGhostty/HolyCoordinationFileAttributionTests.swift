@@ -2,15 +2,9 @@ import Foundation
 import Testing
 @testable import Ghostty
 
-/// Erik, 2026-08-21: the coordination footer read "30 overlapping files · Same
-/// worktree with 1 session" while the two sessions had co-edited exactly zero
-/// files. Both sessions lived in one checkout, so both `git status` runs
-/// described the same directory, the two changed-file sets were identical by
-/// construction, and the intersection was simply every dirty file in the tree.
-///
-/// These tests hold the line that a shared checkout is counted, never
-/// attributed, and that genuinely independent worktrees keep their intersection
-/// math untouched.
+/// Shared checkouts expose identical git-status sets, which must be counted as shared dirt
+/// rather than attributed overlap. Independent worktrees retain their ordinary file-
+/// intersection calculation.
 struct HolyCoordinationFileAttributionTests {
     private let peerID = UUID()
     private let otherPeerID = UUID()
@@ -240,6 +234,31 @@ struct HolyCoordinationFileAttributionTests {
         )
         #expect(HolyCoordinationPhrase.overlappingFiles(count: 1) == "1 overlapping file")
         #expect(HolyCoordinationPhrase.overlappingFiles(count: 4) == "4 overlapping files")
+    }
+
+    /// 2026-11-15: twenty sessions in one 286-entry checkout. The union must
+    /// equal the naive per-peer merge, including a peer whose reading of the
+    /// checkout differs and a peer with no snapshot.
+    @Test func manyPeersInOneCheckoutProduceTheSameUnionAsMergingEachPeer() {
+        let checkout = (0 ..< 286).map { "dir-\($0)/" }
+        let stale = Array(checkout.dropLast(3)) + ["only-in-stale-reading.txt"]
+        var peers = (0 ..< 17).map { _ in
+            HolyCoordinationFileAttribution.Peer(id: UUID(), sharesWorktree: true, changedFiles: checkout)
+        }
+        peers.append(.init(id: UUID(), sharesWorktree: true, changedFiles: stale))
+        peers.append(.init(id: UUID(), sharesWorktree: true, changedFiles: nil))
+
+        let attribution = HolyCoordinationFileAttribution.attribute(
+            sessionFiles: Set(checkout),
+            peers: peers
+        )
+
+        var naive = Set(checkout)
+        for peer in peers { naive.formUnion(peer.changedFiles ?? []) }
+        #expect(attribution.sharedWorktreeChangedFiles == naive)
+        #expect(attribution.sharedWorktreeChangedFiles.count == 287)
+        #expect(attribution.overlappingFiles.isEmpty)
+        #expect(attribution.overlappingSessionIDs.isEmpty)
     }
 
     // MARK: - Helpers

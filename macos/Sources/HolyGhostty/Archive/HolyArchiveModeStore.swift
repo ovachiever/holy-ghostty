@@ -44,6 +44,7 @@ final class HolyArchiveModeStore: ObservableObject {
     }
     private let presentationChanged: @MainActor (Bool) -> Void
     @Published private(set) var sessions: [HolyArchiveSession] = []
+    @Published private var localHarnesses: [HolyArchiveHarness] = []
     @Published private(set) var children: [HolyArchiveSession] = []
     @Published private(set) var annotations: [HolyArchiveAnnotation] = []
     @Published private(set) var transcript: [HolyArchiveMessage] = []
@@ -51,10 +52,17 @@ final class HolyArchiveModeStore: ObservableObject {
     @Published private(set) var researchMessages: [HolyArchiveResearchMessage] = []
     @Published private(set) var indexProgress: HolyArchiveIndexProgress?
     @Published private(set) var lastIndexReceipt: HolyArchiveIndexReceipt?
+    /// The latest result of importing retained agent-sessions history: what
+    /// was imported, what is still unreconciled, or nil before the first run.
+    @Published private(set) var predecessorImport: HolyArchiveAgentSessionsImportReceipt?
+    /// What the import just did, kept on the status line until the Archive
+    /// is closed. A reload of the session list clears `statusMessage`.
+    @Published private(set) var predecessorImportNotice: String?
     @Published private(set) var isLoading = false
     @Published private(set) var isIndexing = false
     @Published private(set) var isSearching = false
     @Published private(set) var isResearching = false
+    @Published private(set) var hasUnreadResearchAnswer = false
     @Published private(set) var isGeneratingTitle = false
     @Published private(set) var totalParentCount = 0
     @Published private(set) var childCountsByParentID: [String: Int] = [:]
@@ -75,7 +83,9 @@ final class HolyArchiveModeStore: ObservableObject {
     @Published var transcriptFindQuery = ""
     @Published var annotationMode: HolyArchiveAnnotationMode?
     @Published var annotationDraft = ""
-    @Published var chatIsPresented = false
+    @Published var chatIsPresented = false {
+        didSet { if chatIsPresented { hasUnreadResearchAnswer = false } }
+    }
     @Published var chatIsFullscreen = false
     @Published var chatHistoryIsPresented = false
     @Published var researchDraft = ""
@@ -100,8 +110,12 @@ final class HolyArchiveModeStore: ObservableObject {
     private let indexer: HolyArchiveIndexer?
     private let embeddingWorker: HolyArchiveEmbeddingWorker?
     private let storageMigrator: HolyArchiveLegacyDatabaseMigrator?
+    private let predecessorImporter: HolyArchiveAgentSessionsImporter?
     private let search: HolyArchiveHybridSearch?
     private let researchAgent: HolyArchiveResearchAgent?
+    /// Owned by the store, never by a view's .task lifetime. Navigating away
+    /// keeps the store and its turn alive until the answer has been saved.
+    private(set) var researchTask: Task<Void, Never>?
     private let federation: HolyArchiveFederation
     private let remoteHostsProvider: @MainActor () -> [HolyRemoteHostRecord]
     private let resumeHandler: @MainActor (HolyArchiveSession) -> Bool
@@ -113,6 +127,7 @@ final class HolyArchiveModeStore: ObservableObject {
     private var searchGeneration = 0
     private var childrenLoadGeneration = 0
     private var annotationLoadGeneration = 0
+    private var availabilityTask: Task<Void, Never>?
     private var lastLeftNavigationPane: HolyArchiveNavigationPane = .parents
 
     init(
@@ -121,6 +136,9 @@ final class HolyArchiveModeStore: ObservableObject {
         federation: HolyArchiveFederation? = nil,
         remoteHostsProvider: @escaping @MainActor () -> [HolyRemoteHostRecord] = { [] },
         copyPasteboard: NSPasteboard = .general,
+        researchClient: (any HolyArchiveResearchModeling)? = nil,
+        predecessorIndexURL: URL? = nil,
+        predecessorWorkingDirectory: URL? = nil,
         resumeHandler: @escaping @MainActor (HolyArchiveSession) -> Bool,
         presentationChanged: @escaping @MainActor (Bool) -> Void = { _ in }
     ) {
@@ -147,11 +165,12 @@ final class HolyArchiveModeStore: ObservableObject {
                 repository: repository, search: search, registry: registry
             )
             self.repository = repository
-            self.indexer = HolyArchiveIndexer(
+            let indexer = HolyArchiveIndexer(
                 repository: repository,
                 registry: registry,
                 pacer: pacer
             )
+            self.indexer = indexer
             self.embeddingWorker = HolyArchiveEmbeddingWorker(
                 repository: repository,
                 pacer: pacer
@@ -163,23 +182,51 @@ final class HolyArchiveModeStore: ObservableObject {
                 destinationURL: databaseURL,
                 pacer: pacer
             )
+            // Only the running app's own Archive reads the operator's
+            // agent-sessions index; any other database, and any test host,
+            // imports solely what it is handed.
+            self.predecessorImporter = HolyArchiveAgentSessionsImporter(
+                sourceURL: predecessorIndexURL
+                    ?? Self.defaultPredecessorIndexURL(isDefaultArchive: isDefaultArchive),
+                repository: repository,
+                indexer: indexer,
+                workingDirectory: predecessorWorkingDirectory
+                    ?? (isDefaultArchive
+                        ? HolyArchiveAgentSessionsImporter.defaultWorkingDirectory
+                        : databaseURL.deletingLastPathComponent()
+                            .appendingPathComponent("AgentSessionsImport", isDirectory: true)),
+                registry: registry,
+                pacer: pacer
+            )
             self.search = search
-            self.researchAgent = HolyArchiveResearchAgent(repository: repository, tools: tools)
+            self.researchAgent = HolyArchiveResearchAgent(repository: repository, tools: tools, model: researchClient)
         } catch {
             repository = nil
             indexer = nil
             embeddingWorker = nil
             storageMigrator = nil
+            predecessorImporter = nil
             search = nil
             researchAgent = nil
-            errorMessage = "Archive storage could not open: \(error.localizedDescription)"
+            errorMessage = "Library storage could not open: \(error.localizedDescription)"
         }
     }
 
     var availableHarnesses: [HolyArchiveHarness] {
-        let local = registry.availableProviders.map(\.harness)
-        guard !remoteHosts.isEmpty else { return local }
+        guard !remoteHosts.isEmpty else { return localHarnesses }
         return HolyArchiveHarness.allCases
+    }
+
+    private func refreshProviderAvailability() {
+        guard availabilityTask == nil else { return }
+        let registry = registry
+        availabilityTask = Task { [weak self] in
+            let local = await Task.detached(priority: .utility) {
+                registry.availableProviders.map(\.harness)
+            }.value
+            self?.localHarnesses = local
+            self?.availabilityTask = nil
+        }
     }
 
     var canModifySelectedSession: Bool {
@@ -230,6 +277,8 @@ final class HolyArchiveModeStore: ObservableObject {
 
     func present() {
         isPresented = true
+        refreshProviderAvailability()
+        if chatIsPresented { hasUnreadResearchAnswer = false }
         if !didPrepare {
             didPrepare = true
             prepare()
@@ -241,6 +290,7 @@ final class HolyArchiveModeStore: ObservableObject {
     func dismiss() {
         isPresented = false
         chatIsFullscreen = false
+        predecessorImportNotice = nil
     }
 
     func clearError() {
@@ -260,7 +310,9 @@ final class HolyArchiveModeStore: ObservableObject {
         if let storedProgress { indexProgress = storedProgress }
         let explicitAutoIndex = UserDefaults.standard.object(forKey: "holy.archive.autoIndex") as? Bool
         let shouldIndex = explicitAutoIndex ?? true
-        if !registry.availableProviders.isEmpty, shouldIndex || storedProgress != nil {
+        // Availability checks run on the indexer's executor, never while the
+        // main actor is opening history or accepting terminal navigation.
+        if !registry.providers.isEmpty, shouldIndex || storedProgress != nil {
             incrementalIndex()
         } else {
             migrateLegacyStorageOnly()
@@ -334,7 +386,7 @@ final class HolyArchiveModeStore: ObservableObject {
                 }
             } catch {
                 isLoading = false
-                fail("Loading the archive failed", error)
+                fail("Loading the library failed", error)
             }
         }
     }
@@ -365,16 +417,26 @@ final class HolyArchiveModeStore: ObservableObject {
         finishSessionLoad(loaded: loaded)
     }
 
+    private var lastLoadedRemoteParentID: String?
+
     private func finishSessionLoad(loaded: [HolyArchiveSession], clearStatus: Bool = true) {
         isLoading = false
         if clearStatus { statusMessage = nil }
         if selectedSessionID.flatMap({ id in loaded.first { $0.id == id } }) == nil {
             selectedSessionID = loaded.first?.id
         }
+        if searchResponse == nil,
+           let id = selectedSessionID,
+           let selected = loaded.first(where: { $0.id == id }),
+           selected.isRemoteArchiveSession,
+           lastLoadedRemoteParentID == id {
+            return
+        }
         selectParent(selectedSessionID)
     }
 
     func incrementalIndex() {
+        refreshProviderAvailability()
         guard let indexer, let repository, !isIndexing else { return }
         isIndexing = true
         statusMessage = "Checking for new sessions..."
@@ -387,6 +449,9 @@ final class HolyArchiveModeStore: ObservableObject {
             var receipt = await indexer.incrementalUpdate(maxAgeHours: HolyArchiveIndexer.startupWindowHours) { progress in
                 await MainActor.run { self.indexProgress = progress }
             }
+            // After the native pass, so a session whose transcript is still
+            // on disk is indexed from it and never imported as a retained copy.
+            let imported = await importPredecessorHistory(force: false)
             do {
                 _ = try await Task.detached {
                     try HolyArchiveLegacySummaryImporter.migrate(repository: repository)
@@ -398,11 +463,12 @@ final class HolyArchiveModeStore: ObservableObject {
             indexProgress = nil
             isIndexing = false
             statusMessage = receipt.sessionsIndexed == 0
-                ? "Archive is current."
+                ? "Library is current."
                 : "Indexed \(receipt.sessionsIndexed) new or changed sessions."
             if !receipt.failures.isEmpty {
-                errorMessage = "Archive update completed with \(receipt.failures.count) failure(s): \(receipt.failures[0])"
+                errorMessage = "Library update completed with \(receipt.failures.count) failure(s): \(receipt.failures[0])"
             }
+            report(imported)
             await search?.invalidateCache()
             refreshSessions()
         }
@@ -411,7 +477,7 @@ final class HolyArchiveModeStore: ObservableObject {
     func fullReindex() {
         guard let indexer, let repository, !isIndexing else { return }
         isIndexing = true
-        statusMessage = "Rebuilding the native archive..."
+        statusMessage = "Rebuilding the library..."
         Task {
             guard await migrateLegacyStorageIfNeeded() else {
                 indexProgress = nil
@@ -421,6 +487,10 @@ final class HolyArchiveModeStore: ObservableObject {
             var receipt = await indexer.fullReindex { progress in
                 await MainActor.run { self.indexProgress = progress }
             }
+            // A rebuild the user asked for re-reads every source, the
+            // agent-sessions index included; rows the Archive holds are
+            // verified again and nothing is written twice.
+            let imported = await importPredecessorHistory(force: true)
             do {
                 _ = try await Task.detached {
                     try HolyArchiveLegacySummaryImporter.migrate(repository: repository)
@@ -435,6 +505,7 @@ final class HolyArchiveModeStore: ObservableObject {
             if !receipt.failures.isEmpty {
                 errorMessage = "Reindex completed with \(receipt.failures.count) failure(s): \(receipt.failures[0])"
             }
+            report(imported)
             await search?.invalidateCache()
             searchResponse = nil
             refreshSessions()
@@ -466,10 +537,56 @@ final class HolyArchiveModeStore: ObservableObject {
         guard !isIndexing else { return }
         isIndexing = true
         Task {
-            _ = await migrateLegacyStorageIfNeeded()
+            var imported: HolyArchiveAgentSessionsImportReceipt?
+            if await migrateLegacyStorageIfNeeded() {
+                imported = await importPredecessorHistory(force: false)
+            }
             indexProgress = nil
             isIndexing = false
+            report(imported)
+            if imported?.written.total ?? 0 > 0 { await search?.invalidateCache() }
             refreshSessions()
+        }
+    }
+
+    /// The agent-sessions index an Archive imports when it is handed none:
+    /// the operator's own, and only for the running app's default database.
+    /// A test host that opens that database still imports nothing by
+    /// default, so no test copies the operator's history by accident.
+    nonisolated static func defaultPredecessorIndexURL(
+        isDefaultArchive: Bool,
+        hostedByTests: Bool = HolyArchiveProviderCredentials.isHostedByTests
+    ) -> URL? {
+        isDefaultArchive && !hostedByTests ? HolyArchiveAgentSessionsImporter.defaultSourceURL : nil
+    }
+
+    /// Imports the history agent-sessions retained, resumes an interrupted
+    /// import, or returns the recorded result without touching either store.
+    private func importPredecessorHistory(force: Bool) async -> HolyArchiveAgentSessionsImportReceipt? {
+        guard let predecessorImporter else { return nil }
+        let receipt = await predecessorImporter.importIfNeeded(force: force) { progress in
+            await MainActor.run { self.indexProgress = progress }
+        }
+        predecessorImport = receipt
+        return receipt
+    }
+
+    /// Says what the import did, or that it is not finished. A recorded
+    /// result that changed nothing this time stays quiet unless it is a
+    /// problem the reader still has to know about.
+    private func report(_ receipt: HolyArchiveAgentSessionsImportReceipt?) {
+        guard let receipt else { return }
+        switch receipt.outcome {
+        case .sourceAbsent:
+            break
+        case .complete:
+            guard !receipt.wasNoOp else { return }
+            predecessorImportNotice = receipt.headline
+        case .paused:
+            predecessorImportNotice = receipt.headline
+        case .incomplete, .failed:
+            Self.logger.error("\(receipt.headline, privacy: .public)")
+            errorMessage = [errorMessage, receipt.headline].compactMap { $0 }.joined(separator: " ")
         }
     }
 
@@ -480,12 +597,12 @@ final class HolyArchiveModeStore: ObservableObject {
                 await MainActor.run { self.indexProgress = progress }
             }
             if receipt.totalRows > 0 {
-                statusMessage = "Moved \(receipt.completedRows) legacy Archive rows into \(HolyArchiveDatabaseSchema.filename)."
+                statusMessage = "Moved \(receipt.completedRows) legacy Library rows into \(HolyArchiveDatabaseSchema.filename)."
                 refreshSessions()
             }
             return receipt.didComplete
         } catch {
-            fail("Archive database migration failed", error)
+            fail("Library database migration failed", error)
             return false
         }
     }
@@ -505,7 +622,7 @@ final class HolyArchiveModeStore: ObservableObject {
         let generation = searchGeneration
         let hosts = remoteHosts
         isSearching = true
-        statusMessage = "Searching the archive..."
+        statusMessage = "Searching the library..."
         Task {
             do {
                 let local = try await search.search(effective, limit: 50)
@@ -623,31 +740,37 @@ final class HolyArchiveModeStore: ObservableObject {
         childrenLoadGeneration += 1
         let generation = childrenLoadGeneration
         guard let id, let repository else {
+            lastLoadedRemoteParentID = nil
             children = []
             annotations = []
             return
         }
         if let response = searchResponse {
+            lastLoadedRemoteParentID = nil
             selectedSearchResult = response.results.first { $0.session.id == id }
             children = response.matchingChildrenByParentID[id] ?? []
         } else if let session = selectedParent, session.isRemoteArchiveSession {
+            lastLoadedRemoteParentID = session.id
             selectedSearchResult = nil
             children = []
-            Task {
-                let cached = await federation.children(of: session, policy: .cacheOnly)
-                guard generation == childrenLoadGeneration, selectedSessionID == session.id else { return }
-                children = cached
-                if selectedChildID.flatMap({ childID in cached.first { $0.id == childID } }) == nil {
-                    selectedChildID = nil
-                }
-                let refreshed = await federation.children(of: session, policy: .refresh)
-                guard generation == childrenLoadGeneration, selectedSessionID == session.id else { return }
-                children = refreshed
-                if selectedChildID.flatMap({ childID in refreshed.first { $0.id == childID } }) == nil {
-                    selectedChildID = nil
+            if childCountsByParentID[session.id] != 0 {
+                Task {
+                    let cached = await federation.children(of: session, policy: .cacheOnly)
+                    guard generation == childrenLoadGeneration, selectedSessionID == session.id else { return }
+                    children = cached
+                    if selectedChildID.flatMap({ childID in cached.first { $0.id == childID } }) == nil {
+                        selectedChildID = nil
+                    }
+                    let refreshed = await federation.children(of: session, policy: .refresh)
+                    guard generation == childrenLoadGeneration, selectedSessionID == session.id else { return }
+                    children = refreshed
+                    if selectedChildID.flatMap({ childID in refreshed.first { $0.id == childID } }) == nil {
+                        selectedChildID = nil
+                    }
                 }
             }
         } else {
+            lastLoadedRemoteParentID = nil
             selectedSearchResult = nil
             children = (try? repository.relatedChildren(of: id)) ?? []
         }
@@ -692,7 +815,7 @@ final class HolyArchiveModeStore: ObservableObject {
     func beginAnnotation(_ mode: HolyArchiveAnnotationMode) {
         guard let session = selectedSession else { return }
         guard !session.isRemoteArchiveSession else {
-            errorMessage = "Remote archives are read-only. Tags and notes stay on their owning host."
+            errorMessage = "Remote libraries are read-only. Tags and notes stay on their owning host."
             return
         }
         annotationDraft = ""
@@ -707,7 +830,7 @@ final class HolyArchiveModeStore: ObservableObject {
     func saveAnnotation() {
         guard let repository, let session = selectedSession, let mode = annotationMode else { return }
         guard !session.isRemoteArchiveSession else {
-            errorMessage = "Remote archives are read-only. No annotation was written."
+            errorMessage = "Remote libraries are read-only. No annotation was written."
             cancelAnnotation()
             return
         }
@@ -726,7 +849,7 @@ final class HolyArchiveModeStore: ObservableObject {
     func deleteAnnotation(_ annotation: HolyArchiveAnnotation) {
         guard let repository, let session = selectedSession else { return }
         guard !session.isRemoteArchiveSession else {
-            errorMessage = "Remote archives are read-only. No annotation was deleted."
+            errorMessage = "Remote libraries are read-only. No annotation was deleted."
             return
         }
         do {
@@ -739,6 +862,10 @@ final class HolyArchiveModeStore: ObservableObject {
 
     func showTranscript() {
         guard let session = selectedSession, let repository else { return }
+        if let unavailable = session.transcriptUnavailableReason {
+            statusMessage = unavailable
+            return
+        }
         transcriptIsPresented = true
         transcript = []
         visibleTranscriptMessageID = nil
@@ -768,8 +895,11 @@ final class HolyArchiveModeStore: ObservableObject {
                 }.value
                 let nonEmpty = loaded.filter { $0.content.holyArchiveNilIfBlank != nil }.count
                 if loaded.isEmpty || nonEmpty * 2 <= loaded.count,
+                   !session.isRetainedFromAgentSessions,
                    let provider,
-                   let parsed = try provider.parseSession(at: URL(fileURLWithPath: session.rawPath)) {
+                   let parsed = try await Task.detached(operation: {
+                       try provider.parseSession(at: URL(fileURLWithPath: session.rawPath))
+                   }).value {
                     loaded = parsed.1
                 }
                 guard transcriptIsPresented, selectedSession?.id == session.id else { return }
@@ -822,7 +952,7 @@ final class HolyArchiveModeStore: ObservableObject {
             return
         }
         guard let command = session.resumeCommand else {
-            errorMessage = "This provider has no safe native resume command."
+            errorMessage = session.resumeUnavailableReason ?? "This provider has no safe native resume command."
             return
         }
         copy(command, success: "Resume command copied.")
@@ -843,6 +973,10 @@ final class HolyArchiveModeStore: ObservableObject {
 
     func resumeSelected() {
         guard let session = selectedSession else { return }
+        if let reason = session.resumeUnavailableReason {
+            errorMessage = reason
+            return
+        }
         guard HolyArchiveResumeLaunchSpec.make(for: session) != nil else {
             errorMessage = "\(session.harness.displayName) does not expose a safe in-process resume target."
             return
@@ -857,8 +991,12 @@ final class HolyArchiveModeStore: ObservableObject {
 
     func generateTitle() {
         guard let session = selectedSession, let repository, !isGeneratingTitle else { return }
+        if let unavailable = session.transcriptUnavailableReason {
+            errorMessage = unavailable
+            return
+        }
         guard !session.isRemoteArchiveSession else {
-            errorMessage = "Remote archives are read-only. Generate the title on \(session.archiveSource.hostLabel)."
+            errorMessage = "Remote libraries are read-only. Generate the title on \(session.archiveSource.hostLabel)."
             return
         }
         isGeneratingTitle = true
@@ -908,6 +1046,11 @@ final class HolyArchiveModeStore: ObservableObject {
             chatIsPresented = true
             ensureChat()
         }
+    }
+
+    var researchTabTitle: String {
+        if isResearching { return "ask · working" }
+        return hasUnreadResearchAnswer ? "ask · ready" : "ask"
     }
 
     var researchModelOption: HolyArchiveResearchModelOption {
@@ -1064,9 +1207,8 @@ final class HolyArchiveModeStore: ObservableObject {
         }
     }
 
-    /// Send: the message shows at once, the researcher's activity shows while
-    /// it works, the answer lands in place, and the first exchange names the
-    /// chat (Erik, 2026-10-28: "it should work much more like a chatbot").
+    /// Send displays the message immediately, shows research activity while work runs, places
+    /// the answer in the conversation, and names the chat from its first exchange.
     func submitResearch() {
         guard let researchAgent, let chatID = selectedChatID, !isResearching else { return }
         let value = researchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1076,6 +1218,7 @@ final class HolyArchiveModeStore: ObservableObject {
         let provider = researchProvider
         guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         researchDraft = ""
+        hasUnreadResearchAnswer = false
         isResearching = true
         researchStatus = HolyArchiveResearchAgent.thinkingStatus
         let firstTurn = !researchMessages.contains { $0.role == .user }
@@ -1086,8 +1229,8 @@ final class HolyArchiveModeStore: ObservableObject {
             chat.title = HolyArchiveResearchAgent.chatTitle(value)
             selectedChat = chat
         }
-        Task {
-            _ = await researchAgent.runTurn(
+        researchTask = Task {
+            let result = await researchAgent.runTurn(
                 chatID: chatID, userText: value,
                 modelName: model, reasoningEffort: effort, provider: provider,
                 onEvent: { [weak self] event in self?.applyResearchEvent(event, chatID: chatID) }
@@ -1096,12 +1239,11 @@ final class HolyArchiveModeStore: ObservableObject {
             researchStatus = nil
             loadChat(chatID)
             refreshRecentChats()
-            if let answer = researchMessages.last(where: { $0.role == .assistant && $0.toolCallJSON == nil }),
-               let id = HolyArchiveResearchAgent.pickRecommendedSession(
-                    text: answer.content, citedIDs: answer.citedSessionIDs
-               ) {
+            hasUnreadResearchAnswer = !isPresented || !chatIsPresented
+            if isPresented, chatIsPresented, let id = result.recommendedSessionID {
                 selectRecommendedSession(id)
             }
+            researchTask = nil
             if firstTurn { await generateResearchTitle(chatID) }
         }
     }
@@ -1133,7 +1275,7 @@ final class HolyArchiveModeStore: ObservableObject {
         guard let repository, !isResearching else { return }
         do {
             selectedChatID = id
-            researchMessages = try repository.researchMessages(chatID: id)
+            researchMessages = HolyArchiveResearchCitations.displayMessages(try repository.researchMessages(chatID: id))
             researchStatus = nil
             if let chat = try repository.chat(id: id) {
                 selectedChat = chat

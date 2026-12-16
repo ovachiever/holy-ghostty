@@ -58,7 +58,7 @@ struct HolyRestoreCandidateClassificationTests {
 
     @Test func remoteRowsNeverClassifyForLocalRestore() {
         let remote = archived(
-            transport: .init(kind: .ssh, hostLabel: "MacBook", sshDestination: "erik@mb"),
+            transport: .init(kind: .ssh, hostLabel: "MacBook", sshDestination: "operator@mb"),
             recoveryReason: HolySessionSupervisor.coldBootRecoveryReasonPrefix
         )
         #expect(!HolyWorkspaceStore.isCrashRestoreCandidate(remote))

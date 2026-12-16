@@ -35,6 +35,7 @@ def main():
     if not tmux:
         raise RuntimeError("tmux is required")
     namespace = "holy-p1-ssh-" + uuid.uuid4().hex[:12]
+    route = "holy-p1-lab-" + uuid.uuid4().hex[:12]
     for name in ("host", "client"):
         subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(folder / name)], check=True)
     with socket.socket() as reservation:
@@ -62,7 +63,7 @@ def main():
     ]))
     client_config = folder / "ssh_config"
     client_config.write_text("\n".join([
-        "Host holy-p1-lab", "  HostName 127.0.0.1", "  Port " + str(port), "  User " + getpass.getuser(),
+        "Host holy-p1-lab " + route, "  HostName 127.0.0.1", "  Port " + str(port), "  User " + getpass.getuser(),
         "  IdentityFile " + str(folder / "client"), "  IdentitiesOnly yes", "  IdentityAgent none",
         "  UserKnownHostsFile " + str(folder / "known_hosts"), "  GlobalKnownHostsFile /dev/null",
         "  StrictHostKeyChecking yes", "  BatchMode yes", "",
@@ -96,7 +97,7 @@ def main():
                     time.sleep(0.02)
             else:
                 raise RuntimeError("lab sshd did not listen")
-            manifest = {"server_pid": server.pid, "socket": namespace, "config": str(client_config),
+            manifest = {"server_pid": server.pid, "socket": namespace, "config": str(client_config), "route": route,
                         "log": str(folder / "sshd.log"), "folder": str(folder), "port": port}
             (folder / "ownership.json").write_text(json.dumps(manifest, indent=2))
             print(json.dumps(manifest), flush=True)
@@ -108,6 +109,8 @@ def main():
                 server.terminate()
                 server.wait(timeout=5)
             subprocess.run([tmux, "-L", namespace, "kill-server"], env=env, check=True)
+            # tmux leaves the socket file behind; env carries no TMUX_TMPDIR.
+            Path("/tmp/tmux-%d" % os.getuid(), namespace).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

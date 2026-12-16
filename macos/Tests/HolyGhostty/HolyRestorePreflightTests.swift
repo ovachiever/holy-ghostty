@@ -7,6 +7,19 @@ import Testing
 // then live-duplicate adoption, then fail-closed liveness, then local
 // preconditions, and only then the resolver's confidence verdict.
 struct HolyRestorePreflightTests {
+    @Test func liveConversationMismatchPrecedesAlreadyRestoredAndRequiresExplicitRekey() {
+        var facts = context(liveness: .present)
+        let observed = HolyRestoreLiveIdentity(runtime: .codex, conversationID: "wrong", rekeyToken: String(repeating: "a", count: 64))
+        facts.expectedConversationID = "saved"
+        facts.liveIdentity = observed
+        let verdict = HolyRestorePreflight.rowState(runtime: .codex, context: facts)
+        #expect(verdict == .rekeyRequired(expected: "saved", observed: observed))
+        #expect(!verdict.isActionable)
+        facts.liveIdentityFailure = "Native identity is unavailable"
+        #expect(HolyRestorePreflight.rowState(runtime: .codex, context: facts) == .blocked("Native identity is unavailable"))
+        #expect(HolyRestorePreflight.rowState(runtime: .shell, context: facts) == .alreadyRestored)
+    }
+
     private func context(
         hostSupported: Bool = true,
         workingDirectoryExists: Bool? = true,
@@ -118,7 +131,7 @@ struct HolyRestorePreflightTests {
         #expect(state == .shellOnly)
     }
 
-    @Test func shellRuntimeWithoutRecordedDirectoryIsStillShellOnly() {
+    @Test func shellRuntimeWithoutRecordedDirectoryIsBlocked() {
         let state = HolyRestorePreflight.rowState(
             runtime: .shell,
             context: context(
@@ -128,7 +141,7 @@ struct HolyRestorePreflightTests {
                 resolveOutcome: nil
             )
         )
-        #expect(state == .shellOnly)
+        #expect(state == .blocked("The recorded working directory no longer exists."))
     }
 
     // MARK: - Identity precedence
@@ -268,7 +281,7 @@ struct HolyRestorePreflightTests {
     @Test func actionabilityMatchesRowSemantics() {
         #expect(HolyRestoreRowState.exactResume(providerSessionID: "x").isActionable)
         #expect(HolyRestoreRowState.shellOnly.isActionable)
-        #expect(HolyRestoreRowState.missingHistory.isActionable)
+        #expect(!HolyRestoreRowState.missingHistory.isActionable)
         #expect(HolyRestoreRowState.alreadyRestored.isActionable)
         #expect(HolyRestoreRowState.ambiguous(candidates: []).isActionable)
         #expect(!HolyRestoreRowState.wrongHost.isActionable)

@@ -38,7 +38,7 @@ enum HolyIntelligenceError: LocalizedError {
 }
 
 enum HolyIntelligenceDeadline {
-    // mn-0a4d6c: retain the router's former 60-second budget as a cold-start
+    // Retain the router's former 60-second budget as a cold-start
     // allowance, then allocate another such allowance across a full fast batch.
     // Deep work uses the Archive research client's existing 180-second envelope.
     // These are scheduling policy, not measured provider throughput or an SLA.
@@ -558,7 +558,7 @@ actor HolyMannaBoardPrewarmer: HolyMannaBoardPrewarming {
             if let supplied = job.payload {
                 payload = supplied
             } else {
-                payload = try await client.state(for: job.context)
+                payload = try await client.state(for: job.context, mode: .fast)
             }
             let items = Self.presentationItems(payload)
             itemIDs = items.map(\.id)

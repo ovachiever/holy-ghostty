@@ -16,7 +16,7 @@ struct HolyConvergeKeyTests {
     // session's socket; discovery must key from the discovered session's socket
     // too. Both sides must agree, or the planner attaches a duplicate.
     @Test func remoteHolySessionRosterKeyMatchesDiscoveredKey() {
-        let destination = "erik@studio"
+        let destination = "operator@studio"
         let sessionName = "holy-agent-do-1a2b3c4d"
 
         // Roster side: identity socket is the session's own socket ("holy").
@@ -58,19 +58,19 @@ struct HolyConvergeKeyTests {
     // (b) Default-socket consistency: nil, empty, and whitespace-only sockets
     // all normalize to the same "auto" host key on both sides.
     @Test func defaultSocketNormalizesConsistently() {
-        let destination = "erik@studio"
+        let destination = "operator@studio"
         let fromNil = HolyWorkspaceStore.convergeHostKeyForTesting(destination: destination, socketName: nil)
         let fromEmpty = HolyWorkspaceStore.convergeHostKeyForTesting(destination: destination, socketName: "")
         let fromBlank = HolyWorkspaceStore.convergeHostKeyForTesting(destination: destination, socketName: "   ")
 
-        #expect(fromNil == "ssh|erik@studio|auto")
+        #expect(fromNil == "ssh|operator@studio|auto")
         #expect(fromNil == fromEmpty)
         #expect(fromNil == fromBlank)
 
         // SSH destinations normalize case, but tmux socket labels are
         // case-sensitive filesystem namespaces and must remain exact.
-        let mixedCase = HolyWorkspaceStore.convergeHostKeyForTesting(destination: "Erik@Studio", socketName: "HOLY")
-        #expect(mixedCase == "ssh|erik@studio|HOLY")
+        let mixedCase = HolyWorkspaceStore.convergeHostKeyForTesting(destination: "Operator@Studio", socketName: "HOLY")
+        #expect(mixedCase == "ssh|operator@studio|HOLY")
     }
 
     // (c) A hidden local shell (generated "holy-shell-*" name) must be excluded
@@ -120,19 +120,19 @@ struct HolyConvergeKeyTests {
     // service never probes must never look reachable, so it can never be
     // archived.
     @Test func reachabilityFollowsProbeCoverageNotFoundSockets() {
-        let host = HolyRemoteHostRecord(sshDestination: "erik@studio") // records no socket
+        let host = HolyRemoteHostRecord(sshDestination: "operator@studio") // records no socket
         let probed = HolyRemoteTmuxDiscoveryService.shared.probedSocketNames(for: host)
 
         let reachable = Set(probed.map {
-            HolyWorkspaceStore.convergeHostKeyForTesting(destination: "erik@studio", socketName: $0)
+            HolyWorkspaceStore.convergeHostKeyForTesting(destination: "operator@studio", socketName: $0)
         })
 
         // The service probes the default ("auto") and the managed "holy" socket.
-        #expect(reachable.contains("ssh|erik@studio|auto"))
-        #expect(reachable.contains("ssh|erik@studio|holy"))
+        #expect(reachable.contains("ssh|operator@studio|auto"))
+        #expect(reachable.contains("ssh|operator@studio|holy"))
 
         // A custom socket the service does not probe is not reachable.
-        let unprobed = HolyWorkspaceStore.convergeHostKeyForTesting(destination: "erik@studio", socketName: "custom")
+        let unprobed = HolyWorkspaceStore.convergeHostKeyForTesting(destination: "operator@studio", socketName: "custom")
         #expect(!reachable.contains(unprobed))
 
         // The local sweep probes the same two namespaces.
@@ -156,7 +156,7 @@ struct HolyConvergeKeyTests {
             socketName: "holy",
             sessionName: "holy-workspace-shell-4f3e2d1c",
             title: nil,
-            workingDirectory: "/Users/erik/Custom Coding",
+            workingDirectory: "/Users/operator/Custom Coding",
             runtime: .shell,
             localProcessExited: false
         )

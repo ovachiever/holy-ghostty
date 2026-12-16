@@ -1,9 +1,7 @@
 import Foundation
 
-/// The composer's model menu: the newest member of every top-tier family each
-/// lab currently serves, computed from the live catalogs on every open so the
-/// list follows the labs without a Holy release (Erik, 2026-10-28: "in a year
-/// from now if we're on gpt-8 it lists that").
+/// Build the model menu from live catalogs on every open, selecting the newest member of each
+/// top-tier family without requiring an app release.
 enum HolyArchiveResearchShortlist {
     struct Group: Equatable, Sendable {
         let provider: HolyArchiveResearchProvider

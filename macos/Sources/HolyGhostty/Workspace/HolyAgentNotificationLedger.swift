@@ -31,7 +31,7 @@ final class HolyLiveUserNotificationCenter: HolyUserNotificationCenterClient {
     }
 }
 
-/// mn-3aeeef: the attention recompute used to retract an agent alert from
+/// The attention recompute used to retract an agent alert from
 /// Notification Center on every poll for every acknowledged session, posted
 /// or not (measured 2026-09-26: 2,304 log entries in 60 s, all
 /// `com.apple.UserNotifications:Connections` remove calls across 14 ids).

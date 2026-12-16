@@ -63,9 +63,10 @@ struct HolyHostStateMirrorTests {
         try fixture.create()
         try fixture.hook(["codex", "idle", "session-start", "real-thread"])
         let identity = try fixture.option("@holy_harness_identity_v1")
-        try fixture.hook(["codex", "finished", "turn-finished", "turn-only"])
+        let state = try fixture.option("@holy_agent_state_v1")
+        try fixture.hook(["codex", "finished", "turn-finished", "turn-only"], expectedStatus: 1)
         #expect(try fixture.option("@holy_harness_identity_v1") == identity)
-        #expect(try HolyAgentStateEnvelope(wireValue: fixture.option("@holy_agent_state_v1")).sessionID == "turn-only")
+        #expect(try fixture.option("@holy_agent_state_v1") == state)
     }
 
 }
@@ -82,7 +83,7 @@ struct HolyCodexLiveAcceptanceTests {
         let done = fixture.root.appendingPathComponent("exit-status")
         let adapter = fixture.root.appendingPathComponent("codex-notify.py")
         let notifyData = try JSONSerialization.data(withJSONObject: ["/usr/bin/python3", adapter.path], options: [.withoutEscapingSlashes])
-        let notify = "notify=" + String(decoding: notifyData, as: UTF8.self)
+        let notify = "notify=" + (try #require(String(bytes: notifyData, encoding: .utf8)))
         let discovery = await HolyRestoreEnvironmentProbe().discoverExecutable("codex", tmuxServerPath: nil)
         let executable = try #require(discovery.absolutePath)
         let argv = [executable, "exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-C", fixture.root.path,
@@ -90,7 +91,7 @@ struct HolyCodexLiveAcceptanceTests {
                     "This is an isolated Holy Ghostty identity acceptance probe. Do not use tools, inspect or change files, spawn agents, or continue project work. Reply exactly HOLY_CODEX_IDENTITY_ACCEPTED."]
         var spec = fixture.spec
         spec.command = argv.map(HolyHostStateMirror.quote).joined(separator: " ")
-            + " > " + HolyHostStateMirror.quote(output.path) + " 2>&1; printf '%s' $? > " + HolyHostStateMirror.quote(done.path)
+            + " > " + HolyHostStateMirror.quote(output.path) + " 2>&1; printf '%s' $? > " + HolyHostStateMirror.quote(done.path + ".tmp") + " && mv " + HolyHostStateMirror.quote(done.path + ".tmp") + " " + HolyHostStateMirror.quote(done.path)
         try fixture.create(using: spec)
         let deadline = Date().addingTimeInterval(120)
         while !FileManager.default.fileExists(atPath: done.path), Date() < deadline {
@@ -144,46 +145,63 @@ struct HolyHostStateMirrorLockTests {
         let fixture = try HolyHostStateTestFixture()
         defer { fixture.stop() }
         try fixture.create()
+        try fixture.hook(["codex", "working", "user-prompt", "turn-1"])
+        // Hooks mirror their own writes. Leave a valid live register that the
+        // journal has not saved, so this sync must acquire the writer lock.
+        let seen = "v1|seen|10|11"
+        try fixture.tmux(["set-option", "-t", "fixture", "@holy_seen_v1", seen])
+        let database = try HolyDatabase.open(at: fixture.database)
+        #expect(try database.scalarInt64("SELECT COUNT(*) FROM host_indicator_state WHERE option_name='@holy_seen_v1'") == 0)
 
         let holder = Process()
+        let ready = Pipe()
         holder.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         holder.arguments = [
             "python3", "-c",
-            "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); c.execute('BEGIN IMMEDIATE'); time.sleep(2); c.commit()",
+            "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); c.execute('BEGIN IMMEDIATE'); print('L', flush=True); time.sleep(2); c.commit()",
             fixture.database.path,
         ]
-        holder.standardOutput = Pipe()
+        holder.standardOutput = ready
         holder.standardError = Pipe()
         try holder.run()
-        defer { holder.waitUntilExit() }
-        Thread.sleep(forTimeInterval: 0.5)
+        defer {
+            holder.waitUntilExit()
+            #expect(holder.terminationStatus == 0)
+            try? ready.fileHandleForReading.close()
+        }
+        try #require(ready.fileHandleForReading.read(upToCount: 1) == Data("L".utf8))
 
         let started = ContinuousClock.now
         try fixture.mirror()
         #expect(started.duration(to: .now) >= .seconds(1), "the journal returned before the lock could have been released")
+        #expect(try database.scalarInt64("SELECT COUNT(*) FROM host_indicator_state WHERE option_name='@holy_seen_v1' AND wire_value='\(seen)'") == 1)
     }
 }
 
-private final class HolyHostStateTestFixture {
+final class HolyHostStateTestFixture {
         let root: URL
         let database: URL
         let socket = "holy-state-test-" + UUID().uuidString
         let helper: URL
+        let runtime: String
+        let nativeFixture: URL
         var spec: HolySessionLaunchSpec {
             var value = HolySessionLaunchSpec.interactiveTmuxShell(title: "Fixture")
-            value.runtime = .codex
+            value.runtime = runtime == "claude" ? .claude : .codex
             value.tmux = .init(socketName: socket, sessionName: "fixture", createIfMissing: true)
             value.command = "sleep 300"
             return value
         }
 
-        init() throws {
-            root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-                .deletingLastPathComponent().appendingPathComponent(".dev/mn-reboot-recovery/fixtures/" + UUID().uuidString)
+        init(runtime: String = "codex") throws {
+            self.runtime = runtime
+            root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("holy-native-state-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             database = root.appendingPathComponent("host.sqlite3")
             helper = root.appendingPathComponent("hook.sh")
+            nativeFixture = root.appendingPathComponent(runtime)
+            try HolyAgentStateHelperFixture.buildNativeProducer(at: nativeFixture)
             try HolyAgentStateBridge.helperScript.write(to: helper, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
             try HolyAgentStateBridge.codexNotifyAdapter(helperURL: helper).write(
@@ -200,10 +218,30 @@ private final class HolyHostStateTestFixture {
             _ = try? tmux(["kill-server"])
         }
 
-        func hook(_ arguments: [String]) throws {
-            let pane = try tmux(["display-message", "-p", "-t", "fixture", "#{pane_id}"])
-            let address = try tmux(["display-message", "-p", "-t", "fixture", "#{socket_path},#{pid},0"])
-            try run("/bin/sh", [helper.path] + arguments, extra: ["TMUX_PANE": pane, "TMUX": address])
+        func hook(_ arguments: [String], expectedStatus: Int = 0) throws {
+            try nativeHelper(helper, arguments: arguments, expectedStatus: expectedStatus)
+        }
+
+        /// A disposable executable named for the provider supplies a genuine
+        /// process/terminal tree. This is transport evidence, not a provider run.
+        func nativeHelper(_ executable: URL, arguments: [String] = [], json: String = "", expectedStatus: Int = 0) throws {
+            let token = UUID().uuidString
+            let input = root.appendingPathComponent(token + ".input")
+            let status = root.appendingPathComponent(token + ".status")
+            let error = root.appendingPathComponent(token + ".stderr")
+            try json.write(to: input, atomically: true, encoding: .utf8)
+            let quote = HolyHostStateMirror.quote
+            let body = ([executable.path] + arguments).map(quote).joined(separator: " ")
+                + " < " + quote(input.path) + " > /dev/null 2> " + quote(error.path)
+                + "; printf '%s' $? > " + quote(status.path + ".tmp") + " && mv " + quote(status.path + ".tmp") + " " + quote(status.path) + "; sleep 300"
+            try tmux(["respawn-pane", "-k", "-t", "fixture", "exec " + quote(nativeFixture.path) + " -c " + quote(body)])
+            let deadline = Date().addingTimeInterval(10)
+            while !FileManager.default.fileExists(atPath: status.path), Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            let code = try String(contentsOf: status, encoding: .utf8)
+            let complaint = (try? String(contentsOf: error, encoding: .utf8)) ?? ""
+            #expect(code == String(expectedStatus), "Native fixture: \(complaint)")
         }
 
         func mirror() throws {
@@ -242,7 +280,7 @@ private final class HolyHostStateTestFixture {
             try process.run()
             let data = output.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+            let text = (try #require(String(bytes: data, encoding: .utf8))).trimmingCharacters(in: .newlines)
             #expect(process.terminationStatus == 0, "\(executable) failed: \(text)")
             return text
         }

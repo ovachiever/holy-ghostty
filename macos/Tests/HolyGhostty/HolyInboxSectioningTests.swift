@@ -5,7 +5,7 @@ import Testing
 // Sectioning is the admission law of the GitHub inbox: every reason
 // combination lands in exactly one section, bot authors collapse to one
 // digest per repo, and the focused session's repo sorts first because what
-// Erik is looking at outranks what he is not.
+// the operator is viewing takes priority over background sessions.
 struct HolyInboxSectioningTests {
     private func item(
         repo: String = "org/repo",

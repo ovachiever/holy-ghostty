@@ -330,4 +330,104 @@ struct HolyHostLinkWireTests {
         #expect(decoder.bufferedBytes == 0)
         #expect(chunks.reduce(0) { $0 + $1.count } > bounds.frameBytes)
     }
+
+    @Test func deltaSnapshotsMergeUnchangedUpdatedAddedAndRemovedRows() throws {
+        var assembler = HolyHostLinkSnapshotAssembler(identity: try identity(), limits: try limits())
+        let initial = try chunk([row(0, pane: 0), row(1, pane: 1)], id: "s1")
+        try assembler.consume(begin("s1", scopes: ["socket-a", "socket-missing"]))
+        try assembler.consume(initial)
+        try assembler.consume(end([initial], rows: 2, id: "s1", coverage: [
+            ["socket_id": "socket-a", "server_epoch": "epoch-a", "status": "complete"],
+            ["socket_id": "socket-missing", "status": "unavailable", "reason": "tmux_exit_1"],
+        ]))
+        #expect(assembler.deltaBaseSnapshotID == "s1")
+        #expect(assembler.latestObservation?.rows.count == 2)
+
+        // Quiet delta poll (0 changed, 0 removed) retains both rows on socket-a.
+        let beginQuiet = try frame("snapshot_begin", [
+            "snapshot_id": "s2", "component": "inventory", "schema": "inventory.v1",
+            "started_at_ns": "200", "scopes": ["socket-a", "socket-missing"],
+            "mode": "delta", "base_snapshot_id": "s1",
+        ])
+        let quietHash = SHA256()
+        let endQuiet = try frame("snapshot_end", [
+            "snapshot_id": "s2", "chunks": "0", "rows": "0", "removed": "0",
+            "finished_at_ns": "201",
+            "sha256": quietHash.finalize().map { String(format: "%02x", $0) }.joined(),
+            "coverage": [
+                ["socket_id": "socket-a", "server_epoch": "epoch-a", "status": "complete"],
+                ["socket_id": "socket-missing", "status": "unavailable", "reason": "tmux_exit_1"],
+            ],
+        ])
+        try assembler.consume(beginQuiet)
+        try assembler.consume(endQuiet)
+        #expect(assembler.deltaBaseSnapshotID == "s2")
+        #expect(assembler.latestObservation?.rows.count == 2)
+        #expect(assembler.latestReceivedRows.isEmpty)
+
+        // Delta poll updating $1/%1, adding $2/%2, and removing $0/%0.
+        var updated = row(1, pane: 1)
+        updated["title"] = "updated-title"
+        let deltaChunk = try chunk([updated, row(2, pane: 2)], index: 0, id: "s3")
+        let removedChunk = try frame("snapshot_removed", [
+            "snapshot_id": "s3", "index": "1",
+            "removed": ["socket-a\tepoch-a\t$0\t%0"],
+        ])
+        var mutHash = SHA256()
+        for raw in [deltaChunk, removedChunk] { mutHash.update(data: raw); mutHash.update(data: Data([10])) }
+        let beginMut = try frame("snapshot_begin", [
+            "snapshot_id": "s3", "component": "inventory", "schema": "inventory.v1",
+            "started_at_ns": "300", "scopes": ["socket-a", "socket-missing"],
+            "mode": "delta", "base_snapshot_id": "s2",
+        ])
+        let endMut = try frame("snapshot_end", [
+            "snapshot_id": "s3", "chunks": "2", "rows": "2", "removed": "1",
+            "finished_at_ns": "301",
+            "sha256": mutHash.finalize().map { String(format: "%02x", $0) }.joined(),
+            "coverage": [
+                ["socket_id": "socket-a", "server_epoch": "epoch-a", "status": "complete"],
+                ["socket_id": "socket-missing", "status": "unavailable", "reason": "tmux_exit_1"],
+            ],
+        ])
+        try assembler.consume(beginMut)
+        try assembler.consume(deltaChunk)
+        try assembler.consume(removedChunk)
+        try assembler.consume(endMut)
+
+        let finalRows = try #require(assembler.latestObservation?.rows).compactMap {
+            try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+        }
+        #expect(finalRows.count == 2)
+        #expect(finalRows.map { $0["session_id"] as? String } == ["$1", "$2"])
+        #expect(finalRows[0]["title"] as? String == "updated-title")
+    }
+
+    @Test func remoteMouseScrollPacerBatchesBurstsAndStopsOnTouch() {
+        var pacer = HolyRemoteMouseScrollPacer()
+
+        // First active scroll tick flushes with zero delay.
+        let first = pacer.receive(x: 0, y: 24, isTouchBegin: true, isMomentum: false, isMomentumEnded: false, now: 10.000)
+        #expect(first == .flushNow(.init(x: 0, y: 24, isMomentum: false)))
+
+        // Rapid 120 Hz ticks inside 32 ms coalesce into one scheduled flush.
+        let second = pacer.receive(x: 0, y: 30, isTouchBegin: false, isMomentum: false, isMomentumEnded: false, now: 10.008)
+        if case .scheduleFlush = second {} else { Issue.record("Expected scheduleFlush, got \(second)") }
+        let third = pacer.receive(x: 0, y: 36, isTouchBegin: false, isMomentum: false, isMomentumEnded: false, now: 10.016)
+        #expect(third == .none)
+        let flushed = pacer.flushScheduled(now: 10.032)
+        #expect(flushed == .init(x: 0, y: 66, isMomentum: false))
+
+        // Momentum coasts, then stops dead on trackpad touch (.mayBegin).
+        _ = pacer.receive(x: 0, y: 40, isTouchBegin: false, isMomentum: true, isMomentumEnded: false, now: 10.040)
+        let touchStop = pacer.receive(x: 0, y: 0, isTouchBegin: true, isMomentum: false, isMomentumEnded: false, now: 10.050)
+        #expect(touchStop == .cancelScheduledFlush)
+        #expect(!pacer.hasBufferedScroll)
+        let suppressedMomentum = pacer.receive(x: 0, y: 20, isTouchBegin: false, isMomentum: true, isMomentumEnded: false, now: 10.058)
+        #expect(suppressedMomentum == .none)
+
+        // New active finger scroll resumes cleanly and trims micro-tail at end of coast.
+        _ = pacer.receive(x: 0, y: -20, isTouchBegin: false, isMomentum: false, isMomentumEnded: false, now: 10.100)
+        let tail = pacer.receive(x: 0, y: -1.0, isTouchBegin: false, isMomentum: true, isMomentumEnded: false, now: 10.200)
+        #expect(tail == .none)
+    }
 }

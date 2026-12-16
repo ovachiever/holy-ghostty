@@ -14,6 +14,47 @@ protocol HolyRestoreTmuxControlling: Sendable {
     /// command actually runs under. Nil when the server is not running or the
     /// query failed; absence is a fall-through, never a verdict.
     func serverGlobalPath(socketName: String?) async -> String?
+    func target(for spec: HolySessionLaunchSpec) async -> HolyRestoreTarget
+    func createRecovery(_ record: HolySessionRecord) async -> HolyRestoreCreation
+    func observeRecovery(spec: HolySessionLaunchSpec, attempt: HolyRestoreAttempt) async -> HolyRestoreObservation
+    func rekey(spec: HolySessionLaunchSpec, confirmed: HolyRestoreLiveIdentity, attempt: HolyRestoreAttempt) async -> HolyRestoreRekeyResult
+}
+
+extension HolyRestoreTmuxControlling {
+    func target(for spec: HolySessionLaunchSpec) async -> HolyRestoreTarget {
+        guard let identity = HolyTmuxLiveIdentity(exactLaunchSpec: spec) else {
+            return .init(liveness: nil, identity: nil)
+        }
+        return .init(liveness: await liveness(for: identity), identity: spec.tmux?.observedIdentity)
+    }
+    func createRecovery(_ record: HolySessionRecord) async -> HolyRestoreCreation {
+        if let reason = await createDetached(for: record.launchSpec) { return .unconfirmed(reason) }
+        return .created(nil)
+    }
+    func observeRecovery(spec: HolySessionLaunchSpec, attempt: HolyRestoreAttempt) async -> HolyRestoreObservation {
+        .unconfirmed("No supported native confirmation was supplied for this recovery attempt.")
+    }
+    func rekey(spec: HolySessionLaunchSpec, confirmed: HolyRestoreLiveIdentity, attempt: HolyRestoreAttempt) async -> HolyRestoreRekeyResult {
+        .notApplied("This controller does not support verified re-key.")
+    }
+}
+
+struct HolyRestoreTarget: Sendable {
+    var liveness: HolyTmuxLiveness?
+    var identity: HolyHostLinkSessionIdentity?
+    var liveIdentity: HolyRestoreLiveIdentity?
+    var identityFailure: String?
+}
+
+enum HolyRestoreCreation: Sendable {
+    case created(HolyHostLinkSessionIdentity?)
+    case unconfirmed(String)
+}
+
+enum HolyRestoreRekeyResult: Sendable {
+    case dispatched
+    case notApplied(String)
+    case unknown(String)
 }
 
 protocol HolyRestoreEnvironmentProbing: Sendable {
@@ -25,6 +66,15 @@ protocol HolyRestoreEnvironmentProbing: Sendable {
         _ name: String,
         tmuxServerPath: String?
     ) async -> HolyRestoreExecutableDiscovery
+    func directoryExists(_ path: String, on spec: HolySessionLaunchSpec) async throws -> Bool
+    func discoverExecutable(_ name: String, on spec: HolySessionLaunchSpec) async throws -> HolyRestoreExecutableDiscovery
+}
+
+extension HolyRestoreEnvironmentProbing {
+    func directoryExists(_ path: String, on spec: HolySessionLaunchSpec) async throws -> Bool { directoryExists(path) }
+    func discoverExecutable(_ name: String, on spec: HolySessionLaunchSpec) async throws -> HolyRestoreExecutableDiscovery {
+        await discoverExecutable(name, tmuxServerPath: nil)
+    }
 }
 
 /// The slice of workspace state the engine reads and writes. The store
@@ -37,9 +87,15 @@ protocol HolyRestoreWorkspaceAdapting: AnyObject {
     var restoreCandidateBatch: HolyCrashRestoreBatch { get }
     func rosterOwnsSession(withHolyID id: UUID) -> Bool
     func rosterOwnsTmuxSessionName(_ name: String) -> Bool
+    func rosterOwnsTarget(_ spec: HolySessionLaunchSpec) -> Bool
+    func rosterOwnsConversation(_ id: String, spec: HolySessionLaunchSpec) -> Bool
+    /// Uses ordinary session creation, never archive readoption.
+    func launchSibling(_ spec: HolySessionLaunchSpec) -> UUID?
     /// Persists a planned or restored launch spec back onto the archived
     /// record so identities stay stable across retries and app relaunches.
     func persistPlannedLaunchSpec(archiveID: UUID, launchSpec: HolySessionLaunchSpec)
+    /// A failed durable write must prevent dispatch.
+    func persistRecoveryLaunchSpec(archiveID: UUID, launchSpec: HolySessionLaunchSpec) throws
     /// Readopts the archived session with an attach-only spec. Returns
     /// whether adoption succeeded.
     func attachRestoredArchive(archiveID: UUID, launchSpec: HolySessionLaunchSpec) -> Bool
@@ -51,12 +107,18 @@ protocol HolyRestoreWorkspaceAdapting: AnyObject {
     var lastShutdown: HolyRestoreShutdownEvent? { get }
     /// Appends one restore pass to the durable run history that Session
     /// History shows. Called once per pass, after every row settled.
-    func recordRestoreRun(_ run: HolyRestoreRunRecord)
+    func recordRestoreRun(_ run: HolyRestoreRunRecord) throws
 }
 
 extension HolyRestoreWorkspaceAdapting {
+    func rosterOwnsTarget(_ spec: HolySessionLaunchSpec) -> Bool {
+        rosterOwnsTmuxSessionName(spec.tmux?.sessionName ?? "")
+    }
     var lastShutdown: HolyRestoreShutdownEvent? { nil }
     func recordRestoreRun(_ run: HolyRestoreRunRecord) {}
+    func persistRecoveryLaunchSpec(archiveID: UUID, launchSpec: HolySessionLaunchSpec) throws {
+        persistPlannedLaunchSpec(archiveID: archiveID, launchSpec: launchSpec)
+    }
 }
 
 struct HolyRestoreRow: Identifiable, Equatable {
@@ -77,6 +139,12 @@ struct HolyRestoreRow: Identifiable, Equatable {
     /// Where restore will run and where that answer came from, refreshed by
     /// every preflight pass so a directory recreated between retries counts.
     var workingDirectoryResolution: HolyRestoreWorkingDirectoryResolution
+    var route: HolyRestoreAttempt.Route = .savedIdentity
+    var historyCandidates: [HolyRestoreResolveCandidate] = []
+    /// Ordered by the human: first keeps the archive identity, the rest are siblings.
+    var selectedCandidateIDs: [String] = []
+    var launchedSiblings: [String: UUID] = [:]
+    var siblingLaunchError: String?
 
     /// The directory line the row shows: the path restore will use, naming
     /// its source whenever the first recorded directory no longer exists.
@@ -115,15 +183,9 @@ struct HolyRestoreRow: Identifiable, Equatable {
     }
 }
 
-/// Orchestrates crash restore: plan from cold-boot archives, preflight local
-/// facts per row, resolve every provider row's conversation through ONE
-/// batch call with globally unique assignment, create detached tmux
-/// sessions in bounded batches, and adopt instead of duplicating on every
-/// retry. The identity guarantee is the argv: restore launches
-/// `claude --resume <exact id>` as an argument array, and a provider that
-/// accepts it has resumed exactly that conversation — no post-restore
-/// re-resolve exists, because re-resolving near "now" against a forked
-/// session file can only lie in both directions.
+/// Plans recovery from saved identity or explicit history selection, persists
+/// each attempt before dispatch, and confirms it using execution-host native
+/// evidence. Reconciliation never treats a live pane as a resumed conversation.
 @MainActor
 final class HolyRestoreEngine: ObservableObject {
     /// Every silent decision — a skipped row, a guard rejection, a resolver
@@ -361,21 +423,31 @@ final class HolyRestoreEngine: ObservableObject {
     /// about: it exists so nobody opens this sheet facing
     /// "Restore Selected (54)", and helpers contribute zero to that number.
     func buildPlan() {
+        guard !isRestoring, !isPreflighting else { return }
+        // Readoption removes the primary archive. Keep an unfinished sibling
+        // choice visible when the sheet is reopened in this app session.
+        let unfinished = rows.filter {
+            $0.selectedCandidateIDs.count > 1
+                && $0.launchedSiblings.count < $0.selectedCandidateIDs.count - 1
+                && ($0.phase == .restored(attached: true) || $0.phase == .existingAttached(attached: true))
+        }
         lastRestoreSkippedCount = 0
         let batch = adapter.restoreCandidateBatch
         Self.logger.error(
             "plan: fresh=\(batch.fresh.count) parents=\(batch.freshParentCount) older=\(batch.older.count)"
         )
-        let preselectFresh = batch.freshParentCount <= Self.freshPreselectionLimit
         rows = batch.fresh.map {
             let isHelper = HolyRestoreProvenance.isHelperSessionTitle($0.title)
             return plannedRow(
                 from: $0,
                 isFresh: true,
-                isSelected: preselectFresh && !isHelper
+                isSelected: !isHelper
             )
         } + batch.older.map {
             plannedRow(from: $0, isFresh: false, isSelected: false)
+        }
+        for row in unfinished where !rows.contains(where: { $0.id == row.id }) {
+            rows.append(row)
         }
     }
 
@@ -385,14 +457,11 @@ final class HolyRestoreEngine: ObservableObject {
         isSelected: Bool
     ) -> HolyRestoreRow {
         var planned = archived.record.launchSpec
+        if planned.restoreAttempt?.route != .rekey { planned.restoreAttempt = nil }
         if planned.tmux == nil {
             planned.tmux = .holyManagedDefault
         }
-        // Restore exists because the session is dead, so the plan is always
-        // a CREATE spec. Adopted archives carry attach-only identities
-        // (createIfMissing false) that the create guard rightly refuses —
-        // an entire sheet of adopted rows once failed on it. Adoption
-        // re-normalizes to attach-only after the create (see adopt()).
+        planned.tmux?.pendingCreateID = nil
         planned.tmux?.createIfMissing = true
         if planned.tmux?.normalized.sessionName == nil {
             planned = HolyTmuxCommandBuilder.realizedLaunchSpec(planned)
@@ -417,15 +486,10 @@ final class HolyRestoreEngine: ObservableObject {
 
     // MARK: - Preflight
 
-    /// Two-stage preflight. Stage one gathers local facts per row (tmux
-    /// liveness, cwd, provider executable) with bounded concurrency; every
-    /// row that needs no conversation resolution reaches its final verdict
-    /// there and is immediately restorable — a slow resolver never holds the
-    /// whole sheet hostage. Stage two ships every remaining question as ONE
-    /// resolve-batch subprocess call and assigns candidates to rows
-    /// globally, each conversation id spent at most once.
+    /// Checks fresh interrupted rows first so today's crash batch is ready
+    /// immediately without waiting behind collapsed historical batches.
     func runPreflight() async {
-        guard !isPreflighting else {
+        guard !isPreflighting, !isRestoring else {
             Self.logger.error("preflight: REJECTED — a previous preflight is still in flight")
             return
         }
@@ -441,38 +505,63 @@ final class HolyRestoreEngine: ObservableObject {
         }
 
         pendingResolutions.removeAll()
-        // A fresh pass re-asks the server: it may have been restarted, or
-        // started for the first time, since the last preflight.
         serverGlobalPathTasks.removeAll()
+        localExecutableTasks.removeAll()
         let conflictReasons = planConflictReasons()
         let storedIDGrants = storedProviderSessionIDGrants()
         preassignedProviderSessionIDs = Set(storedIDGrants.values)
-        await runBounded(rowIDs: rows.map(\.id)) { [weak self] rowID in
-            await self?.preflightLocalFacts(
-                rowID: rowID,
-                conflictReasons: conflictReasons,
-                storedIDGrants: storedIDGrants
-            )
+
+        let freshIDs = freshRows.map(\.id)
+        if !freshIDs.isEmpty {
+            await runBounded(rowIDs: freshIDs) { [weak self] rowID in
+                await self?.preflightLocalFacts(
+                    rowID: rowID,
+                    conflictReasons: conflictReasons,
+                    storedIDGrants: storedIDGrants
+                )
+            }
+            await resolvePendingRowsInOneBatch()
+            pendingResolutions.removeAll()
         }
-        await resolvePendingRowsInOneBatch()
-        pendingResolutions.removeAll()
+
+        let olderIDs = olderRows.map(\.id)
+        if !olderIDs.isEmpty {
+            await runBounded(rowIDs: olderIDs) { [weak self] rowID in
+                await self?.preflightLocalFacts(
+                    rowID: rowID,
+                    conflictReasons: conflictReasons,
+                    storedIDGrants: storedIDGrants
+                )
+            }
+            await resolvePendingRowsInOneBatch()
+            pendingResolutions.removeAll()
+        }
         preassignedProviderSessionIDs.removeAll()
     }
 
-    /// Rows whose archived record carries a live-captured harness session id
-    /// (stamped by the agent-state bridge while the pane ran). Identity beats
-    /// proximity for every supported provider: these rows never enter the
-    /// timestamp assignment at all. Sheet order arbitrates the pathological
-    /// duplicate — two archives claiming one conversation — so the first row
-    /// keeps the id and the second falls back to the resolver.
+    /// A saved identity bypasses recent-history discovery. Conflicting saved
+    /// bindings within the same freshness tier remain unresolved; older
+    /// unpurged crash rows never veto a unique fresh session.
     private func storedProviderSessionIDGrants() -> [UUID: String] {
         var grants: [UUID: String] = [:]
         var claimed: Set<String> = []
+        let freshKeys = freshRows.compactMap { row -> String? in
+            guard let id = row.archived.record.effectiveHarnessSessionID else { return nil }
+            return conversationKey(id, spec: row.plannedLaunchSpec)
+        }
+        let olderKeys = olderRows.compactMap { row -> String? in
+            guard let id = row.archived.record.effectiveHarnessSessionID else { return nil }
+            return conversationKey(id, spec: row.plannedLaunchSpec)
+        }
+        let freshCounts = Dictionary(freshKeys.map { ($0, 1) }, uniquingKeysWith: +)
+        let olderCounts = Dictionary(olderKeys.map { ($0, 1) }, uniquingKeysWith: +)
         for row in rows {
-            guard [.claude, .codex, .opencode].contains(row.plannedLaunchSpec.runtime),
+            let tierCounts = row.isFresh ? freshCounts : olderCounts
+            guard [.claude, .codex, .opencode, .antigravity].contains(row.plannedLaunchSpec.runtime),
                   let id = row.archived.record.effectiveHarnessSessionID,
-                  HolyRestoreCommandBuilder.isSafeProviderSessionID(id),
-                  claimed.insert(id).inserted else { continue }
+                  HolyRestoreCommandBuilder.resumeArguments(runtime: row.plannedLaunchSpec.runtime, providerSessionID: id) != nil,
+                  tierCounts[conversationKey(id, spec: row.plannedLaunchSpec)] == 1,
+                  claimed.insert(conversationKey(id, spec: row.plannedLaunchSpec)).inserted else { continue }
             grants[row.id] = id
         }
         return grants
@@ -482,6 +571,10 @@ final class HolyRestoreEngine: ObservableObject {
     /// The batch assignment must never hand one of these to a fallback row.
     private var preassignedProviderSessionIDs: Set<String> = []
 
+    private func conversationKey(_ id: String, spec: HolySessionLaunchSpec) -> String {
+        [HolyRestoreAttempt.host(spec), spec.runtime.rawValue, id.lowercased()].joined(separator: "|")
+    }
+
     /// Identity collisions visible from the plan itself: two rows targeting
     /// the same tmux session name, or a roster session (with a different
     /// Holy UUID) already owning a row's name.
@@ -489,7 +582,8 @@ final class HolyRestoreEngine: ObservableObject {
         var rowIDsBySessionName: [String: [UUID]] = [:]
         for row in rows {
             guard let sessionName = row.plannedLaunchSpec.tmux?.normalized.sessionName else { continue }
-            rowIDsBySessionName[sessionName, default: []].append(row.id)
+            let key = [HolyRestoreAttempt.host(row.plannedLaunchSpec), row.plannedLaunchSpec.tmux?.socketName ?? "default", sessionName].joined(separator: "|")
+            rowIDsBySessionName[key, default: []].append(row.id)
         }
 
         var reasons: [UUID: String] = [:]
@@ -501,9 +595,9 @@ final class HolyRestoreEngine: ObservableObject {
                 continue
             }
             if let rowID = rowIDs.first,
-               let row = rows.first(where: { $0.id == rowID }),
-               adapter.rosterOwnsTmuxSessionName(sessionName),
-               !adapter.rosterOwnsSession(withHolyID: row.archived.sourceSessionID) {
+                let row = rows.first(where: { $0.id == rowID }),
+                adapter.rosterOwnsTarget(row.plannedLaunchSpec),
+                !adapter.rosterOwnsSession(withHolyID: row.archived.sourceSessionID) {
                 reasons[rowID] = "A different roster session already owns tmux identity \(sessionName)."
             }
         }
@@ -521,36 +615,34 @@ final class HolyRestoreEngine: ObservableObject {
     }
 
     private var pendingResolutions: [UUID: PendingResolution] = [:]
-
-    /// The in-flight or finished query for one tmux server's global PATH,
-    /// memoized per socket for one preflight pass. Every row in a batch shares
-    /// one server and the answer costs a subprocess, so 54 rows must not mean
-    /// 54 identical queries. Storing the *task* rather than the value makes
-    /// this true under the bounded concurrency preflight runs with: rows race
-    /// to the cache, but the lookup and the insert both happen on the main
-    /// actor with no await between them, so only the first row spawns a query
-    /// and the rest await its result.
-    /// Keyed by socket name; "" stands for the default socket.
     private var serverGlobalPathTasks: [String: Task<String?, Never>] = [:]
+    private var localExecutableTasks: [String: Task<HolyRestoreExecutableDiscovery, Never>] = [:]
 
-    /// One discovery path for both the check and the launch, so a row can
-    /// never pass preflight on evidence the runtime does not share. The
-    /// verdict carries where the hit came from, which decides argv.
     private func discoverExecutable(
         _ name: String,
         spec: HolySessionLaunchSpec
     ) async -> HolyRestoreExecutableDiscovery {
+        if spec.transport.isRemote {
+            return (try? await environment.discoverExecutable(name, on: spec)) ?? .missing
+        }
         let socketName = spec.tmux?.normalized.socketName
-        let cacheKey = socketName ?? ""
-        let query: Task<String?, Never>
-        if let existing = serverGlobalPathTasks[cacheKey] {
-            query = existing
+        let socketKey = socketName ?? ""
+        let execKey = "\(socketKey)|\(name)"
+        if let existing = localExecutableTasks[execKey] {
+            return await existing.value
+        }
+        let pathQuery: Task<String?, Never>
+        if let existingPath = serverGlobalPathTasks[socketKey] {
+            pathQuery = existingPath
         } else {
             let tmux = self.tmux
-            query = Task { await tmux.serverGlobalPath(socketName: socketName) }
-            serverGlobalPathTasks[cacheKey] = query
+            pathQuery = Task { await tmux.serverGlobalPath(socketName: socketName) }
+            serverGlobalPathTasks[socketKey] = pathQuery
         }
-        return await environment.discoverExecutable(name, tmuxServerPath: query.value)
+        let environment = self.environment
+        let task = Task { await environment.discoverExecutable(name, tmuxServerPath: pathQuery.value) }
+        localExecutableTasks[execKey] = task
+        return await task.value
     }
 
     private func preflightLocalFacts(
@@ -560,15 +652,16 @@ final class HolyRestoreEngine: ObservableObject {
     ) async {
         guard let index = rows.firstIndex(where: { $0.id == rowID }) else { return }
         let row = rows[index]
+        if row.plannedLaunchSpec.restoreAttempt?.route == .rekey {
+            await confirmRekey(rowID: rowID, attach: false)
+            return
+        }
+        // Explicit choices and dispatched rows survive a preflight refresh.
+        guard row.selectedCandidateIDs.isEmpty else { return }
         updateRow(rowID) { $0.phase = .preflighting }
 
-        // A roster session with this Holy UUID means restore already
-        // happened (revival or an earlier adoption). Nothing to probe.
-        if adapter.rosterOwnsSession(withHolyID: row.archived.sourceSessionID) {
-            updateRow(rowID) {
-                $0.state = .alreadyRestored
-                $0.phase = .ready
-            }
+        if let conflict = conflictReasons[rowID] {
+            updateRow(rowID) { $0.state = .conflict(conflict); $0.phase = .ready }
             return
         }
 
@@ -576,12 +669,16 @@ final class HolyRestoreEngine: ObservableObject {
         let runtime = spec.runtime
         // Re-resolved every pass, not read off the plan: a directory the
         // user recreated between retries must count the moment it exists.
-        let resolution = workingDirectoryResolution(for: row)
+        let resolution: HolyRestoreWorkingDirectoryResolution
+        do { resolution = try await checkedWorkingDirectory(for: row) } catch {
+            updateRow(rowID) { $0.state = .blocked("The execution host could not verify the project directory: \(error.localizedDescription)"); $0.phase = .ready }
+            return
+        }
         updateRow(rowID) { $0.workingDirectoryResolution = resolution }
         let workingDirectory = resolution.path
 
         var context = HolyRestorePreflightContext(
-            hostSupported: !spec.transport.normalized.isRemote,
+            hostSupported: !spec.transport.isRemote || spec.transport.normalized.sshDestination != nil,
             workingDirectoryExists: resolution.hasRecordedDirectory ? (workingDirectory != nil) : nil,
             workingDirectory: workingDirectory,
             executable: nil,
@@ -591,12 +688,17 @@ final class HolyRestoreEngine: ObservableObject {
             workingDirectoryResolution: resolution
         )
 
-        if context.hostSupported, let identity = HolyTmuxLiveIdentity(exactLaunchSpec: spec) {
-            context.liveness = await tmux.liveness(for: identity)
+        if context.hostSupported {
+            let target = await tmux.target(for: spec)
+            context.liveness = target.liveness
+            context.expectedConversationID = row.archived.record.effectiveHarnessSessionID
+            context.liveIdentity = target.liveIdentity
+            context.liveIdentityFailure = target.identityFailure
+            if let identity = target.identity { updateRow(rowID) { $0.plannedLaunchSpec.tmux?.observedIdentity = identity } }
         }
 
-        if runtime != .shell {
-            context.executable = await discoverExecutable(runtime.rawValue, spec: spec)
+        if runtime != .shell, context.liveness != .present {
+            context.executable = await discoverExecutable(runtime.executableName, spec: spec)
         }
 
         // Only provider rows that pass every local gate go to the resolver;
@@ -635,6 +737,22 @@ final class HolyRestoreEngine: ObservableObject {
                 return
             }
 
+            if row.archived.record.effectiveHarnessSessionID != nil || spec.recoveryIdentity != nil {
+                updateRow(rowID) {
+                    $0.state = .blocked("The saved conversation identity is malformed, contradictory, or claimed by another recovery row. Select a verified target before restoring.")
+                    $0.phase = .ready
+                }
+                return
+            }
+
+            if spec.transport.isRemote {
+                updateRow(rowID) {
+                    $0.state = .blocked("No exact conversation identity is saved for this execution host. Select its conversation in the host's Archive; local history cannot identify it.")
+                    $0.phase = .ready
+                }
+                return
+            }
+
             // The row keeps phase .preflighting (rendered "Checking…") and a
             // blocked state, so a mid-preflight Restore skips it honestly.
             pendingResolutions[rowID] = .init(
@@ -658,7 +776,7 @@ final class HolyRestoreEngine: ObservableObject {
     /// unique assignment. On resolver failure every pending row degrades to
     /// a retryable blocked state — nothing restores blind.
     private func resolvePendingRowsInOneBatch() async {
-        // Sheet order, so assignment tie-breaks favor the row the user sees
+        // Preserve sheet order for positional resolver replies. Each row sees
         // first and the result is deterministic across runs.
         let pending = rows.compactMap { pendingResolutions[$0.id] }
         guard !pending.isEmpty else { return }
@@ -700,10 +818,19 @@ final class HolyRestoreEngine: ObservableObject {
                     errorsByRowID[item.rowID] = error
                     continue
                 }
+                let expectedHarness = item.harness == "claude" ? "claude-code" : item.harness
+                guard result.cwd == item.workingDirectory, result.runtime == item.harness,
+                      [item.harness, expectedHarness].contains(result.harness) else {
+                    errorsByRowID[item.rowID] = "History returned a different project or runtime. No candidate was accepted."
+                    continue
+                }
                 assignmentRows.append(.init(
                     id: item.rowID,
                     lastActivityUnixSeconds: item.nearUnixSeconds,
-                    candidates: result.candidates
+                    candidates: result.candidates.filter { candidate in
+                        guard let row = rows.first(where: { $0.id == item.rowID }) else { return false }
+                        return !conversationIsClaimed(candidate.id, excluding: row)
+                    }
                 ))
             }
 
@@ -791,14 +918,16 @@ final class HolyRestoreEngine: ObservableObject {
     }
 
     /// Debug backstop for the uniqueness law. The assignment algorithm and
-    /// the pickCandidate guard enforce it structurally; this catches any
-    /// future regression the moment it happens instead of in Erik's roster.
+    /// the pickCandidates guard enforce it structurally; this catches any
+    /// future regression the moment it happens instead of in the operator's roster.
     private func assertUniqueExactAssignments() {
         var seen: Set<String> = []
         for row in rows {
-            if case let .exactResume(id) = row.state {
+            var ids = Array(row.selectedCandidateIDs.dropFirst())
+            if case let .exactResume(id) = row.state { ids.append(id) }
+            for id in ids {
                 assert(
-                    seen.insert(id).inserted,
+                    seen.insert(conversationKey(id, spec: row.plannedLaunchSpec)).inserted,
                     "Two restore rows carry the same conversation id (\(id))."
                 )
             }
@@ -807,21 +936,15 @@ final class HolyRestoreEngine: ObservableObject {
 
     // MARK: - Restore
 
-    /// Restores every fresh-batch PARENT row headless. Older interruptions
-    /// and helper shells restore only through explicit selection or a
-    /// per-row action — a bulk button must never quietly recreate weeks of
-    /// history, nor forty empty scaffolding shells whose scrollback is gone
-    /// either way. Attach stays lazy: selected flows attach explicitly,
-    /// everything else is adopted by converge or by the user when they are
-    /// ready.
+    /// Restores every fresh-batch parent row directly into the sidebar roster.
     func restoreAll() async {
         Self.logger.error(
             "restoreAll: parents=\(self.freshParentRows.count) preflighting=\(self.isPreflighting) restoring=\(self.isRestoring)"
         )
-        await restore(rowIDs: freshParentRows.map(\.id), attach: false, trigger: .restoreAll)
+        await restore(rowIDs: freshParentRows.map(\.id), attach: true, trigger: .restoreAll)
     }
 
-    /// Restores the selected rows and attaches each one as it verifies.
+    /// Restores the selected rows and attaches each one into the sidebar roster.
     func restoreSelected() async {
         Self.logger.error(
             "restoreSelected: selected=\(self.rows.filter(\.isSelected).count) preflighting=\(self.isPreflighting) restoring=\(self.isRestoring)"
@@ -833,10 +956,7 @@ final class HolyRestoreEngine: ObservableObject {
     /// progress in place. Nil the moment the batch settles.
     @Published private(set) var restoringCrashGroupKey: HolyRestoreCrashGroupKey?
 
-    /// Restores one older crash's PARENT rows headless — the same scope law
-    /// as Restore All, applied to exactly that batch. Helper shells stay out
-    /// of every bulk path; they restore only by explicit selection or a
-    /// per-row action.
+    /// Restores one older crash's parent rows into the sidebar roster.
     func restoreCrashGroup(key: HolyRestoreCrashGroupKey) async {
         guard let section = olderCrashSections.first(where: { $0.key == key }),
               !section.parentRows.isEmpty else {
@@ -844,17 +964,129 @@ final class HolyRestoreEngine: ObservableObject {
         }
         restoringCrashGroupKey = key
         defer { restoringCrashGroupKey = nil }
-        await restore(rowIDs: section.parentRows.map(\.id), attach: false, trigger: .restoreShutdownGroup)
+        await restore(rowIDs: section.parentRows.map(\.id), attach: true, trigger: .restoreShutdownGroup)
     }
 
     func retry(rowID: UUID) async {
-        await restore(rowIDs: [rowID], attach: false, trigger: .retry)
+        await restore(rowIDs: [rowID], attach: true, trigger: .retry)
     }
 
-    /// Restores (or adopts, when already live/restored) one row and attaches
-    /// its surface. The lazy-attach path for headless rows.
+    /// Restores (or adopts, when already live) one row and attaches it to the roster.
     func attach(rowID: UUID) async {
         await restore(rowIDs: [rowID], attach: true, trigger: .attach)
+    }
+
+    /// Only the separate confirmation dialog calls this. Batch Restore and Retry
+    /// can observe a saved attempt, but can never dispatch a second replacement.
+    func rekey(rowID: UUID, expectedConversationID: String, confirmed: HolyRestoreLiveIdentity) async {
+        guard !isRestoring, !isPreflighting,
+              let row = rows.first(where: { $0.id == rowID }),
+              row.state == .rekeyRequired(expected: expectedConversationID, observed: confirmed),
+              row.plannedLaunchSpec.restoreAttempt == nil else { return }
+        isRestoring = true
+        defer { isRestoring = false }
+        let startedAt = Date(), runID = UUID()
+        do {
+            guard storedProviderSessionIDGrants()[rowID] == expectedConversationID,
+                  planConflictReasons()[rowID] == nil,
+                  !adapter.rosterOwnsConversation(expectedConversationID, spec: row.plannedLaunchSpec),
+                  !adapter.rosterOwnsTarget(row.plannedLaunchSpec) else {
+                updateRow(rowID) { $0.phase = .failed("The saved conversation or target is already claimed. Clear its roster attachment before re-keying.") }
+                return
+            }
+            let target = await tmux.target(for: row.plannedLaunchSpec)
+            guard target.liveness == .present, target.identityFailure == nil,
+                  target.liveIdentity == confirmed else {
+                updateRow(rowID) { $0.state = .blocked("The live pane changed after confirmation. Refresh its identity before re-keying."); $0.phase = .ready }
+                return
+            }
+            var spec = row.plannedLaunchSpec
+            if let identity = target.identity { spec.tmux?.observedIdentity = identity }
+            let resolution = try await checkedWorkingDirectory(for: row)
+            guard let directory = resolution.path else {
+                updateRow(rowID) { $0.phase = .failed(resolution.missingReason) }
+                return
+            }
+            let executable = await discoverExecutable(spec.runtime.executableName, spec: spec)
+            guard executable.isFound,
+                  let command = HolyRestoreCommandBuilder.renderedResumeCommand(runtime: spec.runtime,
+                    providerSessionID: expectedConversationID, executablePath: executable.pinnedArgvPath) else {
+                updateRow(rowID) { $0.phase = .failed("The execution host cannot resume the saved conversation.") }
+                return
+            }
+            spec.command = command
+            spec.workingDirectory = directory
+            spec.providerSessionID = expectedConversationID
+            spec.initialInput = nil
+            let attempt = HolyRestoreAttempt(route: .rekey, spec: spec, providerSessionID: expectedConversationID,
+                originalLaunchDirectory: row.archived.record.launchSpec.workingDirectory)
+            spec.restoreAttempt = attempt
+            try persistRecoverySpec(rowID: rowID, spec: spec)
+            updateRow(rowID) { $0.route = .rekey; $0.phase = .restoring; $0.workingDirectoryResolution = resolution }
+            try recordRun(id: runID, startedAt: startedAt, trigger: .rekey, attach: true, rowIDs: [rowID], pending: true)
+            switch await tmux.rekey(spec: spec, confirmed: confirmed, attempt: attempt) {
+            case let .unknown(reason):
+                updateRow(rowID) { $0.phase = .unconfirmed(reason) }
+            case let .notApplied(reason):
+                // A positive refusal receipt proves no kill occurred. Save that
+                // receipt before allowing a new, separately confirmed attempt.
+                updateRow(rowID) { $0.phase = .failed(reason) }
+                try recordRun(id: runID, startedAt: startedAt, trigger: .rekey, attach: true, rowIDs: [rowID])
+                spec.restoreAttempt = nil
+                try persistRecoverySpec(rowID: rowID, spec: spec)
+                updateRow(rowID) { $0.state = .blocked(reason + " Refresh to inspect the current conversation."); $0.phase = .ready }
+                return
+            case .dispatched:
+                await confirmRekey(rowID: rowID, attach: true)
+            }
+            try recordRun(id: runID, startedAt: startedAt, trigger: .rekey, attach: true, rowIDs: [rowID])
+        } catch {
+            updateRow(rowID) { $0.phase = .failed(error.localizedDescription) }
+        }
+    }
+
+    private func confirmRekey(rowID: UUID, attach: Bool) async {
+        guard let row = rows.first(where: { $0.id == rowID }),
+              var attempt = row.plannedLaunchSpec.restoreAttempt, attempt.route == .rekey else { return }
+        guard attempt.matches(row.plannedLaunchSpec) else {
+            updateRow(rowID) { $0.phase = .failed("The saved re-key target changed. No replacement will be repeated.") }
+            return
+        }
+        let observation = await tmux.observeRecovery(spec: row.plannedLaunchSpec, attempt: attempt)
+        attempt.observation = observation
+        var spec = row.plannedLaunchSpec
+        spec.restoreAttempt = attempt
+        do { try persistRecoverySpec(rowID: rowID, spec: spec) } catch {
+            updateRow(rowID) { $0.phase = .failed(error.localizedDescription) }
+            return
+        }
+        updateRow(rowID) { $0.route = .rekey }
+        switch observation.outcome {
+        case .confirmed:
+            guard let id = attempt.providerSessionID else { return }
+            updateRow(rowID) { $0.state = .exactResume(providerSessionID: id) }
+            adopt(rowID: rowID, attach: attach, outcome: .rekey)
+        case .unconfirmed:
+            updateRow(rowID) { $0.phase = .unconfirmed(observation.reason) }
+        case .rejected, .absent, .conflict:
+            updateRow(rowID) { $0.phase = .failed(observation.reason) }
+        }
+    }
+
+    /// Applied at both adoption entry points, not just preflight: a different
+    /// conversation can appear while the sheet is open or creation is pending.
+    private func refuseMismatchedTarget(_ target: HolyRestoreTarget, row: HolyRestoreRow, expected: String?) -> Bool {
+        guard row.plannedLaunchSpec.runtime != .shell else { return false }
+        if let failure = target.identityFailure {
+            updateRow(row.id) { $0.state = .blocked(failure); $0.phase = .ready }
+            return true
+        }
+        if let expected, let live = target.liveIdentity,
+           live.runtime != row.plannedLaunchSpec.runtime || live.conversationID != expected {
+            updateRow(row.id) { $0.state = .rekeyRequired(expected: expected, observed: live); $0.phase = .ready }
+            return true
+        }
+        return false
     }
 
     func setSelected(_ selected: Bool, rowID: UUID) {
@@ -864,11 +1096,6 @@ final class HolyRestoreEngine: ObservableObject {
     /// Deletes every older archived record and drops those rows from the
     /// sheet. This boot's interruptions are untouched — the one thing the
     /// surface exists to protect is never in range of this button.
-    ///
-    /// Deletion goes through the adapter's archive-removal path, the same
-    /// one Session History uses; nothing here knows how records are stored.
-    /// Returns how many records were removed, so the caller can confirm what
-    /// it just did rather than assume.
     @discardableResult
     func clearOlderInterruptions() -> Int {
         let archiveIDs = olderRows.map(\.id)
@@ -881,9 +1108,7 @@ final class HolyRestoreEngine: ObservableObject {
         return archiveIDs.count
     }
 
-    /// Bulk selection for Select All / Select None. The caller passes the
-    /// row ids currently visible (fresh, plus older when expanded), so the
-    /// buttons act on what the user can see and nothing hidden.
+    /// Bulk selection for Select All / Select None.
     func setSelection(_ selected: Bool, rowIDs: [UUID]) {
         let targets = Set(rowIDs)
         for index in rows.indices where targets.contains(rows[index].id) {
@@ -891,27 +1116,53 @@ final class HolyRestoreEngine: ObservableObject {
         }
     }
 
-    /// Resolves an ambiguous row to the candidate the user picked. The
-    /// uniqueness law holds here too: a conversation id another row already
-    /// carries (two ambiguous rows can list the same unclaimed candidate)
-    /// can never be picked into a duplicate.
-    func pickCandidate(rowID: UUID, candidateID: String) {
-        guard let row = rows.first(where: { $0.id == rowID }),
-              case let .ambiguous(candidates) = row.state,
-              candidates.contains(where: { $0.id == candidateID }),
-              HolyRestoreCommandBuilder.isSafeProviderSessionID(candidateID),
-              !rows.contains(where: {
-                  $0.id != rowID && $0.state == .exactResume(providerSessionID: candidateID)
-              }) else {
-            return
+    func availableCandidates(rowID: UUID) -> [HolyRestoreResolveCandidate] {
+        guard let row = rows.first(where: { $0.id == rowID }) else { return [] }
+        let candidates: [HolyRestoreResolveCandidate]
+        if case let .ambiguous(matches) = row.state {
+            candidates = matches
+        } else {
+            candidates = row.historyCandidates
         }
-        updateRow(rowID) { $0.state = .exactResume(providerSessionID: candidateID) }
-        assertUniqueExactAssignments()
+        return candidates.filter { !conversationIsClaimed($0.id, excluding: row) }
     }
 
-    /// Rows a restore pass skipped because they were not actionable
-    /// (blocked, ambiguous, conflicted, wrong host). Without this count a
-    /// sheet full of blocked rows makes the restore buttons silent no-ops.
+    private func conversationIsClaimed(_ id: String, excluding row: HolyRestoreRow) -> Bool {
+        if adapter.rosterOwnsConversation(id, spec: row.plannedLaunchSpec) { return true }
+        return rows.contains { other in
+            guard other.id != row.id,
+                  conversationKey(id, spec: other.plannedLaunchSpec) == conversationKey(id, spec: row.plannedLaunchSpec) else { return false }
+            return other.state == .exactResume(providerSessionID: id)
+                || other.selectedCandidateIDs.contains(id)
+                || other.archived.record.effectiveHarnessSessionID == id
+        }
+    }
+
+    /// Validates the complete choice atomically. Picking never launches anything.
+    @discardableResult
+    func pickCandidates(rowID: UUID, candidateIDs: [String]) -> Bool {
+        guard !isRestoring, !isPreflighting,
+              let row = rows.first(where: { $0.id == rowID }),
+              row.phase == .ready,
+              let primary = candidateIDs.first,
+              Set(candidateIDs).count == candidateIDs.count else { return false }
+        let candidates = availableCandidates(rowID: rowID)
+        guard candidateIDs.allSatisfy({ id in
+            candidates.contains { $0.id == id }
+                && HolyRestoreCommandBuilder.resumeArguments(runtime: row.plannedLaunchSpec.runtime, providerSessionID: id) != nil
+        }) else { return false }
+        updateRow(rowID) {
+            if case let .ambiguous(matches) = row.state { $0.historyCandidates = matches }
+            $0.selectedCandidateIDs = candidateIDs
+            $0.state = .exactResume(providerSessionID: primary)
+            $0.route = .selectedHistory
+            $0.isSelected = true
+        }
+        assertUniqueExactAssignments()
+        return true
+    }
+
+    /// Rows a restore pass skipped because they still require user input or a path fix.
     @Published private(set) var lastRestoreSkippedCount = 0
 
     private func restore(
@@ -928,35 +1179,50 @@ final class HolyRestoreEngine: ObservableObject {
 
         lastRestoreSkippedCount = rowIDs.reduce(into: 0) { count, rowID in
             guard let row = rows.first(where: { $0.id == rowID }) else { return }
-            if !row.state.isActionable { count += 1 }
+            if case .ambiguous = row.state {
+                count += 1
+            } else if !row.state.isActionable {
+                count += 1
+            }
         }
 
         let startedAt = Date()
+        let runID = UUID()
         await runBounded(rowIDs: rowIDs) { [weak self] rowID in
             await self?.restoreOne(rowID: rowID, attach: attach)
+            await self?.launchSelectedSiblings(rowID: rowID)
         }
-        recordRun(startedAt: startedAt, trigger: trigger, attach: attach, rowIDs: rowIDs)
+        try? recordRun(id: runID, startedAt: startedAt, trigger: trigger, attach: attach, rowIDs: rowIDs)
     }
 
-    /// One durable receipt per pass: every requested row with its outcome,
-    /// handed to the store the moment the pass settles. Erik restored about
-    /// 38 sessions on 2026-09-26 and nothing recorded it.
+    /// One durable receipt per pass for the run history view.
     private func recordRun(
+        id: UUID,
         startedAt: Date,
         trigger: HolyRestoreRunRecord.Trigger,
         attach: Bool,
-        rowIDs: [UUID]
-    ) {
+        rowIDs: [UUID],
+        pending: Bool = false
+    ) throws {
         let results: [HolyRestoreRunRecord.RowResult] = rowIDs.compactMap { rowID in
             guard let row = rows.first(where: { $0.id == rowID }) else { return nil }
-            let outcome: HolyRestoreRunRecord.Outcome
+            var outcome: HolyRestoreRunRecord.Outcome
             switch row.phase {
             case let .restored(attached):
-                outcome = .restored(attached: attached)
+                outcome = .conversationResumed(attached: attached)
+            case let .existingAttached(attached):
+                outcome = .existingAttached(attached: attached)
+            case let .shellRecreated(attached):
+                outcome = .shellRecreated(attached: attached)
+            case let .unconfirmed(reason):
+                outcome = .unconfirmed(reason)
             case let .failed(reason):
                 outcome = .failed(reason)
             case .pending, .preflighting, .ready, .restoring:
-                outcome = .skipped(row.state.skipSummary)
+                outcome = pending ? .unconfirmed("Recovery request recorded.") : .skipped(row.state.skipSummary)
+            }
+            if let reason = row.siblingLaunchError {
+                outcome = .failed("Primary attached; \(row.launchedSiblings.count) sibling launches requested. \(reason)")
             }
             var providerSessionID: String?
             if case let .exactResume(id) = row.state {
@@ -966,15 +1232,19 @@ final class HolyRestoreEngine: ObservableObject {
                 archiveID: row.id,
                 sourceSessionID: row.archived.sourceSessionID,
                 title: row.archived.title,
-                runtime: row.plannedLaunchSpec.runtime.rawValue,
+                runtime: row.archived.record.launchSpec.runtime.rawValue,
                 workingDirectory: row.workingDirectoryResolution.path,
                 providerSessionID: providerSessionID,
-                outcome: outcome
+                outcome: outcome,
+                route: row.route,
+                executionHost: HolyRestoreAttempt.host(row.plannedLaunchSpec),
+                attempt: row.plannedLaunchSpec.restoreAttempt
             )
         }
         guard !results.isEmpty else { return }
 
         let record = HolyRestoreRunRecord(
+            id: id,
             startedAt: startedAt,
             finishedAt: Date(),
             trigger: trigger,
@@ -984,197 +1254,238 @@ final class HolyRestoreEngine: ObservableObject {
         Self.logger.error(
             "restore: run \(trigger.rawValue, privacy: .public) requested=\(record.requestedCount) restored=\(record.restoredCount) failed=\(record.failedCount) skipped=\(record.skippedCount)"
         )
-        adapter.recordRestoreRun(record)
+        try adapter.recordRestoreRun(record)
     }
 
     private func restoreOne(rowID: UUID, attach: Bool) async {
         guard let row = rows.first(where: { $0.id == rowID }) else { return }
-
-        switch row.state {
-        case .ambiguous, .conflict, .blocked, .wrongHost:
-            Self.logger.error(
-                "restore: skipped '\(row.archived.title, privacy: .public)' state=\(String(describing: row.state), privacy: .public)"
-            )
+        switch row.phase {
+        case .restored(attached: true), .existingAttached(attached: true), .shellRecreated(attached: true):
             return
-        case .alreadyRestored:
-            adopt(rowID: rowID, attach: attach)
-        case let .exactResume(providerSessionID):
-            await restoreExact(rowID: rowID, providerSessionID: providerSessionID, attach: attach)
-        case .shellOnly:
-            await recreate(rowID: rowID, demoteToShell: false, attach: attach)
-        case .missingHistory:
-            await recreate(rowID: rowID, demoteToShell: true, attach: attach)
-        }
-    }
-
-    private func restoreExact(rowID: UUID, providerSessionID: String, attach: Bool) async {
-        guard let row = rows.first(where: { $0.id == rowID }) else { return }
-        updateRow(rowID) { $0.phase = .restoring }
-
-        // Re-run the same layered discovery preflight ran — one function, so
-        // the check and the runtime cannot disagree. Only a hit on the tmux
-        // server's own PATH earns a bare name; anything found elsewhere is
-        // pinned absolute, because the pane's PATH may not carry that
-        // directory. A miss here after preflight passed is a race; the bare
-        // name keeps the failure visible in the pane instead of inventing a
-        // block.
-        let discovery = await discoverExecutable(
-            row.plannedLaunchSpec.runtime.rawValue,
-            spec: row.plannedLaunchSpec
-        )
-        // Candidate resume commands are evidence for the human-facing
-        // archive, never executable shell source. Re-render the invocation
-        // from the validated runtime and provider id so an indexed command
-        // cannot smuggle shell syntax into a restored tmux pane.
-        let resumeCommand = HolyRestoreCommandBuilder.renderedResumeCommand(
-            runtime: row.plannedLaunchSpec.runtime,
-            providerSessionID: providerSessionID,
-            executablePath: discovery.pinnedArgvPath
-        )
-        guard let resumeCommand else {
-            updateRow(rowID) {
-                $0.phase = .failed("No exact resume command exists for this runtime and id.")
-            }
-            return
-        }
-
-        var spec = row.plannedLaunchSpec
-        spec.command = resumeCommand
-        // The restored record carries its conversation identity from the
-        // first moment, before any hook fires — the next crash restores by
-        // id even if this pane never publishes another envelope.
-        spec.providerSessionID = providerSessionID
-        spec.initialInput = nil
-        if let workingDirectory = workingDirectoryResolution(for: row).path {
-            spec.workingDirectory = workingDirectory
-        }
-
-        guard await createIfAbsent(rowID: rowID, spec: spec) else { return }
-
-        // No post-restore re-resolve: the identity guarantee is the argv.
-        // We launched `--resume <exact id>` as an argument array; a provider
-        // that accepted it resumed that conversation, and `--resume` forks a
-        // NEW session file, so re-resolving near "now" would contradict even
-        // a perfectly correct restore.
-        adopt(rowID: rowID, attach: attach)
-    }
-
-    private func recreate(rowID: UUID, demoteToShell: Bool, attach: Bool) async {
-        guard let row = rows.first(where: { $0.id == rowID }) else { return }
-        updateRow(rowID) { $0.phase = .restoring }
-
-        var spec = row.plannedLaunchSpec
-        if demoteToShell {
-            // No history means no honest provider relaunch: replaying
-            // `claude` would open a fresh conversation while the row claims
-            // restore. Recreate a labeled shell in the cwd instead. The
-            // stored conversation id goes with it — a shell runs nothing.
-            spec.runtime = .shell
-            spec.command = nil
-            spec.providerSessionID = nil
-        }
-        spec.initialInput = nil
-        if let workingDirectory = workingDirectoryResolution(for: row).path {
-            spec.workingDirectory = workingDirectory
-        }
-
-        guard await createIfAbsent(rowID: rowID, spec: spec) else { return }
-        adopt(rowID: rowID, attach: attach)
-    }
-
-    /// Creates the exact identity unless it is already live (idempotency:
-    /// retries adopt, never duplicate), then proves the session exists by
-    /// inventory before reporting success.
-    private func createIfAbsent(rowID: UUID, spec: HolySessionLaunchSpec) async -> Bool {
-        guard let identity = HolyTmuxLiveIdentity(exactLaunchSpec: spec) else {
-            updateRow(rowID) {
-                $0.phase = .failed("The restored session has no complete tmux identity.")
-            }
-            return false
-        }
-
-        adapter.persistPlannedLaunchSpec(archiveID: rowID, launchSpec: spec)
-        updateRow(rowID) { $0.plannedLaunchSpec = spec }
-
-        switch await tmux.liveness(for: identity) {
-        case .present:
-            return true
-        case let .undetermined(failure):
-            updateRow(rowID) { $0.phase = .failed(failure.message) }
-            return false
-        case .absent:
+        default:
             break
         }
-
-        if let createFailure = await tmux.createDetached(for: spec) {
-            Self.logger.error(
-                "restore: createDetached failed for \(identity.sessionName, privacy: .public): \(createFailure, privacy: .public)"
-            )
-            updateRow(rowID) { $0.phase = .failed(createFailure) }
-            return false
+        if row.plannedLaunchSpec.restoreAttempt?.route == .rekey {
+            await confirmRekey(rowID: rowID, attach: attach)
+            return
         }
-
-        switch await tmux.liveness(for: identity) {
-        case .present:
-            return true
-        case .absent:
-            updateRow(rowID) {
-                $0.phase = .failed("tmux did not report the restored session after creation.")
+        switch row.state {
+        case .ambiguous, .conflict, .blocked, .wrongHost, .missingHistory, .rekeyRequired:
+            return
+        case .alreadyRestored:
+            let target = await tmux.target(for: row.plannedLaunchSpec)
+            if target.liveness == .present {
+                guard !refuseMismatchedTarget(target, row: row, expected: row.archived.record.effectiveHarnessSessionID) else { return }
+                if let identity = target.identity {
+                    updateRow(rowID) { $0.plannedLaunchSpec.tmux?.observedIdentity = identity }
+                }
+                updateRow(rowID) { $0.route = .existingTarget }
+                adopt(rowID: rowID, attach: attach, outcome: .existingTarget)
+            } else {
+                let providerID = row.plannedLaunchSpec.runtime == .shell
+                    ? nil
+                    : row.archived.record.effectiveHarnessSessionID
+                await startRecovery(rowID: rowID, providerSessionID: providerID, attach: attach)
             }
-            return false
-        case let .undetermined(failure):
-            updateRow(rowID) { $0.phase = .failed(failure.message) }
-            return false
+        case let .exactResume(providerSessionID):
+            await startRecovery(rowID: rowID, providerSessionID: providerSessionID, attach: attach)
+        case .shellOnly:
+            await startRecovery(rowID: rowID, providerSessionID: nil, attach: attach)
         }
     }
 
-    private func adopt(rowID: UUID, attach: Bool) {
-        guard let row = rows.first(where: { $0.id == rowID }) else { return }
-        // A roster session with this Holy UUID means adoption already
-        // happened (the archive row is retired); re-adopting would fail.
-        if adapter.rosterOwnsSession(withHolyID: row.archived.sourceSessionID) {
-            updateRow(rowID) { $0.phase = .restored(attached: true) }
-            return
+    private func launchSelectedSiblings(rowID: UUID) async {
+        guard let row = rows.first(where: { $0.id == rowID }),
+              row.phase == .restored(attached: true) || row.phase == .existingAttached(attached: true) else { return }
+        updateRow(rowID) { $0.siblingLaunchError = nil }
+        for candidateID in row.selectedCandidateIDs.dropFirst() {
+            guard rows.first(where: { $0.id == rowID })?.launchedSiblings[candidateID] == nil else { continue }
+            do {
+                let resolution = try await checkedWorkingDirectory(for: row)
+                guard let directory = resolution.path else { throw SiblingLaunchFailure(reason: resolution.missingReason) }
+                let executable = await discoverExecutable(row.plannedLaunchSpec.runtime.executableName, spec: row.plannedLaunchSpec)
+                guard executable.isFound,
+                      let spec = HolyRestoreCommandBuilder.siblingLaunchSpec(
+                          primary: row.plannedLaunchSpec, providerSessionID: candidateID,
+                          workingDirectory: directory, executablePath: executable.pinnedArgvPath
+                      ) else { throw SiblingLaunchFailure(reason: "The execution host cannot run the sibling resume command.") }
+                // Recheck after async preflight, immediately before the normal launch path.
+                guard !conversationIsClaimed(candidateID, excluding: row) else {
+                    throw SiblingLaunchFailure(reason: "Conversation \(candidateID) is already claimed by another session.")
+                }
+                guard let sessionID = adapter.launchSibling(spec) else {
+                    throw SiblingLaunchFailure(reason: "Could not create sibling \(candidateID). Retry to launch remaining choices.")
+                }
+                updateRow(rowID) { $0.launchedSiblings[candidateID] = sessionID }
+            } catch {
+                updateRow(rowID) { $0.siblingLaunchError = error.localizedDescription; $0.isSelected = true }
+                return
+            }
         }
-        guard attach else {
-            updateRow(rowID) { $0.phase = .restored(attached: false) }
-            return
-        }
+        updateRow(rowID) { $0.isSelected = false }
+    }
 
-        var attachSpec = row.plannedLaunchSpec
-        attachSpec.tmux?.createIfMissing = false
-        let attached = adapter.attachRestoredArchive(
-            archiveID: rowID,
-            launchSpec: attachSpec
-        )
+    private struct SiblingLaunchFailure: LocalizedError {
+        let reason: String
+        var errorDescription: String? { reason }
+    }
+
+    /// Explicit per-row choice when conversation history is absent.
+    func recreateShell(rowID: UUID) async {
+        guard let row = rows.first(where: { $0.id == rowID }),
+              row.state == .missingHistory else { return }
         updateRow(rowID) {
-            $0.phase = attached
-                ? .restored(attached: true)
-                : .failed("The restored tmux session is live but could not be adopted into the roster.")
+            $0.route = .shellRecreation
+            $0.state = .shellOnly
+            $0.plannedLaunchSpec.restoreAttempt = nil
+            $0.plannedLaunchSpec.runtime = .shell
+            $0.plannedLaunchSpec.command = nil
+            $0.plannedLaunchSpec.providerSessionID = nil
+        }
+        await restore(rowIDs: [rowID], attach: true, trigger: .restoreSelected)
+    }
+
+    private func startRecovery(rowID: UUID, providerSessionID: String?, attach: Bool) async {
+        guard let row = rows.first(where: { $0.id == rowID }) else { return }
+        updateRow(rowID) { $0.phase = .restoring }
+        var spec = row.plannedLaunchSpec
+        spec.restoreAttempt = nil
+        do {
+            let resolution = try await checkedWorkingDirectory(for: row)
+            guard let directory = resolution.path else {
+                updateRow(rowID) { $0.phase = .failed(resolution.missingReason) }
+                return
+            }
+            spec.workingDirectory = directory
+            updateRow(rowID) { $0.workingDirectoryResolution = resolution }
+            if let providerSessionID {
+                let executable = await discoverExecutable(spec.runtime.executableName, spec: spec)
+                guard executable.isFound,
+                      let command = HolyRestoreCommandBuilder.renderedResumeCommand(
+                          runtime: spec.runtime,
+                          providerSessionID: providerSessionID,
+                          executablePath: executable.pinnedArgvPath
+                      ) else {
+                    updateRow(rowID) { $0.phase = .failed("The execution host cannot run the requested native resume command.") }
+                    return
+                }
+                spec.command = command
+            }
+            spec.providerSessionID = providerSessionID
+            spec.initialInput = nil
+
+            let target = await tmux.target(for: spec)
+            switch target.liveness {
+            case .present:
+                guard !refuseMismatchedTarget(target, row: row, expected: providerSessionID) else { return }
+                if let identity = target.identity { spec.tmux?.observedIdentity = identity }
+                updateRow(rowID) { $0.plannedLaunchSpec = spec; $0.route = .existingTarget }
+                adopt(rowID: rowID, attach: attach, outcome: .existingTarget)
+                return
+            case let .undetermined(failure):
+                updateRow(rowID) { $0.phase = .failed(failure.message) }
+                return
+            case .absent:
+                break
+            case nil:
+                updateRow(rowID) { $0.phase = .failed("The recovery target has no complete tmux identity.") }
+                return
+            }
+
+            let route: HolyRestoreAttempt.Route = spec.runtime == .shell ? .shellRecreation : row.route
+            if route == .selectedHistory, let providerSessionID,
+               conversationIsClaimed(providerSessionID, excluding: row) {
+                updateRow(rowID) { $0.phase = .failed("The selected conversation is now claimed by another session.") }
+                return
+            }
+            spec.tmux?.observedIdentity = nil
+            if spec.transport.isRemote {
+                spec.tmux?.pendingCreateID = UUID()
+                try persistRecoverySpec(rowID: rowID, spec: spec)
+                let record = HolySessionRecord(
+                    id: row.archived.sourceSessionID,
+                    launchSpec: spec,
+                    harnessSessionID: providerSessionID ?? row.archived.record.harnessSessionID,
+                    lastObservedWorkingDirectory: directory
+                )
+                switch await tmux.createRecovery(record) {
+                case let .unconfirmed(reason):
+                    updateRow(rowID) { $0.phase = .failed(reason) }
+                    return
+                case let .created(identity):
+                    spec.tmux?.observedIdentity = identity
+                    spec.tmux?.pendingCreateID = nil
+                    updateRow(rowID) { $0.plannedLaunchSpec = spec }
+                    adopt(rowID: rowID, attach: attach, outcome: route)
+                }
+            } else {
+                spec.tmux?.pendingCreateID = nil
+                updateRow(rowID) { $0.plannedLaunchSpec = spec }
+                if let failureReason = await tmux.createDetached(for: spec) {
+                    updateRow(rowID) { $0.phase = .failed(failureReason) }
+                    return
+                }
+                adopt(rowID: rowID, attach: attach, outcome: route)
+            }
+        } catch {
+            updateRow(rowID) { $0.phase = .failed(error.localizedDescription) }
+        }
+    }
+
+    private func persistRecoverySpec(rowID: UUID, spec: HolySessionLaunchSpec) throws {
+        try adapter.persistRecoveryLaunchSpec(archiveID: rowID, launchSpec: spec)
+        updateRow(rowID) { $0.plannedLaunchSpec = spec }
+    }
+
+    private func adopt(rowID: UUID, attach: Bool, outcome: HolyRestoreAttempt.Route) {
+        guard let row = rows.first(where: { $0.id == rowID }) else { return }
+        var attached = adapter.rosterOwnsSession(withHolyID: row.archived.sourceSessionID)
+        if attach && !attached {
+            var spec = row.plannedLaunchSpec
+            spec.restoreAttempt = nil
+            spec.tmux?.createIfMissing = false
+            spec.tmux?.pendingCreateID = nil
+            attached = adapter.attachRestoredArchive(archiveID: rowID, launchSpec: spec)
+            guard attached else {
+                updateRow(rowID) { $0.phase = .failed("The target could not be attached to the roster.") }
+                return
+            }
+        }
+        updateRow(rowID) {
+            if attached { $0.isSelected = false }
+            switch outcome {
+            case .existingTarget: $0.phase = .existingAttached(attached: attached)
+            case .shellRecreation: $0.phase = .shellRecreated(attached: attached)
+            case .savedIdentity, .selectedHistory, .rekey: $0.phase = .restored(attached: attached)
+            }
         }
     }
 
     // MARK: - Helpers
 
-    /// Every directory the row recorded, evidence order, existence checked
-    /// against the live filesystem: the pane's last observed directory, the
-    /// launch directory, the git worktree, the repository root, and — only
-    /// when all of those are gone — the parent of a recorded path. Restore
-    /// runs in the first that exists; the row names the source.
+    /// Prefer the observed project. Older paths remain provenance; a missing
+    /// recorded project never authorizes an automatic umbrella-directory fallback.
     static func workingDirectoryResolution(
         archived: HolyArchivedSession,
         plannedLaunchSpec: HolySessionLaunchSpec,
         directoryExists: (String) -> Bool
     ) -> HolyRestoreWorkingDirectoryResolution {
         HolyRestoreWorkingDirectoryResolution.resolve(
-            lastKnownWorkingDirectory: archived.lastKnownWorkingDirectory,
+            lastKnownWorkingDirectory: archived.lastKnownWorkingDirectory ?? archived.record.lastObservedWorkingDirectory,
             launchWorkingDirectory: plannedLaunchSpec.workingDirectory
                 ?? archived.record.launchSpec.workingDirectory,
             gitWorktreePath: archived.gitSnapshot?.worktreePath,
             repositoryRoot: plannedLaunchSpec.workspace?.repositoryRoot
                 ?? archived.gitSnapshot?.repositoryRoot,
-            directoryExists: directoryExists
+            directoryExists: plannedLaunchSpec.transport.isRemote ? { _ in false } : directoryExists
         )
+    }
+
+    private func checkedWorkingDirectory(for row: HolyRestoreRow) async throws -> HolyRestoreWorkingDirectoryResolution {
+        let recorded = workingDirectoryResolution(for: row)
+        guard row.plannedLaunchSpec.transport.isRemote, let first = recorded.candidates.first else { return recorded }
+        let exists = try await environment.directoryExists(first.path, on: row.plannedLaunchSpec)
+        return .init(candidates: [.init(path: first.path, source: first.source, exists: exists)] + recorded.candidates.dropFirst())
     }
 
     private func workingDirectoryResolution(for row: HolyRestoreRow) -> HolyRestoreWorkingDirectoryResolution {
@@ -1219,9 +1530,14 @@ final class HolyRestoreEngine: ObservableObject {
 /// detached-create script. Never synthesizes identity, never attaches.
 struct HolyRestoreTmuxService: HolyRestoreTmuxControlling {
     static let createTimeout: TimeInterval = 20
+    var isolation: HolyRestoreTestIsolation?
 
     func liveness(for identity: HolyTmuxLiveIdentity) async -> HolyTmuxLiveness {
-        Self.restoreLiveness(
+        if let reason = HolyRestoreTestIsolation.refusal(isolation, socket: identity.socketName, session: identity.sessionName) {
+            return .undetermined(.init(stage: .probe, socketName: identity.socketName, target: identity.sessionName,
+                stderr: reason, underlyingDescription: nil))
+        }
+        return Self.restoreLiveness(
             await HolyTmuxLifecycleService.verifyLiveIdentity(identity),
             identity: identity
         )
@@ -1245,10 +1561,23 @@ struct HolyRestoreTmuxService: HolyRestoreTmuxControlling {
     }
 
     func serverGlobalPath(socketName: String?) async -> String? {
-        await HolyTmuxServerEnvironment.globalPath(socketName: socketName)
+        if HolyRestoreTestIsolation.isTesting {
+            guard let isolation,
+                  isolation.refusal(socket: socketName, session: isolation.sessionNames.first) == nil else { return nil }
+        }
+        return await HolyTmuxServerEnvironment.globalPath(socketName: socketName)
     }
 
     func createDetached(for launchSpec: HolySessionLaunchSpec) async -> String? {
+        if let reason = HolyRestoreTestIsolation.refusal(isolation,
+            socket: launchSpec.tmux?.socketName, session: launchSpec.tmux?.sessionName) { return reason }
+        if launchSpec.runtime == .antigravity {
+            do {
+                try await HolyAntigravityLaunch.requireReady(command: launchSpec.command ?? "",
+                    directory: launchSpec.workingDirectory ?? "", remoteHost: launchSpec.transport.isRemote ? launchSpec.transport.normalized.sshDestination : nil,
+                    environment: launchSpec.environment, socketName: launchSpec.tmux?.socketName)
+            } catch { return error.localizedDescription }
+        }
         guard let command = HolyTmuxCommandBuilder.detachedCreateCommand(for: launchSpec) else {
             return "The session has no complete local tmux identity to create."
         }

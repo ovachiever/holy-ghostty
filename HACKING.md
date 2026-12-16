@@ -1,3 +1,4 @@
+<!-- hygiene-allow-file: private-network-ip -- upstream Ghostty QEMU libvirt default bridge example -->
 # Developing Ghostty
 
 This document describes the technical details behind Ghostty's development.
@@ -17,7 +18,7 @@ cd ghostty
 > Ghostty may require [extra dependencies](#extra-dependencies)
 > when building from a Git checkout compared to a source tarball.
 > Tip versions may also require a different version of Zig or other toolchains
-> (e.g. the Xcode SDK on macOS) compared to stable versions — make sure to
+> (e.g. the Xcode SDK on macOS) compared to stable versions; make sure to
 > follow the steps closely!
 
 When you're developing Ghostty, it's very likely that you will want to build a
@@ -38,17 +39,17 @@ here:
 
 ## Extra Dependencies
 
+### Linux
+
 Building Ghostty from a Git checkout on Linux requires some additional
 dependencies:
 
 - `blueprint-compiler` (version 0.16.0 or newer)
 
-macOS users don't require any additional dependencies.
-
-## Xcode Version and SDKs
+### macOS
 
 Building the Ghostty macOS app requires that Xcode, the macOS SDK,
-the iOS SDK, and Metal Toolchain are all installed.
+and Metal Toolchain are all installed.
 
 A common issue is that the incorrect version of Xcode is either
 installed or selected. Use the `xcode-select` command to

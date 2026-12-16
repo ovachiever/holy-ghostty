@@ -29,9 +29,9 @@ enum HolyArchiveDatabaseError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .unsupportedSchemaVersion(found, supported):
-            return "Archive database schema version \(found) is newer than this build supports (\(supported))."
+            return "Library database schema version \(found) is newer than this build supports (\(supported))."
         case let .legacyForeignKeyViolations(count):
-            return "Legacy Archive migration left \(count) foreign-key violation(s); migration remains incomplete."
+            return "Legacy Library migration left \(count) foreign-key violation(s); migration remains incomplete."
         }
     }
 }

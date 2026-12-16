@@ -8,6 +8,45 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct HolyWorkspaceClearLifecycleTests {
+    @Test func clearReadoptAndDeleteRetainOnlyOwnedAttentionMetadata() throws {
+        var savedSnapshot: HolyWorkspaceSnapshot?
+        let fixture = try HolyHostsStoreFixture(saveWorkspace: { snapshot, _, _, _ in
+            savedSnapshot = snapshot
+        })
+        defer { fixture.close() }
+        var spec = HolySessionLaunchSpec.interactiveShell(title: "Attention round trip")
+        spec.command = "/bin/sleep 60"
+        spec.workingDirectory = fixture.directory.path
+        spec.tmux = .init(socketName: fixture.socket, sessionName: "attention", createIfMissing: false)
+        let session = try #require(fixture.store.createSession(with: spec))
+        let seen = Date(timeIntervalSince1970: 2_000_000_000)
+        let metadata = HolySessionAttentionMetadata(
+            sessionID: session.id, lastSeenAt: seen,
+            lastAgentFinishedAt: seen.addingTimeInterval(10),
+            seenTrackingVersion: HolySessionAttentionMetadata.currentSeenTrackingVersion,
+            lastUsedAt: seen.addingTimeInterval(-60),
+            notificationTrackingVersion: HolySessionAttentionMetadata.currentNotificationTrackingVersion,
+            notificationTrackingStartedAt: seen,
+            lastNotifiedAuthoritativeEventID: "previous-notification", updatedAt: seen
+        )
+        fixture.store.applySessionStoreStateForTesting(.init(
+            sessions: [session], savedTemplates: [], archivedSessions: [],
+            selectedSessionID: nil, selectedArchivedSessionID: nil,
+            attentionMetadata: [metadata]
+        ))
+        fixture.store.detachAllSessions()
+        #expect(fixture.store.attentionMetadataBySessionID[session.id] == metadata)
+        #expect(savedSnapshot?.attentionMetadata == [metadata])
+        let archive = try #require(fixture.store.archivedSessions.first)
+        #expect(fixture.store.attachRestoredArchivedSession(archiveID: archive.id, launchSpec: spec))
+        #expect(fixture.store.sessions.first?.id == session.id)
+        #expect(fixture.store.attentionMetadataBySessionID[session.id] == metadata)
+        fixture.store.detachAllSessions()
+        fixture.store.deleteArchives(withIDs: fixture.store.archivedSessions.map(\.id))
+        #expect(fixture.store.attentionMetadataBySessionID.isEmpty)
+        #expect(savedSnapshot?.attentionMetadata.isEmpty == true)
+    }
+
     @Test func queuedMouseShapeAfterViewReleaseDoesNotDereferenceFreedView() async throws {
         let config = try TemporaryConfig("command = /bin/sleep 60\nshell-integration = none\nwindow-vsync = false\n")
         let ghostty = Ghostty.App(configPath: config.temporaryFile.path)
@@ -119,5 +158,50 @@ struct HolyWorkspaceClearLifecycleTests {
         store.detachAllSessions()
         for _ in 0..<10 { await Task.yield() }
         withExtendedLifetime(ghostty) {}
+    }
+
+    @Test func tmuxEnforcementAndSilentQuitLifecycle() throws {
+        #expect(!AppDelegate.shouldConfirmQuit(isHolyBundle: true, ghosttyNeedsConfirm: true))
+        #expect(AppDelegate.shouldConfirmQuit(isHolyBundle: false, ghosttyNeedsConfirm: true))
+        #expect(!AppDelegate.shouldConfirmQuit(isHolyBundle: false, ghosttyNeedsConfirm: false))
+
+        let draft = HolySessionDraft()
+        #expect(draft.useTmuxBacking)
+        #expect(draft.launchSpec.tmux != nil)
+
+        let firstRealized = HolyTmuxCommandBuilder.realizedLaunchSpec(.interactiveTmuxShell(title: "Shell"))
+        let secondRealized = HolyTmuxCommandBuilder.realizedLaunchSpec(firstRealized)
+        #expect(firstRealized.tmux != nil)
+        #expect(secondRealized.tmux == firstRealized.tmux)
+
+        let spawnURL = try #require(URL(string: "holy-ghostty://spawn?runtime=shell"))
+        #expect(HolyAutomationURLParser.launchSpec(from: spawnURL)?.tmux != nil)
+
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let archiveURL = fixture.directory.appendingPathComponent("close.sqlite3")
+        let controller = HolyWorkspaceWindowController(
+            ghostty: fixture.host.ghostty,
+            seedDefaultSession: false,
+            workspaceStore: fixture.store,
+            archiveDatabaseURL: archiveURL
+        )
+        let window = try #require(controller.window)
+        window.orderFront(nil)
+        var cloneConfig = Ghostty.SurfaceConfiguration()
+        cloneConfig.workingDirectory = fixture.directory.path
+        let cloned = try #require(fixture.store.createSession(from: cloneConfig))
+        #expect(cloned.record.launchSpec.tmux != nil)
+        #expect(fixture.store.sessions.count == 1)
+
+        fixture.store.splitPaneRight(cloning: cloneConfig, from: cloned.id)
+        #expect(fixture.store.sessions.count == 2)
+        #expect(fixture.store.sessions.allSatisfy { $0.record.launchSpec.tmux != nil })
+
+        let closeButton = try #require(window.standardWindowButton(.closeButton))
+        window.performClose(closeButton)
+        #expect(!window.isVisible)
+        #expect(fixture.store.sessions.count == 2)
+        #expect(HolyWorkspaceWindowController.all.isEmpty)
     }
 }

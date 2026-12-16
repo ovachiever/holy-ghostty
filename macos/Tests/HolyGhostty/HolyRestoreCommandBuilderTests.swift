@@ -4,10 +4,46 @@ import Testing
 
 // The one non-negotiable of crash restore: Claude resumes with exact
 // `--resume <id>`, Codex with exact `resume <id>`, OpenCode with exact
-// `--session <id>` — as argument arrays. Never `--last`, never `--continue`,
+// `--standalone --session <id>` — as argument arrays. Never `--last`, never `--continue`,
 // never a picker, never an id smuggled through shell interpolation.
 struct HolyRestoreCommandBuilderTests {
     private let claudeID = "ae3d63af-e0b6-40b2-8dfa-cbc64d2e456c"
+
+    @Test(arguments: [HolySessionRuntime.claude, .codex, .opencode, .antigravity, .shoggoth])
+    func siblingKeepsExecutionContextWithoutInheritingArchiveIdentity(runtime: HolySessionRuntime) throws {
+        var primary = HolySessionLaunchSpec.interactiveTmuxShell(title: "Human title")
+        primary.runtime = runtime
+        primary.note = "Human note"
+        primary.isFocused = true
+        primary.isLead = true
+        primary.initialInput = "Do not replay"
+        primary.rosterOrder = 3
+        primary.tmux = .init(socketName: "custom", sessionName: "original", createIfMissing: false)
+        primary.environment = ["PROJECT_SETTING": "value"]
+        let sibling = try #require(HolyRestoreCommandBuilder.siblingLaunchSpec(
+            primary: primary, providerSessionID: claudeID, workingDirectory: "/project",
+            executablePath: "/tools/provider"
+        ))
+        #expect(sibling.runtime == runtime && sibling.transport == primary.transport)
+        #expect(sibling.command == HolyRestoreCommandBuilder.renderedResumeCommand(
+            runtime: runtime, providerSessionID: claudeID, executablePath: "/tools/provider"))
+        #expect(sibling.workingDirectory == "/project")
+        #expect(sibling.environment == primary.environment)
+        #expect(sibling.providerSessionID == claudeID)
+        #expect(sibling.tmux?.socketName == "custom" && sibling.tmux?.sessionName == nil)
+        #expect(sibling.tmux?.createIfMissing == true)
+        #expect(sibling.title != primary.title)
+        #expect(sibling.note == nil && sibling.isFocused == nil && sibling.isLead == nil)
+        #expect(sibling.rosterOrder == nil && sibling.initialInput == nil)
+        #expect(sibling.restoreAttempt == nil && sibling.recoveryIdentity == nil)
+    }
+
+    @Test func shoggothRestoresOnlyTheExactConversationWithPinnedExecutable() {
+        #expect(HolyRestoreCommandBuilder.resumeArguments(runtime: .shoggoth, providerSessionID: claudeID)
+                == ["holy-shoggoth", "--session", claudeID])
+        #expect(HolyRestoreCommandBuilder.resumeArguments(runtime: .shoggoth, providerSessionID: claudeID,
+            executablePath: "/app/holy-shoggoth.py") == ["/app/holy-shoggoth.py", "--session", claudeID])
+    }
 
     // MARK: - Per-runtime argument arrays
 
@@ -44,11 +80,11 @@ struct HolyRestoreCommandBuilderTests {
         #expect(HolyRestoreCommandBuilder.resumeArguments(runtime: .claude, providerSessionID: "0198c5c1-a2b3")?.contains("--config") == false)
     }
 
-    @Test func opencodeResumesWithExactSessionFlag() {
+    @Test func opencodeResumesExactSessionInThePanesOwnProcess() {
         #expect(HolyRestoreCommandBuilder.resumeArguments(
             runtime: .opencode,
             providerSessionID: "ses_4f2"
-        ) == ["opencode", "--session", "ses_4f2"])
+        ) == ["opencode", "--standalone", "--session", "ses_4f2"])
     }
 
     @Test func shellRuntimeHasNoResumeCommand() {
@@ -114,7 +150,7 @@ struct HolyRestoreCommandBuilderTests {
             runtime: .opencode,
             providerSessionID: "ses_4f2",
             executablePath: "/Users/u/.opencode/bin/opencode"
-        ) == ["/Users/u/.opencode/bin/opencode", "--session", "ses_4f2"])
+        ) == ["/Users/u/.opencode/bin/opencode", "--standalone", "--session", "ses_4f2"])
         #expect(HolyRestoreCommandBuilder.resumeArguments(
             runtime: .claude,
             providerSessionID: claudeID,

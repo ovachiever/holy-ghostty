@@ -380,29 +380,15 @@ struct HolyArchiveRestoreRefreshTests {
     @Test func openCodeProviderNarrowsDiscoveryByDirectoryAndReadsOneRowForModificationDate() throws {
         let root = try Self.temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let storage = root.appendingPathComponent(".local/share/opencode", isDirectory: true)
-        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-        do {
-            let database = try HolyDatabase.open(at: storage.appendingPathComponent("opencode.db"))
-            try database.execute(
-                "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, model TEXT, agent TEXT, time_created REAL, time_updated REAL);"
-            )
-            try database.execute(
-                "INSERT INTO session VALUES ('ses_a', NULL, '/repo/a', 'A', NULL, NULL, 1700000000000, 1700000060000);"
-            )
-            try database.execute(
-                "INSERT INTO session VALUES ('ses_b', NULL, '/repo/b', 'B', NULL, NULL, 1700000000000, 1700000120000);"
-            )
-        }
+        let store = try HolyOpenCodeStoreFixture(home: root)
+        try store.session("ses_a", directory: "/repo/a", title: "A")
+        try store.session("ses_b", directory: "/repo/b", title: "B", updated: 1_700_000_120_000)
         let provider = HolyOpenCodeArchiveProvider(homeDirectory: root)
         let narrowed = try #require(try provider.discoverSessionFiles(forProjectPath: "/repo/a"))
         #expect(narrowed.map { $0.deletingPathExtension().lastPathComponent } == ["ses_a"])
         #expect(try provider.discoverSessionFiles(forProjectPath: "/repo/none")?.isEmpty == true)
         let url = try #require(narrowed.first)
         #expect(try provider.modificationDate(for: url).timeIntervalSince1970 == 1_700_000_060)
-
-        let withoutDatabase = HolyOpenCodeArchiveProvider(homeDirectory: try Self.temporaryRoot())
-        #expect(try withoutDatabase.discoverSessionFiles(forProjectPath: "/repo/a") == nil)
     }
 
     // MARK: - Stable chunk identity
@@ -708,8 +694,8 @@ private final class ProviderThreadRecorder: @unchecked Sendable {
     }
 }
 
-/// A provider that, like Codex and OpenCode's legacy tree, cannot narrow
-/// discovery to a project, and counts every call the resolver makes.
+/// A provider that, like Codex, cannot narrow discovery to a project,
+/// and counts every call the resolver makes.
 private final class CountingCodexLikeProvider: HolyArchiveProviding, @unchecked Sendable {
     let harness = HolyArchiveHarness.codex
     let root: URL

@@ -81,6 +81,8 @@ struct HolyArchiveRestoreResolver: HolyRestoreBatchResolving, HolyRestoreResolvi
         case "claude", "claude-code": (.claudeCode, "claude")
         case "codex": (.codex, "codex")
         case "opencode": (.opencode, "opencode")
+        case "antigravity": (.antigravity, "antigravity")
+        case "shoggoth", "holy-shoggoth": (.shoggoth, "holy-shoggoth")
         default: nil
         }
         guard let (harness, runtime) = mapping else {

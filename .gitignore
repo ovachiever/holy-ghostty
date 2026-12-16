@@ -20,7 +20,7 @@ src/build/
 build-cmake/
 CMakeCache.txt
 CMakeFiles/
-/build.zig.zon.bak
+build.zig.zon.bak
 /result*
 /.nixos-test-history
 example/*.wasm
@@ -37,25 +37,13 @@ glad.zip
 vgcore.*
 GhosttyKit.xcframework.debug-backup/
 .claude/
-# Manna board travels with the repo (issue data only); volatile session
-# state stays local.
-/.manna/sessions.jsonl
 /.superpowers/
-/.manna/board.lock
-/.manna/drift.yaml
 /.local/
 
-# agent-do workflow: .manna and .handoff are durable state
-!.manna/
-.manna/*
-!.manna/issues.jsonl
-!.manna/sessions.jsonl
-!.manna/board.yaml
-!.manna/workflow.yaml
-!.manna/handoff-order.yaml
-!.manna/drift.yaml
-.manna/board.lock
-.manna/transactions/
-!.handoff/
-!.handoff/**
-!.manna/federation.yaml
+# Public repositories keep Manna board and handoff state local.
+/.manna/
+/.handoff/
+
+# Generated signed release images, checksums, and manifests
+/dist/
+/sprite_face_test*

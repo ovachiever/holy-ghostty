@@ -17,18 +17,18 @@ struct HolyInboxSourceTests {
       "count": 2,
       "items": [
         {
-          "author": "ctyrrell-versova",
+          "author": "alice-example",
           "comments": 1,
           "draft": true,
           "labels": [],
           "number": 19,
           "reasons": ["review_requested", "maintainer_unreviewed"],
-          "ref": "Versova-Intelligence-Division/versova-research#19",
-          "repo": "Versova-Intelligence-Division/versova-research",
+          "ref": "example-org/acme-research#19",
+          "repo": "example-org/acme-research",
           "state": "open",
           "title": "release: promote staging to main",
           "updated_at": "2026-08-03T20:42:21Z",
-          "url": "https://github.com/Versova-Intelligence-Division/versova-research/pull/19"
+          "url": "https://github.com/example-org/acme-research/pull/19"
         },
         {
           "author": "ovachiever",
@@ -37,12 +37,12 @@ struct HolyInboxSourceTests {
           "labels": ["enhancement"],
           "number": 88,
           "reasons": ["authored_open"],
-          "ref": "Versova-Intelligence-Division/vms.io#88",
-          "repo": "Versova-Intelligence-Division/vms.io",
+          "ref": "example-org/vms.io#88",
+          "repo": "example-org/vms.io",
           "state": "open",
           "title": "Campaign 06: connected automation",
           "updated_at": "2026-08-03T19:35:11Z",
-          "url": "https://github.com/Versova-Intelligence-Division/vms.io/pull/88"
+          "url": "https://github.com/example-org/vms.io/pull/88"
         }
       ],
       "sweep": {
@@ -65,17 +65,17 @@ struct HolyInboxSourceTests {
         #expect(payload.items.count == 2)
 
         let first = payload.items[0]
-        #expect(first.author == "ctyrrell-versova")
+        #expect(first.author == "alice-example")
         #expect(first.comments == 1)
         #expect(first.draft == true)
         #expect(first.labels.isEmpty)
         #expect(first.number == 19)
         #expect(first.reasons == ["review_requested", "maintainer_unreviewed"])
-        #expect(first.ref == "Versova-Intelligence-Division/versova-research#19")
-        #expect(first.repo == "Versova-Intelligence-Division/versova-research")
+        #expect(first.ref == "example-org/acme-research#19")
+        #expect(first.repo == "example-org/acme-research")
         #expect(first.state == "open")
         #expect(first.title == "release: promote staging to main")
-        #expect(first.url == "https://github.com/Versova-Intelligence-Division/versova-research/pull/19")
+        #expect(first.url == "https://github.com/example-org/acme-research/pull/19")
 
         let expectedDate = ISO8601DateFormatter().date(from: "2026-08-03T20:42:21Z")
         #expect(first.updatedAt == expectedDate)

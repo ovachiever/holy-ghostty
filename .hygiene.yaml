@@ -1,0 +1,6 @@
+visibility: public
+allow_paths: []
+waivers:
+  - rule: private-network-ip
+    path: src/cli/ssh-cache/DiskCache.zig
+    reason: Upstream Ghostty SSH cache IPv4 validation unit-test fixtures.

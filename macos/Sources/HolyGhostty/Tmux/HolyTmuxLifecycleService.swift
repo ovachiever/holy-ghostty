@@ -462,7 +462,7 @@ struct HolyTmuxLifecycleCommand: Sendable {
     private static func tmuxArguments(for identity: HolyTmuxLiveIdentity) -> [String] {
         var arguments = ["tmux"]
         if let socketName = identity.socketName?.holyLifecycleServiceTrimmed.nilIfEmpty {
-            arguments += ["-L", socketName]
+            arguments += HolyTmuxSource.arguments(socketName)
         }
         return arguments
     }
@@ -470,8 +470,10 @@ struct HolyTmuxLifecycleCommand: Sendable {
     /// Only a live server's exact-target lookup failure proves absence.
     /// A missing, refused or inaccessible socket leaves membership unknown.
     /// Anchor the diagnostic so words in a socket path cannot grant authority.
+    /// "no current target" is the same proof from a live server holding no
+    /// sessions, which is what a `-D` server is until its first one exists.
     private static let absenceCasePatterns = """
-    "can't find session:"*|"session not found:"*
+    "can't find session:"*|"session not found:"*|"no current target"
     """
 
     /// tmux 3.8's two "nothing is listening" diagnostics, measured against

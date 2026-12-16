@@ -32,14 +32,71 @@ struct HolyHostLinkFailure: Error, Sendable, LocalizedError, Equatable {
     }
 }
 
+enum HolyHostLinkRemoteHelperCache {
+    private static let defaultsKey = "holy.hostLink.cachedHelperDigests.v1"
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var loaded = false
+    nonisolated(unsafe) private static var digestsByDestination: [String: String] = [:]
+
+    private static func ensureLoadedLocked() {
+        guard !loaded else { return }
+        loaded = true
+        if let stored = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String] {
+            digestsByDestination = stored
+        }
+    }
+
+    static func has(destination: String, digest: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        ensureLoadedLocked()
+        return digestsByDestination[destination] == digest
+    }
+
+    static func markCached(destination: String, digest: String) {
+        lock.lock()
+        let changed: Bool
+        ensureLoadedLocked()
+        if digestsByDestination[destination] != digest {
+            digestsByDestination[destination] = digest
+            changed = true
+        } else {
+            changed = false
+        }
+        let snapshot = digestsByDestination
+        lock.unlock()
+        if changed {
+            UserDefaults.standard.set(snapshot, forKey: defaultsKey)
+        }
+    }
+
+    static func invalidate(destination: String) {
+        lock.lock()
+        ensureLoadedLocked()
+        let removed = digestsByDestination.removeValue(forKey: destination) != nil
+        let snapshot = digestsByDestination
+        lock.unlock()
+        if removed {
+            UserDefaults.standard.set(snapshot, forKey: defaultsKey)
+        }
+    }
+}
+
 struct HolyHostLinkLaunch: Sendable {
     let executable: URL
     let arguments: [String]
     var environment: [String: String]?
     let source: Data
     let digest: String
+    var cacheDestination: String?
 
-    static func resources() throws -> (loader: String, source: Data) {
+    private struct CachedResources: Sendable {
+        let loader: String
+        let source: Data
+        let digest: String
+    }
+
+    private static let cachedResourcesResult: Result<CachedResources, any Error> = Result {
         #if SWIFT_PACKAGE
         let bundle = Bundle.module
         #else
@@ -49,16 +106,30 @@ struct HolyHostLinkLaunch: Sendable {
               let agent = bundle.url(forResource: "holy_host_agent", withExtension: "py") else {
             throw HolyHostLinkFailure(code: "bundled_helper_missing", stage: "bootstrap", blocked: true)
         }
-        var programs = try journalSource() + "\nJOURNAL_PROGRAM = __import__('base64').b64decode('"
-            + Data(journalSource().utf8).base64EncodedString() + "').decode('utf-8')\n"
+        let journal = try journalSource()
+        var programs = "JOURNAL_PROGRAM = __import__('base64').b64decode('"
+            + Data(journal.utf8).base64EncodedString() + "').decode('utf-8')\n"
+            + "exec(compile(JOURNAL_PROGRAM, '<holy-host-journal>', 'exec'), globals())\n"
         for (name, ext, symbol) in [("holy_host_archive", "py", "ARCHIVE_PROGRAM"), ("holy_host_bridge", "py", "BRIDGE_PROGRAM"), ("holy_host_inspect", "zsh", "INSPECT_PROGRAM"),
-                                    ("holy_managed_tmux", "conf", "CREATE_MANAGED_CONFIG")] {
+                                    ("holy_managed_tmux", "conf", "CREATE_MANAGED_CONFIG"),
+                                    ("holy_host_antigravity", "py", "ANTIGRAVITY_PROGRAM")] {
             programs += symbol + " = __import__('base64').b64decode('"
                 + (try Data(bundledProgram(name, extension: ext).utf8)).base64EncodedString() + "').decode('utf-8')\n"
         }
-        programs += try bundledProgram("holy_host_identity") + "\n" + bundledProgram("holy_host_create") + "\n"
+        programs += "REAP_PROGRAM = __import__('base64').b64decode('"
+            + Data(try reapSource().utf8).base64EncodedString() + "').decode('utf-8')\n"
+        programs += try bundledProgram("holy_host_roster") + "\n" + bundledProgram("holy_host_identity") + "\n" + bundledProgram("holy_host_create") + "\n"
             + bundledProgram("holy_host_notify") + "\n"
-        return (try String(contentsOf: loader, encoding: .utf8), try Data(programs.utf8) + Data(contentsOf: agent))
+            + bundledProgram("holy_host_hook") + "\n" + bundledProgram("holy_host_restore") + "\n"
+        let combinedSource = try Data(programs.utf8) + Data(contentsOf: agent)
+        return CachedResources(loader: try String(contentsOf: loader, encoding: .utf8),
+                               source: combinedSource,
+                               digest: hash(combinedSource))
+    }
+
+    static func resources() throws -> (loader: String, source: Data) {
+        let cached = try cachedResourcesResult.get()
+        return (cached.loader, cached.source)
     }
 
     static func attachmentSource() throws -> String {
@@ -66,6 +137,24 @@ struct HolyHostLinkLaunch: Sendable {
     }
 
     static func journalSource() throws -> String { try bundledProgram("holy_host_journal") }
+
+    /// The shared reap implementation with the sibling sources it loads, for
+    /// the helper's `roster.reap` subprocess (which receives the helper's own
+    /// census on stdin). Worktree mutations load the same collector themselves
+    /// to refresh occupancy inside their filesystem lock.
+    static func reapSource() throws -> String {
+        var embedded = "HOLY_REAP_EMBEDDED = {\n"
+        for (name, ext) in [("holy_host_roster", "py"), ("holy_host_journal", "py"), ("holy_worker_reap_policy", "json"),
+                            ("holy_host_agent", "py"), ("holy_host_identity", "py")] {
+            embedded += "    '" + name + "." + ext + "': __import__('base64').b64decode('"
+                + Data(try bundledProgram(name, extension: ext).utf8).base64EncodedString() + "').decode('utf-8'),\n"
+        }
+        return embedded + "}\n" + (try bundledProgram("holy_host_reap"))
+    }
+
+    static func restoreSource() throws -> String {
+        try bundledProgram("holy_host_hook") + "\n" + bundledProgram("holy_host_restore") + "\nrestore_main()\n"
+    }
 
     /// The same inbox delivery implementation the helper runs for `session.notify`,
     /// executed locally by Holy with its own tmux prefix (local execution stays local).
@@ -96,12 +185,13 @@ struct HolyHostLinkLaunch: Sendable {
         guard isValidDestination(destination) else {
             throw HolyHostLinkFailure(code: "invalid_destination", stage: "route", blocked: true)
         }
-        let resources = try resources()
+        let cached = try cachedResourcesResult.get()
         let script = "unset TMUX TMUX_PANE TMUX_TMPDIR; "
             + "command -v python3 >/dev/null || { printf 'holy_host_link: python3_missing\\n' >&2; exit 127; }; "
-            + "exec python3 -u -c \(quote(resources.loader)) \(resources.source.count)"
+            + "exec python3 -u -c \(quote(cached.loader)) \(cached.source.count) cache"
         let options = [
             "ControlMaster=no", "ControlPath=none", "ControlPersist=no", "BatchMode=yes",
+            "Compression=yes", "IPQoS=ef",
             "ConnectionAttempts=1", "ConnectTimeout=\(Int(policy.connectSeconds))",
             "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "PermitLocalCommand=no",
             "RequestTTY=no", "RemoteCommand=none", "SessionType=default", "StdinNull=no",
@@ -110,7 +200,7 @@ struct HolyHostLinkLaunch: Sendable {
         return .init(executable: URL(fileURLWithPath: "/usr/bin/ssh"),
                      arguments: ["-T"] + options.flatMap { ["-o", $0] }
                         + ["--", destination, "exec /bin/zsh -lc \(quote(script))"],
-                     source: resources.source, digest: hash(resources.source))
+                     source: cached.source, digest: cached.digest, cacheDestination: destination)
     }
 
     static func hash(_ bytes: Data) -> String {
@@ -232,6 +322,9 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                     self.requestToken = token
                     do {
                         var args: [String: Any] = ["scopes": scopes]
+                        if let baseSnapshotID = self.assembler.deltaBaseSnapshotID {
+                            args["base_snapshot_id"] = baseSnapshotID
+                        }
                         if let journalTimeoutMilliseconds {
                             args["journal_timeout_ms"] = journalTimeoutMilliseconds
                             self.journalTimeoutMilliseconds = journalTimeoutMilliseconds
@@ -359,7 +452,12 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             }
             // A suspended source avoids a writable-pipe busy loop. Enqueue
             // resumes it and a fully drained queue suspends it again.
-            output = Data("HL1 \(launch.source.count) \(launch.digest)\n".utf8) + launch.source
+            if let cacheDestination = launch.cacheDestination,
+               HolyHostLinkRemoteHelperCache.has(destination: cacheDestination, digest: launch.digest) {
+                output = Data("HL1 CACHED \(launch.digest)\n".utf8)
+            } else {
+                output = Data("HL1 \(launch.source.count) \(launch.digest)\n".utf8) + launch.source
+            }
             try send("hello", ["helper_sha256": launch.digest,
                                "limits": ["frame_bytes": policy.frameBytes, "json_depth": policy.jsonDepth]])
             lastRead = ProcessInfo.processInfo.systemUptime
@@ -386,11 +484,12 @@ final class HolyHostLinkProcess: @unchecked Sendable {
         frame.merge(values) { _, new in new }
         let bytes = try JSONSerialization.data(withJSONObject: frame, options: [.sortedKeys])
         guard bytes.count <= policy.frameBytes,
-              output.count + bytes.count + 1 <= launch.source.count + 4 * (policy.frameBytes + 1) else {
+              output.count + bytes.count + 1 <= launch.source.count + 5 * (policy.frameBytes + 1) else {
             throw HolyHostLinkFailure(code: "output_queue_overloaded", stage: "transport")
         }
         output.append(bytes)
         output.append(10)
+        if welcomed { lastPing = ProcessInfo.processInfo.systemUptime }
         if !writerResumed { writerResumed = true; writer?.resume() }
     }
 
@@ -455,7 +554,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                 self.stderr.append(contentsOf: bytes.prefix(min(count, 4096 - self.stderr.count)))
             } else if !self.closing {
                 self.counters.receivedBytes += count
-                do { try self.decoder.consume(Data(bytes.prefix(count))) { try self.receive($0) } } catch { self.close(self.protocolFailure(error)) }
+                do { try self.decoder.consumeDecoded(Data(bytes.prefix(count))) { try self.receive($0, parsed: $1) } } catch { self.close(self.protocolFailure(error)) }
             }
         }
         source.setCancelHandler { [weak self] in
@@ -467,8 +566,8 @@ final class HolyHostLinkProcess: @unchecked Sendable {
         source.resume()
     }
 
-    private func receive(_ raw: Data) throws {
-        let frame = try HolyHostLinkFrameDecoder.object(raw, limits: policy.wire)
+    private func receive(_ raw: Data, parsed: [String: Any]? = nil) throws {
+        let frame = try parsed ?? HolyHostLinkFrameDecoder.object(raw, limits: policy.wire)
         try identity.validate(frame)
         lastRead = ProcessInfo.processInfo.systemUptime
         if let children = frame["children"] as? [String: String] {
@@ -508,6 +607,9 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             }
             welcomed = true
             authenticatedUID = uid
+            if let cacheDestination = launch.cacheDestination {
+                HolyHostLinkRemoteHelperCache.markCached(destination: cacheDestination, digest: launch.digest)
+            }
             welcome?.resume()
             welcome = nil
         case "heartbeat": break
@@ -518,7 +620,7 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             // when the preceding cancellation acknowledgement reaches us.
             guard let id = frame["request_id"] as? String, HolyHostLinkIdentity.isCounter(id),
                   let number = Int(id), number > 0, number <= requestNumber else { throw HolyHostLinkWireError.invalidEnvelope }
-        case "snapshot_begin", "snapshot_chunk", "snapshot_row_part", "snapshot_end":
+        case "snapshot_begin", "snapshot_chunk", "snapshot_row_part", "snapshot_removed", "snapshot_end":
             guard welcomed, request != nil, frame["request_id"] as? String == inventoryRequestID else {
                 throw HolyHostLinkWireError.invalidEnvelope
             }
@@ -527,9 +629,9 @@ final class HolyHostLinkProcess: @unchecked Sendable {
                     throw HolyHostLinkWireError.invalidSnapshot
                 }
             }
-            try assembler.consume(raw)
+            try assembler.consume(raw, parsed: frame)
             if frame["kind"] as? String == "snapshot_end", let snapshot = assembler.latestObservation {
-                for rawRow in snapshot.rows {
+                for rawRow in assembler.latestReceivedRows {
                     let pane = try HolyHostLinkPane(rawRow)
                     guard pane["socket_owner"] == authenticatedUID else { throw HolyHostLinkWireError.invalidSnapshot }
                 }
@@ -593,7 +695,12 @@ final class HolyHostLinkProcess: @unchecked Sendable {
             let text = String(data: stderr, encoding: .utf8) ?? "Non-UTF8 SSH diagnostics"
             let lower = text.lowercased()
             let code: String
-            if lower.contains("host key verification failed") || lower.contains("remote host identification has changed") { code = "host_key_rejected" } else if lower.contains("permission denied") || lower.contains("authentication failed") { code = "auth_required" } else if lower.contains("python3_missing") { code = "dependency_missing" } else if lower.contains("holy_host_bootstrap:") || lower.contains("unsupported_version") || lower.contains("incompatible_limits_or_digest") { code = "incompatible_handshake" } else { code = "transport_exited_\(process.terminationStatus)" }
+            if lower.contains("holy_host_cache_miss") {
+                if let cacheDestination = launch.cacheDestination {
+                    HolyHostLinkRemoteHelperCache.invalidate(destination: cacheDestination)
+                }
+                code = "helper_cache_miss"
+            } else if lower.contains("host key verification failed") || lower.contains("remote host identification has changed") { code = "host_key_rejected" } else if lower.contains("permission denied") || lower.contains("authentication failed") { code = "auth_required" } else if lower.contains("python3_missing") { code = "dependency_missing" } else if lower.contains("holy_host_bootstrap:") || lower.contains("unsupported_version") || lower.contains("incompatible_limits_or_digest") { code = "incompatible_handshake" } else { code = "transport_exited_\(process.terminationStatus)" }
             close(.init(code: code, stage: welcomed ? "transport" : "connect",
                         blocked: ["host_key_rejected", "auth_required", "dependency_missing", "incompatible_handshake"].contains(code), evidence: text))
         }

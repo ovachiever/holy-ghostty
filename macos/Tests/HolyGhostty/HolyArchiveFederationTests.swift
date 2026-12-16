@@ -75,7 +75,7 @@ struct HolyArchiveFederationTests {
         #expect(cached.archiveSource.isStale)
         #expect(cached.archiveSource.error?.contains("offline") == true)
         #expect(offline.notices.count == 1)
-        #expect(offline.notices.first?.contains("Studio is offline; showing its cached archive") == true)
+        #expect(offline.notices.first?.contains("Studio is offline; showing its cached library") == true)
     }
 
     @Test func livePageSurvivesCacheWriteFailureAndReportsTheDegradedCache() async throws {
@@ -103,7 +103,7 @@ struct HolyArchiveFederationTests {
         #expect(session.providerSessionID == "live-session")
         #expect(!session.archiveSource.isStale)
         #expect(session.archiveSource.error?.contains("Offline cache update failed") == true)
-        #expect(result.notices == ["Studio is live, but its offline archive cache could not update."])
+        #expect(result.notices == ["Studio is live, but its offline library cache could not update."])
     }
 
     @Test func sameProviderIDOnTwoHostsNeverCollides() async throws {
@@ -175,7 +175,7 @@ struct HolyArchiveFederationTests {
     @Test func archiveResumeNeverExecutesTheStoredResumeCommand() throws {
         // mn-7681f4: the stored resume string comes from provider metadata, a
         // `.resume-cmd` file inside a Claude profile directory, or another
-        // host's index, all writable by something other than Erik at the
+        // host's index, all writable by something other than the operator at the
         // keyboard. It is shown and copied, never run: the launch spec is
         // rendered from the runtime and the provider id alone. Crash restore
         // has the matching proof in HolyRestoreEngineTests

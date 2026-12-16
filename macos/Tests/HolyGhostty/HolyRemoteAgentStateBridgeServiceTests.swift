@@ -3,6 +3,42 @@ import Testing
 @testable import Ghostty
 
 struct HolyRemoteAgentStateBridgeServiceTests {
+    @Test func readinessRequestCarriesSelectedHostSocket() throws {
+        for socket in ["default", "holy", "custom-gui"] {
+            let data = try HolyRemoteAgentStateBridgeService.requestData(
+                action: .inspect, expectedHome: "/fixture/home", manifest: Data("{}".utf8),
+                readiness: true, directory: "/fixture/project", readinessSocket: socket)
+            let request = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(request["readinessSocket"] as? String == socket)
+            #expect(request["readiness"] as? Bool == true)
+            #expect(request["directory"] as? String == "/fixture/project")
+        }
+    }
+
+    @Test func selectedRemoteRepairAndRemovalPreserveOtherRuntimesAndSharedHelper() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.write("{\"foreign\":true}", to: fixture.claudeURL)
+        try fixture.write("foreign OpenCode plugin", to: fixture.openCodeURL)
+        let trust = "# native trust\n[hooks.state.owned]\ntrusted_hash = \"keep\"\n"
+        try fixture.write(trust, to: fixture.codexConfigURL)
+        let installed = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .install, home: fixture.home, runtime: "codex")
+        #expect(installed.result.state == .installed)
+        #expect(installed.result.manualTrustHarnesses == ["codex"])
+        #expect(try String(contentsOf: fixture.claudeURL, encoding: .utf8) == "{\"foreign\":true}")
+        #expect(try String(contentsOf: fixture.openCodeURL, encoding: .utf8) == "foreign OpenCode plugin")
+        #expect(try String(contentsOf: fixture.codexConfigURL, encoding: .utf8).hasSuffix(trust))
+        let helper = try Data(contentsOf: fixture.helperURL)
+        let removed = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .remove, home: fixture.home, runtime: "codex")
+        #expect(removed.result.state == .notInstalled)
+        #expect(try Data(contentsOf: fixture.helperURL) == helper)
+        #expect(try String(contentsOf: fixture.codexConfigURL, encoding: .utf8) == trust)
+        #expect(try String(contentsOf: fixture.claudeURL, encoding: .utf8) == "{\"foreign\":true}")
+        #expect(try String(contentsOf: fixture.openCodeURL, encoding: .utf8) == "foreign OpenCode plugin")
+    }
+
     @Test func remoteOwnedHookRecognizerCarriesTheExactSessionIDCaptureArgument() throws {
         // The remote Python strips the lifecycle session-capture suffix
         // byte-exactly before field-splitting ownership checks. Any drift

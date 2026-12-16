@@ -74,25 +74,46 @@ struct HolyMannaBoardTests {
         let recorder = HolyMannaInvocationRecorder()
         let client = HolyMannaBoardClient(identityStore: identityStore) { invocation, _ in
             await recorder.append(invocation)
-            return .init(stdout: "{\"success\":true}\n", stderr: "", exitCode: 0)
+            return .init(stdout: "{\"success\":true,\"operator\":true}\n", stderr: "", exitCode: 0)
         }
 
         let receipts = try await client.perform(
             .close("mn-live001"),
             in: .init(boardRoot: "/srv/holy-ghostty", remoteHost: "builder@example.com")
         )
-        let invocations = await recorder.values
+        let allInvocations = await recorder.values
+        #expect(allInvocations.first?.arguments == ["manna", "identity", "--json"])
+        #expect(allInvocations.first?.environment["MANNA_OPERATOR"] == "holy-gui")
+        let invocations = Array(allInvocations.dropFirst())
 
-        #expect(receipts.count == 2)
-        #expect(invocations.count == 2)
+        #expect(receipts.count == 1)
+        #expect(invocations.count == 1)
         #expect(invocations.allSatisfy { $0.stdin == nil && $0.arguments.isEmpty })
         #expect(invocations.allSatisfy { $0.remoteOperation?.kind == .boardAction })
         #expect(invocations.allSatisfy { $0.remoteOperation?.arguments["claimant_token"] == identity.token })
+        #expect(invocations.allSatisfy { $0.remoteOperation?.arguments["operator"] == "holy-gui" })
         #expect(invocations.allSatisfy { !$0.displayCommand.contains(identity.token) })
         let commands = try invocations.map { invocation in
             try JSONDecoder().decode([String].self, from: Data(#require(invocation.remoteOperation?.arguments["argv"]).utf8))
         }
-        #expect(commands == [["manna", "claim", "mn-live001"], ["manna", "done", "mn-live001"]])
+        #expect(commands == [["manna", "done", "mn-live001"]])
+    }
+
+    @Test func remoteCompletionRefusesBeforeDispatchWhenLocalAuthorityIsAbsent() async throws {
+        let directory = try temporaryDirectory(named: "holy-board-authority-refusal")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let identityStore = HolyMannaActorIdentityStore(fileURL: directory.appendingPathComponent("manna-actor.json"))
+        let recorder = HolyMannaInvocationRecorder()
+        let client = HolyMannaBoardClient(identityStore: identityStore) { invocation, _ in
+            await recorder.append(invocation)
+            return .init(stdout: "{\"success\":true,\"operator\":false}\n", stderr: "", exitCode: 0)
+        }
+        await #expect(throws: HolyMannaBoardClientError.self) {
+            try await client.perform(.done("mn-123456"), in: .init(boardRoot: "/srv/board", remoteHost: "host"))
+        }
+        let calls = await recorder.values
+        #expect(calls.count == 1)
+        #expect(calls.first?.remoteOperation == nil)
     }
 
     @Test func holyActorIdentityIsStableAndPrivate() async throws {
@@ -363,7 +384,7 @@ struct HolyMannaBoardTests {
             client: client,
             digestService: digestRecorder
         )
-        let store = HolyMannaBoardModeStore(client: client, prewarmer: warmer)
+        let store = HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, prewarmer: warmer)
 
         store.prepare(context: .init(
             boardRoot: "/srv/holy-ghostty",
@@ -659,9 +680,10 @@ struct HolyMannaBoardTests {
 
     @Test func mutationCommandsMapOnlyToRealMannaVerbsAndGateDeletion() {
         #expect(HolyMannaMutation.close("mn-live001").commands == [
-            ["manna", "claim", "mn-live001"],
             ["manna", "done", "mn-live001"],
         ])
+        #expect(HolyMannaMutation.close("mn-live001").confirmationTitle == "Mark this landed item done?")
+        #expect(!HolyMannaMutation.close("mn-live001").confirmationDetail.contains("manna claim"))
         #expect(HolyMannaMutation.fix.commands == [["manna", "reconcile", "--fix", "--json"]])
         #expect(HolyMannaMutation.delete("mn-live001").isDestructive)
         #expect(!HolyMannaMutation.claim("mn-live001").isDestructive)
@@ -770,7 +792,7 @@ struct HolyMannaBoardTests {
                 exitCode: 0
             )
         }
-        let store = HolyMannaBoardModeStore(client: client, digestService: HolyMannaDigestRecorder())
+        let store = HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, digestService: HolyMannaDigestRecorder())
 
         // A session outside any board: the estate, with the CLI's own reason.
         store.present(context: .init(boardRoot: "/srv/nowhere", remoteHost: "builder@example.com"))
@@ -816,7 +838,7 @@ struct HolyMannaBoardTests {
     }
 
     @Test @MainActor func grepEscapeClearsTheFilterInsteadOfLeavingTheBoard() {
-        let store = HolyMannaBoardModeStore(digestService: HolyMannaDigestRecorder())
+        let store = HolyMannaBoardModeStore(workerPlanner: .fixture, digestService: HolyMannaDigestRecorder())
         store.grep = "board"
         #expect(!store.consumeEscape())
         #expect(store.grep == "board")
@@ -849,7 +871,7 @@ struct HolyMannaBoardTests {
             client: client, digestService: digestService,
             pacer: .init(isForeground: { false }, sleep: { _ in }), retrySleep: retrySleep
         )
-        let store = HolyMannaBoardModeStore(client: client, prewarmer: warmer, usageAssessmentProvider: {
+        let store = HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, prewarmer: warmer, usageAssessmentProvider: {
             .init(level: usageLevel, decidingBucket: nil, reason: "account at cap")
         })
         return (store, warmer)
@@ -1109,7 +1131,7 @@ private enum HolyMannaBoardFixtures {
             }
           ],
           "count": 2,
-          "registry": "/Users/erik/.agent-do/manna/serve/boards.json",
+          "registry": "/Users/operator/.agent-do/manna/serve/boards.json",
           "totals": {"needs_you": 0, "working": 0, "here": 0},
           "building": 0
         }
@@ -1141,7 +1163,7 @@ private enum HolyMannaBoardFixtures {
         "url": "manna://holy-ghostty"
       }],
       "count": 1,
-      "registry": "/Users/erik/.manna/registry.yaml",
+      "registry": "/Users/operator/.manna/registry.yaml",
       "totals": {"needs_you": 1, "working": 0, "here": 1},
       "building": 1
     }

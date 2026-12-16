@@ -3,16 +3,10 @@ import Foundation
 import AppKit
 #endif
 
-/// The pane's metronome. Polls every registered source on a cadence — 75s
-/// while the panel is visible, 5min hidden so the unread badge cannot lie —
-/// plus immediately on panel open, app foreground, and manual refresh.
-///
-/// Each source refreshes INDEPENDENTLY: a 30-second GitHub sweep must never
-/// hold local manna rows hostage (mn-b2e2e9 — Erik watched the panel sit
-/// empty for a minute after a session switch). Sections always render in
-/// source REGISTRATION order regardless of completion order, and per-source
-/// refreshes stay serialized: a request that lands while that source is in
-/// flight coalesces into exactly one follow-up.
+/// Poll each source independently: every 75 seconds while visible, every five minutes while
+/// hidden, and on open, foreground, or manual refresh. Slow remote sweeps must not delay
+/// local board rows. Render sources in registration order and serialize refreshes per source,
+/// coalescing concurrent requests into one follow-up.
 @MainActor
 final class HolyInboxEngine: ObservableObject {
     @Published private(set) var sections: [HolyInboxSection] = []
@@ -23,6 +17,7 @@ final class HolyInboxEngine: ObservableObject {
 
     static let visiblePollInterval: TimeInterval = 75
     static let hiddenPollInterval: TimeInterval = 300
+    static let automaticRefreshMinimumAge: TimeInterval = 45
 
     private let sources: [any HolyInboxRowSource]
     private let focusedRepoSlugProvider: @Sendable () async -> String?
@@ -61,7 +56,7 @@ final class HolyInboxEngine: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.requestRefresh()
+                    self?.requestRefreshIfStale()
                 }
             }
             #endif
@@ -90,11 +85,18 @@ final class HolyInboxEngine: ObservableObject {
         guard panelVisible != visible else { return }
         panelVisible = visible
         if visible {
-            requestRefresh()
+            requestRefreshIfStale()
         }
         if pollTask != nil {
             schedulePoll()
         }
+    }
+
+    func requestRefreshIfStale(minimumAge: TimeInterval = HolyInboxEngine.automaticRefreshMinimumAge) {
+        if let lastRefreshedAt, Date.now.timeIntervalSince(lastRefreshedAt) < minimumAge {
+            return
+        }
+        requestRefresh()
     }
 
     /// Refresh every source. Each proceeds independently; see

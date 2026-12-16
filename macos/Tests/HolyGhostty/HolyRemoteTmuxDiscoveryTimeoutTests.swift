@@ -58,6 +58,10 @@ private actor InFlightGauge {
 // a typed timeout, so the converge sweep - and isConverging - can never wedge on
 // a runaway discovery process. A fast process must complete normally within a
 // generous cap.
+// These fixtures share the discovery actor. In particular, the 55-session
+// census must not queue work ahead of the short timeout's process launch and
+// result delivery. Keep the deadline assertions intact and serialize fixtures.
+@Suite(.serialized)
 struct HolyRemoteTmuxDiscoveryTimeoutTests {
     @Test func localFleetInspectsEachOf55CensusedSessionsIndependently() async throws {
         let probe = LocalFleetDiscoveryProbe()
@@ -166,18 +170,19 @@ struct HolyRemoteTmuxDiscoveryTimeoutTests {
     }
 
     @Test func slowProcessIsCappedAndReportedAsUsefulTimeout() async {
-        let start = Date()
+        let clock = ContinuousClock()
+        let start = clock.now
         let error = await HolyRemoteTmuxDiscoveryService.runProcessWithTimeoutForTesting(
             sleepSeconds: 10,
             timeoutSeconds: 0.5
         )
-        let elapsed = Date().timeIntervalSince(start)
+        let elapsed = start.duration(to: clock.now)
 
         #expect(error?.contains("timed out after 0.5 seconds") == true)
         #expect(error?.contains("left untouched") == true)
         #expect(error?.contains("Cocoa") == false)
         // Proves the cap actually fired: we returned far sooner than the sleep.
-        #expect(elapsed < 5)
+        #expect(elapsed < .seconds(5))
     }
 
     @Test func fastProcessCompletesWithinCap() async {
@@ -190,16 +195,17 @@ struct HolyRemoteTmuxDiscoveryTimeoutTests {
     }
 
     @Test func exitedParentWithInheritedPipeIsStillCapped() async {
-        let start = Date()
+        let clock = ContinuousClock()
+        let start = clock.now
         let error = await HolyRemoteTmuxDiscoveryService
             .runExitedParentWithInheritedPipeForTesting(
                 childSleepSeconds: 2,
                 timeoutSeconds: 0.2
             )
-        let elapsed = Date().timeIntervalSince(start)
+        let elapsed = start.duration(to: clock.now)
 
         #expect(error?.contains("timed out after 0.2 seconds") == true)
-        #expect(elapsed < 1)
+        #expect(elapsed < .seconds(1))
     }
 
     @Test func identityInventoryIsOneTmuxQueryWithoutProcessOrGitWalks() async {

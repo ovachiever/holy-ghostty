@@ -35,6 +35,14 @@ class SurfaceScrollView: NSView {
         scrollView.hasVerticalScroller = false
         scrollView.hasHorizontalScroller = false
         scrollView.horizontalScrollElasticity = clipsTerminalViewport ? .none : .automatic
+        scrollView.verticalScrollElasticity = clipsTerminalViewport ? .none : .automatic
+        if scrollView.responds(to: NSSelectorFromString("setTouchScrollingEnabled:")) {
+            // Direct touchscreen drags (macOS 27+) are handled on SurfaceView so they
+            // scroll mouse-captured tmux panes, alternate-screen TUIs, and Ghostty
+            // scrollback uniformly instead of rubber-banding documentView. Using
+            // dynamic KVC keeps builds green on older Xcode 26 SDK hosts too.
+            scrollView.setValue(false, forKey: "touchScrollingEnabled")
+        }
         scrollView.autohidesScrollers = false
         scrollView.usesPredominantAxisScrolling = true
         // Always use the overlay style. See mouseMoved for how we make
@@ -193,7 +201,7 @@ class SurfaceScrollView: NSView {
     private func synchronizeAppearance() {
         let scrollbarConfig = surfaceView.derivedConfig.scrollbar
         scrollView.hasVerticalScroller = scrollbarConfig != .never
-        let hasLightBackground = OSColor(surfaceView.derivedConfig.backgroundColor).isLightColor
+        let hasLightBackground = NSColor(surfaceView.derivedConfig.backgroundColor).isLightColor
         // Make sure the scroller’s appearance matches the surface's background color.
         scrollView.appearance = NSAppearance(named: hasLightBackground ? .aqua : .darkAqua)
         updateTrackingAreas()
@@ -206,7 +214,7 @@ class SurfaceScrollView: NSView {
     /// so the renderer only needs to render what's currently on screen.
     private func synchronizeSurfaceView() {
         let visibleRect = scrollView.contentView.documentVisibleRect
-        clampHorizontalScrollOffset()
+        clampViewportScrollOffset(to: visibleRect)
         surfaceView.frame.origin = CGPoint(x: 0, y: visibleRect.origin.y)
     }
 
@@ -249,13 +257,14 @@ class SurfaceScrollView: NSView {
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
-    private func clampHorizontalScrollOffset() {
+    private func clampViewportScrollOffset(to visibleRect: NSRect) {
         guard clipsTerminalViewport else { return }
 
         let origin = scrollView.contentView.bounds.origin
-        guard origin.x != 0 else { return }
+        let clampedY = min(max(origin.y, 0), max(0, documentView.frame.height - visibleRect.height))
+        guard origin.x != 0 || origin.y != clampedY else { return }
 
-        scrollView.contentView.scroll(to: CGPoint(x: 0, y: origin.y))
+        scrollView.contentView.scroll(to: CGPoint(x: 0, y: clampedY))
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 

@@ -404,9 +404,9 @@ struct HolySessionLiveStatusTests {
             "─────────────────────────────",
             "• No error has surfaced. The promise verifier is a silent all-in-one gate.",
             "• Waiting for background terminal (1m 50s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close",
-            "└ EPHEM_PATH=/Users/erik/.local/share/aldebaran-group/ephemeris cargo run --locked --offline -p dm-ephemeris-oracle --bin verify-promise",
+            "└ EPHEM_PATH=/Users/operator/.local/share/acme-platform/ephemeris cargo run --locked --offline -p dm-ephemeris-oracle --bin verify-promise",
             "› Find and fix a bug in @filename",
-            "gpt-5.6-sol xhigh fast · ~/Custom-Coding/aldebaran-group",
+            "gpt-5.6-sol xhigh fast · ~/Custom-Coding/acme-platform",
         ].joined(separator: "\n")
         #expect(HolySession.backgroundShellCountForTesting(
             fromActiveContents: pane, runtime: .codex
@@ -421,7 +421,7 @@ struct HolySessionLiveStatusTests {
             "More transcript history",
             "Working (2m 03s • esc to interrupt) · 3 background terminals running · /ps to view",
             "❯",
-            "gpt-5.6-sol xhigh · ~/Custom-Coding/aldebaran-group",
+            "gpt-5.6-sol xhigh · ~/Custom-Coding/acme-platform",
         ].joined(separator: "\n")
         #expect(HolySession.backgroundShellCountForTesting(
             fromActiveContents: pane, runtime: .codex
@@ -432,7 +432,7 @@ struct HolySessionLiveStatusTests {
         let pane = [
             "• Waited for background terminal · EPHEM_PATH=... cargo test --workspace",
             "❯",
-            "gpt-5.6-sol xhigh · ~/Custom-Coding/aldebaran-group",
+            "gpt-5.6-sol xhigh · ~/Custom-Coding/acme-platform",
         ].joined(separator: "\n")
         #expect(HolySession.backgroundShellCountForTesting(
             fromActiveContents: pane, runtime: .codex
@@ -450,7 +450,7 @@ struct HolySessionLiveStatusTests {
         let codexFooter = [
             "Working (10s · esc to interrupt) · 2 background terminals running · /ps to view",
             "❯",
-            "gpt-5.6-sol xhigh · ~/Custom-Coding/aldebaran-group",
+            "gpt-5.6-sol xhigh · ~/Custom-Coding/acme-platform",
         ].joined(separator: "\n")
         #expect(HolySession.backgroundShellCountForTesting(
             fromActiveContents: claudeFooter, runtime: .codex

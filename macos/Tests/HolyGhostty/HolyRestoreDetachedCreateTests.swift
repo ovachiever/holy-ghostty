@@ -51,7 +51,7 @@ struct HolyRestoreDetachedCreateTests {
 
     @Test func detachedCreateIsLocalOnly() {
         var spec = restoredSpec()
-        spec.transport = .init(kind: .ssh, hostLabel: "Mac", sshDestination: "erik@mac")
+        spec.transport = .init(kind: .ssh, hostLabel: "Mac", sshDestination: "operator@mac")
         #expect(HolyTmuxCommandBuilder.detachedCreateCommand(for: spec) == nil)
     }
 

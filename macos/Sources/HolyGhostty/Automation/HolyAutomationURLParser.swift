@@ -18,8 +18,7 @@ enum HolyAutomationURLParser {
 
     /// Reads a spawn URL into a launch spec. This is a parser, not a gate:
     /// `HolyAutomationURLGate.decide` decides whether a spec may be built at
-    /// all, and nothing may call this on a URL the gate has not admitted
-    /// (mn-e9f9a9).
+    /// all, and nothing may call this on a URL the gate has not admitted.
     static func launchSpec(from url: URL) -> HolySessionLaunchSpec? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme?.lowercased() == scheme else {
@@ -154,11 +153,7 @@ enum HolyAutomationURLParser {
         socketName: String?,
         createIfMissing: Bool?
     ) -> HolySessionTmuxSpec? {
-        guard sessionName != nil || socketName != nil || createIfMissing != nil else {
-            return nil
-        }
-
-        return .init(
+        .init(
             socketName: socketName ?? HolySessionTmuxSpec.defaultSocketName,
             sessionName: sessionName,
             createIfMissing: createIfMissing ?? true

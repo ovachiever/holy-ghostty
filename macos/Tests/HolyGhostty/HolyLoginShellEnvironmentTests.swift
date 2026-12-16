@@ -104,8 +104,8 @@ struct HolyLoginShellEnvironmentTests {
         }
         let message = HolyArchiveResearchError.missingAPIKey.errorDescription ?? ""
         #expect(message.contains("OPENAI_API_KEY"))
-        #expect(message.contains("login shell"))
-        #expect(message.contains("~/.zshenv"))
+        #expect(message.contains("API keys"))
+        #expect(message.contains("Library → Ask"))
     }
 
     @Test func embeddingProvidersBecomeAvailableThroughTheLookup() {

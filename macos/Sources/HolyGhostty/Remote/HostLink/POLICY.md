@@ -475,13 +475,13 @@ PTY directly into OpenSSH; terminal bytes do not pass through the pool protocol.
 Resize and signals reach that exact passenger; its exit status is preserved.
 The foreground remote command remains the P4 exact-identity attach shim.
 
-The version/locale adapter is pinned to **OpenSSH_10.3p1, LC_ALL=C** and requires
-tmux **3.8+** for each client's `I/e:HOLY_VIEWER_ID` proof. Other SSH versions
+The version/locale adapter requires **OpenSSH 9.8+, LC_ALL=C** (when `-O channels`
+was introduced; verified across `10.3p1` `[session]` and `10.5p1` `[session:<xtype>]`
+channel labels without pinning internal enum indices) and tmux **3.8+** for each
+client's `I/e:HOLY_VIEWER_ID` proof. Non-OpenSSH or pre-9.8 SSH binaries
 fail with `ssh_feedback_version_unsupported`; older tmux fails with
-`viewer_identity_unsupported`. There is no silent legacy path. The Studio's
-installed CLI was tested against isolated servers. No MacBook client/runtime or
-installed application acceptance is claimed. Additional client versions need a
-seam receipt before the supported set expands.
+`viewer_identity_unsupported`; unrecognized `-O channels` rows fail closed with
+`channels_format_unknown`. There is no silent legacy path.
 
 The owner distinguishes reservation, spawned passenger PID, accepted channel ID,
 prepared exact target, attached client (UUID/name/PID/creation time), passenger
@@ -586,6 +586,7 @@ a server, types into a terminal or selects anything.
 | `coord.wake` | read | One fixed-argv contract verb in a pinned board root, as Holy's consumer. agent-do owns the ledger write and its lock. |
 | `session.notify` | mutation | One frame to the runtime inbox socket of the recipient Coord pinned, after re-checking pane, process, start, harness identity, lifecycle and socket ownership. Durable intent, target lock. |
 | `session.notifyReceipt` | read | What this host's send record says about one request, or the record store's identity. Touches no session. |
+| `session.freshness` | read | Incremental compaction count and latest context-token reading for up to 256 `(runtime, conversation)` queries on this host's local transcripts. Touches no session. |
 
 **Consumer identity.** The helper's process is the consumer's liveness anchor
 on this host. Every variable agent-do, coord or manna would read as the
@@ -627,3 +628,129 @@ Contracts: `macos/Tests/HostLink/test_notify.py` (no tmux server is started or
 stopped by it; a stub answers the one pane read) and the Swift suites under
 `macos/Tests/HolyGhostty/Coord/`. Installed and live acceptance are not claimed
 here: field check `mn-aefa29`.
+
+## Execution-host roster membership and Lead CLI (mn-619c1d)
+
+`roster.replace` is a typed mutation with an uploaded
+`holy-roster-membership/1` complete snapshot for one stable viewer instance.
+`mutation.reconcile` reads the same document. The shared host helper writes
+only that viewer's mode-0600 file in `~/.holy-host-link/roster/`, under a
+per-viewer lock and atomic rename. It never changes tmux. Revisions survive app
+restart and reject delayed older snapshots. Clear publishes an empty snapshot;
+other viewers' entries remain intact. The publisher runs from workspace
+persistence and every ten seconds, including remote rows with no warm PTY.
+Pending host clears survive restart through the viewer's known-route set.
+
+The host stamps receipt time. A 45-second lease bounds freshness: expired
+membership stays visible as `unknown`, never as confirmed detachment or reap
+permission. Disconnected hosts cannot acknowledge immediate removal; reconnect
+publishes the newest complete snapshot. Membership is a viewer report, not a
+claim that the underlying tmux session is alive.
+
+Run `python3 scripts/holy-roster.py [--json] [--reapable-only] [--socket holy]`
+on the execution host. JSON uses `holy-roster/1`. It reads the host register,
+the existing bracketed tmux census, Manna estate's canonical board files, Git,
+and process evidence. It has no input or close operation and prints no prompt
+or transcript content. `manna_item` is an array because every linked item must
+be done. `facts` are the Boolean/unknown inputs for the shared
+`holy_worker_reap_policy.json`, interpreted by Python and `HolyWorkerReapPolicy`.
+An unavailable dependency returns exit 1 plus explicit errors; it cannot produce
+a reapable row. The table groups by verdict and runtime.
+
+Coord's `drops` command renews presence, so the CLI uses read-only
+`coord project inspect` to locate the ledger and reads `drops.json` directly.
+Only legacy and active canonical storage contracts are admitted. Worker
+identity is joined through `coord peers --observe` using exact Manna claim
+proofs. No prefix matching grants authority. Hook ownership is checked against
+native process start and conversation before a running runtime can be called
+idle. All panes/viewers contribute guards; stale, missing, or conflicting
+facts refuse. Git merge commits ahead of main remain protected even when
+`git cherry` reports no ordinary unmerged patch. Removed worktrees currently
+remain unknown because disappearance alone cannot prove branch integration.
+
+These verdicts describe an observation, not authorization for a future close.
+Any closing UI must obtain fresh facts immediately before its explicit action.
+Installed local and MacBook-to-Studio acceptance is separate from isolated
+unit, HostLink, and app-hosted test receipts.
+
+### Shared implementation, scoped evidence and Sweep Done Workers (mn-09a6c7)
+
+The implementation is the bundled `holy_host_reap.py`. `scripts/holy-roster.py`
+executes it in its own namespace, Holy runs the bundled file on this Mac
+(`python3 -B`, `HOLY_REAP_AGENT_DO` naming the resolved `agent-do`), and the
+read `roster.reap {socket}` runs it on an execution host as `REAP_PROGRAM`:
+the helper collects its own complete census of that socket and passes the rows
+on stdin, with the roster, journal and policy sources embedded. The read
+returns `roster` (the `holy-roster/1` document) and `exit_code`; it writes
+nothing and renews no presence.
+
+Host-wide evidence failures (`inventory_unavailable`, `estate_unavailable`,
+`processes_unavailable`, and an unreadable viewer document, reported as
+`roster_unavailable`, since it may hide a Lead or Today pin) leave every row
+unknown. `board_unavailable:<root>`, `coord_identity_unavailable:<root>` and
+`coord_unavailable:<root>` leave unknown only rows working under that root or
+linked to its items; while any board is unavailable, a row naming an item no
+loaded board holds stays unknown too. A moved federated repository therefore
+no longer poisons healthy boards. Repo-wide broadcast drops (`for: any`,
+`for: overseer`) are not worker guards; open action drops addressed to the
+worker or its item still are. Unset (`""`) Lead and Today flags on legacy
+panes read as off; any other value outside `0`/`1` stays unknown, and a
+`holy-lead-*` session name or a note starting with `lead` (Holy's own Lead
+rule) still marks a Lead. A ticket present on several boards (worktree copies)
+needs every copy done.
+
+Session ▸ Sweep Done Workers… reads each left-menu host and socket, re-reads
+every row through `HolyWorkerReapPolicy`, and lists ready rows only when the
+host and Holy both call them safe and Holy's own roster does not mark them
+Lead or Today-pinned, with the bound tmux session id unchanged. Nothing is
+preselected and Return cancels. Close Selected re-reads the selected rows'
+hosts first and kills only rows still ready on the same tmux session, through
+the roster's verified kill (`session.killVerified` remotely), which archives
+the row and republishes membership without moving selection unless the
+selected row itself closed. Held rows with a linked item are listed with
+their reasons; unreachable hosts are named and contribute no rows.
+
+### Worker worktree lifecycle (mn-e572c5)
+
+`worker.worktree {directory, item, action, token}` is a typed mutation. `directory`
+must be the canonical primary Git checkout with `.manna`; `item` is `mn-` plus
+six lowercase hex digits; `action` is `prepare`, `rollback` or `prune`; `token`
+is a UUID identifying this preparation attempt. No argument is shell code.
+The host runs the same bundled `holy_host_reap.py` implementation as the local
+app and `scripts/holy-roster.py --worktree-action`. The larger source bundle
+travels on the child process's stdin, avoiding operating-system argument limits.
+
+Prepare runs `agent-do git worktree add manna/<item>` from the board root and
+returns the exact `.dev/worktrees/manna-<item>` path and canonical ZPC store.
+Clean, registered, unoccupied worktrees on that branch may be reused; the
+installed agent-do binding writer repairs their ZPC binding. Provisioning happens
+after every wave row passes validation. A thrown launcher rolls back only a new
+checkout whose creation token, inode and HEAD still match, and whose Git status
+and fresh session inventory permit removal. No failure substitutes the primary
+checkout. A missing transport receipt remains unknown and cannot authorize replay.
+
+A successful worker close may prune only after the complete reap policy passed
+while the session was observable. The host then rechecks the canonical ticket,
+clean/merged Git evidence and occupancy under its lifecycle lock before calling
+`agent-do git worktree remove`, which also removes the ZPC binding. Primary,
+dirty, unmerged and occupied checkouts are preserved. The collector examines
+both pane cwd and Holy's assigned directory on every named socket; a failed
+census remains unknown unless the Unix listener itself is refused or absent.
+Pruning reads occupancy again immediately before removal. No force removal is used.
+
+## Confirmed live-pane re-key
+
+`session.restoreTarget` reports the current native conversation only when its
+hook owner still matches the pane, TTY, native PID and process start token. An
+unreadable, stale or multi-pane identity returns an explicit failure. The same
+`holy_host_restore.py` implementation serves local Restore.
+
+`session.restoreRekey` is a mutation with the normal durable Host Link intent and
+target lock. It requires the exact evidence token shown at user confirmation.
+After reading the native owner again, one tmux conditional queue rechecks server,
+session, pane, process, layout and native metadata before stamping the attempt
+and respawning that pane. A failed comparison proves `not_applied`; transport or
+post-dispatch uncertainty remains unknown. Reconciliation reads the attempt
+stamp without repeating the mutation. The workspace persists its recovery
+attempt and run receipt before dispatch and adopts only after native recovery
+confirmation. A provider exit receipt is rejection even if a shell remains live.

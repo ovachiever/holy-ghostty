@@ -300,7 +300,7 @@ enum HolyTmuxIdentityResolver {
     private static func stableTitle(_ value: String?) -> String? {
         guard let title = normalized(value) else { return nil }
         let lowercased = title.lowercased()
-        if ["shell", "claude", "codex", "opencode", "local", "this mac"].contains(lowercased) {
+        if ["shell", "claude", "codex", "opencode", "shoggoth", "holy shoggoth", "holy-shoggoth", "local", "this mac"].contains(lowercased) {
             return nil
         }
         if lowercased.range(of: #"^shell\s+\d+$"#, options: .regularExpression) != nil {

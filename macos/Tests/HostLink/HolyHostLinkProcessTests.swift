@@ -31,7 +31,11 @@ private final class HostLinkLab {
         return try #require(String(data: data, encoding: .utf8))
     }
 
-    func close() throws { _ = try command(["kill-server"]) }
+    func close() throws {
+        // tmux leaves the socket file behind. The environment has no TMUX_TMPDIR.
+        defer { try? FileManager.default.removeItem(atPath: "/tmp/tmux-\(getuid())/\(socket)") }
+        _ = try command(["kill-server"])
+    }
 }
 
 private func localLaunch(source: Data? = nil) throws -> HolyHostLinkLaunch {
@@ -50,6 +54,62 @@ private func makeProcess(launch: HolyHostLinkLaunch? = nil, policy: HolyHostLink
 
 @Suite(.serialized)
 struct HolyHostLinkProcessTests {
+    @Test func automaticHostsDiscoveryUsesOneLinkAndRetainsLostSources() async throws {
+        let original = try #require(String(data: HolyHostLinkLaunch.resources().source, encoding: .utf8))
+        let boundary = try #require(original.range(of: "if __name__ == \"__main__\":"))
+        // The fixture supplies host observations. Framing, registry, adapter,
+        // coverage, cache and enrichment are the production implementations.
+        let source = String(original[..<boundary.lowerBound]) + """
+        class SourcesFixture(Collector):
+            source_reads = 0
+            def sources(self, known=()):
+                self.source_reads += 1
+                return {'scopes': sorted(set(['holy', 'research'] if self.source_reads == 1 else ['holy']) | set(known)), 'issues': {}}
+            def collect(self, scope, cancel, budget, consume):
+                if scope == 'default' or (scope == 'research' and self.source_reads > 1):
+                    raise LinkError('tmux_exit_1')
+                row = {field: '' for field in FIELDS}
+                row.update(socket_id=scope, server_epoch='e'*64, session_id='$0', session_created='1',
+                           session_name='same', window_id='@0', session_attached='0', session_windows='1',
+                           socket_path='/fixture/'+scope, socket_owner=str(os.getuid()), pane_id='%0')
+                consume(row)
+                return 'e'*64
+        class InspectionFixture(Operation):
+            def execute(self):
+                if self.request['op'] == 'sessions.inspect':
+                    return {'sessions': json.dumps({'$0': chr(31).join(['same','0','1','','codex','','/fixture','','',''])})}
+                return super().execute()
+        Collector = SourcesFixture
+        Operation = InspectionFixture
+        if __name__ == '__main__':
+            sys.exit(main())
+        """
+        let launch = try localLaunch(source: Data(source.utf8))
+        let registry = HolyHostLinkRegistry(launch: { _ in launch })
+        let adapter = HolyHostLinkHostsAdapter(registry: registry)
+        let request = HolyHostLinkHostRequest(id: UUID(), route: "fixture", scopes: ["default", "holy"],
+                                             configurationRevision: .now, discoversSources: true)
+        do {
+            _ = try await registry.read(route: "fixture", owner: "standing", scopes: ["holy"], budgetMilliseconds: 5000)
+            let first = try await adapter.discover(request, timeout: 5) { _ in }
+            #expect(first.issues.isEmpty)
+            #expect(first.completedScopes == ["holy", "research"])
+            #expect(first.inspections.count == 2)
+            #expect(Set(first.inspections.map(\.identity)).count == 2)
+            let second = try await adapter.discover(request, timeout: 5) { _ in }
+            #expect(second.completedScopes == ["holy"])
+            #expect(second.issues == ["research": "tmux_exit_1"])
+            #expect(second.inventory.panes.count == 2)
+            #expect(await registry.metrics(route: "fixture")?.started == 1)
+            let evidence = try HolyHostLinkEvidence(route: "fixture", observation: second.inventory.observation)
+            #expect(!evidence.completeScopes.contains("research"))
+            await registry.release(owner: "standing")
+        } catch {
+            await registry.remove(route: "fixture")
+            throw error
+        }
+    }
+
     @Test func realHelperLifecycleKeepsOneProcessAndRestoresDescriptors() async throws {
         let fixture = try HostLinkLab()
         defer { try? fixture.close() }
@@ -308,24 +368,29 @@ struct HolyHostLinkProcessTests {
         lab.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         lab.arguments = ["-B", root.appendingPathComponent("ssh_fixture.py").path]
         let input = Pipe(), output = Pipe()
+        try #require(fcntl(input.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0)
         lab.standardInput = input
         lab.standardOutput = output
         lab.standardError = FileHandle.standardError
         try lab.run()
         try input.fileHandleForReading.close()
         try output.fileHandleForWriting.close()
-        defer { try? input.fileHandleForWriting.close() }
+        defer {
+            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
+            try? input.fileHandleForWriting.close()
+        }
         var line = Data()
         while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty {
             if byte == Data([10]) { break }
             line.append(byte)
         }
         let manifest = try JSONSerialization.jsonObject(with: line) as? [String: Any]
+        let route = try #require(manifest?["route"] as? String)
         let config = try #require(manifest?["config"] as? String)
         let socket = try #require(manifest?["socket"] as? String)
         let logPath = try #require(manifest?["log"] as? String)
         let folder = try #require(manifest?["folder"] as? String)
-        let production = try HolyHostLinkLaunch.ssh(destination: "holy-p1-lab")
+        let production = try HolyHostLinkLaunch.ssh(destination: route)
         let launch = HolyHostLinkLaunch(executable: production.executable, arguments: ["-F", config] + production.arguments,
                                         source: production.source, digest: production.digest)
         var policy = HolyHostLinkPolicy.production
@@ -374,6 +439,7 @@ struct HolyHostLinkProcessTests {
             let counts = await owner.metrics()
             #expect(counts.started == 2 && counts.reaped == 2 && counts.openDescriptors == 0)
             #expect(counts.cleanExits == 1 && counts.signaledExits == 1)
+            try input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
             try input.fileHandleForWriting.close()
             try await waitForLabExit(lab)
             #expect(lab.terminationStatus == 0)
@@ -383,6 +449,7 @@ struct HolyHostLinkProcessTests {
             print("P1 REAL SSH: 10 refreshes + reconnect, 2 owned client processes, \(sessions) independently logged sshd sessions, MaxSessions=1; preserved \(firstPane.identity.sessionID)")
         } catch {
             await owner.stop()
+            try? input.fileHandleForWriting.write(contentsOf: Data("stop\n".utf8))
             try? input.fileHandleForWriting.close()
             try await waitForLabExit(lab)
             throw error

@@ -2,11 +2,11 @@ import AppKit
 import Foundation
 
 extension HolyHostLinkHostRequest {
-    init(_ host: HolyRemoteHostRecord) {
+    init(_ host: HolyRemoteHostRecord, discoversSources: Bool = false) {
         let host = host.normalized()
         self.init(id: host.id, route: host.sshDestination,
                   scopes: host.tmuxSocketName.map { [$0] } ?? ["default", HolySessionTmuxSpec.defaultSocketName],
-                  configurationRevision: host.updatedAt)
+                  configurationRevision: host.updatedAt, discoversSources: discoversSources && host.tmuxSocketName == nil)
     }
 }
 
@@ -46,13 +46,15 @@ extension HolyHostLinkHostsAdapter {
         }
     }
 
-    func discover(host: HolyRemoteHostRecord, timeout: TimeInterval,
+    func discover(host: HolyRemoteHostRecord, timeout: TimeInterval, discoversSources: Bool = false,
                   onProgress: @escaping HolyRemoteTmuxDiscoveryService.HostsProgress) async throws -> Discovery {
         Self.observeWake()
-        return try await discover(HolyHostLinkHostRequest(host), timeout: timeout) { inventory in
+        return try await discover(HolyHostLinkHostRequest(host, discoversSources: discoversSources), timeout: timeout, knownSources: host.knownTmuxSources) { inventory in
             var progress = HolyHostsDiscoveryProgress(socketCount: inventory.scopes.count)
             progress.coreInventoryOnly = true
             progress.inspectedSocketCount = inventory.completeScopes.count
+            progress.checkedSocketCount = inventory.observation.state == .ready ? inventory.scopes.count : 0
+            progress.observedSocketNames = inventory.completeScopes
             progress.scopeIssues = inventory.issues
             progress.lastSuccessAt = inventory.observation.observedAt
             progress.isStale = inventory.observation.state != .ready
@@ -63,7 +65,12 @@ extension HolyHostLinkHostsAdapter {
             case .stopped: progress.failure = "Control link stopped."
             case .ready: break
             }
-            await onProgress(Self.sessions(inventory.panes, host: host), progress)
+            let sessions = Self.sessions(inventory.panes, host: host).map { session in
+                var session = session
+                session.isStale = progress.isStale || inventory.issues[session.tmuxSocketName ?? "default"] != nil
+                return session
+            }
+            await onProgress(sessions, progress)
         }
     }
 
@@ -74,8 +81,24 @@ extension HolyHostLinkHostsAdapter {
     }
 
     func retainEvidence(for hosts: [HolyRemoteHostRecord]) async throws {
-        try await retainEvidence(for: hosts.map(HolyHostLinkHostRequest.init))
+        try await retainEvidence(for: hosts.map { HolyHostLinkHostRequest($0) })
     }
+
+    private struct MonitorDecodeCacheKey: Hashable {
+        let destination: String
+        let scope: String
+    }
+
+    private struct MonitorDecodeCacheEntry {
+        let connectionID: String
+        let generation: String
+        let serverEpoch: String?
+        let rows: [Data]
+        let panes: [HolyHostLinkPane]
+    }
+
+    private static let monitorDecodeCacheLock = NSLock()
+    private static var monitorDecodeCache: [MonitorDecodeCacheKey: MonitorDecodeCacheEntry] = [:]
 
     static func monitor(endpoint: HolyTmuxAgentStateEndpoint, owner: String) async throws -> HolyTmuxAgentStateSnapshot {
         guard case let .remote(destination) = endpoint.location else {
@@ -92,7 +115,28 @@ extension HolyHostLinkHostsAdapter {
             throw HolyTmuxAgentStateMonitorFailure(kind: .commandFailed,
                 context: observation.snapshot.map(coverageFailure) ?? "Host Link is not synchronized")
         }
-        let panes = try snapshot.rows.map(HolyHostLinkPane.init).filter { $0.identity.socket == scope }
+        let cacheKey = MonitorDecodeCacheKey(destination: destination, scope: scope)
+        let serverEpoch = snapshot.coverage[scope]?.serverEpoch
+        let panes: [HolyHostLinkPane]
+        if let cached = monitorDecodeCacheLock.withLock({ monitorDecodeCache[cacheKey] }),
+           cached.connectionID == snapshot.identity.connectionID,
+           cached.generation == snapshot.identity.generation,
+           cached.serverEpoch == serverEpoch,
+           cached.rows == snapshot.rows {
+            panes = cached.panes
+        } else {
+            let decoded = try snapshot.rows.map(HolyHostLinkPane.init).filter { $0.identity.socket == scope }
+            monitorDecodeCacheLock.withLock {
+                monitorDecodeCache[cacheKey] = .init(
+                    connectionID: snapshot.identity.connectionID,
+                    generation: snapshot.identity.generation,
+                    serverEpoch: serverEpoch,
+                    rows: snapshot.rows,
+                    panes: decoded
+                )
+            }
+            panes = decoded
+        }
         return .init(endpoint: endpoint, observedAt: observedAt,
                      observations: try HolyAgentStateParser.parse(panes: panes, endpoint: endpoint, observedAt: observedAt),
                      failure: nil, journal: observation.journal)
@@ -112,12 +156,17 @@ extension HolyHostLinkHostsAdapter {
             func optional(_ field: String) -> String? { pane[field].isEmpty ? nil : pane[field] }
             let foreground = pane["pane_current_command"]
             let runtime = optional("@holy_runtime")
-                ?? (["claude", "codex", "opencode"].contains(foreground) ? foreground : nil)
-            let metadata = HolyTmuxSessionMetadataCodec.decodeSnapshot(
+                ?? (foreground == "holy-shoggoth" ? "shoggoth" : nil)
+                ?? (["claude", "codex", "opencode", "shoggoth"].contains(foreground) ? foreground : nil)
+            var metadata = HolyTmuxSessionMetadataCodec.decodeSnapshot(
                 encodedNote: pane["@holy_note_v1"], noteUpdatedAt: pane["@holy_note_updated_at_v1"],
                 todayPin: pane["@holy_today_pin_v1"], todayPinUpdatedAt: pane["@holy_today_pin_updated_at_v1"],
-                encodedTitle: pane["@holy_title_v1"], titleUpdatedAt: pane["@holy_title_updated_at_v1"]
+                encodedTitle: pane["@holy_title_v1"], titleUpdatedAt: pane["@holy_title_updated_at_v1"],
+                lead: pane["@holy_lead_v1"], leadUpdatedAt: pane["@holy_lead_updated_at_v1"],
+                parentLead: pane["@holy_parent_lead_v1"], parentLeadUpdatedAt: pane["@holy_parent_lead_updated_at_v1"]
             )
+            metadata.modelLabel = optional("@holy_model_label")
+            metadata.modelSource = optional("@holy_model_source")
             var session = HolyDiscoveredTmuxSession(
                 hostID: host.id, hostLabel: host.displayTitle, hostDestination: host.sshDestination,
                 tmuxSocketName: pane.identity.socket == "default" && host.tmuxSocketName == nil ? nil : pane.identity.socket,

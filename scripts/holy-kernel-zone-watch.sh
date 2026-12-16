@@ -34,8 +34,7 @@ require_executable() {
 }
 
 process_count() {
-  process_name=$1
-  if process_ids=$("$PGREP_BIN" -x "$process_name" 2>/dev/null); then
+  if process_ids=$("$PGREP_BIN" "$@" 2>/dev/null); then
     printf '%s\n' "$process_ids" | "$AWK_BIN" 'NF { count += 1 } END { print count + 0 }'
     return
   else
@@ -105,21 +104,21 @@ sample() {
     fail "sample time preceded kern.boottime"
   }
 
-  ssh_count=$(process_count ssh)
+  ssh_count=$(process_count -x ssh)
   # macOS 26 (OpenSSH 10) names each accepted connection "sshd-session" and
   # rewrites its title to "sshd-session: user@ttys...", so an exact-name count
   # of sshd sees nothing. Measured 2026-09-26 19:47 with three live sessions
   # from the MacBook: pgrep -x sshd = 0, pgrep -x sshd-session = 0,
   # pgrep -f '^sshd-session' = 6. Count both shapes; the column keeps its name.
-  sshd_count=$(process_count sshd)
-  if sshd_session_ids=$("$PGREP_BIN" -f '^sshd-session' 2>/dev/null); then
-    sshd_session_count=$(printf '%s\n' "$sshd_session_ids" | "$AWK_BIN" 'NF { count += 1 } END { print count + 0 }')
-    case "$sshd_count" in
-      unavailable) sshd_count=$sshd_session_count ;;
-      *) sshd_count=$((sshd_count + sshd_session_count)) ;;
-    esac
-  fi
-  tmux_count=$(process_count tmux)
+  sshd_count=$(process_count -x sshd)
+  sshd_session_count=$(process_count -f '^sshd-session')
+  # Both lookups must succeed (including no matches) to report a total.
+  # A partial census must never clear SSH as a possible leak feeder.
+  case "$sshd_count:$sshd_session_count" in
+    *unavailable*) sshd_count=unavailable ;;
+    *) sshd_count=$((sshd_count + sshd_session_count)) ;;
+  esac
+  tmux_count=$(process_count -x tmux)
 
   sshd_runs=unavailable
   sshd_active=unavailable

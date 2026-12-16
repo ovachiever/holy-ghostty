@@ -5,7 +5,7 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 WATCHER_SOURCE="$ROOT_DIR/scripts/holy-kernel-zone-watch.sh"
 LABEL="org.holyghostty.kernel-zone-watch"
 MAX_SESSIONS=110
-EXPECTED_HOST=${HOLY_STUDIO_GUARD_EXPECTED_HOST:-Eriks-Mac-Studio}
+EXPECTED_HOST=${HOLY_STUDIO_GUARD_EXPECTED_HOST:-}
 TESTING=${HOLY_STUDIO_GUARD_TESTING:-0}
 SYSTEM_ROOT=${HOLY_STUDIO_GUARD_ROOT:-}
 
@@ -83,7 +83,11 @@ require_executable "$WATCHER_SOURCE"
 /bin/sh -n "$WATCHER_SOURCE" || fail "watcher source failed shell syntax validation"
 
 host=$($SCUTIL_BIN --get LocalHostName 2>/dev/null || true)
-[ "$host" = "$EXPECTED_HOST" ] || fail "refusing host $host; expected $EXPECTED_HOST"
+[ -n "$host" ] || fail "LocalHostName is unavailable"
+if [ "${HOLY_STUDIO_GUARD_EXPECTED_HOST+x}" = "x" ]; then
+  [ -n "$EXPECTED_HOST" ] || fail "HOLY_STUDIO_GUARD_EXPECTED_HOST must not be empty"
+  [ "$host" = "$EXPECTED_HOST" ] || fail "refusing host $host; expected $EXPECTED_HOST"
+fi
 [ -f "$SSHD_CONFIG" ] || fail "sshd_config is missing: $SSHD_CONFIG"
 [ -f "$SEALED_SSH_PLIST" ] || fail "sealed Apple ssh plist is missing: $SEALED_SSH_PLIST"
 /usr/bin/grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*' "$SSHD_CONFIG" \

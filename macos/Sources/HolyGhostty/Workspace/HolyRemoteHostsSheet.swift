@@ -12,15 +12,16 @@ struct HolyRemoteHostsSheet: View {
     @ObservedObject private var hosts: HolyHostsPresentation
     @State private var selectedConnection: HolyConnectionSelection = .local
     @State private var searchText = ""
-    @State private var editorHost: HolyRemoteHostRecord?
     @State private var killConfirmation: HolyDiscoveredKillRequest?
-    @State private var agentBridgeStatuses: [UUID: HolyRemoteAgentBridgeHostStatus] = [:]
-    @State private var agentBridgeBusyHostIDs: Set<UUID> = []
-    @State private var agentBridgeConfirmation: HolyRemoteAgentBridgeConfirmation?
-    @State private var showsHostSettings = false
     @State private var showsStatusDetails = false
     @State private var showsBulkResults = false
-    @State private var cleanupHost: HolyRemoteHostRecord?
+
+    static func interruptedWaitingLine(freshCount: Int) -> String? {
+        guard freshCount > 0 else { return nil }
+        return freshCount == 1
+            ? "1 interrupted session is waiting in Restore"
+            : "\(freshCount) interrupted sessions are waiting in Restore"
+    }
 
     init(store: HolyWorkspaceStore) {
         self.store = store
@@ -38,6 +39,8 @@ struct HolyRemoteHostsSheet: View {
                     .fill(HolyGhosttyTheme.border)
                     .frame(height: 0.5)
 
+                interruptedWaitingStrip
+
                 HSplitView {
                     // The split view gives this pane its minimum, so the
                     // minimum is the width a machine name needs.
@@ -54,49 +57,20 @@ struct HolyRemoteHostsSheet: View {
         .frame(minWidth: 1040, minHeight: 700)
         .onAppear {
             ensureSelection()
-            reloadEditor()
             store.refreshConnectionOverview()
         }
-        .sheet(item: $cleanupHost) { host in
-            HolyHostLinkCleanupSheet(host: host)
-        }
         .onChange(of: selectedConnection) { _ in
-            reloadEditor()
             // Another connection's list was not on screen, so it may arrive in
             // order. The search stays: it is what the user is looking for.
             hosts.sortRows(for: currentScope)
             // Selection is per row and every action counts only the rows in
             // view, so each connection keeps its own: the failures of a bulk
             // restore stay selected while the user looks at another host.
-            showsHostSettings = false
             showsStatusDetails = false
             refreshIfNeeded()
         }
         .onChange(of: hosts.remoteHosts.map(\.id)) { _ in
             ensureSelection()
-            reloadEditor()
-            let liveHostIDs = Set(hosts.remoteHosts.map(\.id))
-            agentBridgeStatuses = agentBridgeStatuses.filter { liveHostIDs.contains($0.key) }
-        }
-        .confirmationDialog(
-            agentBridgeConfirmation?.title ?? "",
-            isPresented: Binding(
-                get: { agentBridgeConfirmation != nil },
-                set: { if !$0 { agentBridgeConfirmation = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: agentBridgeConfirmation
-        ) { request in
-            Button(
-                request.actionTitle,
-                role: request.action == .remove ? .destructive : nil
-            ) {
-                performAgentBridgeAction(request)
-                agentBridgeConfirmation = nil
-            }
-            Button("Cancel", role: .cancel) { agentBridgeConfirmation = nil }
-        } message: { request in
-            Text(request.message)
         }
         .confirmationDialog(
             killConfirmation?.confirmationTitle ?? "",
@@ -123,7 +97,7 @@ struct HolyRemoteHostsSheet: View {
     private var header: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Text("Connections")
+                Text("Attach")
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(HolyGhosttyTheme.halo)
 
@@ -133,25 +107,8 @@ struct HolyRemoteHostsSheet: View {
 
                 Spacer()
 
-                Button("Restore Sessions…") {
-                    store.remoteHostsPresented = false
-                    store.presentRestore()
-                }
-                .buttonStyle(HolyGhosttyActionButtonStyle())
-                .help("Recreate missing sessions and resume their conversations after a crash or reboot.")
-                .accessibilityIdentifier("hosts-crash-restore")
-
                 Button("Refresh All") { store.refreshConnectionOverview() }
                     .buttonStyle(HolyGhosttyActionButtonStyle())
-
-                Menu("Add Host") {
-                    Button("New SSH Host") { addRemoteHost() }
-                    Divider()
-                    Button("Import from SSH Config") { store.importRemoteHostsFromSSHConfig() }
-                    Button("Import Tailscale Macs") { store.importRemoteHostsFromTailscale() }
-                }
-                .buttonStyle(HolyGhosttyActionButtonStyle())
-                .fixedSize()
 
                 Button("Done") { store.remoteHostsPresented = false }
                     .buttonStyle(HolyGhosttyActionButtonStyle())
@@ -175,11 +132,42 @@ struct HolyRemoteHostsSheet: View {
         .background(HolyGhosttyTheme.bgElevated)
     }
 
+    @ViewBuilder
+    private var interruptedWaitingStrip: some View {
+        if let waitingLine = Self.interruptedWaitingLine(freshCount: store.crashRestoreBatch.fresh.count) {
+            HStack(spacing: 10) {
+                Text(waitingLine)
+                    .font(.system(size: 11))
+                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+
+                Spacer()
+
+                Button("Open Restore") {
+                    store.remoteHostsPresented = false
+                    store.presentRestore()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(HolyGhosttyTheme.halo)
+                .accessibilityIdentifier("attach-open-restore")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(HolyGhosttyTheme.bgElevated)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(HolyGhosttyTheme.border)
+                    .frame(height: 0.5)
+            }
+        }
+    }
+
     // MARK: - Host selector
 
     private var connectionList: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 8) {
+            // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+            VStack(alignment: .leading, spacing: 8) {
                 connectionGroupLabel("This Mac")
 
                 HolyConnectionRow(
@@ -198,17 +186,29 @@ struct HolyRemoteHostsSheet: View {
                     .padding(.top, 6)
 
                 if hosts.remoteHosts.isEmpty {
-                    Text("Add or import SSH hosts. Local devices and phones are filtered out.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(HolyGhosttyTheme.bgSurface.opacity(0.55))
-                        )
+                    HStack(spacing: 8) {
+                        Text("No hosts yet")
+                            .font(.system(size: 11))
+                            .foregroundStyle(HolyGhosttyTheme.textTertiary)
+
+                        Spacer(minLength: 6)
+
+                        Button("Manage Hosts…") {
+                            store.remoteHostsPresented = false
+                            store.presentManageHosts()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HolyGhosttyTheme.halo)
+                        .accessibilityIdentifier("attach-open-manage-hosts")
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(HolyGhosttyTheme.bgSurface.opacity(0.55))
+                    )
                 } else {
                     ForEach(sortedRemoteHosts) { host in
                         HolyConnectionRow(
@@ -225,6 +225,7 @@ struct HolyRemoteHostsSheet: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 8)
             .padding(.vertical, 10)
         }
@@ -316,20 +317,8 @@ struct HolyRemoteHostsSheet: View {
             .buttonStyle(HolyGhosttyActionButtonStyle())
             .disabled(visibleIDs.isEmpty)
 
-            Button("Refresh") { refreshCurrentConnection() }
+            Button(hosts.activity(for: currentScope).needsRetry ? "Retry" : "Refresh") { refreshCurrentConnection() }
                 .buttonStyle(HolyGhosttyActionButtonStyle())
-
-            if let host = selectedRemoteHost {
-                Button("Cleanup Blocks") { cleanupHost = host }
-                    .buttonStyle(HolyGhosttyActionButtonStyle())
-                    .help("Inspect Host Link cleanup evidence and explicitly unlock an affected socket.")
-                    .accessibilityIdentifier("hosts-cleanup-blocks")
-                Button("Host Settings") { showsHostSettings.toggle() }
-                    .buttonStyle(HolyGhosttyActionButtonStyle())
-                    .popover(isPresented: $showsHostSettings, arrowEdge: .bottom) {
-                        hostSettings(for: host)
-                    }
-            }
         }
         .padding(.horizontal, 12)
         .frame(height: 44)
@@ -350,12 +339,22 @@ struct HolyRemoteHostsSheet: View {
                 subtitle: "Sessions appear here as each tmux server answers.",
                 symbol: "rectangle.stack"
             )
-        } else if let error = activity.error {
-            HolyGhosttyEmptyStateView(
-                title: "Could not read sessions",
-                subtitle: error,
-                symbol: "exclamationmark.triangle"
-            )
+        } else if activity.needsRetry {
+            VStack(spacing: 12) {
+                HolyGhosttyEmptyStateView(
+                    title: "Could not read sessions",
+                    subtitle: "Retry the connection. Open Details for the source errors.",
+                    symbol: "exclamationmark.triangle"
+                )
+
+                if let host = selectedRemoteHost, HolyWorkspaceStore.isHostConfigurationError(activity.error ?? "") {
+                    Button("Manage Hosts…") {
+                        store.remoteHostsPresented = false
+                        store.presentManageHosts(selecting: host.id)
+                    }
+                    .buttonStyle(HolyGhosttyActionButtonStyle())
+                }
+            }
         } else {
             HolyGhosttyEmptyStateView(
                 title: "No tmux sessions found",
@@ -436,141 +435,6 @@ struct HolyRemoteHostsSheet: View {
         .background(HolyGhosttyTheme.bgElevated)
     }
 
-    // MARK: - Host settings
-
-    private func hostSettings(for host: HolyRemoteHostRecord) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                editorSection
-
-                HStack(spacing: 8) {
-                    Button("Save", action: saveEditor)
-                        .buttonStyle(HolyGhosttyActionButtonStyle())
-
-                    Spacer()
-
-                    Button("Delete Host") {
-                        showsHostSettings = false
-                        store.deleteRemoteHost(host)
-                    }
-                    .buttonStyle(HolyGhosttyActionButtonStyle())
-                    .tint(HolyGhosttyTheme.danger)
-                }
-
-                remoteAgentBridgeSection(for: host)
-            }
-            .padding(14)
-        }
-        .frame(width: 460)
-        .frame(minHeight: 380)
-        .background(HolyGhosttyTheme.bg)
-        .onAppear { refreshAgentBridgeStatus(for: host) }
-    }
-
-    private var editorSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionLabel("Remote SSH")
-
-            labeledField("Name", text: editorBinding(\.label), placeholder: "Workstation")
-            labeledField("SSH Destination", text: editorBinding(\.sshDestination), placeholder: "workstation")
-
-            DisclosureGroup("Advanced") {
-                VStack(alignment: .leading, spacing: 8) {
-                    labeledField("Tmux Socket Override", text: editorOptionalBinding(\.tmuxSocketName), placeholder: "holy")
-
-                    Text("Leave this blank for automatic discovery. Holy checks both the default tmux server and the holy socket.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                }
-                .padding(.top, 4)
-            }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(HolyGhosttyTheme.textSecondary)
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(HolyGhosttyTheme.bgElevated)
-        )
-    }
-
-    private func remoteAgentBridgeSection(for host: HolyRemoteHostRecord) -> some View {
-        let entry = currentAgentBridgeStatus(for: host)
-        let isBusy = agentBridgeBusyHostIDs.contains(host.id)
-
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                sectionLabel("Authoritative Agent Indicators")
-                if isBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(HolyGhosttyTheme.halo)
-                }
-                Spacer()
-
-                Button("Check") { refreshAgentBridgeStatus(for: host, force: true) }
-                    .buttonStyle(HolyGhosttyActionButtonStyle())
-                    .disabled(isBusy)
-
-                if let result = entry?.result {
-                    switch result.state {
-                    case .notInstalled:
-                        Button("Set Up…") {
-                            requestAgentBridgeAction(.install, on: host)
-                        }
-                        .buttonStyle(HolyGhosttyActionButtonStyle())
-                        .disabled(isBusy)
-                    case .partial:
-                        Button("Finish Setup…") {
-                            requestAgentBridgeAction(.install, on: host)
-                        }
-                        .buttonStyle(HolyGhosttyActionButtonStyle())
-                        .disabled(isBusy)
-                    case .installed:
-                        Button("Remove…") {
-                            requestAgentBridgeAction(.remove, on: host)
-                        }
-                        .buttonStyle(HolyGhosttyActionButtonStyle())
-                        .disabled(isBusy)
-                    case .blocked:
-                        EmptyView()
-                    }
-                }
-            }
-
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: agentBridgeStatusSymbol(entry: entry, isBusy: isBusy))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(agentBridgeStatusColor(entry: entry, isBusy: isBusy))
-                    .frame(width: 14)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(agentBridgeStatusText(entry: entry, isBusy: isBusy))
-                        .font(.system(size: 11))
-                        .foregroundStyle(HolyGhosttyTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text("Claude Code, Codex, OpenCode, and future adapters publish the same state-only protocol. Remote settings stay on this host; Holy never downloads their contents.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(HolyGhosttyTheme.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if entry?.result?.manualTrustHarnesses.contains("codex") == true {
-                        Text("Codex still requires you to run /hooks once in a Codex session on this host and approve Holy’s exact handlers.")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(HolyGhosttyTheme.halo.opacity(0.86))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(HolyGhosttyTheme.bgElevated)
-        )
-    }
-
     // MARK: - Actions
 
     private func toggleSelection(_ rowID: String) {
@@ -618,10 +482,6 @@ struct HolyRemoteHostsSheet: View {
         }
     }
 
-    private func reloadEditor() {
-        editorHost = selectedRemoteHost
-    }
-
     private func refreshIfNeeded() {
         switch selectedConnection {
         case .local:
@@ -638,177 +498,9 @@ struct HolyRemoteHostsSheet: View {
         }
     }
 
-    private func addRemoteHost() {
-        store.createRemoteHost()
-        if let selectedRemoteHostID = store.selectedRemoteHostID {
-            selectedConnection = .remote(selectedRemoteHostID)
-        }
-        reloadEditor()
-        showsHostSettings = true
-    }
-
     private func selectRemoteHost(_ host: HolyRemoteHostRecord) {
         store.selectedRemoteHostID = host.id
         selectedConnection = .remote(host.id)
-    }
-
-    private func saveEditor() {
-        guard let editorHost else { return }
-        store.upsertRemoteHost(editorHost)
-        selectedConnection = .remote(editorHost.id)
-        agentBridgeStatuses.removeValue(forKey: editorHost.id)
-        refreshAgentBridgeStatus(for: editorHost, force: true)
-        reloadEditor()
-    }
-
-    // MARK: - Agent bridge
-
-    private func currentAgentBridgeStatus(
-        for host: HolyRemoteHostRecord
-    ) -> HolyRemoteAgentBridgeHostStatus? {
-        guard let entry = agentBridgeStatuses[host.id],
-              entry.sshDestination == host.normalized().sshDestination else {
-            return nil
-        }
-        return entry
-    }
-
-    private func refreshAgentBridgeStatus(
-        for host: HolyRemoteHostRecord,
-        force: Bool = false
-    ) {
-        let normalized = host.normalized()
-        guard !normalized.sshDestination.isEmpty,
-              !agentBridgeBusyHostIDs.contains(host.id) else { return }
-        if !force, currentAgentBridgeStatus(for: normalized) != nil { return }
-
-        agentBridgeBusyHostIDs.insert(host.id)
-        Task {
-            do {
-                let result = try await HolyRemoteAgentStateBridgeService.shared.inspect(normalized)
-                await MainActor.run {
-                    agentBridgeBusyHostIDs.remove(host.id)
-                    guard store.remoteHosts.first(where: { $0.id == host.id })?
-                        .normalized().sshDestination == normalized.sshDestination else { return }
-                    agentBridgeStatuses[host.id] = .init(
-                        sshDestination: normalized.sshDestination,
-                        result: result,
-                        errorMessage: nil
-                    )
-                }
-            } catch {
-                await MainActor.run {
-                    agentBridgeBusyHostIDs.remove(host.id)
-                    guard store.remoteHosts.first(where: { $0.id == host.id })?
-                        .normalized().sshDestination == normalized.sshDestination else { return }
-                    agentBridgeStatuses[host.id] = .init(
-                        sshDestination: normalized.sshDestination,
-                        result: nil,
-                        errorMessage: error.localizedDescription
-                    )
-                }
-            }
-        }
-    }
-
-    private func requestAgentBridgeAction(
-        _ action: HolyRemoteAgentStateBridgeService.Action,
-        on host: HolyRemoteHostRecord
-    ) {
-        guard action == .install || action == .remove else { return }
-        agentBridgeConfirmation = .init(action: action, host: host.normalized())
-    }
-
-    private func performAgentBridgeAction(_ request: HolyRemoteAgentBridgeConfirmation) {
-        let host = request.host
-        guard !agentBridgeBusyHostIDs.contains(host.id) else { return }
-        agentBridgeBusyHostIDs.insert(host.id)
-
-        Task {
-            do {
-                let result: HolyRemoteAgentStateBridgeResult
-                switch request.action {
-                case .install:
-                    result = try await HolyRemoteAgentStateBridgeService.shared.install(on: host)
-                case .remove:
-                    result = try await HolyRemoteAgentStateBridgeService.shared.remove(from: host)
-                case .inspect:
-                    return
-                }
-                await MainActor.run {
-                    agentBridgeBusyHostIDs.remove(host.id)
-                    guard store.remoteHosts.first(where: { $0.id == host.id })?
-                        .normalized().sshDestination == host.sshDestination else { return }
-                    agentBridgeStatuses[host.id] = .init(
-                        sshDestination: host.sshDestination,
-                        result: result,
-                        errorMessage: nil
-                    )
-                }
-            } catch {
-                await MainActor.run {
-                    agentBridgeBusyHostIDs.remove(host.id)
-                    guard store.remoteHosts.first(where: { $0.id == host.id })?
-                        .normalized().sshDestination == host.sshDestination else { return }
-                    agentBridgeStatuses[host.id] = .init(
-                        sshDestination: host.sshDestination,
-                        result: nil,
-                        errorMessage: error.localizedDescription
-                    )
-                }
-            }
-        }
-    }
-
-    private func agentBridgeStatusText(
-        entry: HolyRemoteAgentBridgeHostStatus?,
-        isBusy: Bool
-    ) -> String {
-        if isBusy { return "Checking this host without copying its configuration…" }
-        if let error = entry?.errorMessage?.nilIfBlank { return error }
-        guard let result = entry?.result else {
-            return "Not checked on this host yet."
-        }
-        switch result.state {
-        case .notInstalled:
-            return "Not set up on this host."
-        case .partial:
-            return "A partial Holy-owned setup was found. Finish Setup will safely reconcile it."
-        case .installed:
-            return "Installed on this host for the current adapter manifest."
-        case let .blocked(reason):
-            return "Blocked without changing files: \(reason)"
-        }
-    }
-
-    private func agentBridgeStatusSymbol(
-        entry: HolyRemoteAgentBridgeHostStatus?,
-        isBusy: Bool
-    ) -> String {
-        if isBusy { return "arrow.trianglehead.2.clockwise.rotate.90" }
-        if entry?.errorMessage != nil { return "exclamationmark.triangle" }
-        guard let state = entry?.result?.state else { return "questionmark.circle" }
-        switch state {
-        case .notInstalled: return "circle"
-        case .partial: return "circle.lefthalf.filled"
-        case .installed: return "checkmark.circle.fill"
-        case .blocked: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    private func agentBridgeStatusColor(
-        entry: HolyRemoteAgentBridgeHostStatus?,
-        isBusy: Bool
-    ) -> Color {
-        if isBusy { return HolyGhosttyTheme.halo }
-        if entry?.errorMessage != nil { return HolyGhosttyTheme.danger }
-        guard let state = entry?.result?.state else { return HolyGhosttyTheme.textTertiary }
-        switch state {
-        case .installed: return HolyGhosttyTheme.success
-        case .partial: return HolyGhosttyTheme.warning
-        case .blocked: return HolyGhosttyTheme.danger
-        case .notInstalled: return HolyGhosttyTheme.textTertiary
-        }
     }
 
     // MARK: - Derived
@@ -831,7 +523,7 @@ struct HolyRemoteHostsSheet: View {
         if let host = selectedRemoteHost {
             return [("Type", "SSH"), ("Address", host.subtitle), ("Probe", host.tmuxSummary)]
         }
-        return [("Type", "Local"), ("Address", "This Mac"), ("Probe", "Default tmux + holy")]
+        return [("Type", "Local"), ("Address", "This Mac"), ("Sources", "Available user tmux sockets")]
     }
 
     private var sortedRemoteHosts: [HolyRemoteHostRecord] {
@@ -856,7 +548,7 @@ struct HolyRemoteHostsSheet: View {
     private var emptyDiscoverySubtitle: String {
         guard let host = selectedRemoteHost,
               host.tmuxSocketName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank != nil else {
-            return "No sessions were found on the default tmux server or the holy socket."
+            return "No sessions were found in the available tmux sources."
         }
         return "No sessions were found on \(host.tmuxSummary.lowercased())."
     }
@@ -867,7 +559,7 @@ struct HolyRemoteHostsSheet: View {
     static func runtimeTally(of rows: [HolyHostsRow]) -> String {
         var counts: [HolySessionRuntime?: Int] = [:]
         for row in rows { counts[row.runtime, default: 0] += 1 }
-        let order: [HolySessionRuntime?] = [.claude, .codex, .opencode, .shell, nil]
+        let order = HolySessionRuntime.optionalRosterOrder
         return order.compactMap { runtime in
             guard let count = counts[runtime], count > 0 else { return nil }
             return "\(runtime?.displayName ?? "Unclassified") \(count)"
@@ -877,47 +569,6 @@ struct HolyRemoteHostsSheet: View {
 
     // MARK: - Small pieces
 
-    private func labeledField(_ label: String, text: Binding<String>, placeholder: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(HolyGhosttyTheme.textTertiary)
-
-            TextField(placeholder, text: text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(HolyGhosttyTheme.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(HolyGhosttyTheme.bgSurface)
-                )
-        }
-    }
-
-    private func editorBinding(_ keyPath: WritableKeyPath<HolyRemoteHostRecord, String>) -> Binding<String> {
-        Binding(
-            get: { editorHost?[keyPath: keyPath] ?? "" },
-            set: { value in
-                guard var editorHost else { return }
-                editorHost[keyPath: keyPath] = value
-                self.editorHost = editorHost
-            }
-        )
-    }
-
-    private func editorOptionalBinding(_ keyPath: WritableKeyPath<HolyRemoteHostRecord, String?>) -> Binding<String> {
-        Binding(
-            get: { editorHost?[keyPath: keyPath] ?? "" },
-            set: { value in
-                guard var editorHost else { return }
-                editorHost[keyPath: keyPath] = value.nilIfBlank
-                self.editorHost = editorHost
-            }
-        )
-    }
-
     private func connectionGroupLabel(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 10, weight: .semibold))
@@ -925,97 +576,6 @@ struct HolyRemoteHostsSheet: View {
             .textCase(.uppercase)
             .tracking(0.5)
             .padding(.horizontal, 6)
-    }
-
-    private func sectionLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(HolyGhosttyTheme.halo.opacity(0.75))
-            .textCase(.uppercase)
-            .tracking(0.5)
-    }
-}
-
-/// Explicit recovery stays separate from refresh and session attachment.
-/// Loading this sheet reads evidence; only a reviewed Unlock writes anything.
-private struct HolyHostLinkCleanupSheet: View {
-    let host: HolyRemoteHostRecord
-    @Environment(\.dismiss) private var dismiss
-    @State private var blocks: [HolyHostLinkCleanupBlock] = []
-    @State private var selected: HolyHostLinkCleanupBlock?
-    @State private var reason = ""
-    @State private var message: String?
-    @State private var busy = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Cleanup Blocks: \(host.displayTitle)").font(.headline)
-            Text("A helper whose cleanup could not be confirmed can block writes to its socket. Unlock allows writes without stopping that helper.")
-                .fixedSize(horizontal: false, vertical: true)
-            if let message { Text(message).textSelection(.enabled) }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(blocks) { block in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(block.evidenceDescription)
-                                .font(.system(size: 11, design: .monospaced))
-                                .textSelection(.enabled)
-                            Button("Review Unlock…") { selected = block; reason = "" }
-                                .disabled(busy)
-                                .accessibilityIdentifier("hosts-cleanup-review-\(block.marker)")
-                        }
-                        Divider()
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let selected {
-                Text("Unlock \(selected.scopeDescription) on \(selected.host)? The evidence and your account will be recorded.")
-                TextField("Reason it is safe to allow writes", text: $reason)
-                    .accessibilityIdentifier("hosts-cleanup-reason")
-                HStack {
-                    Button("Unlock", role: .destructive) { unlock(selected) }
-                        .disabled(busy || reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityIdentifier("hosts-cleanup-unlock")
-                    Button("Cancel") { self.selected = nil }
-                        .disabled(busy)
-                }
-            }
-            HStack {
-                Button("Refresh Evidence") { refresh() }.disabled(busy)
-                if busy { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Done") { dismiss() }.disabled(busy)
-            }
-        }
-        .padding(20)
-        .frame(width: 640, height: 520)
-        .onAppear { refresh() }
-    }
-
-    private func refresh() {
-        busy = true
-        selected = nil
-        Task {
-            do {
-                blocks = try await HolyHostLinkHostsAdapter.cleanupBlocks(on: host)
-                message = blocks.isEmpty ? "No unresolved cleanup blocks on this host." : nil
-            } catch { message = error.localizedDescription }
-            busy = false
-        }
-    }
-
-    private func unlock(_ block: HolyHostLinkCleanupBlock) {
-        busy = true
-        Task {
-            do {
-                try await HolyHostLinkHostsAdapter.unlockCleanup(block, on: host, reason: reason)
-                selected = nil
-                blocks = try await HolyHostLinkHostsAdapter.cleanupBlocks(on: host)
-                message = "Unlocked \(block.scopeDescription). The host recorded the evidence, account, and reason."
-            } catch { message = error.localizedDescription }
-            busy = false
-        }
     }
 }
 
@@ -1065,7 +625,7 @@ private struct HolyHostsSearchField: View {
 
 /// A spinner's place, held whether or not anything is spinning: a refresh
 /// starting or ending moves nothing beside it, and nothing animates while idle.
-private struct HolyHostsSpinnerSlot: View {
+struct HolyHostsSpinnerSlot: View {
     let isBusy: Bool
 
     var body: some View {
@@ -1164,7 +724,8 @@ private struct HolyHostsRowList: View, Equatable {
 
     var body: some View {
         ScrollView {
-            LazyVStack(spacing: 0) {
+            // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+            VStack(spacing: 0) {
                 ForEach(rows) { row in
                     HolyHostsSessionRowView(
                         row: row,
@@ -1177,6 +738,7 @@ private struct HolyHostsRowList: View, Equatable {
                     .equatable()
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .center)
         }
     }
 }
@@ -1240,9 +802,9 @@ private struct HolyHostsSessionRowView: View, Equatable {
             .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
 
             VStack(alignment: .trailing, spacing: 3) {
-                Text(row.activity)
+                Text(row.session.isStale ? "Last known · refresh to verify" : row.activity)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                    .foregroundStyle(row.session.isStale ? HolyGhosttyTheme.warning : HolyGhosttyTheme.textSecondary)
                     .lineLimit(1)
 
                 Text(row.location)
@@ -1258,7 +820,7 @@ private struct HolyHostsSessionRowView: View, Equatable {
             // A plain button and a popover, not a `Menu`. SwiftUI backs every
             // `Menu` with an AppKit pop-up button; on a 200-row list that
             // button measured as the largest single cost of building a row and
-            // of scrolling past one (2026-11-06, mn-bad108 return).
+            // of scrolling past one.
             Button {
                 showsMore = true
             } label: {
@@ -1428,51 +990,6 @@ private struct HolyHostsBulkResults: View {
 
 // MARK: - Supporting types
 
-private struct HolyRemoteAgentBridgeHostStatus {
-    let sshDestination: String
-    let result: HolyRemoteAgentStateBridgeResult?
-    let errorMessage: String?
-}
-
-private struct HolyRemoteAgentBridgeConfirmation: Identifiable {
-    let action: HolyRemoteAgentStateBridgeService.Action
-    let host: HolyRemoteHostRecord
-
-    var id: String {
-        "\(host.id.uuidString):\(action.rawValue)"
-    }
-
-    var title: String {
-        switch action {
-        case .install:
-            "Set up authoritative indicators on \(host.displayTitle)?"
-        case .remove:
-            "Remove authoritative indicators from \(host.displayTitle)?"
-        case .inspect:
-            "Inspect authoritative indicators on \(host.displayTitle)?"
-        }
-    }
-
-    var actionTitle: String {
-        switch action {
-        case .install: "Set Up on This Host"
-        case .remove: "Remove from This Host"
-        case .inspect: "Inspect This Host"
-        }
-    }
-
-    var message: String {
-        switch action {
-        case .install:
-            "Holy will connect to \(host.sshDestination), merge its exact-owned Claude and Codex lifecycle hooks, configure the Codex committed-turn notifier, and install one Holy-owned helper and OpenCode plugin. Existing settings stay on the remote host and unrelated values are preserved; a foreign Codex notifier blocks setup instead of being overwritten. Codex hook trust still requires /hooks on that host."
-        case .remove:
-            "Holy will connect to \(host.sshDestination) and remove only its exact-owned handlers, Codex notifier, helper, and OpenCode plugin. Other remote configuration is preserved."
-        case .inspect:
-            "Holy will read status codes from \(host.sshDestination) without returning its configuration contents."
-        }
-    }
-}
-
 private struct HolyDiscoveredKillRequest: Identifiable {
     let id = UUID()
     let sessions: [HolyDiscoveredTmuxSession]
@@ -1520,6 +1037,8 @@ private extension HolySessionRuntime {
             return "arrow.triangle.2.circlepath"
         case .opencode:
             return "curlybraces"
+        case .antigravity, .shoggoth:
+            return "sparkle"
         case .shell:
             return "terminal"
         }
@@ -1533,13 +1052,15 @@ private extension HolySessionRuntime {
             return HolyGhosttyTheme.accent
         case .opencode:
             return HolyGhosttyTheme.success
+        case .antigravity, .shoggoth:
+            return HolyGhosttyTheme.accent
         case .shell:
             return HolyGhosttyTheme.textTertiary
         }
     }
 }
 
-private struct HolyConnectionRow: View {
+struct HolyConnectionRow: View {
     let title: String
     let subtitle: String
     let symbolName: String

@@ -219,7 +219,7 @@ extension HolyTmuxAgentStateMonitor {
             // through a login shell, while treating every tmux argument as
             // data rather than executable shell syntax.
             let mirror = HolyHostStateMirror.command(
-                tmuxPrefix: ["tmux"] + (endpoint.socketName.map { ["-L", $0] } ?? []),
+                tmuxPrefix: ["tmux"] + (endpoint.socketName.map { HolyTmuxSource.arguments($0) } ?? []),
                 databasePath: HolyDatabasePaths.databaseURL.path, monitor: true
             )
             let script = "unset TMUX TMUX_PANE TMUX_TMPDIR; exec \(mirror)"

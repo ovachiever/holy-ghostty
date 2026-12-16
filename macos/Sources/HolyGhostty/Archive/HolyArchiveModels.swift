@@ -3,9 +3,11 @@ import Foundation
 enum HolyArchiveHarness: String, Codable, CaseIterable, Identifiable, Sendable {
     case claudeCode = "claude-code"
     case codex
+    case antigravity
     case droid
     case cursor
     case opencode
+    case shoggoth
 
     var id: String { rawValue }
 
@@ -13,9 +15,11 @@ enum HolyArchiveHarness: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .claudeCode: "Claude Code"
         case .codex: "Codex"
+        case .antigravity: "Antigravity"
         case .droid: "Droid"
         case .cursor: "Cursor"
         case .opencode: "OpenCode"
+        case .shoggoth: "Holy Shoggoth"
         }
     }
 
@@ -23,9 +27,11 @@ enum HolyArchiveHarness: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .claudeCode: "brain.head.profile"
         case .codex: "sparkles"
+        case .antigravity: "sparkle"
         case .droid: "cpu"
         case .cursor: "cursorarrow"
         case .opencode: "terminal"
+        case .shoggoth: "eye"
         }
     }
 
@@ -42,7 +48,9 @@ enum HolyArchiveHarness: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .claudeCode: .claude
         case .codex: .codex
+        case .antigravity: .antigravity
         case .opencode: .opencode
+        case .shoggoth: .shoggoth
         case .droid, .cursor: nil
         }
     }
@@ -104,6 +112,9 @@ struct HolyArchiveSession: Codable, Identifiable, Equatable, Sendable {
 
     var activityAt: Date { modifiedAt ?? createdAt }
     var isParent: Bool { !isChild }
+
+    /// Native summary discovery does not imply that an opaque transcript was decoded.
+    var transcriptUnavailableReason: String? { extra["holy.archive.transcript-unavailable"] }
 
     var displayTitle: String {
         if let summary = summary?.holyArchiveNilIfBlank { return summary }
@@ -293,6 +304,7 @@ protocol HolyArchiveProviding: Sendable {
     /// it narrowed correctly and found no files for the project.
     func discoverSessionFiles(forProjectPath projectPath: String) throws -> [URL]?
     func modificationDate(for url: URL) throws -> Date
+    func needsTranscriptBackfill(for url: URL, existing: HolyArchiveIndexRow) -> Bool
     func parseSession(at url: URL) throws -> (HolyArchiveSession, [HolyArchiveMessage])?
     func resumeCommand(for session: HolyArchiveSession) -> String?
 }
@@ -326,6 +338,10 @@ extension HolyArchiveProviding {
     func modificationDate(for url: URL) throws -> Date {
         let values = try url.resourceValues(forKeys: [.contentModificationDateKey])
         return values.contentModificationDate ?? .distantPast
+    }
+
+    func needsTranscriptBackfill(for url: URL, existing: HolyArchiveIndexRow) -> Bool {
+        false
     }
 }
 

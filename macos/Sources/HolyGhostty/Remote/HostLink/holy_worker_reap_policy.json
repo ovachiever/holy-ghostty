@@ -1,0 +1,16 @@
+{
+  "schema": "holy-worker-reap-policy/1",
+  "guards": [
+    {"fact": "not_lead", "verdict": "keep_lead", "reason": "A Lead must remain open."},
+    {"fact": "not_today_pinned", "verdict": "keep_today_pinned", "reason": "A Today-pinned session must remain open."},
+    {"fact": "linked", "verdict": "keep_unlinked_manual_session", "reason": "No canonical Manna item is linked."},
+    {"fact": "tickets_done", "verdict": "keep_ticket_active", "reason": "Every linked item must exist and be done."},
+    {"fact": "not_working", "verdict": "keep_working", "reason": "A hook or foreground child still reports work."},
+    {"fact": "not_needs_user", "verdict": "keep_needs_user", "reason": "A hook requires user input."},
+    {"fact": "git_clean", "verdict": "keep_uncommitted_changes", "reason": "The worktree has uncommitted changes."},
+    {"fact": "commits_merged", "verdict": "keep_unmerged_commits", "reason": "Worker commits are not present on main."},
+    {"fact": "drops_clear", "verdict": "keep_unresolved_drops", "reason": "An addressed action drop remains unresolved."},
+    {"fact": "evidence_complete", "verdict": "keep_unknown", "reason": "Required roster, lifecycle, process, board, git or Coord evidence is unavailable."}
+  ],
+  "safe_verdict": "safe_to_close_done_worker"
+}

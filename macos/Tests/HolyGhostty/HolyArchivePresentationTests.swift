@@ -44,7 +44,7 @@ struct HolyArchivePresentationTests {
         #expect(Present.colorClass(for: .droid) == "ready")
         #expect(Present.childCountText(0) == "·")
         #expect(Present.childCountText(3) == "3")
-        #expect(Present.projectLabel(ArchiveFixtures.session(id: "p", projectName: "versova-supply-intelligence")) == "versova-supply-intelligence")
+        #expect(Present.projectLabel(ArchiveFixtures.session(id: "p", projectName: "acme-supply-intelligence")) == "acme-supply-intelligence")
         let local = ArchiveFixtures.session(id: "local")
         #expect(Present.sourceLabel(for: local) == "This Mac · codex")
         var remote = ArchiveFixtures.session(id: "remote")

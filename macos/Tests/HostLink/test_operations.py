@@ -1,4 +1,5 @@
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -46,6 +47,103 @@ def operation_result(helper, number, op, args, budget=5000, operation_id=None, o
             assert frame["parts"] == str(parts) and frame["bytes"] == str(len(raw))
             assert frame["sha256"] == hashlib.sha256(raw).hexdigest()
             return json.loads(raw)
+
+
+class UploadAdmissionTests(unittest.TestCase):
+    """Exercise lane reservations through the production chunked wire path."""
+
+    def setUp(self):
+        from test_bridge import request
+
+        self.home = tempfile.TemporaryDirectory(prefix="holy-upload-lanes-")
+        self.addCleanup(self.home.cleanup)
+        # A real child keeps the enrichment operation in flight until canceled.
+        git = Path(self.home.name) / "git"
+        git.write_text("#!/bin/sh\nexec /bin/sleep 60\n")
+        git.chmod(0o700)
+        self.helper = AgentProcess(environment=dict(os.environ, HOME=self.home.name,
+            PATH=self.home.name + ":" + os.environ["PATH"]))
+        self.addCleanup(self.helper.close)
+        args, self.body = request(self.helper, self.home.name)
+        self.args = dict(args, original_op="bridge.install", original_operation_id=str(uuid.uuid4()))
+
+    def start_upload(self, number, op="mutation.reconcile", args=None, body=None, **identity):
+        body = self.body if body is None else body
+        self.helper.send("request_start", request_id=str(number), op=op,
+            args=self.args if args is None else args, budget_ms=30000,
+            body_bytes=str(len(body)), body_sha256=hashlib.sha256(body).hexdigest(), **identity)
+
+    def assert_reconciles(self, number):
+        result = operation_result(self.helper, number, "mutation.reconcile", self.args, body=self.body)
+        self.assertEqual(result["status"], "not_applied")
+
+    def assert_overloaded(self, number):
+        frame = self.helper.until("error")
+        self.assertEqual((frame["request_id"], frame["code"], frame["stage"]),
+                         (str(number), "overloaded", "admission"))
+
+    def cancel_upload(self, number):
+        self.helper.send("cancel", request_id=str(number))
+        frame = self.helper.until("error")
+        self.assertEqual((frame["request_id"], frame["code"]), (str(number), "canceled_before_start"))
+        self.assertTrue(self.helper.until("cancel_result")["canceled"])
+
+    def test_reconcile_body_completes_during_slow_enrichment_operation(self):
+        self.helper.send("request", request_id="2", op="git.snapshot",
+                         args={"directory": self.home.name}, budget_ms=30000)
+        self.assertEqual(self.helper.until("accepted")["request_id"], "2")
+        self.assert_reconciles(3)
+        self.helper.send("cancel", request_id="2")
+        frame = self.helper.until("error")
+        self.assertEqual((frame["request_id"], frame["code"]), ("2", "canceled"))
+
+    def test_reconcile_body_completes_during_enrichment_and_mutation_uploads(self):
+        self.start_upload(2, "archive.query", {}, b"{}")
+        self.start_upload(3, "bridge.install",
+                          {k: v for k, v in self.args.items() if not k.startswith("original_")},
+                          operation_id=str(uuid.uuid4()), operation_order="1")
+        self.assert_reconciles(4)
+        self.cancel_upload(2)
+        self.cancel_upload(3)
+
+    def test_interactive_upload_reserves_against_another_upload_and_plain_request(self):
+        self.start_upload(2)
+        self.start_upload(3)
+        self.assert_overloaded(3)
+        self.helper.send("request", request_id="4", op="session.createContext", args={}, budget_ms=5000)
+        self.assert_overloaded(4)
+        self.cancel_upload(2)
+        self.assert_reconciles(5)
+
+    def test_interactive_operation_blocks_another_upload_and_plain_request(self):
+        # Hold the real bridge transaction lock so reconcile remains in flight.
+        folder = Path(self.home.name) / ".holy-host-link"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        with (folder / "bridge.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            operation_start(self.helper, 2, "mutation.reconcile", self.args, budget=30000, body=self.body)
+            self.assertEqual(self.helper.until("accepted")["request_id"], "2")
+            self.start_upload(3)
+            self.assert_overloaded(3)
+            self.helper.send("request", request_id="4", op="session.createContext", args={}, budget_ms=5000)
+            self.assert_overloaded(4)
+
+    def test_enrichment_upload_and_plain_request_ignore_interactive_upload(self):
+        self.start_upload(2)
+        result = operation_result(self.helper, 3, "worker.preflight", {"directory": self.home.name})
+        self.assertEqual(result["exists"], "true")
+        self.start_upload(4, "archive.query", {}, b"{}")
+        self.cancel_upload(4)
+        self.cancel_upload(2)
+
+    def test_enrichment_upload_reserves_its_own_lane(self):
+        self.start_upload(2, "archive.query", {}, b"{}")
+        self.start_upload(3, "archive.query", {}, b"{}")
+        self.assert_overloaded(3)
+        self.helper.send("request", request_id="4", op="worker.preflight",
+                         args={"directory": self.home.name}, budget_ms=5000)
+        self.assert_overloaded(4)
+        self.cancel_upload(2)
 
 
 class OperationTests(unittest.TestCase):
@@ -267,9 +365,15 @@ class OperationTests(unittest.TestCase):
                 result = operation_result(helper, 3, "modelLabel.update", dict(target, label=""), operation_id=str(uuid.uuid4()), order=2)
                 self.assertEqual(result["status"], "preserved_provider_label")
                 self.assertEqual(fixture.run("show-option", "-pv", "-t", "%0", "@holy_model_label").strip(), b"Astra max")
+                for index, source in enumerate(("codex", "gemini", "future-provider"), 10):
+                    fixture.run("set-option", "-p", "-t", "%0", "@holy_model_source", source)
+                    result = operation_result(helper, index, "modelLabel.update", dict(target, label="STALE"),
+                                              operation_id=str(uuid.uuid4()), order=index)
+                    self.assertEqual(result["status"], "preserved_provider_label")
+                    self.assertEqual(fixture.run("show-option", "-pv", "-t", "%0", "@holy_model_label").strip(), b"Astra max")
                 with self.assertRaises(agent.LinkError):
-                    operation_result(helper, 4, "modelLabel.update", dict(target, uid=str(os.getuid() + 1)), operation_id=str(uuid.uuid4()), order=3)
-                self.assertEqual(fixture.run("show-option", "-pv", "-t", "%0", "@holy_model_source").strip(), b"claude")
+                    operation_result(helper, 14, "modelLabel.update", dict(target, uid=str(os.getuid() + 1)), operation_id=str(uuid.uuid4()), order=14)
+                self.assertEqual(fixture.run("show-option", "-pv", "-t", "%0", "@holy_model_source").strip(), b"future-provider")
             finally:
                 helper.close()
                 fixture.close()
@@ -346,8 +450,135 @@ class OperationTests(unittest.TestCase):
                 self.assertFalse((root / "forbidden").exists())
                 self.assertEqual(operation_result(helper, 3, "worker.preflight", {"directory": str(root)})["exists"], "true")
                 self.assertEqual(operation_result(helper, 4, "worker.preflight", {"directory": str(root / "missing")})["exists"], "false")
+                small_dir = root / "small_untracked"
+                small_dir.mkdir()
+                (small_dir / "a.txt").write_text("a")
+                (small_dir / "b.txt").write_text("b")
+                expanded = operation_result(helper, 5, "git.snapshot", {"directory": str(root)})["status"]
+                self.assertIn("small_untracked/a.txt", expanded)
+                big_dir = root / "huge_untracked"
+                big_dir.mkdir()
+                for idx in range(510):
+                    (big_dir / f"item_{idx}.txt").write_text("x")
+                collapsed = operation_result(helper, 6, "git.snapshot", {"directory": str(root)})["status"]
+                self.assertIn("?? huge_untracked/", collapsed)
+                self.assertNotIn("huge_untracked/item_0.txt", collapsed)
             finally:
                 helper.close()
+
+    def test_parent_lead_register_carries_every_token_shape_and_refuses_the_rest(self):
+        fixture = TmuxFixture()
+        helper = AgentProcess()
+        try:
+            frames = helper.inventory([fixture.name])
+            row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+            self.assertEqual((row["@holy_parent_lead_v1"], row["@holy_parent_lead_updated_at_v1"]), ("", ""))
+            target = dict(socket=fixture.name, server_epoch=row["server_epoch"], session_id=row["session_id"],
+                          created=row["session_created"], uid=str(os.getuid()))
+            # mn-03fc34: a worker's parent Lead is the same versioned
+            # register. Every token shape survives tmux's own formats.
+            stamp, order = 700, 1
+            for token in ("antigravity-58fbbcdc545b4e53", "58fbbcdc-545b-4e53-a8ee-b44668ec94b7",
+                          "ses_d8613e73effe43hu5aPKhDjRe5", "host:lead.v1_a-b", "a" * 128, "none", ""):
+                parent = dict(target, parent_lead=token, parent_lead_stamp=str(stamp))
+                self.assertEqual(operation_result(helper, 10 + order, "metadata.compareAndSet", parent,
+                                                  operation_id=str(uuid.uuid4()), order=order)["status"], "applied")
+                for option, expected in (("@holy_parent_lead_v1", token), ("@holy_parent_lead_updated_at_v1", str(stamp))):
+                    self.assertEqual(fixture.run("show-option", "-qv", "-t", "$0", option).decode().strip(), expected)
+                stamp, order = stamp + 1, order + 1
+            for code, value, at in (("conflict", "late-lead", "600"), ("conflict", "same-stamp", str(stamp - 1)),
+                                    ("invalid_metadata", "a" * 129, "900"), ("invalid_metadata", "lead}; kill-server", "900"),
+                                    ("invalid_metadata", "lead\n", "900"), ("invalid_metadata", "lead", "")):
+                with self.assertRaises(agent.LinkError) as refused:
+                    operation_result(helper, 10 + order, "metadata.compareAndSet",
+                                     dict(target, parent_lead=value, parent_lead_stamp=at),
+                                     operation_id=str(uuid.uuid4()), order=order)
+                self.assertEqual(refused.exception.code, code, value)
+                order += 1
+            frames = helper.inventory([fixture.name], number=str(10 + order))
+            parent_row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+            self.assertEqual((parent_row["@holy_parent_lead_v1"], parent_row["@holy_parent_lead_updated_at_v1"]),
+                             ("", str(stamp - 1)))
+        finally:
+            helper.close()
+            fixture.close()
+
+    def test_lead_metadata_and_session_freshness_round_trip_across_runtimes(self):
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix="holy-lead-freshness-") as folder:
+            home = Path(folder)
+            claude_dir = home / ".claude" / "projects" / "demo-proj"
+            claude_dir.mkdir(parents=True)
+            claude_file = claude_dir / "conv-claude.jsonl"
+            claude_file.write_text(
+                '{"type":"assistant","isSidechain":false,"message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":320000}}}\n'
+                '{"type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens":14000}}\n',
+                encoding="utf-8",
+            )
+            codex_dir = home / ".codex" / "sessions" / "2026" / "12" / "02"
+            codex_dir.mkdir(parents=True)
+            codex_file = codex_dir / "rollout-2026-12-02-conv-codex.jsonl"
+            codex_file.write_text(
+                '{"type":"compacted","payload":{"window_number":2}}\n'
+                '{"type":"compacted","payload":{"window_number":3}}\n'
+                '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":95000}}}}\n',
+                encoding="utf-8",
+            )
+            agy_dir = home / ".gemini" / "antigravity-cli" / "brain" / "conv-agy" / ".system_generated" / "logs"
+            agy_dir.mkdir(parents=True)
+            agy_file = agy_dir / "transcript.jsonl"
+            agy_file.write_text(
+                '{"type":"CHECKPOINT"}\n'
+                '{"type":"PLANNER_RESPONSE","input_tokens":50000,"cache_read_tokens":280000}\n',
+                encoding="utf-8",
+            )
+
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder))
+            try:
+                frames = helper.inventory([fixture.name])
+                row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+                self.assertEqual(row["@holy_lead_v1"], "")
+                target = dict(socket=fixture.name, server_epoch=row["server_epoch"], session_id=row["session_id"],
+                              created=row["session_created"], uid=str(os.getuid()))
+
+                lead_args = dict(target, lead="1", lead_stamp="500")
+                self.assertEqual(operation_result(helper, 2, "metadata.compareAndSet", lead_args,
+                                                  operation_id=str(uuid.uuid4()), order=1)["status"], "applied")
+                frames = helper.inventory([fixture.name], number="3")
+                updated_row = next(frame["rows"][0] for frame in frames if frame["kind"] == "snapshot_chunk")
+                self.assertEqual(updated_row["@holy_lead_v1"], "1")
+                self.assertEqual(updated_row["@holy_lead_updated_at_v1"], "500")
+
+                with self.assertRaises(agent.LinkError) as stale:
+                    operation_result(helper, 4, "metadata.compareAndSet", dict(target, lead="0", lead_stamp="400"),
+                                     operation_id=str(uuid.uuid4()), order=2)
+                self.assertEqual(stale.exception.code, "conflict")
+
+                self.assertEqual(operation_result(helper, 5, "metadata.compareAndSet", dict(target, lead="0", lead_stamp="600"),
+                                                  operation_id=str(uuid.uuid4()), order=3)["status"], "applied")
+                self.assertEqual(fixture.run("show-option", "-qv", "-t", "$0", "@holy_lead_v1").strip(), b"0")
+
+                fresh = operation_result(helper, 6, "session.freshness", {
+                    "queries": "claude|conv-claude,codex|conv-codex,antigravity|conv-agy,claude|missing-id"
+                })
+                self.assertEqual(fresh, {
+                    "claude|conv-claude": "1|14000",
+                    "codex|conv-codex": "2|95000",
+                    "antigravity|conv-agy": "1|330000",
+                })
+
+                with agy_file.open("a", encoding="utf-8") as fh:
+                    fh.write('{"type":"CONTEXT_SUMMARY"}\n{"type":"PLANNER_RESPONSE","input_tokens":42000}\n')
+                fresh2 = operation_result(helper, 7, "session.freshness", {"queries": "antigravity|conv-agy"})
+                self.assertEqual(fresh2, {"antigravity|conv-agy": "2|42000"})
+
+                for idx, bad in enumerate(({"queries": "shell|abc"}, {"queries": "claude|../escape"}, {"extra": "1"}), 8):
+                    with self.assertRaises(agent.LinkError) as err:
+                        operation_result(helper, idx, "session.freshness", bad)
+                    self.assertEqual(err.exception.code, "invalid_freshness_arguments")
+            finally:
+                helper.close()
+                fixture.close()
 
     def test_worker_search_preserves_all_version_manager_locations(self):
         with tempfile.TemporaryDirectory(prefix="holy-p4-home-") as folder:
@@ -414,6 +645,166 @@ class OperationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TargetLockTests(unittest.TestCase):
+    def test_concurrent_first_creators_share_the_real_target_lock(self):
+        import multiprocessing
+        import threading
+        context = multiprocessing.get_context("fork")
+        barrier = context.Barrier(2)
+        results = context.Queue()
+        with tempfile.TemporaryDirectory(prefix="holy-target-lock-") as folder:
+            homes = [Path(folder) / str(i) for i in range(40)]
+            for home in homes:
+                home.mkdir()
+            def contend():
+                try:
+                    operation = agent.Operation.__new__(agent.Operation)
+                    operation.cancel = threading.Event()
+                    operation.deadline = time.monotonic() + 15
+                    operation.request = {"args": dict(socket="private", server_epoch="e" * 64,
+                                                     session_id="$0", created="1")}
+                    for home in homes:
+                        os.environ["HOME"] = str(home)
+                        barrier.wait(timeout=5)
+                        with operation.target_lock():
+                            self.assertTrue((home / ".holy-host-link/operations.lock").is_file())
+                        barrier.wait(timeout=5)
+                    results.put(None)
+                except BaseException as error:
+                    results.put(repr(error))
+                    barrier.abort()
+            workers = [context.Process(target=contend) for _ in range(2)]
+            try:
+                for worker in workers:
+                    worker.start()
+                outcomes = [results.get(timeout=20) for _ in workers]
+                for worker in workers:
+                    worker.join(timeout=5)
+                    self.assertEqual(worker.exitcode, 0)
+                self.assertEqual(outcomes, [None, None])
+            finally:
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join(timeout=5)
+                results.close()
+
+    def test_existing_symlink_and_unsafe_mode_remain_refused(self):
+        import threading
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="holy-target-lock-safety-") as folder:
+            state = Path(folder) / ".holy-host-link"
+            state.mkdir(mode=0o700)
+            foreign = Path(folder) / "foreign"
+            foreign.write_text("preserve")
+            lock = state / "operations.lock"
+            lock.symlink_to(foreign)
+            operation = agent.Operation.__new__(agent.Operation)
+            operation.cancel = threading.Event()
+            operation.deadline = time.monotonic() + 5
+            operation.request = {"args": dict(socket="private", server_epoch="e" * 64,
+                                             session_id="$0", created="1")}
+            with mock.patch.dict(os.environ, HOME=folder):
+                with self.assertRaises(OSError), operation.target_lock():
+                    self.fail("symlink granted a lock")
+                self.assertEqual(foreign.read_text(), "preserve")
+                lock.unlink()
+                lock.write_text("")
+                lock.chmod(0o644)
+                with self.assertRaises(agent.LinkError) as error, operation.target_lock():
+                    self.fail("unsafe mode granted a lock")
+                self.assertEqual(error.exception.code, "unsafe_lock_file")
+
+
+class ViewerDetachAbsenceTests(unittest.TestCase):
+    """Real typed detach on UUID-owned servers, including reaping races."""
+
+    def setUp(self):
+        from test_session_operations import target
+        self.fixture = TmuxFixture()
+        self.addCleanup(self.fixture.close)
+        self.fixture.run("set-option", "-s", "exit-empty", "off")
+        self.folder = tempfile.TemporaryDirectory(prefix="holy-detach-absence-")
+        self.addCleanup(self.folder.cleanup)
+        self.environment = dict(os.environ, HOME=self.folder.name)
+        self.helper = AgentProcess(environment=self.environment)
+        self.addCleanup(lambda: self.helper.close())
+        self.args = dict(target(self.helper, self.fixture), viewer_id=str(uuid.uuid4()))
+
+    def detach(self, args=None):
+        return operation_result(self.helper, 2, "viewer.detach", args or self.args,
+                                operation_id=str(uuid.uuid4()), order=1)
+
+    def restart_helper(self, source=None):
+        self.helper.close()
+        self.helper = AgentProcess(environment=self.environment, source=source)
+
+    def test_reaped_session_is_applied_and_reconciles_after_helper_restart(self):
+        self.fixture.run("new-session", "-d", "-s", "survivor", "sleep 600")
+        self.fixture.run("kill-session", "-t", self.args["session_id"])
+        expected = {"status": "applied", "outcome": "already_absent"}
+        self.assertEqual(self.detach(), expected)
+        self.restart_helper()
+        self.assertEqual(operation_result(self.helper, 1, "mutation.reconcile",
+                         dict(self.args, original_op="viewer.detach")), expected)
+        self.fixture.run("has-session", "-t", "=survivor")
+
+    def test_last_reaped_session_on_live_empty_server_is_proven_absent(self):
+        self.fixture.run("kill-session", "-t", self.args["session_id"])
+        self.assertEqual(self.detach(), {"status": "applied", "outcome": "already_absent"})
+        self.assertEqual(self.fixture.run("list-sessions"), b"")
+
+    def test_reaping_between_presence_and_target_lookup_is_idempotent(self):
+        # Insert one real reap at the exact race boundary, only on this
+        # request's UUID-owned server; production lookup and recheck still run.
+        source = helper_source().replace(b'''        try:
+            row = self.target_row()
+        except LinkError as error:''', b'''        try:
+            self.command([self.collector.tmux, "-N"] + host_socket_arguments(args["socket"])
+                         + ["kill-session", "-t", args["session_id"]])
+            row = self.target_row()
+        except LinkError as error:''')
+        self.restart_helper(source)
+        self.assertEqual(self.detach(), {"status": "applied", "outcome": "already_absent"})
+
+    def test_same_session_without_this_viewer_is_already_detached(self):
+        self.assertEqual(self.detach(), {"status": "applied", "outcome": "already_detached"})
+        self.fixture.run("has-session", "-t", self.args["session_id"])
+
+    def test_reused_session_id_with_changed_creation_time_is_not_absence(self):
+        with self.assertRaises(agent.LinkError) as error:
+            self.detach(dict(self.args, created=str(int(self.args["created"]) + 1)))
+        self.assertEqual(error.exception.code, "identity_changed")
+
+    def test_replacement_server_is_not_absence(self):
+        self.fixture.run("kill-server")
+        self.fixture.run("-f", "/dev/null", "new-session", "-d", "-s", "replacement", "sleep 600")
+        with self.assertRaises(agent.LinkError) as error:
+            self.detach()
+        self.assertEqual(error.exception.code, "identity_changed")
+        self.fixture.run("has-session", "-t", "=replacement")
+
+    def test_unreachable_server_preserves_command_error(self):
+        self.fixture.run("kill-server")
+        try:
+            with self.assertRaises(agent.LinkError) as error:
+                self.detach()
+            self.assertEqual((error.exception.code, error.exception.stage), ("tmux_exit_1", "child"))
+        finally:
+            self.fixture.run("-f", "/dev/null", "new-session", "-d", "-s", "cleanup", "sleep 600")
+
+    def test_census_command_failure_cannot_become_absence_on_live_server(self):
+        source = helper_source().replace(
+            b'                raw = self.command(prefix + ["list-sessions", "-F", "#{q:session_id}\\t#{q:session_created}"])',
+            b'                raise LinkError("tmux_exit_1", "child", "fixture EMFILE")')
+        self.assertNotEqual(source, helper_source())
+        self.restart_helper(source)
+        with self.assertRaises(agent.LinkError) as error:
+            self.detach()
+        self.assertEqual((error.exception.code, error.exception.stage), ("tmux_exit_1", "child"))
+        self.fixture.run("has-session", "-t", self.args["session_id"])
+
 
 class ViewerBatchTests(unittest.TestCase):
     """Exercise production batch decoding/fencing without a tmux server."""
@@ -494,3 +885,59 @@ class ViewerBatchTests(unittest.TestCase):
         self.queries[0]['viewer_id'] = 'not-an-identity'
         with self.assertRaises(agent.LinkError): self.execute()
         self.assertEqual(self.commands, [])
+
+class WorkerWorktreeAdmissionTests(unittest.TestCase):
+    def test_worktree_requests_are_closed_typed_mutations(self):
+        request = dict(op='worker.worktree', budget_ms=30000, operation_id=str(uuid.uuid4()), operation_order='1',
+                       args=dict(directory='/srv/board', item='mn-123abc', action='prepare', token=str(uuid.uuid4())))
+        agent.Operation.validate(request)
+        for change in ({'item': 'mn-123abc;touch bad'}, {'item': '../main'}, {'action': 'force'},
+                       {'directory': 'relative'}, {'directory': '/srv/board\nother'}, {'token': 'no'}, {'shell': 'rm -rf'}):
+            with self.assertRaises(agent.LinkError):
+                agent.Operation.validate(dict(request, args=dict(request['args'], **change)))
+        unsigned = dict(request)
+        unsigned.pop('operation_id')
+        with self.assertRaises(agent.LinkError):
+            agent.Operation.validate(unsigned)
+
+    def test_dead_unix_socket_is_absent_but_live_listener_is_not(self):
+        import socket
+        from private_home import BASE
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            # macOS sockaddr_un paths are short, so use a relative pathname
+            # inside this private directory without touching operator sockets.
+            old = os.getcwd()
+            try:
+                os.chdir(folder)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind('listener')
+                    listener.listen()
+                    self.assertFalse(agent.worktree_socket_absent('listener'))
+                self.assertTrue(agent.worktree_socket_absent('listener'))
+                self.assertTrue(agent.worktree_socket_absent('missing'))
+            finally:
+                os.chdir(old)
+
+
+class ShoggothOperationTests(unittest.TestCase):
+    def test_create_and_restore_admit_shoggoth_with_exact_native_evidence(self):
+        payload = dict(runtime="shoggoth", command="holy-shoggoth --frame salon", initial_input="", directory="/project",
+            title="Holy Shoggoth", objective="", task_title="", task_source="", transport_target="studio", note="", note_stamp="",
+            journal_timeout_ms="5000", environment={})
+        self.assertEqual(agent.creation_payload(json.dumps(payload).encode())["runtime"], "shoggoth")
+        attempt, conversation = str(uuid.uuid4()), str(uuid.uuid4())
+        facts = dict.fromkeys(agent.RESTORE_FACTS, "")
+        facts.update(pane_id="%3", pane_pid="200", pane_tty="/dev/ttys003", pane_dead="0", pane_current_path="/project",
+            pid="100", start_time="1700000000", socket_path="/recorded/socket")
+        facts.update({"@holy_runtime": "shoggoth", "@holy_restore_attempt_v1": attempt, "@holy_agent_state_owner_v1": "holy"})
+        rows = {300: dict(pid=300, parent=200, tty="ttys003", start="native", name="python3.13"),
+                200: dict(pid=200, parent=100, tty="ttys003", start="pane", name="zsh")}
+        owner = agent.hook_binding("shoggoth", conversation, {"TMUX": "/recorded/socket,100,0", "TMUX_PANE": "%3"},
+            facts, rows, 300, native=True)
+        facts[agent.HOOK_OWNER] = owner
+        facts[agent.HOOK_METADATA] = agent.hook_metadata_wire(owner, "shoggoth", 1000,
+            dict(conversation=conversation, cwd="/project", model="studio-base-31b:base (salon)"))
+        self.assertEqual(agent.restore_verdict(facts, rows, attempt, "shoggoth", conversation, "/project")["outcome"], "confirmed")
+        self.assertEqual(agent.restore_verdict(facts, rows, attempt, "shoggoth", "different", "/project")["outcome"], "rejected")
+        rows[300]["start"] = "reused"
+        self.assertEqual(agent.restore_verdict(facts, rows, attempt, "shoggoth", conversation, "/project")["outcome"], "rejected")

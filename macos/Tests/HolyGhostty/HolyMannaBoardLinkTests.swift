@@ -291,9 +291,13 @@ private func linkJSON(_ value: [String: Any]) throws -> String {
     client: HolyMannaBoardClient,
     launcher: (@MainActor (HolySessionLaunchSpec) throws -> UUID)? = nil
 ) -> HolyMannaBoardModeStore {
-    HolyMannaBoardModeStore(client: client, workerLauncher: launcher,
+    HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, workerLauncher: launcher,
                            workerExecutableResolver: .init { _, _ in "/synthetic/codex" },
-                           workerDirectoryProbe: .init { _, _ in true }, prewarmer: LinkPrewarmer())
+                           workerDirectoryProbe: .init { _, _ in true },
+                           workerWorktrees: .init { _, root, item, _, _ in
+                               ["path": root + "/.dev/worktrees/manna-" + item,
+                                "created": "false", "zpc_store": root + "/.zpc"]
+                           }, prewarmer: LinkPrewarmer())
 }
 
 @MainActor private func linkSettled(_ store: HolyMannaBoardModeStore) async throws {

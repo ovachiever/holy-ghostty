@@ -2,6 +2,8 @@ import Foundation
 import Testing
 @testable import Ghostty
 
+private let openCodePluginNodePath = "/opt/homebrew/bin/node"
+
 private let holyAgentStateRealTmuxURL: URL? = {
     let process = Process()
     let output = Pipe()
@@ -26,6 +28,184 @@ private let holyAgentStateRealTmuxURL: URL? = {
 }()
 
 struct HolyAgentStateBridgeTests {
+    @Test func antigravityRemoteManifestInstallsUpgradesAndRemovesOnlyOwnedFiles() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("holy-agy-remote-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let hooks = home.appendingPathComponent(".gemini/config/hooks.json")
+        try FileManager.default.createDirectory(at: hooks.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let foreign: [String: Any] = ["agent-do": ["Stop": [["command": "keep-agent-do"]]],
+            "personal-hooks": ["PreInvocation": [["command": "keep-personal"]]]]
+        var initial = foreign
+        initial["holy-and-agent-do"] = ["enabled": false, "Stop": [["command": "python3 /old/gemini-hook-bridge.py"]]]
+        try canonicalJSON(initial).write(to: hooks)
+        let installed = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .install, home: home, runtime: "antigravity")
+        #expect(installed.result.state == .installed)
+        let object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: hooks)) as? [String: Any])
+        #expect(object["holy-ghostty"] != nil)
+        #expect(object["holy-and-agent-do"] == nil)
+        for key in foreign.keys {
+            #expect(try canonicalJSON(object[key] as? [String: Any] ?? [:]) == canonicalJSON(foreign[key] as? [String: Any] ?? [:]))
+        }
+        let helper = home.appendingPathComponent(".local/share/holy-ghostty/agent-state-hook.sh")
+        let adapter = HolyAgentStateBridge.antigravityAdapterURL(helperURL: helper)
+        let content = try String(contentsOf: adapter, encoding: .utf8)
+        let old = content.replacingOccurrences(of: HolyAgentStateBridge.antigravityAdapterOwnershipMarkerPrefix +
+            String(HolyAgentStateBridge.generationVersion), with: HolyAgentStateBridge.antigravityAdapterOwnershipMarkerPrefix + "12")
+        try old.write(to: adapter, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: adapter.path)
+        let repaired = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .install, home: home, runtime: "antigravity")
+        #expect(repaired.result.state == .installed)
+        #expect(try String(contentsOf: adapter, encoding: .utf8) == content)
+        #expect(try FileManager.default.attributesOfItem(atPath: adapter.path)[.posixPermissions] as? Int == 0o700)
+        let removed = try await HolyRemoteAgentStateBridgeService.runTransactionForTesting(
+            action: .remove, home: home, runtime: "antigravity")
+        #expect(removed.result.state == .notInstalled)
+        #expect(!FileManager.default.fileExists(atPath: adapter.path))
+        let result = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: hooks)) as? [String: Any])
+        #expect(try canonicalJSON(result) == canonicalJSON(foreign))
+    }
+
+    @Test func antigravityAdapterUsesVerifiedNativeLifecycleAndAllowReplies() throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: "gemini")
+        defer { fixture.remove() }
+        let helper = fixture.root.appendingPathComponent("agent-state-hook.sh")
+        let adapter = HolyAgentStateBridge.antigravityAdapterURL(helperURL: helper)
+        try HolyAgentStateBridge.antigravityAdapter(helperURL: helper).write(to: adapter, atomically: true, encoding: .utf8)
+        let events = ["SessionStart", "Initialize", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"]
+        for name in events {
+            let isInitialize = name == "Initialize"
+            let event = isInitialize ? "PreInvocation" : name
+            let payload: [String: Any] = ["hookEventName": event, "conversationId": "antigravity-root",
+                "modelName": "gemini-4-neon", "cwd": "/fixture/project", "fullyIdle": true,
+                "lastUserInput": isInitialize ? "Initialize this terminal binding only; no assignment is admitted." : "SECRET PROMPT",
+                "transcriptPath": "/never-open-this",
+                "toolCall": ["name": "schedule", "args": ["delaySeconds": 30, "prompt": "SECRET SCHEDULE"]]]
+            let process = Process(), input = Pipe(), output = Pipe(), errors = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [adapter.path]
+            process.environment = ["HOME": fixture.root.path, "PATH": "\(fixture.root.path)/bin:/usr/bin:/bin",
+                "TMUX": "\(fixture.root.path)/socket,1,0", "TMUX_PANE": "%1",
+                "HOLY_AGENT_STATE_TTY": fixture.root.appendingPathComponent("tty-capture").path,
+                "HOLY_HOST_STATE_DATABASE": fixture.root.appendingPathComponent("host.sqlite3").path,
+                "HOLY_FAKE_TMUX_STATE_DIR": fixture.root.appendingPathComponent("tmux-state").path,
+                "HOLY_FAKE_TMUX_RUNTIME": "gemini"]
+            process.standardInput = input; process.standardOutput = output; process.standardError = errors
+            input.fileHandleForWriting.write(try JSONSerialization.data(withJSONObject: payload))
+            try input.fileHandleForWriting.close()
+            try process.run()
+            let reply = try #require(JSONSerialization.jsonObject(with: output.fileHandleForReading.readDataToEndOfFile()) as? [String: String])
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+            let expected = isInitialize ? ["terminationBehavior": "terminate"] : ["PreToolUse", "Stop"].contains(event) ? ["decision": "allow"] : [:]
+            #expect(reply == expected)
+            let latest = try fixture.latest()
+            #expect(latest.source == "gemini")
+            #expect(latest.sessionID == "antigravity-root")
+            #expect(latest.lifecycle == (event == "SessionStart" || isInitialize ? .idle : event == "Stop" ? .finished : .working))
+            #expect(fixture.register("@holy_hook_owner_v1")?.hasSuffix("|antigravity-root") == true)
+            #expect(fixture.register("@holy_model_label") == "gemini-4-neon")
+            if event == "PostToolUse" {
+                #expect(fixture.register("@holy_watcher_v1")?.hasPrefix("v1|gemini|watching|") == true)
+            }
+        }
+        #expect(try fixture.ttyBytes().range(of: Data("SECRET".utf8)) == nil)
+    }
+
+    @Test func antigravityManifestAndMergePreserveForeignGroupsAndRetireDisabledBridge() throws {
+        let helper = URL(fileURLWithPath: "/fixture/.local/share/holy-ghostty/agent-state-hook.sh")
+        let original: [String: Any] = ["agent-do": ["enabled": true], "personal-hooks": ["enabled": false],
+            "holy-and-agent-do": ["enabled": false, "Stop": [["command": "python3 /old/gemini-hook-bridge.py"]]]]
+        let merged = try HolyAgentStateBridge.mergingAntigravityHooks(original, helperURL: helper)
+        #expect(merged["holy-and-agent-do"] == nil)
+        #expect(try canonicalJSON(merged["agent-do"] as? [String: Any] ?? [:]) == canonicalJSON(original["agent-do"] as? [String: Any] ?? [:]))
+        #expect(try canonicalJSON(merged) == canonicalJSON(HolyAgentStateBridge.mergingAntigravityHooks(merged, helperURL: helper)))
+        for runtime in ["antigravity", "gemini"] {
+            let manifest = try #require(JSONSerialization.jsonObject(with:
+                HolyAgentStateBridge.remoteInstallationManifest(helperURL: helper, runtime: runtime)) as? [String: Any])
+            let documents = try #require(manifest["hookDocuments"] as? [[String: Any]])
+            #expect(documents.count == 1)
+            #expect(documents[0]["relativePath"] as? String == ".gemini/config/hooks.json")
+            let files = try #require(manifest["exactFiles"] as? [[String: Any]])
+            #expect(files.count == 1)
+            #expect(files[0]["mode"] as? Int == 0o700)
+            #expect(files[0]["content"] as? String == HolyAgentStateBridge.antigravityAdapter(helperURL: helper))
+        }
+    }
+
+    @Test func siblingHelperPathsMigrateCleanlyAcrossApplicationSupportAndLocalShareWhileRejectingForeignPaths() throws {
+        let appSupportHelper = URL(fileURLWithPath: "/Users/studio/Library/Application Support/Holy Ghostty/agent-state-hook.sh")
+        let localShareHelper = URL(fileURLWithPath: "/Users/studio/.local/share/holy-ghostty/agent-state-hook.sh")
+        let nonStandardized = URL(fileURLWithPath: "/Users/studio/work/../.local/share/holy-ghostty/agent-state-hook.sh")
+
+        #expect(HolyAgentStateBridge.alternateHelperURL(for: appSupportHelper)?.path == localShareHelper.path)
+        #expect(HolyAgentStateBridge.alternateHelperURL(for: localShareHelper)?.path == appSupportHelper.path)
+        #expect(HolyAgentStateBridge.alternateHelperURL(for: nonStandardized)?.path == appSupportHelper.path)
+        #expect(HolyAgentStateBridge.alternateHelperURL(for: URL(fileURLWithPath: "/tmp/Holy/agent-state-hook.sh")) == nil)
+        #expect(HolyAgentStateBridge.alternateHelperURL(for: URL(fileURLWithPath: "/.local/share/holy-ghostty/agent-state-hook.sh")) == nil)
+        #expect(
+            HolyAgentStateBridge.alternateHelperURL(
+                for: URL(fileURLWithPath: "/Library/Application Support/Holy Ghostty/agent-state-hook.sh")
+            ) == nil
+        )
+
+        // Antigravity hooks installed remotely (.local/share) upgrade cleanly to local (Application Support) and vice versa.
+        let foreign: [String: Any] = ["agent-do": ["Stop": [["command": "keep-agent-do"]]]]
+        let remoteAgy = try HolyAgentStateBridge.mergingAntigravityHooks(foreign, helperURL: localShareHelper)
+        let upgradedLocalAgy = try HolyAgentStateBridge.mergingAntigravityHooks(remoteAgy, helperURL: appSupportHelper)
+        let expectedLocalAgy = try HolyAgentStateBridge.mergingAntigravityHooks(foreign, helperURL: appSupportHelper)
+        #expect(try canonicalJSON(upgradedLocalAgy) == canonicalJSON(expectedLocalAgy))
+        let localStopCommand = (((upgradedLocalAgy["holy-ghostty"] as? [String: Any])?["Stop"] as? [[String: Any]])?
+            .first?["command"] as? String)
+        let expectedLocalAdapter = HolyAgentStateBridge.antigravityAdapterURL(helperURL: appSupportHelper).path
+        let remoteAdapter = HolyAgentStateBridge.antigravityAdapterURL(helperURL: localShareHelper).path
+        #expect(localStopCommand?.contains(expectedLocalAdapter) == true)
+        #expect(localStopCommand?.contains(remoteAdapter) == false)
+
+        let upgradedRemoteAgy = try HolyAgentStateBridge.mergingAntigravityHooks(upgradedLocalAgy, helperURL: localShareHelper)
+        #expect(try canonicalJSON(upgradedRemoteAgy) == canonicalJSON(remoteAgy))
+
+        let removedFromSibling = try HolyAgentStateBridge.mergingAntigravityHooks(
+            remoteAgy,
+            helperURL: appSupportHelper,
+            removing: true
+        )
+        #expect(try canonicalJSON(removedFromSibling) == canonicalJSON(foreign))
+
+        // Foreign or different-home commands inside holy-ghostty still fail closed.
+        let otherUserHelper = URL(fileURLWithPath: "/Users/other/.local/share/holy-ghostty/agent-state-hook.sh")
+        let otherUserAgy = try HolyAgentStateBridge.mergingAntigravityHooks([:], helperURL: otherUserHelper)
+        #expect(throws: HolyAgentStateBridgeError.malformedHookHandlers("holy-ghostty")) {
+            _ = try HolyAgentStateBridge.mergingAntigravityHooks(otherUserAgy, helperURL: appSupportHelper)
+        }
+        var mixedAgy = remoteAgy
+        var mixedGroup = try #require(mixedAgy["holy-ghostty"] as? [String: Any])
+        mixedGroup["Stop"] = [["type": "command", "command": "/usr/bin/python3 '/tmp/foreign.py'", "timeout": 15]]
+        mixedAgy["holy-ghostty"] = mixedGroup
+        #expect(throws: HolyAgentStateBridgeError.malformedHookHandlers("holy-ghostty")) {
+            _ = try HolyAgentStateBridge.mergingAntigravityHooks(mixedAgy, helperURL: appSupportHelper)
+        }
+
+        // Claude and Codex hooks replace sibling-directory Holy commands in place without stacking duplicates.
+        let initialClaude: [String: Any] = [
+            "hooks": ["Stop": [["hooks": [["type": "command", "command": "keep-foreign-stop"]]]]],
+        ]
+        let remoteClaude = try HolyAgentStateBridge.mergingClaudeSettings(initialClaude, helperURL: localShareHelper)
+        let upgradedLocalClaude = try HolyAgentStateBridge.mergingClaudeSettings(remoteClaude, helperURL: appSupportHelper)
+        let claudeCommands = hookCommands(in: upgradedLocalClaude)
+        #expect(claudeCommands.contains("keep-foreign-stop"))
+        #expect(!claudeCommands.contains(where: { $0.contains(localShareHelper.path) }))
+        #expect(claudeCommands.filter { $0.contains(appSupportHelper.path) }.count == 10)
+        #expect(
+            !HolyAgentStateBridge.isOwnedHookCommand(
+                "'\(otherUserHelper.path)' claude working user-prompt --native",
+                helperURL: appSupportHelper,
+                source: HolyAgentStateSource.claude
+            )
+        )
+    }
+
     @Test func claudeMergePreservesUnrelatedSettingsHooksAndHandlers() throws {
         let helperURL = URL(fileURLWithPath: "/tmp/Holy Ghostty/agent-state-hook.sh")
         let settings: [String: Any] = [
@@ -92,7 +272,7 @@ struct HolyAgentStateBridgeTests {
                 source: HolyAgentStateSource.claude
             )
         }
-        #expect(owned.count == 8)
+        #expect(owned.count == 10)
     }
 
     @Test func generatedMappingsUseOnlyAuthoritativeHarnessEvents() throws {
@@ -148,7 +328,7 @@ struct HolyAgentStateBridgeTests {
         #expect(hookCommands(inGroups: idleFinishGroups).first?.contains(" claude finished idle-finished") == true)
     }
 
-    // Watcher eye producer (mn-f4d77b): a ScheduleWakeup-matched PostToolUse
+    // Watcher eye producer: a ScheduleWakeup-matched PostToolUse
     // hook maintains @holy_watcher_v1 inline, reading only delaySeconds and
     // stop from the tool input. Ownership keys on the embedded marker so the
     // merge stays idempotent and uninstall strips it.
@@ -194,9 +374,9 @@ struct HolyAgentStateBridgeTests {
                 source: HolyAgentStateSource.claude
             )
         }
-        #expect(owned.count == 8)
+        #expect(owned.count == 10)
         for command in owned {
-            #expect(command.hasSuffix(" " + HolyAgentStateBridge.hookSessionIDCaptureArgument))
+            #expect(command.hasSuffix(" --native"))
         }
 
         let codex = try HolyAgentStateBridge.mergingCodexHooks([:], helperURL: helperURL)
@@ -207,9 +387,9 @@ struct HolyAgentStateBridgeTests {
                 source: HolyAgentStateSource.codex
             )
         }
-        #expect(codexOwned.count == 3)
+        #expect(codexOwned.count == 5)
         for command in codexOwned {
-            #expect(command.hasSuffix(" " + HolyAgentStateBridge.hookSessionIDCaptureArgument))
+            #expect(command.hasSuffix(" --native"))
         }
     }
 
@@ -232,7 +412,7 @@ struct HolyAgentStateBridgeTests {
         )
         let commands = hookCommands(in: merged)
         #expect(!commands.contains(legacy))
-        #expect(commands.contains("\(legacy) \(HolyAgentStateBridge.hookSessionIDCaptureArgument)"))
+        #expect(commands.contains("\(legacy) --native"))
     }
 
     @Test func sessionIDCaptureArgumentExtractsOnlyTheSessionID() throws {
@@ -527,20 +707,30 @@ struct HolyAgentStateBridgeTests {
         }
     }
 
-    @Test func generatedOpenCodePluginUsesStructuredEventsAndExactOwnership() {
+    @Test func generatedOpenCodePluginUsesTheVersionTwoContractAndExactOwnership() {
         let helperURL = URL(fileURLWithPath: "/tmp/Holy \"Ghostty\"/agent-state-hook.sh")
         let plugin = HolyAgentStateBridge.openCodePlugin(helperURL: helperURL)
 
-        #expect(plugin.hasPrefix(HolyAgentStateBridge.openCodePluginOwnershipMarker))
+        #expect(plugin.hasPrefix(HolyAgentStateBridge.openCodePluginOwnershipMarker + "\nimport { Plugin } from \"@opencode/plugin\"\n"))
         #expect(plugin.contains(#"const helperPath = "/tmp/Holy \"Ghostty\"/agent-state-hook.sh""#))
-        #expect(plugin.contains(#"case "session.status""#))
-        #expect(plugin.contains(#"case "question.asked""#))
-        #expect(plugin.contains(#"case "permission.asked""#))
-        #expect(!plugin.contains(#""permission.ask":"#))
-        #expect(plugin.contains("pendingTerminalError"))
-        #expect(plugin.contains("sessionID !== activeSessionID"))
-        #expect(!plugin.localizedCaseInsensitiveContains("screen scraping"))
+        #expect(plugin.contains("export default Plugin.define({"))
+        #expect(plugin.contains(#"[helperPath, "opencode", lifecycle, reason, "--native"]"#))
+        // Version 1 names, and API operations that are not events, never fire.
+        for dead in ["@opencode-ai/plugin", "chat.message", "properties", "session.status", "session.idle",
+                     "session.error", "question.asked", "session.form."] {
+            #expect(!plugin.contains(#"""# + dead) && !plugin.contains("." + dead), "\(dead)")
+        }
+        // The helper drops plain progress over a question; only this clears it.
+        #expect(plugin.contains(#"publish(rootID, "working", "question-answered""#))
+        #expect(!plugin.contains("input-resolved"))
         #expect(HolyAgentStateBridge.isOwnedOpenCodePlugin(plugin, helperURL: helperURL))
+        let local = URL(fileURLWithPath: "/Users/fixture/Library/Application Support/Holy Ghostty/agent-state-hook.sh")
+        let remote = URL(fileURLWithPath: "/Users/fixture/.local/share/holy-ghostty/agent-state-hook.sh")
+        for (written, inspected) in [(local, remote), (remote, local)] {
+            let alternate = HolyAgentStateBridge.openCodePlugin(helperURL: written)
+            #expect(HolyAgentStateBridge.isOwnedOpenCodePlugin(alternate, helperURL: inspected))
+            #expect(!HolyAgentStateBridge.isOwnedOpenCodePlugin(alternate + "// custom\n", helperURL: inspected))
+        }
         #expect(!HolyAgentStateBridge.isOwnedOpenCodePlugin(plugin + "// custom\n", helperURL: helperURL))
         #expect(
             HolyAgentStateBridge.isOwnedOpenCodePlugin(
@@ -556,6 +746,165 @@ struct HolyAgentStateBridgeTests {
         )
         #expect(HolyAgentStateBridge.isOwnedHelperScript(HolyAgentStateBridge.helperScript))
         #expect(!HolyAgentStateBridge.isOwnedHelperScript(HolyAgentStateBridge.helperScript + "# custom\n"))
+    }
+
+    /// Runs the generated plugin, types stripped by node, against the event
+    /// shapes recorded from OpenCode 2.5.1. Only OpenCode and Bun are stand-ins.
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: openCodePluginNodePath)), arguments: [false, true])
+    func openCodePluginReportsTheRootConversationThroughEveryTransition(sharedService: Bool) throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("holy-opencode-plugin-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let package = root.appendingPathComponent("node_modules/@opencode/plugin", isDirectory: true)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        try Data(#"{"type":"module","main":"index.js"}"#.utf8).write(to: package.appendingPathComponent("package.json"))
+        try Data("export const Plugin = { define: (plugin) => plugin }\n".utf8).write(to: package.appendingPathComponent("index.js"))
+        let plugin = HolyAgentStateBridge.openCodePlugin(helperURL: URL(fileURLWithPath: "/fixture/helper"))
+        try Data(plugin.utf8).write(to: root.appendingPathComponent("plugin.ts"))
+        let harnessURL = root.appendingPathComponent("harness.mjs")
+        try Data(#"""
+        const reports = [], hooks = {}, tools = {}, listeners = []
+        const sessions = { ses_a: {}, ses_b: {}, ses_child: { parentID: "ses_a" }, ses_open: { model: { id: "m", variant: "high" } } }
+        let client = "/bin/opencode --standalone"
+        globalThis.Bun = {
+          sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+          spawn: (argv, options) => {
+            if (argv[0] === "/bin/ps") return { stdout: new Blob([client + "\n"]).stream() }
+            const body = JSON.parse(new TextDecoder().decode(options.stdin))
+            if (argv[0] !== "/fixture/helper" || argv[1] !== "opencode" || argv[4] !== "--native") throw Error("argv")
+            if (argv[3] === "tool-complete" && body.hook_event_name !== "PostToolUse") throw Error("tool event")
+            reports.push([body.session_id, argv[2], argv[3], body.model, body.effort?.level, body.cwd].filter(Boolean).join(" "))
+            return { exited: Promise.resolve(0) }
+          },
+        }
+        const ctx = {
+          location: { directory: "/p" },
+          tool: { hook: async (name, run) => { tools[name] = run } },
+          session: {
+            hook: async (name, run) => { hooks[name] = run },
+            get: async ({ sessionID }) => {
+              if (!sessions[sessionID]) throw Error("missing")
+              return { id: sessionID, location: { directory: "/p" }, ...sessions[sessionID] }
+            },
+          },
+          event: { subscribe: async function* () { for (;;) yield await new Promise((next) => listeners.push(next)) } },
+        }
+        const settle = (ms = 20) => new Promise((done) => setTimeout(done, ms))
+        const emit = async (type, data, ms) => { listeners.shift()({ type, data }); await settle(ms) }
+        const prompt = async (sessionID) => { await hooks.prompt({ sessionID }); await settle() }
+        const context = async (sessionID, variant) => { await hooks.context({ sessionID, model: { id: "m", variant } }); await settle() }
+        const tool = async (sessionID) => { await tools["execute.after"]({ sessionID }); await settle() }
+        const phase = (name) => { console.log(name + ": " + (reports.splice(0).join(", ") || "none")) }
+        const { default: plugin } = await import("./plugin.ts")
+
+        if (process.argv.includes("--shared-fixture")) {
+          process.argv.push("serve", "--service")
+          delete process.env.TMUX_PANE
+          // A service has no client parent. Any attempt to inspect it is a bug.
+          const spawn = Bun.spawn
+          Bun.spawn = (argv, options) => {
+            if (argv[0] === "/bin/ps") throw Error("shared service inspected parent")
+            return spawn(argv, options)
+          }
+          await plugin.setup(ctx)
+          const hooksB = {}, listenersB = []
+          await plugin.setup({
+            ...ctx, location: { directory: "/other" },
+            session: { ...ctx.session, hook: async (name, run) => { hooksB[name] = run } },
+            event: { subscribe: async function* () { for (;;) yield await new Promise((next) => listenersB.push(next)) } },
+          })
+          await emit("session.created", { sessionID: "ses_a" }); phase("created a")
+          await prompt("ses_a")
+          await hooksB.prompt({ sessionID: "ses_b" }); await settle()
+          await hooksB.context({ sessionID: "ses_b", model: { id: "other", variant: "low" } }); await settle()
+          await context("ses_a", "high"); phase("two roots")
+          await tool("ses_a"); await tool("ses_child"); await tool("ses_b"); phase("tool progress")
+          await emit("permission.asked", { id: "child-question", sessionID: "ses_child" }, 400)
+          phase("child asking")
+          await tool("ses_a"); await tool("ses_child"); phase("blocked tools")
+          listenersB.shift()({ type: "session.execution.succeeded", data: { sessionID: "ses_b" } }); await settle()
+          await emit("session.execution.succeeded", { sessionID: "ses_a" }); phase("independent finish")
+          await tool("ses_b"); await tool("ses_a"); phase("finished tools")
+          await emit("permission.replied", { requestID: "child-question", sessionID: "ses_child" }); phase("child answered")
+          await prompt("ses_a")
+          await emit("form.created", { form: { id: "form-a", sessionID: "ses_a" } }, 400)
+          await emit("form.cancelled", { id: "form-a", sessionID: "ses_a" }); phase("cancelled")
+          await emit("session.deleted", { sessionID: "ses_a" })
+          await hooksB.context({ sessionID: "ses_b", model: { id: "other", variant: "high" } }); await settle()
+          phase("delete only a")
+          await tool("ses_a"); await tool("ses_child"); await tool("ses_open"); await tool("ses_missing")
+          phase("unbound tools")
+          process.exit(0)
+        }
+        process.env.TMUX_PANE = "%1"
+        await plugin.setup(ctx)
+        console.log("unsupported mode: " + Object.keys(hooks).length)
+        process.argv.push("serve", "--stdio")
+        client = "/bin/opencode --standalone --session ses_child"
+        await plugin.setup({ ...ctx, tool: undefined }); await settle(); phase("opened child")
+        client = "/bin/opencode --standalone --session ses_open --prompt x"
+        await plugin.setup(ctx); await settle(); phase("opened")
+        listeners.length = 1
+        await emit("session.deleted", { sessionID: "ses_open" }); phase("deleted")
+        await emit("session.created", { sessionID: "ses_child", parentID: "ses_a" })
+        await prompt("ses_child"); await context("ses_child", "high"); await tool("ses_child"); phase("child")
+        await prompt("ses_a"); await emit("session.execution.started", { sessionID: "ses_a" })
+        await context("ses_a", "default"); phase("prompt")
+        await tool("ses_a"); await tool("ses_child"); phase("tool progress")
+        await emit("permission.asked", { id: "p1", sessionID: "ses_a" }, 0)
+        await emit("permission.replied", { requestID: "p1", sessionID: "ses_a" }, 400); phase("auto")
+        await emit("form.created", { form: { id: "f1", sessionID: "ses_a" } }, 400)
+        await emit("permission.asked", { id: "p2", sessionID: "ses_child" }, 400)
+        await emit("form.replied", { id: "f1", sessionID: "ses_a" }); phase("asked twice")
+        await tool("ses_a"); await tool("ses_child"); phase("blocked tools")
+        await emit("session.execution.succeeded", { sessionID: "ses_a" }); phase("root finished, child still asking")
+        await emit("permission.replied", { requestID: "p2", sessionID: "ses_child" }); phase("child answered")
+        await emit("session.execution.succeeded", { sessionID: "ses_child" }); phase("child finished")
+        await tool("ses_a"); await tool("ses_child"); phase("finished tools")
+        await context("ses_a", "high"); await emit("session.execution.failed", { sessionID: "ses_a" }); phase("failed")
+        await prompt("ses_b"); await context("ses_a", "high"); phase("switched")
+        await tool("ses_a"); await tool("ses_child"); await tool("ses_b"); phase("switched tools")
+        await emit("session.execution.interrupted", { sessionID: "ses_b" }); phase("interrupted")
+        process.exit(0)
+        """#.utf8).write(to: harnessURL)
+        let run = try runCommand(URL(fileURLWithPath: openCodePluginNodePath), arguments: [harnessURL.path] + (sharedService ? ["--shared-fixture"] : []),
+                                 environment: ["PATH": "/usr/bin:/bin", "HOME": root.path])
+        #expect(run.status == 0)
+        let expected = sharedService ? """
+        created a: ses_a idle session-start /p
+        two roots: ses_a working user-prompt /p, ses_b working user-prompt /other, ses_b working model-context other low /other, ses_a working model-context m high /p
+        tool progress: ses_a working tool-complete /p, ses_a working tool-complete /p, ses_b working tool-complete /other
+        child asking: ses_a needs-user permission /p
+        blocked tools: none
+        independent finish: ses_b finished session-idle /other
+        finished tools: none
+        child answered: ses_a finished session-idle /p
+        cancelled: ses_a working user-prompt /p, ses_a needs-user question /p, ses_a working question-answered /p
+        delete only a: ses_a ended session-ended /p, ses_b working model-context other high /other
+        unbound tools: none
+
+        """ : """
+        unsupported mode: 0
+        opened child: none
+        opened: ses_open idle session-start m high /p
+        deleted: ses_open ended session-ended /p
+        child: none
+        prompt: ses_a working user-prompt /p, ses_a working model-context m /p
+        tool progress: ses_a working tool-complete /p, ses_a working tool-complete /p
+        auto: none
+        asked twice: ses_a needs-user question /p, ses_a needs-user permission /p
+        blocked tools: none
+        root finished, child still asking: none
+        child answered: ses_a finished session-idle /p
+        child finished: none
+        finished tools: none
+        failed: ses_a working model-context m high /p, ses_a failed session-error /p
+        switched: ses_a ended session-ended /p, ses_b working user-prompt /p
+        switched tools: ses_b working tool-complete /p
+        interrupted: ses_b finished session-interrupted /p
+
+        """
+        #expect(run.output == expected)
     }
 
     @Test func adoptionStampUsesArgumentArrayAndRejectsUnsafeTargets() {
@@ -611,8 +960,8 @@ struct HolyAgentStateBridgeTests {
         #expect(helper["ownershipMarkerPrefix"] as? String == HolyAgentStateBridge.helperOwnershipMarkerPrefix)
 
         let documents = try #require(root["hookDocuments"] as? [[String: Any]])
-        #expect(documents.compactMap { $0["id"] as? String } == ["claude", "codex"])
-        #expect(documents.compactMap { $0["manualTrust"] as? Bool } == [false, true])
+        #expect(documents.compactMap { $0["id"] as? String } == ["claude", "codex", "antigravity"])
+        #expect(documents.compactMap { $0["manualTrust"] as? Bool } == [false, true, false])
         #expect(documents.allSatisfy { $0["desiredRoot"] is [String: Any] })
         let guarded = try #require(root["guardedTextDocuments"] as? [[String: Any]])
         #expect(guarded.compactMap { $0["id"] as? String } == ["codex-notify-config"])
@@ -630,7 +979,7 @@ struct HolyAgentStateBridgeTests {
                 + String(HolyAgentStateBridge.generationVersion)
         )
         let files = try #require(root["exactFiles"] as? [[String: Any]])
-        #expect(files.compactMap { $0["id"] as? String } == ["opencode", "codex-notify"])
+        #expect(files.compactMap { $0["id"] as? String } == ["opencode", "codex-notify", "antigravity", "shoggoth", "shoggoth", "shoggoth"])
         #expect(files.first?["mode"] as? Int == 0o600)
         #expect(
             files.first?["ownershipMarkerPrefix"] as? String
@@ -646,14 +995,12 @@ struct HolyAgentStateBridgeTests {
         )
     }
 
-    // mn-81584f moves the helper from generation 7 to 9. Codex trusts hook
-    // commands by their exact text, and a changed command would silently
-    // stop running until the user re-approved it, so the upgrade must not
-    // touch one byte of any command. These are generation 7's commands,
-    // written out.
-    @Test func theGenerationBumpChangesNoHookCommandAHarnessMustTrustAgain() throws {
+    // The helper moved from generation 7 to 9. Codex trusts hook
+    // commands by their exact text. Generation 10 requires native approval
+    // for the new bounded-payload commands; no trust record is rewritten.
+    @Test func theNativeMetadataUpgradeRequiresNewApprovalAndStillOwnsPriorCommands() throws {
         let helperURL = URL(fileURLWithPath: "/Users/me/Library/Application Support/Holy Ghostty/agent-state-hook.sh")
-        let capture = #""$(/usr/bin/python3 -c 'import json,sys;print(json.load(sys.stdin).get("session_id") or "")' 2>/dev/null)""#
+        let capture = "--native"
         let helper = "'/Users/me/Library/Application Support/Holy Ghostty/agent-state-hook.sh'"
 
         let codex = try HolyAgentStateBridge.mergingCodexHooks([:], helperURL: helperURL)
@@ -661,6 +1008,8 @@ struct HolyAgentStateBridgeTests {
             "\(helper) codex idle session-start \(capture)",
             "\(helper) codex working user-prompt \(capture)",
             "\(helper) codex working tool-complete \(capture)",
+            "\(helper) codex idle interrupted \(capture)",
+            "\(helper) codex ended session-ended \(capture)",
         ]))
 
         let claude = try HolyAgentStateBridge.mergingClaudeSettings([:], helperURL: helperURL)
@@ -675,6 +1024,8 @@ struct HolyAgentStateBridgeTests {
             "\(helper) claude finished idle-finished \(capture)",
             "\(helper) claude working tool-complete \(capture)",
             "\(helper) claude failed turn-failed \(capture)",
+            "\(helper) claude working tool-failed \(capture)",
+            "\(helper) claude working permission-denied \(capture)",
             "\(helper) claude ended session-ended \(capture)",
         ]))
         // The adapter Codex runs for a finished turn is the same program too:
@@ -693,18 +1044,93 @@ struct HolyAgentStateBridgeTests {
     // over a different body is, by design, somebody else's file. That is
     // also why the body corrected after review is 9 and not a second 8.
     @Test func theInstalledGenerationSevenHelperIsOwnedAndTheCurrentOneIsNewer() {
-        #expect(HolyAgentStateBridge.generationVersion == 9)
+        #expect(HolyAgentStateBridge.generationVersion == 19)
         #expect(HolyAgentStateBridge.helperScript.hasPrefix(
-            "#!/bin/sh\n# Generated by Holy Ghostty. Owner: com.holyghostty.agent-state.v9\n"
+            "#!/bin/sh\n# Generated by Holy Ghostty. Owner: com.holyghostty.agent-state.v19\n"
         ))
-        let installed = HolyAgentStateBridge.helperScript.replacingOccurrences(
-            of: HolyAgentStateBridge.helperOwnershipMarker,
-            with: "\(HolyAgentStateBridge.helperOwnershipMarkerPrefix)7"
-        ) + "# the generation 7 body differed\n"
-        #expect(HolyAgentStateBridge.isOwnedHelperScript(installed))
+        for generation in [7, 10, 11, 13, 16, 17, 18] {
+            let installed = HolyAgentStateBridge.helperScript.replacingOccurrences(
+                of: HolyAgentStateBridge.helperOwnershipMarker,
+                with: "\(HolyAgentStateBridge.helperOwnershipMarkerPrefix)\(generation)"
+            ) + "# the previous generation body differed\n"
+            #expect(HolyAgentStateBridge.isOwnedHelperScript(installed))
+        }
         // Had the generation stayed at 7, this is what the new body would be.
         let sameGenerationNewBody = HolyAgentStateBridge.helperScript + "# edited\n"
         #expect(!HolyAgentStateBridge.isOwnedHelperScript(sameGenerationNewBody))
+    }
+
+    @Test func helperScriptExportsHomebrewAndLocalBinPathBeforeResolvingTmux() throws {
+        let script = HolyAgentStateBridge.helperScript
+        let pathExportRange = try #require(
+            script.range(of: "PATH=\"${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin\"; export PATH")
+        )
+        let tmuxLookupRange = try #require(
+            script.range(of: "command -v tmux >/dev/null 2>&1 || exit 0")
+        )
+        #expect(pathExportRange.upperBound < tmuxLookupRange.lowerBound)
+
+        guard let tmuxURL = holyAgentStateRealTmuxURL else { return }
+        let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("has-path-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let socketURL = root.appendingPathComponent("tmux.sock")
+        let helperURL = root.appendingPathComponent("agent-state-hook.sh")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            _ = try? runCommand(tmuxURL, arguments: ["-S", socketURL.path, "kill-server"], environment: cleanTmuxEnvironment())
+            try? FileManager.default.removeItem(at: root)
+        }
+        try Data(script.utf8).write(to: helperURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helperURL.path)
+
+        let serverEnv = cleanTmuxEnvironment()
+        #expect(try runCommand(
+            tmuxURL,
+            arguments: ["-S", socketURL.path, "-f", "/dev/null", "new-session", "-d", "-s", "path-probe", "sleep 30"],
+            environment: serverEnv
+        ).status == 0)
+        let meta = try runCommand(
+            tmuxURL,
+            arguments: ["-S", socketURL.path, "display-message", "-p", "-t", "path-probe", "#{pane_id}|#{pid}"],
+            environment: serverEnv
+        )
+        #expect(meta.status == 0)
+        let parts = meta.output.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|")
+        let paneID = try #require(parts.first.map(String.init))
+        let serverPID = try #require(parts.last.map(String.init))
+        #expect(try runCommand(
+            tmuxURL,
+            arguments: ["-S", socketURL.path, "set-option", "-pq", "-t", paneID, "@holy_agent_state_owner_v1", "holy"],
+            environment: serverEnv
+        ).status == 0)
+
+        var launchdEnv: [String: String] = [
+            "HOME": root.path,
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "TMUX": "\(socketURL.path),\(serverPID),0",
+            "TMUX_PANE": paneID,
+            "HOLY_HOST_STATE_DATABASE": root.appendingPathComponent("host.sqlite3").path,
+        ]
+        if let tmpdir = ProcessInfo.processInfo.environment["TMPDIR"] {
+            launchdEnv["TMPDIR"] = tmpdir
+        }
+        let hookRun = try runCommand(
+            URL(fileURLWithPath: "/bin/sh"),
+            arguments: [helperURL.path, "future-harness.v2", "finished", "session-idle", "conv-launchd"],
+            environment: launchdEnv
+        )
+        #expect(hookRun.status == 0)
+        let stateRead = try runCommand(
+            tmuxURL,
+            arguments: ["-S", socketURL.path, "display-message", "-p", "-t", paneID, "#{@holy_agent_state_v1}"],
+            environment: serverEnv
+        )
+        let envelope = try HolyAgentStateEnvelope(
+            wireValue: stateRead.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        #expect(envelope.source == "future-harness.v2")
+        #expect(envelope.lifecycle == .finished)
+        #expect(envelope.sessionID == "conv-launchd")
     }
 
     // Every write of the lifecycle register goes through tmux's comparison.
@@ -720,7 +1146,7 @@ struct HolyAgentStateBridgeTests {
         let write = try #require(writes.first)
         #expect(lines[write].trimmingCharacters(in: .whitespaces).hasPrefix("\"set-option -p -t '$TMUX_PANE' \(register) "))
         #expect(lines[write - 1].contains(
-            "tmux if-shell -F -t \"$TMUX_PANE\" \"#{==:#{\(register)},$previous}\""
+            "tmux if-shell -F -t \"$TMUX_PANE\" \"#{&&:$ownership,#{==:#{\(register)},$previous}}\""
         ))
     }
 
@@ -737,7 +1163,7 @@ struct HolyAgentStateBridgeTests {
             [.posixPermissions: 0o700],
             ofItemAtPath: helperURL.path
         )
-        try writeFakeTmux(in: binURL, holyRuntime: "codex")
+        try writeFakeTmux(in: binURL, holyRuntime: "claude")
         #expect(FileManager.default.createFile(atPath: ttyURL.path, contents: Data()))
 
         let process = Process()
@@ -751,7 +1177,7 @@ struct HolyAgentStateBridgeTests {
         ]
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "\(binURL.path):/usr/bin:/bin"
-        environment["TMUX"] = "fake,1,0"
+        environment["TMUX"] = "\(root.path)/socket,1,0"
         environment["TMUX_PANE"] = "%1"
         environment["HOLY_AGENT_STATE_TTY"] = ttyURL.path
         process.environment = environment
@@ -794,10 +1220,10 @@ struct HolyAgentStateBridgeTests {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [helperURL.path, "codex", "working", "user-prompt"]
+        process.arguments = [helperURL.path, "claude", "working", "user-prompt"]
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "\(binURL.path):/usr/bin:/bin"
-        environment["TMUX"] = "fake,1,0"
+        environment["TMUX"] = "\(root.path)/socket,1,0"
         environment["TMUX_PANE"] = "%1"
         environment["HOLY_AGENT_STATE_TTY"] = ttyURL.path
         process.environment = environment
@@ -828,7 +1254,7 @@ struct HolyAgentStateBridgeTests {
 
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "\(binURL.path):/usr/bin:/bin"
-        environment["TMUX"] = "fake,1,0"
+        environment["TMUX"] = "\(root.path)/socket,1,0"
         environment["TMUX_PANE"] = "%1"
         environment["HOLY_AGENT_STATE_TTY"] = ttyURL.path
         environment["HOLY_FAKE_TMUX_STATE_DIR"] = stateURL.path
@@ -873,12 +1299,12 @@ struct HolyAgentStateBridgeTests {
         try FileManager.default.createDirectory(at: stateURL, withIntermediateDirectories: true)
         try Data(HolyAgentStateBridge.helperScript.utf8).write(to: helperURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helperURL.path)
-        try writeFakeTmux(in: binURL, holyRuntime: "codex")
+        try writeFakeTmux(in: binURL, holyRuntime: "claude")
         #expect(FileManager.default.createFile(atPath: ttyURL.path, contents: Data()))
 
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "\(binURL.path):/usr/bin:/bin"
-        environment["TMUX"] = "fake,1,0"
+        environment["TMUX"] = "\(root.path)/socket,1,0"
         environment["TMUX_PANE"] = "%1"
         environment["HOLY_AGENT_STATE_TTY"] = ttyURL.path
         environment["HOLY_FAKE_TMUX_STATE_DIR"] = stateURL.path
@@ -960,6 +1386,7 @@ struct HolyAgentStateBridgeTests {
         let socketURL = root.appendingPathComponent("tmux.sock")
         let helperURL = root.appendingPathComponent("agent-state-hook.sh")
         let runnerURL = root.appendingPathComponent("producer.sh")
+        let nativeFixtureURL = root.appendingPathComponent("codex")
         let readyURL = root.appendingPathComponent("ready")
         let statusURL = root.appendingPathComponent("status")
         let captureURL = root.appendingPathComponent("typescript")
@@ -977,12 +1404,13 @@ struct HolyAgentStateBridgeTests {
         let runner = #"""
         #!/bin/sh
         while [ ! -e "$HOLY_READY_FILE" ]; do sleep 0.02; done
-        "$HOLY_HELPER" codex finished turn-finished real-tmux
+        "$HOLY_HELPER" codex finished turn-finished real-tmux fixture-conversation
         result=$?
         printf '%s' "$result" > "$HOLY_STATUS_FILE"
         sleep 0.2
         exit "$result"
         """# + "\n"
+        try HolyAgentStateHelperFixture.buildNativeProducer(at: nativeFixtureURL)
         try Data(runner.utf8).write(to: runnerURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: runnerURL.path)
 
@@ -1012,7 +1440,7 @@ struct HolyAgentStateBridgeTests {
                     "new-window", "-d",
                     "-t", "holy-state-test",
                     "-n", "producer",
-                    runnerURL.path,
+                    "\(nativeFixtureURL.path) \(runnerURL.path)",
                 ],
                 environment: serverEnvironment
             ).status == 0
@@ -1162,99 +1590,22 @@ struct HolyAgentStateBridgeTests {
         holyOwner: String = ""
     ) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let tmuxURL = directory.appendingPathComponent("tmux")
-        let script = """
+        let header = """
         #!/bin/sh
-        last=""
-        for argument in "$@"; do last=$argument; done
-        case "$1" in
-          list-panes)
-            python3 - "$last" "\(directory.path)" "\(holyRuntime)" "\(holyOwner)" <<'PYTMUX'
-        import os, pathlib, re, sys
-        fmt, root, runtime, owner = sys.argv[1:]
-        values = {"socket_path": root + "/socket", "session_name": "fixture", "session_id": "$1", "pane_id": "%1", "window_index": "0", "pane_index": "0", "@holy_runtime": runtime, "@holy_agent_state_owner_v1": owner, "@holy_host_state_db_v1": root + "/host.sqlite3"}
-        for key in ["@holy_agent_state_v1", "@holy_agent_last_finished_v1", "@holy_agent_last_used_v1", "@holy_harness_identity_v1", "@holy_seen_v1"]:
-            path = pathlib.Path(os.environ.get("HOLY_FAKE_TMUX_STATE_DIR", root)) / key[1:]
-            values[key] = path.read_text() if path.exists() else ""
-        print(re.sub(r"#\\{([^}]+)\\}", lambda match: values.get(match[1], ""), fmt))
-        PYTMUX
-            ;;
-          display-message)
-            case "$last" in
-              '#{@holy_agent_state_owner_v1}') printf '%s\\n' '\(holyOwner)' ;;
-              '#{@holy_runtime}') printf '%s\\n' '\(holyRuntime)' ;;
-            esac
-            ;;
-          show-options)
-            file="${HOLY_FAKE_TMUX_STATE_DIR:-}/"$(printf '%s' "$last" | sed 's/^@//')
-            [ -n "${HOLY_FAKE_TMUX_STATE_DIR:-}" ] && [ -f "$file" ] && cat "$file"
-            ;;
-          set-option)
-            option=""
-            value=""
-            while [ "$#" -gt 0 ]; do
-              case "$1" in
-                @*) option=$1; shift; value=${1:-}; break ;;
-              esac
-              shift
-            done
-            if [ -n "${HOLY_FAKE_TMUX_FAIL_OPTION:-}" ] \
-              && [ "$option" = "$HOLY_FAKE_TMUX_FAIL_OPTION" ]; then
-              exit 1
-            fi
-            if [ -n "${HOLY_FAKE_TMUX_STATE_DIR:-}" ] && [ -n "$option" ]; then
-              printf '%s' "$value" > "$HOLY_FAKE_TMUX_STATE_DIR/$(printf '%s' "$option" | sed 's/^@//')"
-            fi
-            ;;
-          if-shell)
-            # tmux's compare-and-set, in the one form the helper issues:
-            #   if-shell -F -t <pane> '#{==:#{@<option>},<expected>}' '<then>' '<else>'
-            # with branches made of `set-option` and `display-message -p`.
-            python3 - "$@" <<'PYTMUX' || exit 1
-        import os, pathlib, re, shlex, sys
-        words = sys.argv[2:]
-        formatted = False
-        while words and words[0].startswith("-"):
-            flag = words.pop(0)
-            formatted = formatted or flag == "-F"
-            if flag == "-t":
-                words.pop(0)
-        comparison = None
-        if formatted and len(words) in (2, 3):
-            comparison = re.fullmatch(r"#\\{==:#\\{@([a-z0-9_]+)\\},([^#,{}]*)\\}", words[0])
-        if comparison is None:
-            sys.exit(1)
-        name, expected = comparison.groups()
-        directory = os.environ.get("HOLY_FAKE_TMUX_STATE_DIR")
-        register = pathlib.Path(directory) / name if directory else None
-        current = register.read_text() if register is not None and register.exists() else ""
-        branch = words[1] if current == expected else (words[2] if len(words) == 3 else "")
-        command = []
-        for word in shlex.split(branch) + [";"]:
-            if word != ";":
-                command.append(word)
-            elif command[:1] == ["set-option"]:
-                option = next(item for item in command if item.startswith("@"))
-                if option == os.environ.get("HOLY_FAKE_TMUX_FAIL_OPTION"):
-                    sys.exit(1)
-                if directory:
-                    (pathlib.Path(directory) / option[1:]).write_text(command[-1])
-                command = []
-            elif command[:2] == ["display-message", "-p"]:
-                print(command[-1])
-                command = []
-            elif command:
-                sys.exit(1)
-        PYTMUX
-            ;;
-          *) exit 1 ;;
-        esac
-        """
-        try Data(script.utf8).write(to: tmuxURL, options: .atomic)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o700],
-            ofItemAtPath: tmuxURL.path
+        export HOLY_FAKE_TMUX_STATE_DIR="${HOLY_FAKE_TMUX_STATE_DIR:-\(directory.path)}"
+        export HOLY_FAKE_TMUX_RUNTIME='\(holyRuntime)'
+        export HOLY_FAKE_TMUX_OWNER='\(holyOwner)'
+        """ + "\n"
+        let script = HolyAgentStateHelperFixture.standIn.replacingOccurrences(of: "#!/bin/sh\n", with: header)
+        let process = HolyAgentStateHelperFixture.processStandIn.replacingOccurrences(
+            of: "native = os.environ.get(\"HOLY_FAKE_TMUX_RUNTIME\") or \"claude\"",
+            with: "native = '\(holyRuntime.isEmpty ? "claude" : holyRuntime)'"
         )
+        for (name, contents) in [("tmux", script), ("ps", process)] {
+            let url = directory.appendingPathComponent(name)
+            try Data(contents.utf8).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
     }
 
     private func runHelper(

@@ -24,16 +24,11 @@ enum GhosttyNotificationSchedulingError: Error, Equatable, LocalizedError, Senda
 
 extension Ghostty {
     /// The NSView implementation for a terminal surface.
-    class SurfaceView: OSView, ObservableObject, Codable, Identifiable {
-        typealias ID = UUID
-
-        /// Unique ID per surface
-        let id: UUID
+    class SurfaceView: OSSurfaceView, Codable, Identifiable, NSGestureRecognizerDelegate {
         let callbackUserdata = SurfaceUserdata()
 
         // The current title of the surface as defined by the pty. This can be
-        // changed with escape codes. This is public because the callbacks go
-        // to the app level and it is set from there.
+        // changed with escape codes.
         @Published private(set) var title: String = "" {
             didSet {
                 if !title.isEmpty {
@@ -43,25 +38,6 @@ extension Ghostty {
             }
         }
 
-        // The current pwd of the surface as defined by the pty. This can be
-        // changed with escape codes.
-        @Published var pwd: String?
-
-        // The cell size of this surface. This is set by the core when the
-        // surface is first created and any time the cell size changes (i.e.
-        // when the font size changes). This is used to allow windows to be
-        // resized in discrete steps of a single cell.
-        @Published var cellSize: NSSize = .zero
-
-        // The health state of the surface. This currently only reflects the
-        // renderer health. In the future we may want to make this an enum.
-        @Published var healthy: Bool = true
-
-        // Any error while initializing the surface.
-        @Published var error: Error?
-
-        // The hovered URL string
-        @Published var hoverUrl: String?
         @Published private(set) var mannaHoverURL: String?
         @Published private(set) var mannaUnderlines: [CGRect] = []
         private var mannaHoverCheckedAt: ContinuousClock.Instant?
@@ -69,7 +45,7 @@ extension Ghostty {
         private var mannaMouseDownID: String?
 
         // The progress report (if any)
-        @Published var progressReport: Action.ProgressReport? {
+        override var progressReport: Action.ProgressReport? {
             didSet {
                 // Cancel any existing timer
                 progressReportTimer?.invalidate()
@@ -88,11 +64,8 @@ extension Ghostty {
         // The currently active key sequence. The sequence is not active if this is empty.
         @Published var keySequence: [KeyboardShortcut] = []
 
-        // The currently active key tables. Empty if no tables are active.
-        @Published var keyTables: [String] = []
-
         // The current search state. When non-nil, the search overlay should be shown.
-        @Published var searchState: SearchState? {
+        override var searchState: SearchState? {
             didSet {
                 if let searchState {
                     // I'm not a Combine expert so if there is a better way to do this I'm
@@ -100,6 +73,7 @@ extension Ghostty {
                     // needle is less than 3 chars, we debounce it for a few hundred ms to
                     // avoid kicking off expensive searches.
                     searchNeedleCancellable = searchState.$needle
+                        .map(\.text)
                         .removeDuplicates()
                         .map { needle -> AnyPublisher<String, Never> in
                             if needle.isEmpty || needle.count >= 3 {
@@ -128,13 +102,8 @@ extension Ghostty {
         // Cancellable for search state needle changes
         private var searchNeedleCancellable: AnyCancellable?
 
-        // The time this surface last became focused. This is a ContinuousClock.Instant
-        // on supported platforms.
-        @Published var focusInstant: ContinuousClock.Instant?
-
-        // Returns sizing information for the surface. This is the raw C
-        // structure because I'm lazy.
-        @Published var surfaceSize: ghostty_surface_size_s?
+        // Cancellable for the debounced accessibility selection-change post.
+        private var accessibilitySelectionCancellable: AnyCancellable?
 
         // Whether the pointer should be visible or not
         @Published private(set) var pointerStyle: CursorStyle = .horizontalText
@@ -149,6 +118,12 @@ extension Ghostty {
         // Whether the cursor is currently visible (not hidden by typing, etc.)
         @Published private(set) var cursorVisible: Bool = true
 
+        /// Whether the belonging window is visible
+        ///
+        /// We track this to restore surface occlusion state
+        /// after this surface is dragged to another window
+        var isWindowVisible = false
+
         /// The configuration derived from the Ghostty config so we don't need to rely on references.
         @Published private(set) var derivedConfig: DerivedConfig
 
@@ -159,11 +134,23 @@ extension Ghostty {
         /// True when the bell is active. This is set inactive on focus or event.
         @Published private(set) var bell: Bool = false
 
-        /// True when the surface is in readonly mode.
-        @Published private(set) var readonly: Bool = false
+        /// A clipboard confirmation waiting to be handled by its controller.
+        @Published var pendingClipboardConfirmation: ClipboardConfirmationRequest? {
+            didSet {
+                pendingClipboardConfirmationDidChange(from: oldValue)
+            }
+        }
 
-        /// True when the surface should show a highlight effect (e.g., when presented via goto_split).
-        @Published private(set) var highlighted: Bool = false
+        /// True when this surface backs an SSH-hosted session so high-frequency
+        /// trackpad scroll events in mouse-captured apps (such as tmux) can be
+        /// paced into clean network bursts without touching local responsiveness.
+        var isRemoteSession: Bool = false
+        private var remoteScrollPacer = HolyRemoteMouseScrollPacer()
+        private var remoteScrollFlushWorkItem: DispatchWorkItem?
+        private var directTouchPanRecognizer: NSPanGestureRecognizer?
+        private var touchInertiaTimer: DispatchSourceTimer?
+        private var touchInertiaVelocity = CGPoint.zero
+        private var touchInertiaFirstTick = false
 
         // An initial size to request for a window. This will only affect
         // then the view is moved to a new window.
@@ -240,7 +227,7 @@ extension Ghostty {
         private(set) var surfaceModel: Ghostty.Surface?
 
         /// Returns the underlying C value for the surface. See "note" on surfaceModel.
-        var surface: ghostty_surface_t? {
+        override var surface: ghostty_surface_t? {
             surfaceModel?.unsafeCValue
         }
         /// Current scrollbar state, cached here for persistence across rebuilds
@@ -257,6 +244,8 @@ extension Ghostty {
 
         // This is set to non-null during keyDown to accumulate insertText contents
         private var keyTextAccumulator: [String]?
+        /// Temporary lead surrogate that's waiting for the trail
+        private var leadSurrogate: LeadSurrogate?
 
         // True when we've consumed a left mouse-down only to move focus and
         // should suppress the matching mouse-up from being reported.
@@ -296,7 +285,6 @@ extension Ghostty {
 
         init(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil, uuid: UUID? = nil, startImmediately: Bool = true) {
             self.markedText = NSMutableAttributedString()
-            self.id = uuid ?? .init()
 
             // Our initial config always is our application wide config.
             if let appDelegate = NSApplication.shared.delegate as? AppDelegate {
@@ -315,7 +303,8 @@ extension Ghostty {
             // Initialize with some default frame size. The important thing is that this
             // is non-zero so that our layer bounds are non-zero so that our renderer
             // can do SOMETHING.
-            super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+            super.init(id: uuid, frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+            setupDirectTouchScrolling()
 
             // Our cache of screen data
             cachedScreenContents = .init(duration: .milliseconds(500)) { [weak self] in
@@ -390,6 +379,30 @@ extension Ghostty {
                 }
             }
 
+            // A drag can emit multiple selection changes. Debounce so screen
+            // readers hear one announcement once the selection settles.
+            accessibilitySelectionCancellable = NotificationCenter.default
+                // The publisher retains its object, so filtering with a weak capture
+                // avoids a cycle between self and the stored cancellable.
+                // But we also need to be careful to do the map below (see
+                // comment below)
+                .publisher(for: .ghosttySelectionDidChange)
+                .filter { [weak self] notification in
+                    guard let self else { return false }
+                    return notification.object as AnyObject? === self
+                }
+                .map { _ in
+                    // Debounce retains its latest upstream value. In this
+                    // case its a Notification, which retains its object,
+                    // which is a surface. So this creates a retain cycle.
+                    // This discards the notification before debounce.
+                }
+                .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
+                .sink { [weak self] in
+                    guard let self else { return }
+                    NSAccessibility.post(element: self, notification: .selectedTextChanged)
+                }
+
             // Before we initialize the surface we want to register our notifications
             // so there is no window where we can't receive them.
             let center = NotificationCenter.default
@@ -427,11 +440,6 @@ extension Ghostty {
                 self,
                 selector: #selector(ghosttyBellDidRing(_:)),
                 name: .ghosttyBellDidRing,
-                object: self)
-            center.addObserver(
-                self,
-                selector: #selector(ghosttyDidChangeReadonly(_:)),
-                name: .ghosttyDidChangeReadonly,
                 object: self)
             center.addObserver(
                 self,
@@ -488,6 +496,11 @@ extension Ghostty {
         }
 
         deinit {
+            // Resolve clipboard callback state while surfaceModel is still
+            // alive. The request's weak SurfaceView reference is already nil
+            // during deinit, so didSet passes this instance explicitly.
+            pendingClipboardConfirmation = nil
+
             // Remove all of our notificationcenter subscriptions
             let center = NotificationCenter.default
             center.removeObserver(self)
@@ -516,9 +529,16 @@ extension Ghostty {
 
             // Cancel progress report timer
             progressReportTimer?.invalidate()
+            remoteScrollFlushWorkItem?.cancel()
+            touchInertiaTimer?.cancel()
         }
 
-        func focusDidChange(_ focused: Bool) {
+        override func endSearch() {
+            Ghostty.moveFocus(to: self)
+            super.endSearch()
+        }
+
+        override func focusDidChange(_ focused: Bool) {
             guard !focused || !holyModeOwnsKeyboard else { return }
             guard let surface = self.surface else { return }
             guard self.focused != focused else { return }
@@ -556,7 +576,7 @@ extension Ghostty {
             }
         }
 
-        func sizeDidChange(_ size: CGSize) {
+        override func sizeDidChange(_ size: CGSize) {
             // Ghostty wants to know the actual framebuffer size... It is very important
             // here that we use "size" and NOT the view frame. If we're in the middle of
             // an animation (i.e. a fullscreen animation), the frame will not yet be updated.
@@ -646,6 +666,8 @@ extension Ghostty {
             NSCursor.setHiddenUntilMouseMoves(!visible)
         }
 
+        // MARK: - Title
+
         /// Set the title by prompting the user.
         func promptTitle() {
             // Create an alert dialog
@@ -674,18 +696,7 @@ extension Ghostty {
 
                 // Get the input text
                 let newTitle = textField.stringValue
-                if newTitle.isEmpty {
-                    // Empty means that user wants the title to be set automatically
-                    // We also need to reload the config for the "title" property to be
-                    // used again by this tab.
-                    let prevTitle = titleFromTerminal ?? "👻"
-                    titleFromTerminal = nil
-                    setTitle(prevTitle)
-                } else {
-                    // Set the title and prevent it from being changed automatically
-                    titleFromTerminal = title
-                    title = newTitle
-                }
+                self.titleOverride = newTitle.isEmpty ? nil : newTitle
             }
 
             // We prefer to run our alert in a sheet modal if we have a window.
@@ -696,6 +707,34 @@ extension Ghostty {
                 // visible. The above codepath should be taken most times but I'm just
                 // noting this as something I noticed consistently.
                 completionHandler(alert.runModal())
+            }
+        }
+
+        /// An override title for the surface set by the user or via AppleScript.
+        /// When set, this takes precedence over the title reported by pty.
+        /// This computed property is placed here for code locality.
+        var titleOverride: String? {
+            get {
+                titleFromTerminal != nil ? title : nil
+            }
+
+            set {
+                if let newValue, !newValue.isEmpty {
+                    // Set the title and prevent it from being changed automatically
+                    if titleFromTerminal == nil {
+                        // Only capture titleFromTerminal from pty, skip if it was set before by the user
+                        titleFromTerminal = title
+                    }
+                    title = newValue
+                    return
+                }
+
+                // Otherwise, set the title to be updated automatically
+                // We also need to reload the config for the "title" property to be
+                // used again by this surface, but only restore if an override was actually active.
+                guard let prevTitle = titleFromTerminal else { return }
+                titleFromTerminal = nil
+                setTitle(prevTitle)
             }
         }
 
@@ -749,7 +788,11 @@ extension Ghostty {
                   window == event.window else { return event }
 
             // The clicked location in this window should be this view.
-            let location = convert(event.locationInWindow, from: nil)
+            guard
+                let location = window.contentView?.convert(event.locationInWindow, from: nil)
+            else {
+                return event
+            }
             // We should use window to perform hitTest here,
             // because there could be some other overlays on top, like search bar
             guard window.contentView?.hitTest(location) == self else { return event }
@@ -842,7 +885,18 @@ extension Ghostty {
 
             // Update our derived config
             DispatchQueue.main.async { [weak self] in
-                self?.derivedConfig = DerivedConfig(config)
+                guard let self else { return }
+                self.derivedConfig = DerivedConfig(config)
+
+                // If the cached OSC 11 background color disagrees with the new
+                // config-derived background, drop it so window chrome follows
+                // the new config (e.g., on light/dark theme auto-switch). The
+                // cached value is restored next time the terminal emits a
+                // color_change.
+                if let cached = self.backgroundColor,
+                   cached != self.derivedConfig.backgroundColor {
+                    self.backgroundColor = nil
+                }
             }
         }
 
@@ -866,11 +920,6 @@ extension Ghostty {
         @objc private func ghosttyBellDidRing(_ notification: SwiftUI.Notification) {
             // Bell state goes to true
             bell = true
-        }
-
-        @objc private func ghosttyDidChangeReadonly(_ notification: SwiftUI.Notification) {
-            guard let value = notification.userInfo?[SwiftUI.Notification.Name.ReadonlyKey] as? Bool else { return }
-            readonly = value
         }
 
         @objc private func windowDidChangeScreen(notification: SwiftUI.Notification) {
@@ -1062,6 +1111,7 @@ extension Ghostty {
         }
 
         override func mouseDown(with event: NSEvent) {
+            stopAllScrollInertia()
             guard let surface = self.surface else { return }
             if event.modifierFlags.contains(.command), event.clickCount == 1 {
                 let pos = convert(event.locationInWindow, from: nil)
@@ -1113,6 +1163,7 @@ extension Ghostty {
         }
 
         override func otherMouseDown(with event: NSEvent) {
+            stopAllScrollInertia()
             guard let surface = self.surface else { return }
             let mods = Ghostty.ghosttyMods(event.modifierFlags)
             let button = Ghostty.Input.MouseButton(fromNSEventButtonNumber: event.buttonNumber)
@@ -1127,6 +1178,7 @@ extension Ghostty {
         }
 
         override func rightMouseDown(with event: NSEvent) {
+            stopAllScrollInertia()
             guard let surface = self.surface else { return super.rightMouseDown(with: event) }
 
             let mods = Ghostty.ghosttyMods(event.modifierFlags)
@@ -1244,9 +1296,230 @@ extension Ghostty {
             self.mouseMoved(with: event)
         }
 
+        private func setupDirectTouchScrolling() {
+            allowedTouchTypes.insert(.direct)
+            let pan = NSPanGestureRecognizer(target: self, action: #selector(handleDirectTouchPan(_:)))
+            pan.buttonMask = 0
+            pan.allowedTouchTypes = [.direct]
+            pan.delaysPrimaryMouseButtonEvents = true
+            pan.delegate = self
+            addGestureRecognizer(pan)
+            directTouchPanRecognizer = pan
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: NSGestureRecognizer,
+            shouldAttemptToRecognizeWith event: NSEvent
+        ) -> Bool {
+            guard gestureRecognizer === directTouchPanRecognizer else { return true }
+            return event.type == .directTouch
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: NSGestureRecognizer,
+            shouldReceive touch: NSTouch
+        ) -> Bool {
+            guard gestureRecognizer === directTouchPanRecognizer else { return true }
+            return touch.type == .direct
+        }
+
+        override func touchesBegan(with event: NSEvent) {
+            if event.touches(matching: .began, in: self).contains(where: { $0.type == .direct }) {
+                stopAllScrollInertia()
+            }
+            super.touchesBegan(with: event)
+        }
+
+        @available(macOS 26.0, *)
+        override func mouseCancelled(with event: NSEvent) {
+            mannaMouseDownID = nil
+            suppressNextLeftMouseUp = false
+            prevPressureStage = 0
+            super.mouseCancelled(with: event)
+        }
+
+        private func stopTouchInertiaTimer() {
+            touchInertiaTimer?.cancel()
+            touchInertiaTimer = nil
+            touchInertiaVelocity = .zero
+            touchInertiaFirstTick = false
+        }
+
+        private func stopAllScrollInertia() {
+            stopTouchInertiaTimer()
+            cancelRemoteScrollMomentum()
+        }
+
+        private func cancelRemoteScrollMomentum() {
+            if remoteScrollPacer.cancelMomentum() {
+                remoteScrollFlushWorkItem?.cancel()
+                remoteScrollFlushWorkItem = nil
+            }
+        }
+
+        private func dispatchRemoteScrollOutput(_ output: HolyRemoteMouseScrollPacer.Output) {
+            guard let surfaceModel else { return }
+            let momentum: Ghostty.Input.Momentum = output.isMomentum ? .changed : .none
+            let scrollEvent = Ghostty.Input.MouseScrollEvent(
+                x: output.x,
+                y: output.y,
+                mods: .init(precision: true, momentum: momentum)
+            )
+            surfaceModel.sendMouseScroll(scrollEvent)
+        }
+
+        private func updateTouchScrollAnchor(at pos: NSPoint, modifierFlags: NSEvent.ModifierFlags) {
+            guard bounds.contains(pos), let surfaceModel else { return }
+            mouseLocationInSurface = pos
+            surfaceModel.sendMousePos(.init(
+                x: pos.x,
+                y: frame.height - pos.y,
+                mods: .init(nsFlags: modifierFlags)
+            ))
+        }
+
+        private func gestureModifierFlags(_ recognizer: NSGestureRecognizer) -> NSEvent.ModifierFlags {
+            if #available(macOS 26.0, *) {
+                return recognizer.modifierFlags
+            }
+            return NSEvent.modifierFlags
+        }
+
+        @objc private func handleDirectTouchPan(_ recognizer: NSPanGestureRecognizer) {
+            clearMannaHover()
+            guard surfaceModel != nil else { return }
+
+            switch recognizer.state {
+            case .began:
+                stopAllScrollInertia()
+                holyWorkspaceController?.noteSurfaceFocused(self)
+                if window?.firstResponder !== self {
+                    window?.makeFirstResponder(self)
+                }
+                updateTouchScrollAnchor(at: recognizer.location(in: self), modifierFlags: gestureModifierFlags(recognizer))
+                let translation = recognizer.translation(in: self)
+                recognizer.setTranslation(.zero, in: self)
+                deliverScrollDelta(
+                    x: -translation.x * 2,
+                    y: -translation.y * 2,
+                    precision: true,
+                    isTouchBegin: true,
+                    momentum: .none
+                )
+            case .changed:
+                updateTouchScrollAnchor(at: recognizer.location(in: self), modifierFlags: gestureModifierFlags(recognizer))
+                let translation = recognizer.translation(in: self)
+                recognizer.setTranslation(.zero, in: self)
+                guard translation.x != 0 || translation.y != 0 else { return }
+                deliverScrollDelta(
+                    x: -translation.x * 2,
+                    y: -translation.y * 2,
+                    precision: true,
+                    isTouchBegin: false,
+                    momentum: .none
+                )
+            case .ended:
+                let velocity = recognizer.velocity(in: self)
+                let vx = -velocity.x * 2
+                let vy = -velocity.y * 2
+                if hypot(vx, vy) >= 160 {
+                    startTouchInertia(velocityX: vx, velocityY: vy)
+                }
+            case .cancelled, .failed:
+                stopTouchInertiaTimer()
+            default:
+                break
+            }
+        }
+
+        private func startTouchInertia(velocityX: CGFloat, velocityY: CGFloat) {
+            stopTouchInertiaTimer()
+            touchInertiaVelocity = CGPoint(x: velocityX, y: velocityY)
+            touchInertiaFirstTick = true
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            touchInertiaTimer = timer
+            let dt: CGFloat = 1.0 / 60.0
+            timer.schedule(deadline: .now() + dt, repeating: dt)
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                let stepX = self.touchInertiaVelocity.x * dt
+                let stepY = self.touchInertiaVelocity.y * dt
+                self.touchInertiaVelocity.x *= 0.93
+                self.touchInertiaVelocity.y *= 0.93
+                if abs(stepX) < 1.5 && abs(stepY) < 1.5 {
+                    self.stopTouchInertiaTimer()
+                    self.deliverScrollDelta(x: 0, y: 0, precision: true, isTouchBegin: false, momentum: .ended)
+                    return
+                }
+                let momentum: Ghostty.Input.Momentum = self.touchInertiaFirstTick ? .began : .changed
+                self.touchInertiaFirstTick = false
+                self.deliverScrollDelta(x: stepX, y: stepY, precision: true, isTouchBegin: false, momentum: momentum)
+            }
+            timer.resume()
+        }
+
+        private func deliverScrollDelta(
+            x: Double,
+            y: Double,
+            precision: Bool,
+            isTouchBegin: Bool,
+            momentum: Ghostty.Input.Momentum
+        ) {
+            guard let surfaceModel else { return }
+
+            if isRemoteSession, precision, surfaceModel.mouseCaptured {
+                let isMomentum = momentum == .began || momentum == .stationary || momentum == .changed
+                let isMomentumEnded = momentum == .ended || momentum == .cancelled
+                let now = ProcessInfo.processInfo.systemUptime
+                switch remoteScrollPacer.receive(
+                    x: x,
+                    y: y,
+                    isTouchBegin: isTouchBegin,
+                    isMomentum: isMomentum,
+                    isMomentumEnded: isMomentumEnded,
+                    now: now
+                ) {
+                case .none:
+                    break
+                case .cancelScheduledFlush:
+                    remoteScrollFlushWorkItem?.cancel()
+                    remoteScrollFlushWorkItem = nil
+                case let .flushNow(output):
+                    remoteScrollFlushWorkItem?.cancel()
+                    remoteScrollFlushWorkItem = nil
+                    dispatchRemoteScrollOutput(output)
+                case let .scheduleFlush(delay):
+                    remoteScrollFlushWorkItem?.cancel()
+                    let item = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.remoteScrollFlushWorkItem = nil
+                        if let output = self.remoteScrollPacer.flushScheduled(now: ProcessInfo.processInfo.systemUptime) {
+                            self.dispatchRemoteScrollOutput(output)
+                        }
+                    }
+                    remoteScrollFlushWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+                }
+                return
+            }
+
+            let scrollEvent = Ghostty.Input.MouseScrollEvent(
+                x: x,
+                y: y,
+                mods: .init(precision: precision, momentum: momentum)
+            )
+            surfaceModel.sendMouseScroll(scrollEvent)
+        }
+
         override func scrollWheel(with event: NSEvent) {
             clearMannaHover()
-            guard let surfaceModel else { return }
+            guard surfaceModel != nil else { return }
+
+            let phase = event.phase
+            let isTouchBegin = phase.contains(.mayBegin) || phase.contains(.began)
+            if isTouchBegin {
+                stopTouchInertiaTimer()
+            }
 
             var x = event.scrollingDeltaX
             var y = event.scrollingDeltaY
@@ -1260,12 +1533,13 @@ extension Ghostty {
                 // TODO(mitchellh): do we have to scale the x/y here by window scale factor?
             }
 
-            let scrollEvent = Ghostty.Input.MouseScrollEvent(
+            deliverScrollDelta(
                 x: x,
                 y: y,
-                mods: .init(precision: precision, momentum: .init(event.momentumPhase))
+                precision: precision,
+                isTouchBegin: isTouchBegin,
+                momentum: .init(event.momentumPhase)
             )
-            surfaceModel.sendMouseScroll(scrollEvent)
         }
 
         override func pressureChange(with event: NSEvent) {
@@ -1289,6 +1563,7 @@ extension Ghostty {
         }
 
         override func keyDown(with event: NSEvent) {
+            stopAllScrollInertia()
             guard !holyModeOwnsKeyboard else { return }
             clearMannaHover()
             if holyWorkspaceController?.handleSessionCycleKey(event) == true {
@@ -1385,11 +1660,58 @@ extension Ghostty {
             // we control the preedit state only through the preedit API.
             syncPreedit(clearIfNeeded: markedTextBefore)
 
-            if let list = keyTextAccumulator, list.count > 0 {
-                // If we have text, then we've composed a character, send that down.
-                // These never have "composing" set to true because these are the
-                // result of a composition.
+            // We're composing if we have preedit (the obvious case). But we're also
+            // composing if we don't have preedit and we had marked text before,
+            // because this input probably just reset the preedit state. It shouldn't
+            // be encoded. Example: Japanese begin composing, then press backspace
+            // or ctrl+h. This should only cancel the composing state but not
+            // actually delete the prior input characters (prior to the composing).
+            let composing = markedText.length > 0 || markedTextBefore
+
+            // The input method may commit all or part of the preedit text via
+            // insertText while handling a key that should not itself be
+            // encoded. Send that committed text separately, then only replay
+            // keys that should still affect the terminal after committing.
+            if markedTextBefore,
+               let list = keyTextAccumulator,
+               list.count > 0 {
                 for text in list {
+                    if Ghostty.SurfaceView.shouldSuppressComposingControlInput(
+                        text,
+                        composing: composing
+                    ) {
+                        continue
+                    }
+
+                    _ = committedTextAction(action, text: text)
+                }
+
+                if shouldReplayCommittedPreeditKey(translationEvent) {
+                    _ = keyAction(
+                        action,
+                        event: event,
+                        translationEvent: translationEvent,
+                        composing: false
+                    )
+                }
+                return
+            }
+
+            if let list = keyTextAccumulator, list.count > 0 {
+                // Accumulated text from interpretKeyEvents (committed by the IME).
+                for text in list {
+                    // Drop bare control characters the IME accumulated while
+                    // composing so they don't leak through to the terminal.
+                    if Ghostty.SurfaceView.shouldSuppressComposingControlInput(
+                        text,
+                        composing: composing
+                    ) {
+                        continue
+                    }
+
+                    // We've composed a character; send it down. keyAction's
+                    // default composing=false applies because this is the
+                    // committed result of a composition, not in-progress preedit.
                     _ = keyAction(
                         action,
                         event: event,
@@ -1398,20 +1720,22 @@ extension Ghostty {
                     )
                 }
             } else {
+                // Raw control characters (e.g. ctrl+h) arriving during
+                // composition belong to the IME, not the terminal.
+                if Ghostty.SurfaceView.shouldSuppressComposingControlInput(
+                    event.characters,
+                    composing: composing
+                ) {
+                    return
+                }
+
                 // We have no accumulated text so this is a normal key event.
                 _ = keyAction(
                     action,
                     event: event,
                     translationEvent: translationEvent,
                     text: translationEvent.ghosttyCharacters,
-
-                    // We're composing if we have preedit (the obvious case). But we're also
-                    // composing if we don't have preedit and we had marked text before,
-                    // because this input probably just reset the preedit state. It shouldn't
-                    // be encoded. Example: Japanese begin composing, the press backspace.
-                    // This should only cancel the composing state but not actually delete
-                    // the prior input characters (prior to the composing).
-                    composing: markedText.length > 0 || markedTextBefore
+                    composing: composing
                 )
             }
         }
@@ -1639,16 +1963,47 @@ extension Ghostty {
             var key_ev = event.ghosttyKeyEvent(action, translationMods: translationEvent?.modifierFlags)
             key_ev.composing = composing
 
-            // For text, we only encode UTF8 if we don't have a single control
-            // character. Control characters are encoded by Ghostty itself.
-            // Without this, `ctrl+enter` does the wrong thing.
-            if let text, text.count > 0,
-               let codepoint = text.utf8.first, codepoint >= 0x20 {
+            if let text = text?.keyEventText {
                 return text.withCString { ptr in
                     key_ev.text = ptr
                     return ghostty_surface_key(surface, key_ev)
                 }
             } else {
+                return ghostty_surface_key(surface, key_ev)
+            }
+        }
+
+        private func shouldReplayCommittedPreeditKey(_ event: NSEvent) -> Bool {
+            guard let key = Ghostty.Input.Key(keyCode: event.keyCode) else { return false }
+            switch key {
+            case .arrowDown, .arrowRight, .arrowUp:
+                return true
+            case .arrowLeft:
+                // Don't replay plain left-arrow because AppKit already leaves
+                // the caret in place after Korean IMEs commit preedit text.
+                return !event.modifierFlags.isDisjoint(with: [.shift, .control, .option, .command])
+            default:
+                return false
+            }
+        }
+
+        private func committedTextAction(
+            _ action: ghostty_input_action_e,
+            text: String
+        ) -> Bool {
+            guard let surface = self.surface else { return false }
+
+            var key_ev = ghostty_input_key_s()
+            key_ev.action = action
+            key_ev.keycode = 0
+            key_ev.text = nil
+            key_ev.composing = false
+            key_ev.mods = GHOSTTY_MODS_NONE
+            key_ev.consumed_mods = GHOSTTY_MODS_NONE
+            key_ev.unshifted_codepoint = 0
+
+            return text.withCString { ptr in
+                key_ev.text = ptr
                 return ghostty_surface_key(surface, key_ev)
             }
         }
@@ -1744,6 +2099,9 @@ extension Ghostty {
             if holyWorkspaceController == nil {
                 item = menu.addItem(withTitle: "Split Up", action: #selector(splitUp(_:)), keyEquivalent: "")
                 item.setImageIfDesired(systemSymbolName: "rectangle.tophalf.inset.filled")
+                menu.addItem(.separator())
+                item = menu.addItem(withTitle: "Close Split", action: #selector(closeSurface(_:)), keyEquivalent: "")
+                item.setImageIfDesired(systemSymbolName: "xmark.rectangle")
             }
 
             menu.addItem(.separator())
@@ -1782,7 +2140,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "copy_to_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1791,7 +2149,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1800,7 +2158,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1809,7 +2167,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "paste_from_selection"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1818,7 +2176,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "select_all"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1826,7 +2184,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "start_search"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1834,7 +2192,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "search_selection"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1842,7 +2200,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "scroll_to_selection"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1858,7 +2216,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "end_search"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1866,15 +2224,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "toggle_readonly"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
-            }
-        }
-
-        /// Triggers a brief highlight animation on this surface.
-        func highlight() {
-            highlighted = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.highlighted = false
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1960,11 +2310,19 @@ extension Ghostty {
             window?.performClose(sender)
         }
 
+        @IBAction func closeSurface(_ sender: Any?) {
+            guard let surface = self.surface else { return }
+            let action = "close_surface"
+            if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
+            }
+        }
+
         @objc func resetTerminal(_ sender: Any) {
             guard let surface = self.surface else { return }
             let action = "reset"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -1972,7 +2330,7 @@ extension Ghostty {
             guard let surface = self.surface else { return }
             let action = "inspector:toggle"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
-                AppDelegate.logger.warning("action failed action=\(action)")
+                AppDelegate.logger.warning("action failed action=\(action, privacy: .public)")
             }
         }
 
@@ -2168,6 +2526,18 @@ extension Ghostty {
     }
 }
 
+// MARK: Clipboard Confirmation
+
+extension Ghostty.SurfaceView {
+    /// Cancel the request that a new published value replaces or clears.
+    private func pendingClipboardConfirmationDidChange(
+        from previous: Ghostty.ClipboardConfirmationRequest?
+    ) {
+        guard previous !== pendingClipboardConfirmation else { return }
+        previous?.cancel(from: self)
+    }
+}
+
 // MARK: - NSTextInputClient
 
 extension Ghostty.SurfaceView: NSTextInputClient {
@@ -2302,7 +2672,7 @@ extension Ghostty.SurfaceView: NSTextInputClient {
             x += cellSize.width * Double(range.location + range.length)
         }
         // Ghostty coordinates are in top-left (0, 0) so we have to convert to
-        // bottom-left since that is what UIKit expects
+        // bottom-left since that is what AppKit expects
         // when there's is no characters selected,
         // width should be 0 so that dictation indicator
         // can start in the right place
@@ -2324,15 +2694,27 @@ extension Ghostty.SurfaceView: NSTextInputClient {
         guard !holyModeOwnsKeyboard else { return }
         // We must have an associated event
         guard NSApp.currentEvent != nil else { return }
-        guard let surfaceModel else { return }
 
         // We want the string view of the any value
         var chars = ""
         switch string {
         case let v as NSAttributedString:
             chars = v.string
-        case let v as String:
-            chars = v
+        case let v as NSString:
+            if let leadSurrogate = LeadSurrogate(v) {
+                self.leadSurrogate = leadSurrogate
+                chars = ""
+            } else if let trail = TrailSurrogate(v) {
+                // We ignore trail surrogate without a lead like Terminal.app.
+                chars = leadSurrogate?.encode(trail: trail) ?? ""
+                leadSurrogate = nil
+            } else {
+                chars = v as String
+                // Clear whenever other text got inserted.
+                // Ideally we should encode any adjacent lead and trail surrogate into one,
+                // but getting the cursor position and reading could be rather expensive to do.
+                leadSurrogate = nil
+            }
         default:
             return
         }
@@ -2348,7 +2730,11 @@ extension Ghostty.SurfaceView: NSTextInputClient {
             return
         }
 
-        surfaceModel.sendText(chars)
+        // All committed text (IME, dictation, etc.) must be sent as key
+        // events so programs treat it as typed input, never as a paste.
+        if !chars.isEmpty {
+            _ = committedTextAction(GHOSTTY_ACTION_PRESS, text: chars)
+        }
     }
 
     /// This function needs to exist for two reasons:
@@ -2361,21 +2747,7 @@ extension Ghostty.SurfaceView: NSTextInputClient {
            let current = NSApp.currentEvent,
            lastPerformKeyEvent == current.timestamp {
             NSApp.sendEvent(current)
-            return
         }
-
-		guard let surfaceModel else { return }
-        // Process MacOS native scroll events
-        switch selector {
-        case #selector(moveToBeginningOfDocument(_:)):
-            _ = surfaceModel.perform(action: "scroll_to_top")
-        case #selector(moveToEndOfDocument(_:)):
-            _ = surfaceModel.perform(action: "scroll_to_bottom")
-        default:
-            break
-        }
-
-        print("SEL: \(selector)")
     }
 
     /// Sync the preedit state based on the markedText value to libghostty
@@ -2396,6 +2768,22 @@ extension Ghostty.SurfaceView: NSTextInputClient {
             // in a preedit state so we can clear it.
             ghostty_surface_preedit(surface, nil, 0)
         }
+    }
+
+    /// True when `text` is a single C0 control character (U+0000-U+001F)
+    /// arriving while the IME is composing. Such input belongs to the IME
+    /// and must not be forwarded to the terminal.
+    static func shouldSuppressComposingControlInput(
+        _ text: String?,
+        composing: Bool
+    ) -> Bool {
+        guard composing, let text else { return false }
+        let scalars = text.unicodeScalars
+        guard let scalar = scalars.first,
+              scalars.index(after: scalars.startIndex) == scalars.endIndex else {
+            return false
+        }
+        return scalar.value < 0x20
     }
 }
 
@@ -2493,6 +2881,14 @@ extension Ghostty.SurfaceView: NSMenuItemValidation {
             item.state = readonly ? .on : .off
             return true
 
+        case #selector(copy(_:)):
+            // We only enable copy menu item when there're actual selected text
+            if let text = self.accessibilitySelectedText(), text.count > 0 {
+                return true
+            } else {
+                return false
+            }
+
         default:
             return true
         }
@@ -2505,7 +2901,6 @@ extension Ghostty.SurfaceView {
     static let dropTypes: Set<NSPasteboard.PasteboardType> = [
         .string,
         .fileURL,
-        .URL
     ]
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -2525,31 +2920,13 @@ extension Ghostty.SurfaceView {
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         let pb = sender.draggingPasteboard
 
-        let content: String?
-        if let url = pb.string(forType: .URL) {
-            // URLs first, they get escaped as-is.
-            content = Ghostty.Shell.escape(url)
-        } else if let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL],
-           urls.count > 0 {
-            // File URLs next. They get escaped individually and then joined by a
-            // space if there are multiple.
-            content = urls
-                .map { Ghostty.Shell.escape($0.path) }
-                .joined(separator: " ")
-        } else if let str = pb.string(forType: .string) {
-            // Strings are not escaped because they may be copy/pasting a
-            // command they want to execute.
-            content = str
-        } else {
-            content = nil
-        }
+        let content = pb.getOpinionatedStringContents()
 
         if let content {
             DispatchQueue.main.async {
-                self.insertText(
-                    content,
-                    replacementRange: NSRange(location: 0, length: 0)
-                )
+                // Dropped text is untrusted, so it goes through the same
+                // paste protection as a clipboard paste.
+                self.surfaceModel?.pasteText(content)
             }
             return true
         }
@@ -2664,6 +3041,7 @@ extension Ghostty.SurfaceView {
 /// We use this to cache our surface content. This probably should be extracted some day
 /// to a more generic helper.
 class CachedValue<T> {
+    private let lock = NSLock()
     private var value: T?
     private let fetch: () -> T
     private let duration: Duration
@@ -2675,10 +3053,15 @@ class CachedValue<T> {
     }
 
     deinit {
+        lock.lock()
         expiryTask?.cancel()
+        lock.unlock()
     }
 
     func get() -> T {
+        lock.lock()
+        defer { lock.unlock() }
+
         if let value {
             return value
         }
@@ -2693,13 +3076,58 @@ class CachedValue<T> {
         expiryTask = Task { [weak self] in
             do {
                 try await Task.sleep(until: expires)
-                self?.value = nil
-                self?.expiryTask = nil
+                self?.expire()
             } catch {
                 // Task was cancelled, do nothing
             }
         }
 
         return result
+    }
+
+    private func expire() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        value = nil
+        expiryTask = nil
+    }
+}
+
+/// Check if a UTF16 text is a single lead surrogate character
+struct LeadSurrogate {
+    let char: UTF16Char
+
+    init?(_ text: NSString) {
+        guard text.length == 1 else {
+            return nil
+        }
+        let char = text.character(at: 0)
+        if UTF16.isLeadSurrogate(char) {
+            self.char = char
+        } else {
+            return nil
+        }
+    }
+
+    func encode(trail: TrailSurrogate) -> String {
+        String(decoding: [char, trail.char], as: UTF16.self)
+    }
+}
+
+/// Check if a UTF16 text is a single trail surrogate character
+struct TrailSurrogate {
+    let char: UTF16Char
+
+    init?(_ text: NSString) {
+        guard text.length == 1 else {
+            return nil
+        }
+        let char = text.character(at: 0)
+        if UTF16.isTrailSurrogate(char) {
+            self.char = char
+        } else {
+            return nil
+        }
     }
 }

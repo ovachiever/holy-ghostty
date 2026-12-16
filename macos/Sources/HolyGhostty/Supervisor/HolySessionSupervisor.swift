@@ -246,7 +246,7 @@ final class HolySessionSupervisor {
                 budgetTelemetry: .empty,
                 runtimeTelemetry: .empty,
                 gitSnapshot: nil,
-                lastKnownWorkingDirectory: record.launchSpec.workingDirectory,
+                lastKnownWorkingDirectory: record.lastObservedWorkingDirectory,
                 lastActivityAt: Self.providerActivityAnchor(
                     attentionMetadataBySessionID[record.id]
                 ) ?? record.updatedAt,
@@ -350,12 +350,19 @@ final class HolySessionSupervisor {
         process.standardError = stderr
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return .unavailable("Failed to launch local tmux probe.")
         }
+        let pipeGroup = DispatchGroup()
+        var errorData = Data()
+        pipeGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errorData = stderr.fileHandleForReading.readDataToEndOfFile()
+            pipeGroup.leave()
+        }
         let data = stdout.fileHandleForReading.readDataToEndOfFile()
-        let errorData = stderr.fileHandleForReading.readDataToEndOfFile()
+        pipeGroup.wait()
+        process.waitUntilExit()
         guard process.terminationStatus == 0 else {
             let reason = String(data: errorData, encoding: .utf8)?.holyTrimmed.nilIfEmpty
                 ?? String(data: data, encoding: .utf8)?.holyTrimmed.nilIfEmpty
@@ -518,6 +525,7 @@ final class HolySessionSupervisor {
             seenSessionNames.insert(sessionName)
             var record = record(archivedSession.record, applyingLiveLocalTmuxMetadata: metadata)
             record.launchSpec = HolyTmuxCommandBuilder.attachmentLaunchSpec(record.launchSpec)
+            record.launchSpec.restoreAttempt = nil
             AppDelegate.logger.notice(
                 "Holy Ghostty restore revived archived local tmux session \(sessionName, privacy: .public): session is live"
             )
@@ -542,12 +550,8 @@ final class HolySessionSupervisor {
         }
 
         if let workingDirectory = stableWorkingDirectory(metadata.workingDirectory),
-           launchSpec.workingDirectory?.holyTrimmed.nilIfEmpty != workingDirectory {
-            launchSpec.workingDirectory = workingDirectory
-            changed = true
-        } else if let repairedWorkingDirectory = repairedLiveStatusWorkingDirectory(launchSpec.workingDirectory),
-                  launchSpec.workingDirectory?.holyTrimmed.nilIfEmpty != repairedWorkingDirectory {
-            launchSpec.workingDirectory = repairedWorkingDirectory
+           copy.lastObservedWorkingDirectory != workingDirectory {
+            copy.lastObservedWorkingDirectory = workingDirectory
             changed = true
         }
 
@@ -874,12 +878,22 @@ final class HolySessionSupervisor {
         restoredLaunchSpec.noteUpdatedAtMilliseconds = metadata.noteUpdatedAtMilliseconds
         restoredLaunchSpec.isFocused = metadata.isFocused
         restoredLaunchSpec.todayPinUpdatedAtMilliseconds = metadata.todayPinUpdatedAtMilliseconds
+        restoredLaunchSpec.isLead = metadata.isLead
+        restoredLaunchSpec.leadUpdatedAtMilliseconds = metadata.leadUpdatedAtMilliseconds
+        restoredLaunchSpec.parentLead = metadata.parentLead
+        restoredLaunchSpec.parentLeadUpdatedAtMilliseconds = metadata.parentLeadUpdatedAtMilliseconds
         restoredLaunchSpec.rosterOrder = archivedSession.record.launchSpec.rosterOrder
+        restoredLaunchSpec.restoreAttempt = nil
+        let downgradedToShell = launchSpec.runtime == .shell
+            && archivedSession.record.launchSpec.runtime != .shell
 
         return HolySessionRecord(
             id: archivedSession.sourceSessionID,
             launchSpec: restoredLaunchSpec,
-            harnessSessionID: archivedSession.record.effectiveHarnessSessionID,
+            harnessSessionID: downgradedToShell ? nil
+                : (launchSpec.providerSessionID ?? archivedSession.record.effectiveHarnessSessionID),
+            lastObservedWorkingDirectory: archivedSession.lastKnownWorkingDirectory
+                ?? archivedSession.record.lastObservedWorkingDirectory,
             createdAt: archivedSession.record.createdAt,
             updatedAt: updatedAt
         )
@@ -902,7 +916,9 @@ final class HolySessionSupervisor {
     func reattach(
         _ session: HolySession,
         in state: HolySessionStoreState,
-        userAction: Bool = false
+        userAction: Bool = false,
+        hibernateRemoteViewer: Bool = false,
+        foreground: Bool = false
     ) -> HolySessionStoreMutationResult? {
         guard let app = ghostty.app,
               let index = state.sessions.firstIndex(where: { $0.id == session.id }) else {
@@ -913,11 +929,21 @@ final class HolySessionSupervisor {
         record.updatedAt = .now
         if record.launchSpec.transport.isRemote { record.launchSpec.initialInput = nil }
 
-        var nextState = state
-        nextState.sessions[index] = HolySession(
-            record: record, app: app, paneLaunchIsUserAction: userAction, attachOnly: true,
+        let replacement = HolySession(
+            record: record,
+            app: app,
+            hibernateRemoteViewer: hibernateRemoteViewer,
+            paneLaunchIsUserAction: userAction,
+            attachOnly: true,
             environment: sessionEnvironment
         )
+        if foreground && !hibernateRemoteViewer {
+            replacement.markForegroundPaneLaunch()
+        }
+        replacement.inheritPresentationSnapshot(from: session)
+
+        var nextState = state
+        nextState.sessions[index] = replacement
 
         return .init(state: nextState, pendingEvents: [])
     }
@@ -1235,7 +1261,7 @@ final class HolySessionSupervisor {
             budgetTelemetry: .empty,
             runtimeTelemetry: runtimeTelemetry,
             gitSnapshot: nil,
-            lastKnownWorkingDirectory: record.launchSpec.workingDirectory,
+            lastKnownWorkingDirectory: record.lastObservedWorkingDirectory ?? record.launchSpec.workingDirectory,
             lastActivityAt: record.updatedAt,
             archivedAt: .now,
             recoveryReason: reason,
@@ -1325,24 +1351,26 @@ extension HolySessionSupervisor {
         }
     }
 
+    struct RestorePreflightPartition {
+        let restorableRecords: [HolySessionRecord]
+        let archivedSessions: [HolyArchivedSession]
+        let pendingEvents: [HolySessionEventDraft]
+        let deferredTmuxIdentityRecordIDs: Set<UUID>
+    }
+
     nonisolated static func restorePreflightPartitionForTesting(
         _ records: [HolySessionRecord],
         discoveredLocalSessions: [HolyDiscoveredTmuxSession]
-    ) -> (
-        restorableRecords: [HolySessionRecord],
-        archivedSessions: [HolyArchivedSession],
-        pendingEvents: [HolySessionEventDraft],
-        deferredTmuxIdentityRecordIDs: Set<UUID>
-    ) {
+    ) -> RestorePreflightPartition {
         let result = restorePreflight(
             records,
             discoveredLocalSessions: discoveredLocalSessions
         )
-        return (
-            result.restorableRecords,
-            result.quarantinedRecords.map(\.archivedSession),
-            result.quarantinedRecords.map(\.pendingEvent),
-            result.deferredTmuxIdentityRecordIDs
+        return .init(
+            restorableRecords: result.restorableRecords,
+            archivedSessions: result.quarantinedRecords.map(\.archivedSession),
+            pendingEvents: result.quarantinedRecords.map(\.pendingEvent),
+            deferredTmuxIdentityRecordIDs: result.deferredTmuxIdentityRecordIDs
         )
     }
 
@@ -1505,13 +1533,20 @@ private final class HolyTmuxRecoveryValidator {
 
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return nil
         }
 
+        let pipeGroup = DispatchGroup()
+        var stderrData = Data()
+        pipeGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stderrData = stderr.fileHandleForReading.readDataToEndOfFile()
+            pipeGroup.leave()
+        }
         let stdoutData = stdout.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderr.fileHandleForReading.readDataToEndOfFile()
+        pipeGroup.wait()
+        process.waitUntilExit()
 
         return .init(
             stdout: String(bytes: stdoutData, encoding: .utf8) ?? "",
@@ -1666,15 +1701,9 @@ private final class HolySessionAlertCoordinator {
         current: HolySessionAlertState,
         coordination: HolySessionCoordination
     ) {
-        // Priority chain: one alert per session per poll. Each branch returns
-        // so the first evaluation after a long gap doesn't stack banners and
-        // repeated critical dock bounces for one session.
-        //
-        // Collision alerts are RETIRED (Erik 2026-08-10: 105 of them, "pure
-        // noise"). A swarm working one repo collides by design; the
-        // coordination surfaces (bottom-rail count, pane chrome) carry that
-        // state without an alert per flare-up. The startup sweep in
-        // `retireCollisionAlertBacklog` clears the persisted backlog.
+        // Emit at most one alert per session per poll. Shared-repository overlap is expected
+        // during parallel work and belongs in coordination indicators, not repeated collision
+        // alerts. The startup sweep clears persisted collision-alert backlog.
         if !previous.hasBranchOwnershipDrift && current.hasBranchOwnershipDrift {
             deliver(
                 for: session,

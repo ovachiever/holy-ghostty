@@ -3,6 +3,66 @@ import Testing
 @testable import Ghostty
 
 struct HolyTmuxAgentStateMonitorTests {
+    @MainActor
+    @Test func holyOnlyRosterMonitorsBothSocketsOnLocalAndRemoteHosts() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let app = try #require(fixture.host.ghostty.app)
+        let sessions = [false, true].map { remote in
+            var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Holy Ghostty")
+            spec.tmux = .init(socketName: "holy", sessionName: remote ? "remote" : "local", createIfMissing: false)
+            if remote { spec.transport = .init(kind: .ssh, hostLabel: "Fixture", sshDestination: "fixture.invalid") }
+            return HolySession(record: .init(launchSpec: spec), app: app, environment: fixture.viewers.environment)
+        }
+        fixture.store.applySessionStoreStateForTesting(.init(sessions: sessions, savedTemplates: [], archivedSessions: [],
+            selectedSessionID: sessions.first?.id, selectedArchivedSessionID: nil))
+        let endpoints = fixture.store.monitoredAgentStateEndpoints
+        for location: HolyTmuxAgentStateEndpoint.Location in [.local, .remote(sshDestination: "fixture.invalid")] {
+            #expect(endpoints.contains { $0.location == location && $0.socketName == nil })
+            #expect(endpoints.contains { $0.location == location && $0.socketName == "holy" })
+        }
+        #expect(endpoints.count == 4)
+        // An absent default server is failed evidence, never a roster removal
+        // or a surfaced Host error. The next ordinary poll may discover it.
+        let endpoint = try #require(endpoints.first { $0.location == .local && $0.socketName == nil })
+        fixture.store.applyAgentStateSnapshotForTesting(.init(endpoint: endpoint, observedAt: .now, observations: [:],
+            failure: .init(kind: .commandFailed, context: "no server running")))
+        #expect(fixture.store.sessions.map(\.id) == sessions.map(\.id))
+        #expect(fixture.store.observedConvergeTask == nil)
+        #expect(fixture.store.localTmuxDiscoveryError == nil)
+    }
+
+    @MainActor
+    @Test func unknownWorkerBurstCoalescesAndArchivedWorkerDoesNotRequestConvergence() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.store.observedConvergeTask?.cancel(); fixture.close() }
+        let endpoint = localEndpoint(socketName: nil)
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Holy Ghostty")
+        spec.tmux = .init(socketName: "default", sessionName: "manna-worker-mn-123456-abcdef", createIfMissing: false)
+        let session = HolySession(record: .init(launchSpec: spec), app: try #require(fixture.host.ghostty.app),
+                                  environment: fixture.viewers.environment)
+        fixture.store.applySessionStoreStateForTesting(.init(sessions: [], savedTemplates: [],
+            archivedSessions: [session.archiveSnapshot()], selectedSessionID: nil, selectedArchivedSessionID: nil))
+        func snapshot(_ name: String) throws -> HolyTmuxAgentStateSnapshot {
+            .init(endpoint: endpoint, observedAt: observedAt,
+                observations: try HolyTmuxAgentStateMonitor.parse(stdout: row(session: name, pane: "%1", wire: nil),
+                    endpoint: endpoint, observedAt: observedAt), failure: nil)
+        }
+        fixture.store.applyAgentStateSnapshotForTesting(try snapshot("manna-worker-mn-123456-abcdef"))
+        fixture.store.applyAgentStateSnapshotForTesting(try snapshot("ordinary-terminal"))
+        #expect(fixture.store.observedConvergeTask == nil)
+        fixture.store.applyAgentStateSnapshotForTesting(try snapshot("manna-worker-mn-654321-abcdef"))
+        let pending = try #require(fixture.store.observedConvergeTask)
+        for index in 0..<12 {
+            fixture.store.applyAgentStateSnapshotForTesting(try snapshot("holy-worker-\(index)"))
+        }
+        #expect(fixture.store.observedConvergeTask == pending)
+        #expect(HolyWorkspaceStore.shouldStartConverge(now: observedAt, lastStartedAt: observedAt,
+            isRunning: false, reason: .observation))
+        #expect(!HolyWorkspaceStore.shouldStartConverge(now: observedAt, lastStartedAt: nil,
+            isRunning: true, reason: .observation))
+    }
+
     private let hostID = UUID(uuidString: "88A70BD5-A783-4CD3-9727-69C34450D719")!
     private let observedAt = Date(timeIntervalSince1970: 1_752_500_000)
 

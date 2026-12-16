@@ -19,6 +19,146 @@ private let holyTmuxAvailableForSessionMetadataTests: Bool = {
 
 @Suite(.serialized)
 struct HolyTmuxSessionMetadataSyncTests {
+    @Test(arguments: [nil, "", "  ", "default"] as [String?])
+    func defaultSocketSupportsEveryRegisterAndRemoteDelivery(socket: String?) throws {
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "My worker")
+        spec.tmux = .init(socketName: socket, sessionName: "manna-worker-mn-123456", createIfMissing: false)
+        spec.titleUpdatedAtMilliseconds = 100
+        spec.note = "mn-123456"
+        spec.noteUpdatedAtMilliseconds = 101
+        spec.isFocused = true
+        spec.todayPinUpdatedAtMilliseconds = 102
+        spec.isLead = true
+        spec.leadUpdatedAtMilliseconds = 103
+        spec.parentLead = "antigravity-58fbbcdc545b4e53"
+        spec.parentLeadUpdatedAtMilliseconds = 105
+        let seen = try #require(HolyAgentSeenState.seen(acknowledgingEventAtMilliseconds: 104,
+            at: Date(timeIntervalSince1970: 1), after: nil))
+        let payload = try #require(HolyTmuxSessionMetadataPayload(launchSpec: spec))
+            .merging(HolyTmuxSessionMetadataPayload(seenState: seen))
+        let command = try #require(HolyTmuxSessionMetadataUpdateCommand.command(for: spec, payload: payload))
+        let script = try #require(command.arguments.last)
+        #expect(script.contains("'tmux' '-L' 'default'"))
+        for field in ["title", "note", "today_pin", "lead", "parent_lead", "seen"] {
+            #expect(script.contains("@holy_\(field)_v1"))
+        }
+        #expect(script.contains("[ \"$holy_session_name\" = 'manna-worker-mn-123456' ]"))
+        spec.transport = .init(kind: .ssh, hostLabel: "Studio", sshDestination: "studio")
+        let remote = try #require(HolyTmuxSessionMetadataUpdateCommand.command(for: spec, payload: payload))
+        #expect(remote.remoteSpec == spec && remote.remotePayload == payload)
+        spec.tmux?.sessionName = "  "
+        #expect(HolyTmuxSessionMetadataUpdateCommand.command(for: spec, payload: payload) == nil)
+        spec.tmux = nil
+        #expect(HolyTmuxSessionMetadataUpdateCommand.command(for: spec, payload: payload) == nil)
+    }
+
+    @Test func timestampedUnsetsClearNotePinAndLeadWithoutPublishingOldValues() {
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Old title")
+        spec.titleUpdatedAtMilliseconds = 100
+        spec.note = "Old note"
+        spec.noteUpdatedAtMilliseconds = 100
+        spec.isFocused = true
+        spec.todayPinUpdatedAtMilliseconds = 100
+        spec.isLead = true
+        spec.leadUpdatedAtMilliseconds = 100
+        spec.parentLead = "old-lead"
+        spec.parentLeadUpdatedAtMilliseconds = 100
+        let snapshot = HolyTmuxSessionMetadataCodec.decodeSnapshot(
+            encodedNote: "", noteUpdatedAt: "200", todayPin: "", todayPinUpdatedAt: "201",
+            encodedTitle: Data("New title".utf8).base64EncodedString(), titleUpdatedAt: "202",
+            lead: "", leadUpdatedAt: "203", parentLead: "", parentLeadUpdatedAt: "204"
+        )
+        let merged = HolyTmuxSessionMetadataMerge.resolve(spec, from: snapshot)
+        #expect(merged.launchSpec.title == "New title")
+        #expect(merged.launchSpec.note == nil && merged.launchSpec.noteUpdatedAtMilliseconds == 200)
+        #expect(merged.launchSpec.isFocused != true && merged.launchSpec.todayPinUpdatedAtMilliseconds == 201)
+        #expect(merged.launchSpec.isLead == false && merged.launchSpec.leadUpdatedAtMilliseconds == 203)
+        #expect(merged.launchSpec.parentLead == nil && merged.launchSpec.parentLeadUpdatedAtMilliseconds == 204)
+        #expect(merged.fieldsToPublish.isEmpty && merged.conflicts.isEmpty)
+        let absent = HolyTmuxSessionMetadataCodec.decodeSnapshot(
+            encodedNote: "", noteUpdatedAt: "", todayPin: "", todayPinUpdatedAt: ""
+        )
+        #expect(absent == .empty)
+    }
+
+    @Test func parentLeadMergesByStampAndKeepsNoneApartFromUntagged() throws {
+        func remote(_ value: String, _ stamp: String) -> HolyTmuxSessionMetadataSnapshot {
+            HolyTmuxSessionMetadataCodec.decodeSnapshot(
+                encodedNote: "", noteUpdatedAt: "", todayPin: "", todayPinUpdatedAt: "",
+                parentLead: value, parentLeadUpdatedAt: stamp
+            )
+        }
+        let untagged = HolySessionLaunchSpec.interactiveTmuxShell(title: "Worker")
+        #expect(HolyTmuxSessionMetadataMerge.resolve(untagged, from: .empty).fieldsToPublish.isEmpty)
+        for token in ["antigravity-58fbbcdc545b4e53", "ses_d8613e73effe43hu5aPKhDjRe5", "none"] {
+            let adopted = HolyTmuxSessionMetadataMerge.resolve(untagged, from: remote(token, "100")).launchSpec
+            #expect(adopted.parentLead == token && adopted.parentLeadUpdatedAtMilliseconds == 100)
+            #expect(HolyTmuxSessionMetadataSnapshot.stored(in: adopted) == remote(token, "100"))
+            let payload = try #require(HolyTmuxSessionMetadataPayload(launchSpec: adopted))
+            #expect(payload.parentLead == token && payload.parentLeadUpdatedAtMilliseconds == 100)
+            let saved = try JSONDecoder().decode(HolySessionLaunchSpec.self, from: JSONEncoder().encode(adopted))
+            #expect(saved == adopted)
+            #expect(adopted.normalizedForTemplate.parentLead == nil)
+            #expect(adopted.normalizedForTemplate.parentLeadUpdatedAtMilliseconds == nil)
+        }
+        var local = untagged
+        local.parentLead = "lead-a"
+        local.parentLeadUpdatedAtMilliseconds = 200
+        #expect(HolyTmuxSessionMetadataMerge.resolve(local, from: remote("lead-b", "199")).fieldsToPublish == [.parentLead])
+        #expect(HolyTmuxSessionMetadataMerge.resolve(local, from: .empty).fieldsToPublish == [.parentLead])
+        #expect(HolyTmuxSessionMetadataMerge.resolve(local, from: remote("lead-b", "201")).launchSpec.parentLead == "lead-b")
+        let tie = HolyTmuxSessionMetadataMerge.resolve(local, from: remote("lead-b", "200"))
+        #expect(tie.conflicts == [.parentLead] && tie.launchSpec.parentLead == "lead-a")
+
+        // A later edit of one field never drops a queued edit of another.
+        local.isLead = false
+        local.leadUpdatedAtMilliseconds = 300
+        let parentOnly = try #require(HolyTmuxSessionMetadataPayload(launchSpec: local, includeLead: false))
+        let leadOnly = try #require(HolyTmuxSessionMetadataPayload(launchSpec: local, includeParentLead: false))
+        #expect(leadOnly.parentLead == nil)
+        #expect(parentOnly.merging(leadOnly) == HolyTmuxSessionMetadataPayload(launchSpec: local))
+    }
+
+    @Test(arguments: ["lead one", "lead;kill", "lead}", "#{pid}", "lead\n", "lëad", String(repeating: "a", count: 129)])
+    func invalidParentLeadTokensFailClosed(token: String) {
+        #expect(!HolyTmuxSessionMetadataCodec.isValidParentLead(token))
+        let remote = HolyTmuxSessionMetadataCodec.decodeSnapshot(
+            encodedNote: "", noteUpdatedAt: "", todayPin: "", todayPinUpdatedAt: "",
+            parentLead: token, parentLeadUpdatedAt: "500"
+        )
+        #expect(remote.parentLead?.isValid == false && remote.parentLead?.value == .some(nil))
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Worker")
+        spec.parentLead = "lead-a"
+        spec.parentLeadUpdatedAtMilliseconds = 100
+        let resolved = HolyTmuxSessionMetadataMerge.resolve(spec, from: remote)
+        #expect(resolved.conflicts == [.parentLead] && resolved.launchSpec.parentLead == "lead-a")
+        spec.parentLead = token
+        #expect(HolyTmuxSessionMetadataPayload(launchSpec: spec) == nil)
+    }
+
+    @Test func creationStampsTheParentLeadBesideItsTimestamp() throws {
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: "Worker")
+        spec.tmux?.sessionName = "holy-worker-fixture"
+        spec.tmux?.socketName = "holy-metadata-fixture"
+        let untagged = HolyTmuxCommandBuilder.surfaceConfiguration(for: spec).command ?? ""
+        #expect(!untagged.contains("@holy_parent_lead_v1"))
+        spec.parentLead = "none"
+        spec.parentLeadUpdatedAtMilliseconds = 1_784_555_000_126
+        let command = try #require(HolyTmuxCommandBuilder.surfaceConfiguration(for: spec).command)
+        #expect(command.contains("@holy_parent_lead_v1"))
+        #expect(command.contains("@holy_parent_lead_updated_at_v1"))
+        #expect(command.contains("1784555000126"))
+    }
+
+    @Test(arguments: ["Manna Mn 78b91f", "manna-mn-78b91f", "manna-worker-mn-78b91f-abcdef"])
+    func workerPlaceholdersRemainExplicitlyRenamable(title: String) {
+        #expect(HolyTmuxSessionTitle.isMannaWorkerPlaceholder(title))
+        var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: title)
+        #expect(!HolyTmuxSessionTitle.isUserAuthored(in: spec))
+        spec.titleUpdatedAtMilliseconds = 123
+        #expect(HolyTmuxSessionTitle.isUserAuthored(in: spec))
+    }
+
     @Test(arguments: ["Shell 84", "Shell", "Claude", "Codex", "OpenCode",
                       "holy-shell-84-shell-9AF3A056", "Holy Ghostty", "/work/project"])
     func automaticTitlesNeverAcquirePublishAuthority(title: String) {
@@ -348,7 +488,8 @@ struct HolyTmuxSessionMetadataSyncTests {
 
         var missingSocket = launchSpec
         missingSocket.tmux?.socketName = nil
-        #expect(HolyTmuxSessionMetadataUpdateCommand.command(for: missingSocket, payload: payload) == nil)
+        let defaultCommand = try #require(HolyTmuxSessionMetadataUpdateCommand.command(for: missingSocket, payload: payload))
+        #expect(defaultCommand.arguments.last?.contains("'tmux' '-L' 'default'") == true)
 
         var remote = launchSpec
         remote.transport = .init(kind: .ssh, hostLabel: "Studio", sshDestination: "studio")
@@ -463,6 +604,8 @@ struct HolyTmuxSessionMetadataSyncTests {
         launchSpec.noteUpdatedAtMilliseconds = 1_784_555_000_123
         launchSpec.isFocused = true
         launchSpec.todayPinUpdatedAtMilliseconds = 1_784_555_000_124
+        launchSpec.parentLead = "58fbbcdc-545b-4e53-a8ee-b44668ec94b7"
+        launchSpec.parentLeadUpdatedAtMilliseconds = 1_784_555_000_126
         launchSpec.tmux = .init(
             socketName: socketName,
             sessionName: sessionName,
@@ -514,6 +657,9 @@ struct HolyTmuxSessionMetadataSyncTests {
         let stateObservations = try await HolyTmuxAgentStateMonitor.shared.read(endpoint: endpoint)
         #expect(stateObservations.values.first?.seenState == sharedSeen)
 
+        _ = runShellOutput("tmux -L \(socketName) set-option -p -t '\(sessionName)' @holy_model_label gemini-4-carbon-high")
+        _ = runShellOutput("tmux -L \(socketName) set-option -p -t '\(sessionName)' @holy_model_source gemini")
+
         let sessions = try await HolyRemoteTmuxDiscoveryService.shared
             .discoverLocalSessionsThrowing(
                 hostID: UUID(),
@@ -530,6 +676,10 @@ struct HolyTmuxSessionMetadataSyncTests {
         #expect(discovered.synchronizedMetadata.note?.updatedAtMilliseconds == 1_784_555_000_123)
         #expect(discovered.synchronizedMetadata.todayPin?.value == true)
         #expect(discovered.synchronizedMetadata.todayPin?.updatedAtMilliseconds == 1_784_555_000_124)
+        #expect(discovered.synchronizedMetadata.parentLead?.value == "58fbbcdc-545b-4e53-a8ee-b44668ec94b7")
+        #expect(discovered.synchronizedMetadata.parentLead?.updatedAtMilliseconds == 1_784_555_000_126)
+        #expect(discovered.synchronizedMetadata.modelLabel == "gemini-4-carbon-high")
+        #expect(discovered.synchronizedMetadata.modelSource == "gemini")
 
         // A delayed client must not undo the edit that reached the host first.
         var stale = launchSpec

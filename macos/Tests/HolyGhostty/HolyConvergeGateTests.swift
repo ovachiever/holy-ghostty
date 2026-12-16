@@ -9,16 +9,16 @@ struct HolyConvergeGateTests {
             now: Date(timeIntervalSince1970: 100),
             lastStartedAt: Date(timeIntervalSince1970: 0),
             isRunning: true,
-            reason: .manual
+            reason: .launch
         ))
     }
 
-    @Test func manualBypassesDebounce() {
+    @Test func launchBypassesDebounce() {
         #expect(HolyWorkspaceStore.shouldStartConverge(
             now: Date(timeIntervalSince1970: 5),
             lastStartedAt: Date(timeIntervalSince1970: 0),
             isRunning: false,
-            reason: .manual
+            reason: .launch
         ))
     }
 
@@ -28,6 +28,15 @@ struct HolyConvergeGateTests {
             lastStartedAt: Date(timeIntervalSince1970: 0),
             isRunning: false,
             reason: .wake
+        ))
+    }
+
+    @Test func periodicWithinDebounceWindowIsSkipped() {
+        #expect(!HolyWorkspaceStore.shouldStartConverge(
+            now: Date(timeIntervalSince1970: 5),
+            lastStartedAt: Date(timeIntervalSince1970: 0),
+            isRunning: false,
+            reason: .periodic
         ))
     }
 

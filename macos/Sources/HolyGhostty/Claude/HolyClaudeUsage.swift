@@ -36,6 +36,14 @@ struct HolyClaudeUsageBucket: Equatable, Identifiable, Sendable {
     let resetsAt: Date?
     let windowSeconds: TimeInterval
     let isActive: Bool
+    var remainingAmount: Double?
+    var status: String?
+
+    var isClaude: Bool {
+        key == "session" || key == "weekly_all" || key.hasPrefix("weekly_scoped:")
+    }
+
+    var isCodex: Bool { key.hasPrefix("codex:") }
 
     var id: String { key }
 
@@ -74,6 +82,21 @@ struct HolyClaudeUsageCodexCredits: Equatable, Sendable {
     let hasCredits: Bool
     let unlimited: Bool
     let onCredits: Bool
+    let overageEnabled: Bool
+
+    init(
+        balance: Double?,
+        hasCredits: Bool,
+        unlimited: Bool,
+        onCredits: Bool,
+        overageEnabled: Bool = true
+    ) {
+        self.balance = balance
+        self.hasCredits = hasCredits
+        self.unlimited = unlimited
+        self.onCredits = onCredits
+        self.overageEnabled = overageEnabled
+    }
 
     var amountText: String {
         if unlimited { return "unlimited" }
@@ -114,11 +137,53 @@ struct HolyClaudeUsageSnapshot: Equatable, Sendable {
     /// probe because the latest one failed.
     let staleSince: Date?
     var codex: HolyClaudeUsageCodexStatus?
+    var gemini: HolyGeminiUsageStatus?
 
     var isStale: Bool { staleSince != nil }
 
     func bucket(_ key: String) -> HolyClaudeUsageBucket? {
         buckets.first { $0.key == key }
+    }
+}
+
+/// Native Antigravity account quota. Kept outside Claude's enforceable
+/// buckets, just as Codex credit metadata has its own provider boundary.
+struct HolyGeminiUsageStatus: Equatable, Sendable {
+    let status: String
+    let source: String?
+    let accountEmail: String?
+    let observedAt: Date?
+    let cliVersion: String?
+    let buckets: [HolyClaudeUsageBucket]
+    let credits: HolyClaudeUsageCodexCredits?
+
+    init(
+        status: String,
+        source: String?,
+        accountEmail: String?,
+        observedAt: Date?,
+        cliVersion: String?,
+        buckets: [HolyClaudeUsageBucket],
+        credits: HolyClaudeUsageCodexCredits? = nil
+    ) {
+        self.status = status
+        self.source = source
+        self.accountEmail = accountEmail
+        self.observedAt = observedAt
+        self.cliVersion = cliVersion
+        self.buckets = buckets
+        self.credits = credits
+    }
+
+    var creditsSummaryText: String {
+        guard let credits, credits.hasCredits else { return "" }
+        if credits.onCredits {
+            return "on credits · \(credits.amountText) left"
+        }
+        if !credits.overageEnabled {
+            return "credits \(credits.amountText) · overage off"
+        }
+        return "credits \(credits.amountText)"
     }
 }
 
@@ -141,10 +206,8 @@ struct HolyClaudeUsageSessionReading: Equatable, Identifiable, Sendable {
     }
 }
 
-/// Thresholds that turn a usage number into an instruction. These are
-/// preferences, not measurements: the cap itself is Anthropic's, the margin
-/// Erik wants before it is his. Each default carries its reasoning so a
-/// future change is a decision, not a guess.
+/// Usage thresholds encode the operator-selected safety margin below provider limits. Each
+/// default documents its rationale so later changes remain deliberate.
 struct HolyClaudeUsagePolicy: Equatable, Codable, Sendable {
     /// Percent of any window at which sessions tell the user about the limit
     /// and otherwise keep working as they were: switching accounts is the
@@ -245,6 +308,7 @@ enum HolyClaudeUsageEvaluator {
         policy: HolyClaudeUsagePolicy,
         now: Date
     ) -> (level: HolyClaudeUsageLevel, reason: String)? {
+        guard bucket.isClaude || bucket.isCodex else { return nil }
         guard let percent = bucket.percent else { return nil }
         if percent >= 100 {
             return (.capped, "\(bucket.label) is at \(formatPercent(percent))")
@@ -324,25 +388,41 @@ enum HolyClaudeUsageSnapshotParser {
             extraUsageEnabled: (extra?["enabled"] as? Bool) ?? false,
             error: object["error"] as? String,
             staleSince: date(from: object["stale_since"]),
-            codex: codexStatus(from: object["codex"] as? [String: Any])
+            codex: codexStatus(from: object["codex"] as? [String: Any]),
+            gemini: geminiStatus(from: object["gemini"] as? [String: Any])
+        )
+    }
+
+    static func geminiStatus(from object: [String: Any]?) -> HolyGeminiUsageStatus? {
+        guard let object else { return nil }
+        return HolyGeminiUsageStatus(
+            status: object["status"] as? String ?? "unavailable",
+            source: object["source"] as? String,
+            accountEmail: object["account_email"] as? String,
+            observedAt: date(from: object["observed_at"]),
+            cliVersion: object["cli_version"] as? String,
+            buckets: (object["buckets"] as? [[String: Any]] ?? []).compactMap(bucket(from:)),
+            credits: credits(from: object["credits"] as? [String: Any])
         )
     }
 
     static func codexStatus(from object: [String: Any]?) -> HolyClaudeUsageCodexStatus? {
         guard let object else { return nil }
-        var credits: HolyClaudeUsageCodexCredits?
-        if let raw = object["credits"] as? [String: Any] {
-            credits = HolyClaudeUsageCodexCredits(
-                balance: number(raw["balance"]),
-                hasCredits: (raw["has"] as? Bool) ?? false,
-                unlimited: (raw["unlimited"] as? Bool) ?? false,
-                onCredits: (raw["on_credits"] as? Bool) ?? false
-            )
-        }
         return HolyClaudeUsageCodexStatus(
             plan: object["plan"] as? String,
             resetCredits: number(object["reset_credits"]).map { Int($0) },
-            credits: credits
+            credits: credits(from: object["credits"] as? [String: Any])
+        )
+    }
+
+    private static func credits(from raw: [String: Any]?) -> HolyClaudeUsageCodexCredits? {
+        guard let raw else { return nil }
+        return HolyClaudeUsageCodexCredits(
+            balance: number(raw["balance"]),
+            hasCredits: (raw["has"] as? Bool) ?? false,
+            unlimited: (raw["unlimited"] as? Bool) ?? false,
+            onCredits: (raw["on_credits"] as? Bool) ?? false,
+            overageEnabled: (raw["overage_enabled"] as? Bool) ?? true
         )
     }
 
@@ -383,7 +463,9 @@ enum HolyClaudeUsageSnapshotParser {
             severity: object["severity"] as? String,
             resetsAt: date(from: object["resets_at"]),
             windowSeconds: number(object["window_seconds"]) ?? 0,
-            isActive: (object["is_active"] as? Bool) ?? false
+            isActive: (object["is_active"] as? Bool) ?? false,
+            remainingAmount: number(object["remaining_amount"]),
+            status: object["status"] as? String
         )
     }
 

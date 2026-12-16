@@ -6,8 +6,9 @@ import Foundation
 ///
 /// 1. Unsupported host — nothing below can even be probed reliably in v1.
 /// 2. Identity conflict — restoring would hijack or duplicate a target.
-/// 3. Live identity — adoption is the only correct action; everything else
-///    (broken cwd, dead resolver) is irrelevant while the session lives.
+/// 3. Live identity — a native conversation mismatch requires confirmed re-key;
+///    missing native evidence blocks provider adoption. Matching live targets
+///    can be adopted without a new cwd or resolver lookup.
 /// 4. Undetermined liveness — fail-closed; unknown is never absence.
 /// 5. Local preconditions — cwd, provider executable.
 /// 6. The resolver's confidence verdict — exact / ambiguous / none.
@@ -26,6 +27,13 @@ enum HolyRestorePreflight {
 
         switch context.liveness {
         case .present:
+            if runtime != .shell {
+                if let failure = context.liveIdentityFailure { return .blocked(failure) }
+                if let expected = context.expectedConversationID, let live = context.liveIdentity,
+                   live.runtime != runtime || live.conversationID != expected {
+                    return .rekeyRequired(expected: expected, observed: live)
+                }
+            }
             return .alreadyRestored
         case let .undetermined(failure):
             return .blocked(failure.message)
@@ -36,7 +44,7 @@ enum HolyRestorePreflight {
         if runtime == .shell {
             // Shell rows never consult the resolver; a vanished cwd is still
             // a blocker because recreating "the same shell" elsewhere lies.
-            if context.workingDirectoryExists == false {
+            if context.workingDirectoryExists != true {
                 return .blocked(missingDirectoryReason(context))
             }
             return .shellOnly

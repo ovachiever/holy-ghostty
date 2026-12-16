@@ -36,7 +36,7 @@ struct HolySessionModelSelectionTests {
         #expect(selection.runtime == .codex)
         #expect(selection.modelName == "gpt-5.6-sol")
         #expect(selection.qualifier == "ultra")
-        #expect(selection.statusLabel == "gpt-5.6-sol · ultra")
+        #expect(selection.statusLabel == "GPT-5.6 Sol · ultra")
         #expect(selection.source == .codexFooter)
     }
 
@@ -77,7 +77,7 @@ struct HolySessionModelSelectionTests {
         #expect(selection.modelName == "Claude Opus 4.6")
         #expect(selection.provider == "Anthropic")
         #expect(selection.qualifier == "max")
-        #expect(selection.statusLabel == "Claude Opus 4.6 · max")
+        #expect(selection.statusLabel == "Opus 4.6 · max")
         #expect(selection.source == .openCodePrompt)
     }
 
@@ -133,7 +133,7 @@ struct HolySessionModelSelectionTests {
         let contents = """
         Model · Opus 4.8 · max
 
-        erik@studio holy-ghostty %
+        operator@studio holy-ghostty %
         """
 
         #expect(

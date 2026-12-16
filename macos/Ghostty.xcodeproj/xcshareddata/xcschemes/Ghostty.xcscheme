@@ -15,7 +15,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "A5B30530299BEAAA0047F10C"
-               BuildableName = "Ghostty.app"
+               BuildableName = "Holy Ghostty.app"
                BlueprintName = "Ghostty"
                ReferencedContainer = "container:Ghostty.xcodeproj">
             </BuildableReference>
@@ -28,9 +28,12 @@
       selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
       shouldUseLaunchSchemeArgsEnv = "YES">
       <TestPlans>
-         <TestPlanReference reference = "container:HolyQuiet.xctestplan" default = "YES">
+         <TestPlanReference
+            reference = "container:HolyQuiet.xctestplan"
+            default = "YES">
          </TestPlanReference>
-         <TestPlanReference reference = "container:HolyInteractive.xctestplan">
+         <TestPlanReference
+            reference = "container:HolyInteractive.xctestplan">
          </TestPlanReference>
       </TestPlans>
    </TestAction>
@@ -49,7 +52,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "A5B30530299BEAAA0047F10C"
-            BuildableName = "Ghostty.app"
+            BuildableName = "Holy Ghostty.app"
             BlueprintName = "Ghostty"
             ReferencedContainer = "container:Ghostty.xcodeproj">
          </BuildableReference>
@@ -79,7 +82,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "A5B30530299BEAAA0047F10C"
-            BuildableName = "Ghostty.app"
+            BuildableName = "Holy Ghostty.app"
             BlueprintName = "Ghostty"
             ReferencedContainer = "container:Ghostty.xcodeproj">
          </BuildableReference>

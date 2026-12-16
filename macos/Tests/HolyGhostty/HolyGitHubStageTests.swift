@@ -13,7 +13,7 @@ struct HolyGitHubStageTests {
     static func item(
         author: String = "ovachiever",
         number: Int = 88,
-        repo: String = "Versova-Intelligence-Division/vms.io",
+        repo: String = "example-org/vms.io",
         reasons: [String] = ["authored_open"],
         draft: Bool = false,
         nextActionJSON: String = "null"
@@ -133,7 +133,7 @@ struct HolyGitHubStageTests {
         let sections = HolyGitHubInboxSectioner.sections(
             items: try decoded([
                 Self.item(
-                    author: "ctyrrell-versova",
+                    author: "alice-example",
                     number: 91,
                     reasons: ["review_requested"],
                     nextActionJSON: reviewAction
@@ -153,26 +153,26 @@ struct HolyGitHubStageTests {
 
         let focused = HolyGitHubInboxSectioner.sections(
             items: items,
-            focusedRepoSlug: "Versova-Intelligence-Division/vms.io",
-            focusedRepoPath: "/Users/erik/Custom-Coding/vms.io"
+            focusedRepoSlug: "example-org/vms.io",
+            focusedRepoPath: "/Users/operator/Custom-Coding/vms.io"
         )
         let url = try #require(focused.first?.rows.first?.commandSpawnURL)
         let query = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
         #expect(query.contains(.init(name: "initialInput", value: "agent-do gh merge 88")))
         #expect(query.contains(.init(
-            name: "workingDirectory", value: "/Users/erik/Custom-Coding/vms.io"
+            name: "workingDirectory", value: "/Users/operator/Custom-Coding/vms.io"
         )))
 
         let elsewhere = HolyGitHubInboxSectioner.sections(
             items: items,
             focusedRepoSlug: "ovachiever/agent-do",
-            focusedRepoPath: "/Users/erik/Custom-Coding/agent-do"
+            focusedRepoPath: "/Users/operator/Custom-Coding/agent-do"
         )
         #expect(elsewhere.first?.rows.first?.commandSpawnURL == nil)
 
         let pathless = HolyGitHubInboxSectioner.sections(
             items: items,
-            focusedRepoSlug: "Versova-Intelligence-Division/vms.io"
+            focusedRepoSlug: "example-org/vms.io"
         )
         #expect(pathless.first?.rows.first?.commandSpawnURL == nil)
     }
@@ -181,23 +181,23 @@ struct HolyGitHubStageTests {
         let url = try #require(HolyInboxCommandSpawn.typedCommandURL(
             command: "  agent-do gh merge +1\r\n",
             title: "Merge #1",
-            workingDirectory: "/Users/erik/Custom-Coding/vms.io"
+            workingDirectory: "/Users/operator/Custom-Coding/vms.io"
         ))
         let query = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
 
         #expect(query.contains(.init(name: "initialInput", value: "agent-do gh merge +1")))
         #expect(query.contains(.init(
-            name: "workingDirectory", value: "/Users/erik/Custom-Coding/vms.io"
+            name: "workingDirectory", value: "/Users/operator/Custom-Coding/vms.io"
         )))
     }
 
     // MARK: - Remote slug rail
 
     @Test func remoteSlugQueryUsesTypedDataAndValidatesDestination() throws {
-        let root = "/Users/erik/Custom Coding/vms.io;$(touch forbidden)"
+        let root = "/Users/operator/Custom Coding/vms.io;$(touch forbidden)"
         let operation = HolyHostLinkOperation(kind: .repositoryOrigin, arguments: ["directory": root], budgetMilliseconds: 10_000)
         #expect(operation.arguments["directory"] == root)
-        #expect(HolyHostLinkLaunch.isValidDestination("erik@studio"))
+        #expect(HolyHostLinkLaunch.isValidDestination("operator@studio"))
         #expect(!HolyHostLinkLaunch.isValidDestination("-oProxyCommand=bad"))
     }
 
@@ -222,17 +222,17 @@ struct HolyGitHubStageTests {
           },
           "number": 89,
           "reasons": ["authored_open"],
-          "ref": "Versova-Intelligence-Division/vms.io#89",
-          "repo": "Versova-Intelligence-Division/vms.io",
+          "ref": "example-org/vms.io#89",
+          "repo": "example-org/vms.io",
           "review_decision": "APPROVED",
           "review_requests": 0,
           "state": "open",
           "title": "Campaign 03: platform glue — Traction Report, global search, inbox fixes, projects parity, home/directory",
           "updated_at": "2026-08-13T18:49:52Z",
-          "url": "https://github.com/Versova-Intelligence-Division/vms.io/pull/89"
+          "url": "https://github.com/example-org/vms.io/pull/89"
         },
         {
-          "author": "ctyrrell-versova",
+          "author": "alice-example",
           "checks": {"failed": 0, "passed": 4, "pending": 0, "total": 4},
           "comments": 1,
           "draft": false,
@@ -289,14 +289,14 @@ struct HolyGitHubStageTests {
           "next_action": null,
           "number": 94,
           "reasons": ["maintainer_unreviewed", "bot_author"],
-          "ref": "Versova-Intelligence-Division/vms.io#94",
-          "repo": "Versova-Intelligence-Division/vms.io",
+          "ref": "example-org/vms.io#94",
+          "repo": "example-org/vms.io",
           "review_decision": null,
           "review_requests": 0,
           "state": "open",
           "title": "chore(deps): bump pnpm/action-setup from 6.0.9 to 6.0.10",
           "updated_at": "2026-08-10T22:15:12Z",
-          "url": "https://github.com/Versova-Intelligence-Division/vms.io/pull/94"
+          "url": "https://github.com/example-org/vms.io/pull/94"
         }
       ],
       "sweep": {
@@ -332,8 +332,8 @@ struct HolyGitHubStageTests {
 
         let sections = HolyGitHubInboxSectioner.sections(
             items: payload.items,
-            focusedRepoSlug: "Versova-Intelligence-Division/vms.io",
-            focusedRepoPath: "/Users/erik/Custom-Coding/vms.io"
+            focusedRepoSlug: "example-org/vms.io",
+            focusedRepoPath: "/Users/operator/Custom-Coding/vms.io"
         )
         #expect(sections.map(\.id) == ["gh.your_move", "gh.waiting", "gh.bots"])
         let yourMove = try #require(sections.first)

@@ -32,13 +32,13 @@ struct HolyArchiveModeView: View {
     /// Non-nil while a model id is being typed in place of the model menu.
     @State private var modelIDDraft: String?
     @FocusState private var modelIDFocused: Bool
+    @State private var providerKeysPresented = false
 
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            // Ask gets the full width: the session pane describes whatever
-            // the sessions tab last selected, not the chat on screen
-            // (Erik, 2026-10-21).
+            // Ask gets the full width because the session pane describes the last selected
+            // terminal session, not the research conversation.
             let showsInlineInspector = HolyLedgerResponsiveLayout.showsInlineInspector(windowWidth: width)
                 && !store.chatIsPresented
             let showsCompactToggle = !HolyLedgerResponsiveLayout.showsInlineInspector(windowWidth: width)
@@ -94,12 +94,18 @@ struct HolyArchiveModeView: View {
         .onChange(of: store.transcriptFindIsPresented) { presented in
             if presented { findFocused = true }
         }
+        .sheet(isPresented: $providerKeysPresented) {
+            HolyArchiveProviderKeysView { provider in
+                await store.refreshResearchModels(provider)
+                await store.resolveResearchModel()
+            }
+        }
     }
 
     // MARK: - Layout arithmetic
 
     /// The page centers its cockpit at 1440px; Holy fills the pane column
-    /// edge to edge, like the terminal it stands in for (Erik, 2026-09-02).
+    /// edge to edge, like the terminal it stands in for.
     private func pagePadding(_ width: CGFloat) -> CGFloat {
         Metrics.s4
     }
@@ -131,7 +137,7 @@ struct HolyArchiveModeView: View {
                 linkButton("‹ terminal") { onDismiss() }
                     .help("Return to the terminal (Escape)")
                 separator("›")
-                Text("archive")
+                Text("library")
                     .fontWeight(.semibold)
                     .foregroundStyle(Palette.text)
             }
@@ -171,7 +177,7 @@ struct HolyArchiveModeView: View {
             tab("sessions", active: !store.chatIsPresented) {
                 if store.chatIsPresented { store.toggleChat() }
             }
-            tab("ask", active: store.chatIsPresented) {
+            tab(store.researchTabTitle, active: store.chatIsPresented) {
                 store.showOrFocusChat()
             }
         }
@@ -448,7 +454,8 @@ struct HolyArchiveModeView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 0) {
+                        // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+                        VStack(spacing: 0) {
                             ForEach(Array(store.sessions.enumerated()), id: \.element.id) { index, session in
                                 sessionRow(
                                     session,
@@ -459,6 +466,7 @@ struct HolyArchiveModeView: View {
                                     .id(session.id)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .center)
                     }
                     .onChange(of: store.selectedSessionID) { id in
                         if let id { proxy.scrollTo(id, anchor: .center) }
@@ -553,11 +561,13 @@ struct HolyArchiveModeView: View {
                 .frame(height: Metrics.columnHeaderHeight)
                 .overlay(alignment: .bottom) { rule }
                 ScrollView {
-                    LazyVStack(spacing: 0) {
+                    // Eager on purpose: LazyVStack has livelocked the main thread under hard scrolling.
+                    VStack(spacing: 0) {
                         ForEach(Array(store.children.enumerated()), id: \.element.id) { index, child in
                             childRow(child, index: index, columns: columns)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
         }
@@ -612,9 +622,8 @@ struct HolyArchiveModeView: View {
 
     // MARK: - Research sheet
 
-    /// The chat: a titled head, the turns, the researcher's live activity, and
-    /// a composer whose model line is one quiet sentence (Erik, 2026-10-28:
-    /// "it should work much more like a chatbot").
+    /// The chat contains a title, turns, live research activity, and a composer with one
+    /// concise model line.
     private var researchSheet: some View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
@@ -657,7 +666,12 @@ struct HolyArchiveModeView: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: Metrics.s4) {
+                    // Not lazy, on purpose. A chat is a handful of turns, and
+                    // a lazy stack of variable-height selectable text livelocked
+                    // under fast scrolling: items flipped in and out of the
+                    // realized set forever inside one SwiftUI update
+                    // (LazyLayoutViewCache.updateItemPhases, 2026-11-15).
+                    VStack(alignment: .leading, spacing: Metrics.s4) {
                         ForEach(turns) { turn in
                             HolyArchiveResearchTurnView(
                                 turn: turn,
@@ -691,7 +705,7 @@ struct HolyArchiveModeView: View {
 
     private var researchEmptyState: some View {
         VStack(alignment: .leading, spacing: Metrics.s1) {
-            Text("ask across the archive").foregroundStyle(Palette.text)
+            Text("ask across the library").foregroundStyle(Palette.text)
             Text("Answers cite the sessions they rest on and end with resume commands. The first exchange names the chat.")
                 .foregroundStyle(Palette.muted)
                 .lineSpacing(Metrics.bodySize * (Metrics.bodyLineHeight - 1))
@@ -708,7 +722,7 @@ struct HolyArchiveModeView: View {
     private func researchComposer(sheetHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: Metrics.s2) {
             ScrollView {
-                TextField("ask the archive", text: $store.researchDraft, axis: .vertical)
+                TextField("ask the library", text: $store.researchDraft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...)
                     .focused($researchFocused)
@@ -748,7 +762,7 @@ struct HolyArchiveModeView: View {
 
     /// `model gpt-6.1-sol ▾ · intelligence xhigh ▾`: the menus hang off the
     /// values, the labels are words beside them, nothing is stranded at the
-    /// far edge (Erik, 2026-10-28).
+    /// far edge.
     private var researchModelLine: some View {
         HStack(spacing: Metrics.s1) {
             Text("model").foregroundStyle(Palette.muted)
@@ -760,6 +774,10 @@ struct HolyArchiveModeView: View {
             separator("·")
             Text("intelligence").foregroundStyle(Palette.muted)
             researchEffortMenu
+            separator("·")
+            Button("API keys") { providerKeysPresented = true }
+                .buttonStyle(.plain)
+                .foregroundStyle(Palette.blue)
             if store.isLoadingResearchCatalogs {
                 separator("·")
                 spinner
@@ -939,6 +957,12 @@ struct HolyArchiveModeView: View {
                 Text(session.model ?? "Unknown").fontWeight(.medium).foregroundStyle(Palette.amber)
             }
             metaRow("session id") { metaValue(session.providerSessionID) }
+            if let unavailable = session.transcriptUnavailableReason {
+                metaRow("history") { metaValue(unavailable) }
+                if let preview = session.extra["native_preview"], !preview.isEmpty {
+                    metaRow("native preview") { metaValue(preview) }
+                }
+            }
             let tags = store.annotations.filter { $0.kind == .tag }
             if !tags.isEmpty {
                 metaRow("tags") {
@@ -1002,7 +1026,11 @@ struct HolyArchiveModeView: View {
 
         VStack(alignment: .leading, spacing: Metrics.s2) {
             columnLabel(session.isRemoteArchiveSession ? "resume on \(session.archiveSource.hostLabel)" : "resume command")
-            Text(session.resumeCommand ?? "no safe resume command for this provider")
+            Text(
+                session.resumeCommand
+                    ?? session.resumeUnavailableReason
+                    ?? "no safe resume command for this provider"
+            )
                 .foregroundStyle(session.resumeCommand == nil ? Palette.faint : Palette.text)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1035,10 +1063,10 @@ struct HolyArchiveModeView: View {
                 actButton("resume", enabled: session.resumeCommand != nil && session.harness.runtime != nil) {
                     store.resumeSelected()
                 }
-                actButton("transcript", enabled: true) { store.showTranscript() }
+                actButton("transcript", enabled: session.transcriptUnavailableReason == nil) { store.showTranscript() }
                 actButton(
                     store.isGeneratingTitle ? "naming…" : "name",
-                    enabled: !store.isGeneratingTitle && !session.isRemoteArchiveSession
+                    enabled: !store.isGeneratingTitle && !session.isRemoteArchiveSession && session.transcriptUnavailableReason == nil
                 ) {
                     store.generateTitle()
                 }
@@ -1106,65 +1134,17 @@ struct HolyArchiveModeView: View {
                 .padding(.horizontal, Metrics.s4)
                 .padding(.vertical, Metrics.s1)
             }
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("session  \(store.selectedSession?.id ?? "unknown")")
-                            Text("path     \(store.selectedSession?.projectPath ?? "unknown")")
-                            Text("messages \(store.transcript.count)")
-                            if store.transcript.isEmpty {
-                                Text(store.statusMessage == "Loading transcript..." ? "loading…" : "(no messages found)")
-                            }
-                        }
-                        .foregroundStyle(Palette.faint)
-                        .padding(.vertical, Metrics.s2)
-                        .overlay(alignment: .bottom) { rule }
-                        ForEach(Array(store.transcript.enumerated()), id: \.element.id) { index, message in
-                            HolyArchiveTranscriptMessageView(index: index + 1, message: message, find: store.transcriptFindQuery)
-                                .id(message.id)
-                                .background {
-                                    GeometryReader { geometry in
-                                        Color.clear.preference(
-                                            key: HolyArchiveTranscriptFramePreferenceKey.self,
-                                            value: [message.id: geometry.frame(in: .named("archive-transcript"))]
-                                        )
-                                    }
-                                }
-                        }
-                        if !store.transcript.isEmpty {
-                            Text("━ end of transcript ━  \(Present.transcriptLegend)")
-                                .foregroundStyle(Palette.faint)
-                                .padding(.vertical, Metrics.s3)
-                        }
-                    }
-                    .padding(.horizontal, Metrics.s4)
-                }
-                .coordinateSpace(name: "archive-transcript")
-                .onPreferenceChange(HolyArchiveTranscriptFramePreferenceKey.self) { frames in
-                    store.visibleTranscriptMessageID = frames
-                        .filter { $0.value.maxY > 0 }
-                        .min { left, right in max(0, left.value.minY) < max(0, right.value.minY) }?
-                        .key
-                }
-                .onChange(of: store.findMatchIndex) { _ in
-                    if let id = transcriptTargetMessageID {
-                        withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id, anchor: .center) }
-                    }
-                }
+            HolyArchiveTranscriptView(
+                sessionID: store.selectedSession?.id ?? "unknown",
+                projectPath: store.selectedSession?.projectPath ?? "unknown",
+                messages: store.transcript,
+                isLoading: store.statusMessage == "Loading transcript...",
+                find: store.transcriptFindQuery,
+                matchIndex: store.findMatchIndex
+            ) { id in
+                store.visibleTranscriptMessageID = id
             }
         }
-    }
-
-    private var transcriptTargetMessageID: String? {
-        guard store.findMatchCount > 0 else { return nil }
-        var remaining = store.findMatchIndex
-        for message in store.transcript {
-            let count = HolyArchiveTranscriptFind.ranges(of: store.transcriptFindQuery, in: message.content).count
-            if remaining < count { return message.id }
-            remaining -= count
-        }
-        return nil
     }
 
     // MARK: - Resizer and strip
@@ -1224,6 +1204,8 @@ struct HolyArchiveModeView: View {
                 linkButton("dismiss") { store.clearError() }
             } else if let status = store.statusMessage {
                 Text(status).lineLimit(1).truncationMode(.middle)
+            } else if let notice = store.predecessorImportNotice {
+                Text(notice).lineLimit(1).truncationMode(.middle).help(notice)
             }
             if let semantic = store.semanticStatus {
                 Text(semantic).foregroundStyle(Palette.faint).lineLimit(1)
@@ -1441,60 +1423,6 @@ struct HolyArchiveModeView: View {
             guard !Task.isCancelled else { return }
             copiedLabel = nil
         }
-    }
-}
-
-private struct HolyArchiveTranscriptFramePreferenceKey: PreferenceKey {
-    static var defaultValue: [String: CGRect] = [:]
-
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
-    }
-}
-
-/// widgets.py build_message_text: `[i] User` green, `Assistant` magenta,
-/// the body in a gutter; here the gutter is the cockpit's rule.
-struct HolyArchiveTranscriptMessageView: View {
-    let index: Int
-    let message: HolyArchiveMessage
-    let find: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: HolyMannaBoardMetrics.s1) {
-            HStack(spacing: HolyMannaBoardMetrics.s2) {
-                Text("[\(index)]").foregroundStyle(HolyMannaBoardPalette.faint)
-                Text(message.role.rawValue.uppercased())
-                    .tracking(HolyMannaBoardMetrics.pillTracking)
-                    .foregroundStyle(roleColor)
-                Rectangle().fill(HolyMannaBoardPalette.line).frame(height: 1)
-            }
-            Text(highlighted)
-                .lineSpacing(HolyMannaBoardMetrics.bodySize * (HolyMannaBoardMetrics.bodyLineHeight - 1))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.vertical, HolyMannaBoardMetrics.s2)
-    }
-
-    private var roleColor: Color {
-        switch message.role {
-        case .user: HolyMannaBoardPalette.green
-        case .assistant: HolyMannaBoardPalette.violet
-        case .tool: HolyMannaBoardPalette.blue
-        default: HolyMannaBoardPalette.muted
-        }
-    }
-
-    private var highlighted: AttributedString {
-        var result = AttributedString(message.content)
-        guard !find.isEmpty else { return result }
-        for range in HolyArchiveTranscriptFind.ranges(of: find, in: message.content) {
-            guard let lower = AttributedString.Index(range.lowerBound, within: result),
-                  let upper = AttributedString.Index(range.upperBound, within: result) else { continue }
-            result[lower..<upper].backgroundColor = NSColor(HolyMannaBoardPalette.select).withAlphaComponent(0.35)
-            result[lower..<upper].foregroundColor = NSColor.white
-        }
-        return result
     }
 }
 

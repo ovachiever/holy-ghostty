@@ -5,6 +5,105 @@ import Testing
 @Suite(.serialized)
 struct HolySessionMetadataLifecycleTests {
     @MainActor
+    @Test(arguments: [false, true])
+    func fastCensusMergesVersionedEditsAndPreservesUninspectedLaunchFields(remote: Bool) throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        var saved = spec(remote: remote)
+        saved.workingDirectory = "/work/holy-ghostty"
+        saved.command = "codex resume saved"
+        saved.objective = "Keep the existing objective"
+        saved.isLead = false
+        saved.leadUpdatedAtMilliseconds = 100
+        let session = HolySession(record: .init(launchSpec: saved), app: try #require(fixture.host.ghostty.app),
+                                  environment: fixture.viewers.environment)
+        var discovered = workerDiscovery(remote: remote, title: nil, suffix: "")
+        discovered.synchronizedMetadata = .init(
+            note: .init(value: "New note", updatedAtMilliseconds: 200, isPresent: true),
+            todayPin: .init(value: false, updatedAtMilliseconds: 201, isPresent: true),
+            title: .init(value: "New title", updatedAtMilliseconds: 202, isPresent: true),
+            lead: .init(value: true, updatedAtMilliseconds: 203, isPresent: true))
+        let gitBefore = session.gitSnapshot
+        #expect(fixture.store.applyDiscoveredSessionMetadata(discovered, launchSpec: saved, to: session))
+        #expect(session.record.launchSpec.title == "New title")
+        #expect(session.record.launchSpec.note == "New note")
+        #expect(session.record.launchSpec.isFocused != true && session.record.launchSpec.isLead == true)
+        #expect(session.record.launchSpec.command == saved.command)
+        #expect(session.record.launchSpec.objective == saved.objective)
+        #expect(session.record.launchSpec.workingDirectory == saved.workingDirectory)
+        #expect(session.gitSnapshot == gitBefore)
+        discovered.synchronizedMetadata.note = .init(value: nil, updatedAtMilliseconds: 300, isPresent: true)
+        #expect(fixture.store.applyDiscoveredSessionMetadata(discovered, launchSpec: saved, to: session))
+        #expect(session.record.launchSpec.note == nil && session.record.launchSpec.noteUpdatedAtMilliseconds == 300)
+        discovered.isStale = true
+        discovered.synchronizedMetadata.title = .init(value: "Stale view", updatedAtMilliseconds: 999, isPresent: true)
+        #expect(!fixture.store.applyDiscoveredSessionMetadata(discovered, launchSpec: saved, to: session))
+        #expect(session.record.launchSpec.title == "New title")
+    }
+
+    @MainActor
+    @Test(arguments: [false, true], ["", "/macos/Sources"])
+    func fastWorktreeCensusHealsPlaceholderAndBackfillsItem(remote: Bool, suffix: String) throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let discovered = workerDiscovery(remote: remote, title: "Manna Mn 490160", suffix: suffix)
+        var saved = spec(remote: remote)
+        saved.title = "Manna Mn 490160"
+        saved.titleUpdatedAtMilliseconds = nil
+        saved.note = nil
+        saved.noteUpdatedAtMilliseconds = nil
+        saved.workingDirectory = discovered.workingDirectory
+        let launch = fixture.store.discoveredTmuxLaunchSpec(saved, synchronizedMetadata: discovered.synchronizedMetadata)
+        #expect(launch.title == "Holy Ghostty" && launch.note == "mn-490160")
+        #expect(discovered.displayTitle == "Holy Ghostty")
+        let session = HolySession(record: .init(launchSpec: saved), app: try #require(fixture.host.ghostty.app),
+                                  environment: fixture.viewers.environment)
+        #expect(fixture.store.applyDiscoveredSessionMetadata(discovered, launchSpec: launch, to: session))
+        #expect(session.record.launchSpec.title == "Holy Ghostty")
+        #expect(session.record.launchSpec.titleUpdatedAtMilliseconds == nil)
+        #expect(session.record.launchSpec.note == "mn-490160")
+        #expect(session.displayProjectName == "Holy Ghostty")
+        #expect(HolySessionRosterOrdering.primaryTitle(for: session) == "Holy Ghostty")
+        session.rename(to: "Manna Mn 490160")
+        session.setNote(nil)
+        let clearedAt = session.record.launchSpec.noteUpdatedAtMilliseconds
+        fixture.store.applyDiscoveredSessionMetadata(discovered, launchSpec: launch, to: session)
+        #expect(session.record.launchSpec.title == "Manna Mn 490160", "An explicit rename still wins")
+        #expect(session.record.launchSpec.note == nil && session.record.launchSpec.noteUpdatedAtMilliseconds == clearedAt)
+    }
+
+    @Test func currentCensusTombstonesReplaceRememberedRegistersAndKeepGitDetails() {
+        var previous = workerDiscovery(remote: true, title: nil, suffix: "", complete: true)
+        previous.synchronizedMetadata.note = .init(value: "Old note", updatedAtMilliseconds: 100, isPresent: true)
+        var census = workerDiscovery(remote: true, title: nil, suffix: "")
+        census.synchronizedMetadata.note = .init(value: nil, updatedAtMilliseconds: 200, isPresent: true)
+        let merged = census.inheritingKnownDetails(from: previous)
+        #expect(merged.gitSummary == previous.gitSummary)
+        #expect(merged.synchronizedMetadata.note?.value == nil)
+        #expect(merged.synchronizedMetadata.note?.updatedAtMilliseconds == 200)
+        census.synchronizedMetadata = .empty
+        #expect(census.inheritingKnownDetails(from: previous).synchronizedMetadata == .empty)
+    }
+
+    private func workerDiscovery(remote: Bool, title: String?, suffix: String, complete: Bool = false) -> HolyDiscoveredTmuxSession {
+        let root = "/work/holy-ghostty"
+        var row = HolyDiscoveredTmuxSession(
+            hostID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
+            hostLabel: remote ? "Fixture" : "This Mac", hostDestination: remote ? "fixture.invalid" : "localhost",
+            tmuxSocketName: nil, sessionName: "manna-worker-mn-490160-abcdef", title: title, runtimeRawValue: "codex",
+            objective: nil, workingDirectory: root + "/.dev/worktrees/manna-mn-490160" + suffix,
+            bootstrapCommand: nil, taskTitle: nil, taskSource: nil,
+            gitSummary: complete ? .init(repositoryRoot: root, branch: "main", isDetachedHead: false,
+                aheadCount: 1, behindCount: 0, stagedCount: 0, unstagedCount: 1, untrackedCount: 0, conflictedCount: 0) : nil,
+            attachedClientCount: 1, windowCount: 1, discoveredAt: .now)
+        row.isMetadataComplete = complete
+        if remote {
+            row.liveIdentity = .init(socket: "default", serverEpoch: String(repeating: "a", count: 64), sessionID: "$1", created: "10")
+        }
+        return row
+    }
+
+    @MainActor
     @Test func workspaceAttachmentKeepsDiscoveryNameWhenTheHostCarriesAStampedDefault() async throws {
         let fixture = try HolyHostsStoreFixture()
         defer { fixture.close() }
@@ -25,11 +124,11 @@ struct HolySessionMetadataLifecycleTests {
         saved.title = "Shell 85"
         saved.titleUpdatedAtMilliseconds = 200
         var discovered = saved
-        discovered.title = "Versova Research"
+        discovered.title = "Acme Research"
         discovered.titleUpdatedAtMilliseconds = nil
         let record = HolySessionRecord(launchSpec: saved)
         let readopted = HolySessionSupervisor.readoptedRecordForTesting(archive(record), launchSpec: discovered, updatedAt: .now)
-        #expect(readopted.launchSpec.title == "Versova Research")
+        #expect(readopted.launchSpec.title == "Acme Research")
         #expect(readopted.launchSpec.titleUpdatedAtMilliseconds == nil)
     }
 
@@ -69,7 +168,7 @@ struct HolySessionMetadataLifecycleTests {
         let session = HolySession(record: .init(launchSpec: saved), app: try #require(host.ghostty.app), environment: viewers.environment)
         // An observed identity admits delivery to the isolated environment.
         var discovered = saved
-        discovered.title = remote ? "Versova Research" : "Holy Ghostty"
+        discovered.title = remote ? "Acme Research" : "Holy Ghostty"
         discovered.titleUpdatedAtMilliseconds = nil
         let contaminated = HolyTmuxSessionMetadataSnapshot(title: .init(value: saved.title, updatedAtMilliseconds: 200, isPresent: true))
         #expect(session.applyDiscoveredLaunchMetadata(from: discovered, synchronizedMetadata: contaminated, refreshGitSnapshot: false))
@@ -118,24 +217,25 @@ struct HolySessionMetadataLifecycleTests {
         #expect(template.tmux?.createIfMissing == true)
     }
 
-    @Test(arguments: [false, true])
-    func archiveReadoptionAndRecoveryPreserveNewerEditsAndIdentity(remote: Bool) throws {
+    @Test(arguments: [false, true], [nil, "discovered-identity"] as [String?])
+    func archiveReadoptionAndRecoveryPreserveNewerEditsAndIdentity(remote: Bool, discoveredID: String?) throws {
         let record = HolySessionRecord(launchSpec: spec(remote: remote), harnessSessionID: "provider-identity")
         // Archive JSON is the lifecycle boundary used by Clear and recovery.
         let archived = try JSONDecoder().decode(HolyArchivedSession.self, from: JSONEncoder().encode(archive(record)))
         var discovered = record.launchSpec
+        discovered.providerSessionID = discoveredID
         discovered.title = "Newer title"
         discovered.titleUpdatedAtMilliseconds = 101
         discovered.note = nil
         discovered.noteUpdatedAtMilliseconds = 102
         discovered.isFocused = nil
         discovered.todayPinUpdatedAtMilliseconds = 103
-        let merged = HolyTmuxSessionMetadataMerge.resolve(archived.record.launchSpec, from: .stored(in: discovered))
         let readopted = HolySessionSupervisor.readoptedRecordForTesting(
-            archived, launchSpec: merged.launchSpec, updatedAt: .now
+            archived, launchSpec: discovered, updatedAt: .now
         )
         #expect(readopted.id == record.id)
-        #expect(readopted.effectiveHarnessSessionID == "provider-identity")
+        #expect(readopted.harnessSessionID == (discoveredID ?? "provider-identity"))
+        #expect(readopted.effectiveHarnessSessionID == (discoveredID ?? "provider-identity"))
         #expect(readopted.createdAt == record.createdAt)
         #expect(readopted.launchSpec.transport == record.launchSpec.transport)
         #expect(readopted.launchSpec.title == "Newer title")
@@ -145,6 +245,25 @@ struct HolySessionMetadataLifecycleTests {
         #expect(readopted.launchSpec.isFocused == nil)
         #expect(readopted.launchSpec.todayPinUpdatedAtMilliseconds == 103)
         #expect(readopted.launchSpec.rosterOrder == 3)
+    }
+
+    @Test(arguments: [false, true])
+    func harnessDowngradedToFallbackShellClearsArchivedIdentity(remote: Bool) {
+        var saved = spec(remote: remote)
+        saved.runtime = .codex
+        saved.providerSessionID = "provider-identity"
+        let record = HolySessionRecord(launchSpec: saved, harnessSessionID: "provider-identity")
+        var fallback = saved
+        fallback.runtime = .shell
+        fallback.providerSessionID = nil
+        let readopted = HolySessionSupervisor.readoptedRecordForTesting(
+            archive(record), launchSpec: fallback, updatedAt: .now
+        )
+        #expect(readopted.id == record.id)
+        #expect(readopted.launchSpec.runtime == .shell)
+        #expect(readopted.harnessSessionID == nil)
+        #expect(readopted.effectiveHarnessSessionID == nil)
+        #expect(readopted.launchSpec.transport == record.launchSpec.transport)
     }
 
     @Test(arguments: [false, true])

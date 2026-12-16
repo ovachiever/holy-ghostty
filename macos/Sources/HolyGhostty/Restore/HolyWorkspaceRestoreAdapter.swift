@@ -25,11 +25,37 @@ final class HolyWorkspaceRestoreAdapter: HolyRestoreWorkspaceAdapting {
         } ?? false
     }
 
+    func rosterOwnsTarget(_ spec: HolySessionLaunchSpec) -> Bool {
+        store?.sessions.contains {
+            let existing = $0.record.launchSpec
+            return HolyRestoreAttempt.host(existing) == HolyRestoreAttempt.host(spec)
+                && existing.tmux?.normalized.socketName == spec.tmux?.normalized.socketName
+                && existing.tmux?.normalized.sessionName == spec.tmux?.normalized.sessionName
+        } ?? false
+    }
+
     func persistPlannedLaunchSpec(archiveID: UUID, launchSpec: HolySessionLaunchSpec) {
         store?.updateArchivedSessionLaunchSpecForRestore(
             archiveID: archiveID,
             launchSpec: launchSpec
         )
+    }
+
+    func rosterOwnsConversation(_ id: String, spec: HolySessionLaunchSpec) -> Bool {
+        store?.sessions.contains {
+            $0.record.effectiveHarnessSessionID == id
+                && $0.record.launchSpec.runtime == spec.runtime
+                && HolyRestoreAttempt.host($0.record.launchSpec) == HolyRestoreAttempt.host(spec)
+        } ?? false
+    }
+
+    func launchSibling(_ spec: HolySessionLaunchSpec) -> UUID? {
+        store?.createSession(with: spec, origin: .directLaunch)?.id
+    }
+
+    func persistRecoveryLaunchSpec(archiveID: UUID, launchSpec: HolySessionLaunchSpec) throws {
+        guard let store else { throw CocoaError(.fileNoSuchFile) }
+        try store.persistRecoveryLaunchSpec(archiveID: archiveID, launchSpec: launchSpec)
     }
 
     func attachRestoredArchive(archiveID: UUID, launchSpec: HolySessionLaunchSpec) -> Bool {
@@ -47,7 +73,8 @@ final class HolyWorkspaceRestoreAdapter: HolyRestoreWorkspaceAdapting {
         store?.lastShutdown
     }
 
-    func recordRestoreRun(_ run: HolyRestoreRunRecord) {
-        store?.recordRestoreRun(run)
+    func recordRestoreRun(_ run: HolyRestoreRunRecord) throws {
+        guard let store else { throw CocoaError(.fileNoSuchFile) }
+        try store.recordRestoreRun(run)
     }
 }

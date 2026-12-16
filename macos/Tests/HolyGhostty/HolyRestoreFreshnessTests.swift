@@ -73,6 +73,7 @@ private func ledger(
     boot: HolyBootIdentity = previousBoot,
     recordedAt: Date = launchAt.addingTimeInterval(-3_600),
     live sessions: [HolyRestoreLivenessLedger.LiveSession],
+    detached: [HolyRestoreLivenessLedger.LiveSession] = [],
     cleanExitAt: Date? = nil,
     lastInterruptionBatchID: UUID? = nil
 ) -> HolyRestoreLivenessLedger {
@@ -80,6 +81,7 @@ private func ledger(
         boot: boot,
         recordedAt: recordedAt,
         liveSessions: sessions,
+        detachedLiveSessions: detached,
         cleanExitAt: cleanExitAt,
         lastInterruptionBatchID: lastInterruptionBatchID
     )
@@ -154,8 +156,8 @@ struct HolyRestoreFreshnessReconcileTests {
 
     /// Cmd-Q, tmux survives, relaunch: the ledger carries a clean exit under
     /// the same boot, every live session is live again, nothing is renewed,
-    /// and the fresh section keeps naming the last real shutdown's batch.
-    @Test func cleanQuitInterruptsNothingAndCarriesTheLastBatchForward() throws {
+    /// and the fresh section keeps the last reboot's batch and provenance.
+    @Test func cleanQuitInterruptsNothingAndCarriesTheLastRebootForward() throws {
         let carried = UUID()
         let a = UUID(), b = UUID()
         let leftover = archived(source: UUID(), archivedAt: launchAt.addingTimeInterval(-7_200), bootBatchID: carried)
@@ -175,7 +177,7 @@ struct HolyRestoreFreshnessReconcileTests {
         )
 
         let shutdown = try #require(result.shutdown)
-        #expect(shutdown.kind == .cleanQuit)
+        #expect(shutdown.kind == .reboot)
         #expect(shutdown.cleanExitAt == launchAt.addingTimeInterval(-60))
         #expect(shutdown.interruptedSourceSessionIDs.isEmpty)
         #expect(shutdown.renewedArchiveIDs.isEmpty)
@@ -260,7 +262,7 @@ struct HolyRestoreFreshnessReconcileTests {
             source: remote,
             archivedAt: launchAt,
             reason: nil,
-            transport: .init(kind: .ssh, hostLabel: "MacBook", sshDestination: "erik@mb")
+            transport: .init(kind: .ssh, hostLabel: "MacBook", sshDestination: "operator@mb")
         )
         let result = HolyRestoreFreshness.reconcile(
             archivedSessions: [row],
@@ -337,6 +339,90 @@ struct HolyRestoreFreshnessReconcileTests {
         )
         #expect(HolyRestoreSheet.freshSectionTitle(shutdown: event)
             == "Interrupted by the last shutdown · app relaunched without a clean quit")
+    }
+}
+
+// MARK: - Sessions Clear detached while tmux ran them (mn-0fc5fb)
+
+/// 2026-12-15: Clear archived 64 running sessions, the tmux server died, and
+/// Restore offered a three-day-old reboot batch instead of those 64.
+struct HolyRestoreDetachedFreshnessTests {
+    private let cleared = (0..<64).map { _ in UUID() }
+    private let oldRebootBatch = UUID()
+
+    /// The archive as Clear leaves it: no recovery reason, no batch.
+    private var archives: [HolyArchivedSession] {
+        cleared.map { archived(source: $0, archivedAt: launchAt.addingTimeInterval(-600), reason: nil) }
+            + (0..<3).map { _ in
+                archived(archivedAt: launchAt.addingTimeInterval(-3 * 86_400), bootBatchID: oldRebootBatch)
+            }
+    }
+
+    private func reconcile(
+        _ ledger: HolyRestoreLivenessLedger, stillRunning: Set<UUID>, boot: HolyBootIdentity
+    ) -> HolyRestoreFreshness.Reconciliation {
+        HolyRestoreFreshness.reconcile(
+            archivedSessions: archives,
+            liveSessionIDs: [],
+            stillRunningDetachedSourceIDs: stillRunning,
+            ledger: ledger,
+            currentBoot: boot,
+            launchStartedAt: launchAt,
+            now: launchAt
+        )
+    }
+
+    private func expectAllClearedFresh(_ result: HolyRestoreFreshness.Reconciliation) throws {
+        let shutdown = try #require(result.shutdown)
+        #expect(shutdown.liveAtExitCount == 64)
+        #expect(shutdown.interruptedSourceSessionIDs.count == 64)
+        #expect(shutdown.renewedArchiveIDs.count == 64)
+        #expect(shutdown.interruptionBatchID != nil)
+        #expect(shutdown.interruptionBatchID != oldRebootBatch)
+        let batch = HolyWorkspaceStore.crashRestoreBatch(
+            from: result.archivedSessions, freshBatchID: shutdown.interruptionBatchID
+        )
+        #expect(Set(batch.fresh.map(\.sourceSessionID)) == Set(cleared))
+        #expect(batch.older.count == 3)
+    }
+
+    @Test func clearThenServerDeathOnTheSameBootOffersAllSixtyFourAsOneFreshBatch() throws {
+        let previous = ledger(live: [], detached: cleared.map { live($0) }, lastInterruptionBatchID: oldRebootBatch)
+        let result = reconcile(previous, stillRunning: [], boot: previousBoot)
+        #expect(result.shutdown?.kind == .appRelaunch)
+        try expectAllClearedFresh(result)
+    }
+
+    @Test func clearThenQuitWithTmuxAliveInterruptsNothingUntilALaterReboot() throws {
+        let detached = cleared.map { live($0) }
+        let quit = ledger(
+            live: [], detached: detached,
+            cleanExitAt: launchAt.addingTimeInterval(-60), lastInterruptionBatchID: oldRebootBatch
+        )
+        let relaunch = reconcile(quit, stillRunning: Set(cleared), boot: previousBoot)
+        #expect(relaunch.shutdown?.kind == .reboot)
+        #expect(relaunch.shutdown?.cleanExitAt == launchAt.addingTimeInterval(-60))
+        #expect(relaunch.shutdown?.interruptedSourceSessionIDs.isEmpty == true)
+        #expect(relaunch.shutdown?.interruptionBatchID == oldRebootBatch)
+        #expect(!relaunch.didChange)
+
+        // The relaunched run carries them forward, and then the Mac reboots.
+        let carried = ledger(live: [], detached: detached, lastInterruptionBatchID: oldRebootBatch)
+        let reboot = reconcile(carried, stillRunning: [], boot: panicBoot)
+        #expect(reboot.shutdown?.kind == .reboot)
+        try expectAllClearedFresh(reboot)
+    }
+
+    /// The ledger names everything but the killed session, so its archive
+    /// stays plain history.
+    @Test func aKilledSessionIsNeverOfferedAfterAReboot() throws {
+        let killed = cleared[0]
+        let previous = ledger(live: [], detached: cleared.dropFirst().map { live($0) })
+        let result = reconcile(previous, stillRunning: [], boot: panicBoot)
+        #expect(result.shutdown?.interruptedSourceSessionIDs.count == 63)
+        let row = try #require(result.archivedSessions.first { $0.sourceSessionID == killed })
+        #expect(row.recoveryReason == nil)
+        #expect(row.recoveryBootBatchID == nil)
     }
 }
 
@@ -520,10 +606,114 @@ struct HolyRestoreFreshnessStoreTests {
                 ),
             ]
         )
-        store.recordRestoreRun(run)
+        try store.recordRestoreRun(run)
         #expect(store.restoreRuns == [run])
         #expect(HolyRestoreRunLogStore.load(from: HolyRestoreRunLogStore.url(in: directory)) == [run])
 
         withExtendedLifetime(ghostty) {}
+    }
+
+    private struct Run {
+        let store: HolyWorkspaceStore
+        let directory: URL
+
+        var ledger: HolyRestoreLivenessLedger? {
+            HolyRestoreLivenessLedgerStore.load(from: HolyRestoreLivenessLedgerStore.url(in: directory))
+        }
+    }
+
+    /// One app run over `directory`, its rows viewers running `sleep`, its
+    /// tmux answers scripted. No tmux server is contacted.
+    private func startRun(
+        directory: URL, rows: [String], archives: [HolyArchivedSession] = [],
+        stillRunning: @escaping ([HolyRestoreLivenessLedger.LiveSession]) -> Set<UUID> = { _ in
+            Issue.record("No previous detached session should have been probed.")
+            return []
+        }
+    ) throws -> Run {
+        let ghostty = try HolyHostsTestHost.shared.get().ghostty
+        let app = try #require(ghostty.app)
+        let environment = HolyHostsViewerScript().environment
+        let supervisor = HolySessionSupervisor(
+            ghostty: ghostty, seedDefaultSession: false,
+            saveWorkspace: { _, _, _, _ in }, sessionEnvironment: environment
+        )
+        let store = HolyWorkspaceStore(
+            sessionSupervisor: supervisor,
+            tmuxSessionKiller: { _ in .success(.killed) },
+            restoreStateDirectory: directory,
+            detachedLivenessProbe: stillRunning
+        )
+        let sessions = rows.map { name in
+            var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: name)
+            spec.tmux?.socketName = "holy-test-unused"
+            spec.tmux?.sessionName = name
+            return HolySession(record: .init(launchSpec: spec), app: app, environment: environment)
+        }
+        store.applySessionStoreStateForTesting(.init(
+            sessions: sessions, savedTemplates: [], archivedSessions: archives,
+            selectedSessionID: nil, selectedArchivedSessionID: nil, paneLayout: .single
+        ))
+        store.reconcileRestoreFreshnessAtLaunch(launchStartedAt: Date())
+        return Run(store: store, directory: directory)
+    }
+
+    @Test func clearRecordsRunningSessionsAndDeletingOrKillingOneSettlesIt() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("holy-detached-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let run = try startRun(directory: directory, rows: ["closed", "killed", "cleared", "deleted"])
+        let store = run.store
+        let ids = Dictionary(uniqueKeysWithValues: store.sessions.map { ($0.title, $0.id) })
+        #expect(run.ledger?.liveSessions.count == 4)
+        #expect(run.ledger?.detachedLiveSessions.isEmpty == true)
+
+        store.close(try #require(store.sessions.first { $0.title == "closed" }))
+        #expect(run.ledger?.detachedLiveSessions.map(\.sourceSessionID) == [try #require(ids["closed"])])
+        #expect(run.ledger?.liveSessions.count == 3)
+
+        let killed = try #require(store.sessions.first { $0.title == "killed" })
+        store.killTmuxSession(killed)
+        for _ in 0..<200 where store.sessions.contains(where: { $0.id == killed.id }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(!store.sessions.contains { $0.id == killed.id })
+        #expect(run.ledger?.detachedLiveSessions.count == 1)
+
+        store.detachAllSessions()
+        #expect(run.ledger?.liveSessions.isEmpty == true)
+        #expect(Set(try #require(run.ledger).detachedLiveSessions.map(\.title)) == ["closed", "cleared", "deleted"])
+
+        // Deleting the archive changes no roster row, and still rewrites.
+        store.deleteArchive(try #require(store.archivedSessions.first { $0.sourceSessionID == ids["deleted"] }))
+        #expect(Set(try #require(run.ledger).detachedLiveSessions.map(\.title)) == ["closed", "cleared"])
+    }
+
+    @Test func survivorsCarryAcrossRelaunchesAndOnlyTheDeadBecomeFresh() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("holy-detached-carry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let first = try startRun(directory: directory, rows: ["one", "two"])
+        first.store.detachAllSessions()
+        let cleared = first.store.archivedSessions
+        let everyID = Set(cleared.map(\.sourceSessionID))
+
+        // Both alive across two relaunches: nothing is fresh, both stay known.
+        for _ in 0..<2 {
+            let relaunch = try startRun(
+                directory: directory, rows: [], archives: cleared,
+                stillRunning: { Set($0.map(\.sourceSessionID)) }
+            )
+            #expect(relaunch.store.lastShutdown?.interruptedSourceSessionIDs.isEmpty == true)
+            #expect(Set(try #require(relaunch.ledger).detachedLiveSessions.map(\.sourceSessionID)) == everyID)
+        }
+
+        // The server dies, and the next launch offers both and forgets them.
+        let afterDeath = try startRun(
+            directory: directory, rows: [], archives: cleared, stillRunning: { _ in [] }
+        )
+        #expect(Set(afterDeath.store.crashRestoreBatch.fresh.map(\.sourceSessionID)) == everyID)
+        #expect(afterDeath.ledger?.detachedLiveSessions.isEmpty == true)
     }
 }

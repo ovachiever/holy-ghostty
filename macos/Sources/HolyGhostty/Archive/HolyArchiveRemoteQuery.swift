@@ -278,15 +278,15 @@ enum HolyArchiveRemoteQueryError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .emptyDestination:
-            "The remote archive host has no SSH destination."
+            "The remote library host has no SSH destination."
         case let .launchFailed(detail):
-            "The managed SSH archive query could not launch: \(detail)"
+            "The managed SSH library query could not launch: \(detail)"
         case let .commandFailed(host, exitCode, detail):
-            "\(host) archive query exited \(exitCode): \(detail)"
+            "\(host) library query exited \(exitCode): \(detail)"
         case let .oversizedResponse(host, bytes):
-            "\(host) archive query returned \(bytes) bytes, above the 16 MB page limit."
+            "\(host) library query returned \(bytes) bytes, above the 16 MB page limit."
         case let .invalidResponse(host, detail):
-            "\(host) returned an invalid archive page: \(detail)"
+            "\(host) returned an invalid library page: \(detail)"
         }
     }
 }

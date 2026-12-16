@@ -17,8 +17,8 @@ extension HolyHostLinkOperationsAdapter {
         return (route, try await shared.target(route: route, tmux: tmux))
     }
 
-    static func create(_ record: HolySessionRecord) async throws -> HolyHostLinkOperationResult {
-        try requirePersisted(record)
+    static func create(_ record: HolySessionRecord, restoringArchive: Bool = false) async throws -> HolyHostLinkOperationResult {
+        try requirePersisted(record, includingArchived: restoringArchive)
         let spec = record.launchSpec
         guard let tmux = spec.tmux, let pendingID = tmux.pendingCreateID,
               tmux.createIfMissing, tmux.observedIdentity == nil,
@@ -28,13 +28,22 @@ extension HolyHostLinkOperationsAdapter {
         let context = try await HolyHostLinkHostsAdapter.routes.perform(route: route,
             operation: .init(kind: .sessionCreateContext, arguments: [:], budgetMilliseconds: 30_000))
         let note = HolyTmuxSessionMetadataPayload(launchSpec: spec, includeTodayPin: false)
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "runtime": spec.runtime.rawValue, "command": spec.command ?? "", "initial_input": spec.initialInput ?? "", "directory": spec.workingDirectory ?? "",
             "title": spec.resolvedTitle, "objective": spec.objective ?? "", "task_title": spec.task?.title ?? "",
             "task_source": spec.task?.sourceSummary ?? "", "transport_target": spec.transport.destinationDisplayName,
             "note": note?.encodedNote ?? "", "note_stamp": note?.noteUpdatedAtMilliseconds.map(String.init) ?? "",
             "journal_timeout_ms": String(HolyDatabaseSchema.busyTimeoutMilliseconds), "environment": spec.environment,
         ]
+        if let attempt = spec.restoreAttempt { body["restore_attempt"] = attempt.id.uuidString }
+        if let lead = note?.lead, let leadStamp = note?.leadUpdatedAtMilliseconds {
+            body["lead"] = lead ? "1" : "0"
+            body["lead_stamp"] = String(leadStamp)
+        }
+        if let parentLead = note?.parentLead, let parentLeadStamp = note?.parentLeadUpdatedAtMilliseconds {
+            body["parent_lead"] = parentLead
+            body["parent_lead_stamp"] = String(parentLeadStamp)
+        }
         return try await mutate(route: route, operation: .init(kind: .sessionCreate,
             arguments: ["socket": tmux.socketName ?? "default", "name": name, "uid": context.require("uid"),
                         "host_boot_id": context.require("host_boot_id"), "creation_id": pendingID.uuidString,
@@ -49,8 +58,8 @@ extension HolyHostLinkOperationsAdapter {
         }, persist: persist)
     }
 
-    static func requirePersisted(_ record: HolySessionRecord) throws {
-        guard let data = try shared.persistedLaunchSpec(sessionID: record.id),
+    static func requirePersisted(_ record: HolySessionRecord, includingArchived: Bool = false) throws {
+        guard let data = try shared.persistedLaunchSpec(sessionID: record.id, includingArchived: includingArchived),
               let json = String(data: data, encoding: .utf8),
               try HolyPersistenceCoders.decodeJSON(HolySessionLaunchSpec.self, from: json) == record.launchSpec else {
             throw HolyHostLinkFailure(code: "session_intent_not_persisted", stage: "admission")

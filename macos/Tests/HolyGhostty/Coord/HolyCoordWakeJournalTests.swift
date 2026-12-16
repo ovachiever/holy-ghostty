@@ -81,7 +81,7 @@ struct HolyCoordWakeJournalTests {
         // A row that holds no valid identity is replaced once, then kept.
         let database = try HolyDatabase.open(at: url)
         try database.execute("UPDATE app_state SET value_json = ? WHERE key = ?",
-                             bindings: [.text(#"{"identity":"holy:eriks-mac-studio.local"}"#), .text(HolyCoordWakeConsumerIdentityStore.key)])
+                             bindings: [.text(#"{"identity":"holy:alpha-mac-studio.local"}"#), .text(HolyCoordWakeConsumerIdentityStore.key)])
         database.close()
         let repaired = try HolyCoordWakeConsumerIdentityStore(databaseURL: url).identity()
         #expect(HolyCoordWakeContract.isConsumerIdentity(repaired))
@@ -95,7 +95,7 @@ struct HolyCoordWakeJournalTests {
         #expect(try ledger.consumerName() == "holy1a2b3c4d")
         #expect(try ledger.consumerName() == "holy1a2b3c4d")
         #expect(counter.value == 1)
-        let legacy = HolyCoordWakeCLILedger(identity: { "holy:eriks-mac-studio.local" })
+        let legacy = HolyCoordWakeCLILedger(identity: { "holy:alpha-mac-studio.local" })
         #expect(throws: HolyCoordWakeLedgerError.self) { try legacy.consumerName() }
         let broken = HolyCoordWakeCLILedger(identity: { throw CocoaError(.fileReadNoPermission) },
                                             localRunner: { _, _ in Issue.record("no process may run without an identity"); return .init(stdout: "", stderr: "", exitCode: 0) },

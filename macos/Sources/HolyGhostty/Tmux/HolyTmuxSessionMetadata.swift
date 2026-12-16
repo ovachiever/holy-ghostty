@@ -8,6 +8,23 @@ enum HolyTmuxDecodedNote: Equatable, Sendable {
 
 enum HolyTmuxSessionMetadataCodec {
     static let maximumNoteUTF8Bytes = 4_096
+    /// The wire limit `HolyHarnessSessionIdentity` already puts on an identity.
+    static let maximumParentLeadUTF8Bytes = 128
+
+    /// A parent Lead token travels as plain ASCII, so anything outside this
+    /// set fails closed instead of reaching a tmux format or a shell.
+    static func isValidParentLead(_ token: String) -> Bool {
+        (1...maximumParentLeadUTF8Bytes).contains(token.utf8.count) && token.utf8.allSatisfy { byte in
+            switch byte {
+            case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"),
+                 UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "."), UInt8(ascii: "_"),
+                 UInt8(ascii: ":"), UInt8(ascii: "-"):
+                return true
+            default:
+                return false
+            }
+        }
+    }
 
     static func encodeNote(_ note: String?) -> String? {
         guard let note else { return "" }
@@ -31,7 +48,11 @@ enum HolyTmuxSessionMetadataCodec {
         todayPin: String,
         todayPinUpdatedAt: String,
         encodedTitle: String = "",
-        titleUpdatedAt: String = ""
+        titleUpdatedAt: String = "",
+        lead: String = "",
+        leadUpdatedAt: String = "",
+        parentLead: String = "",
+        parentLeadUpdatedAt: String = ""
     ) -> HolyTmuxSessionMetadataSnapshot {
         let noteWasPresent = !encodedNote.isEmpty || !noteUpdatedAt.isEmpty
         let note: HolyTmuxSessionMetadataField<String?>?
@@ -65,7 +86,7 @@ enum HolyTmuxSessionMetadataCodec {
                     updatedAtMilliseconds: timestamp(from: todayPinUpdatedAt),
                     isPresent: true
                 )
-            case "0":
+            case "0", "":
                 decodedTodayPin = .init(
                     value: false,
                     updatedAtMilliseconds: timestamp(from: todayPinUpdatedAt),
@@ -94,6 +115,38 @@ enum HolyTmuxSessionMetadataCodec {
             } else {
                 snapshot.title = .init(value: "", updatedAtMilliseconds: nil, isPresent: true, isValid: false)
             }
+        }
+        if !lead.isEmpty || !leadUpdatedAt.isEmpty {
+            switch lead {
+            case "1":
+                snapshot.lead = .init(
+                    value: true,
+                    updatedAtMilliseconds: timestamp(from: leadUpdatedAt),
+                    isPresent: true
+                )
+            case "0", "":
+                snapshot.lead = .init(
+                    value: false,
+                    updatedAtMilliseconds: timestamp(from: leadUpdatedAt),
+                    isPresent: true
+                )
+            default:
+                snapshot.lead = .init(
+                    value: false,
+                    updatedAtMilliseconds: nil,
+                    isPresent: true,
+                    isValid: false
+                )
+            }
+        }
+        if !parentLead.isEmpty || !parentLeadUpdatedAt.isEmpty {
+            let isValid = parentLead.isEmpty || isValidParentLead(parentLead)
+            snapshot.parentLead = .init(
+                value: isValid ? parentLead.nilIfEmpty : nil,
+                updatedAtMilliseconds: isValid ? timestamp(from: parentLeadUpdatedAt) : nil,
+                isPresent: true,
+                isValid: isValid
+            )
         }
         return snapshot
     }
@@ -128,6 +181,11 @@ struct HolyTmuxSessionMetadataSnapshot: Equatable, Sendable {
     var note: HolyTmuxSessionMetadataField<String?>?
     var todayPin: HolyTmuxSessionMetadataField<Bool>?
     var title: HolyTmuxSessionMetadataField<String>?
+    var lead: HolyTmuxSessionMetadataField<Bool>?
+    var parentLead: HolyTmuxSessionMetadataField<String?>?
+    /// Live pane observations, never persisted as user-authored metadata.
+    var modelLabel: String?
+    var modelSource: String?
 
     static let empty = Self()
 
@@ -139,19 +197,30 @@ struct HolyTmuxSessionMetadataSnapshot: Equatable, Sendable {
                 ? .init(value: spec.isFocused ?? false, updatedAtMilliseconds: spec.todayPinUpdatedAtMilliseconds, isPresent: true) : nil,
             title: HolyTmuxSessionTitle.isUserAuthored(in: spec) ? spec.titleUpdatedAtMilliseconds.map {
                 .init(value: spec.title, updatedAtMilliseconds: $0, isPresent: true)
-            } : nil
+            } : nil,
+            lead: spec.isLead != nil || spec.leadUpdatedAtMilliseconds != nil
+                ? .init(value: spec.isLead ?? false, updatedAtMilliseconds: spec.leadUpdatedAtMilliseconds, isPresent: true) : nil,
+            parentLead: spec.parentLead != nil || spec.parentLeadUpdatedAtMilliseconds != nil
+                ? .init(value: spec.parentLead, updatedAtMilliseconds: spec.parentLeadUpdatedAtMilliseconds, isPresent: true) : nil
         )
     }
 }
 
 enum HolyTmuxSessionTitle {
+    static func isMannaWorkerPlaceholder(_ title: String) -> Bool {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty || title.lowercased().hasPrefix("manna-worker-")
+            || title.range(of: #"^manna[\s-]+mn[\s-]+[0-9a-f]{6}$"#,
+                           options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     /// Generated names are never edits, even when an older client stamped them.
     /// Unstamped folder/discovery titles also stay local: only an explicit
     /// rename gives a non-generated title authority to travel between hosts.
     static func isGenerated(_ title: String) -> Bool {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty
-            || ["shell", "claude", "codex", "opencode"].contains(title.lowercased())
+            || ["shell", "claude", "codex", "opencode", "shoggoth", "holy shoggoth", "holy-shoggoth"].contains(title.lowercased())
             || title.range(of: #"^Shell\s+\d+$"#, options: [.regularExpression, .caseInsensitive]) != nil
             || title.components(separatedBy: CharacterSet(charactersIn: "/: ")).contains {
                 $0.range(of: #"^holy-[a-z0-9-]+-[0-9A-Fa-f]{8}$"#, options: .regularExpression) != nil
@@ -189,6 +258,8 @@ enum HolyTmuxSessionMetadataMerge {
         case title = "title"
         case note = "note"
         case todayPin = "Today pin"
+        case lead = "Lead"
+        case parentLead = "parent Lead"
     }
 
     struct Resolution {
@@ -239,12 +310,32 @@ enum HolyTmuxSessionMetadataMerge {
         var pinStamp = launchSpec.todayPinUpdatedAtMilliseconds
         field(.todayPin, value: &pinned, timestamp: &pinStamp,
               present: pinned || pinStamp != nil, remote: remote.todayPin)
+        var lead: Bool? = launchSpec.isLead
+        var leadStamp = launchSpec.leadUpdatedAtMilliseconds
+        let remoteLead: HolyTmuxSessionMetadataField<Bool?>? = remote.lead.map {
+            .init(
+                value: $0.isValid ? $0.value : nil,
+                updatedAtMilliseconds: $0.updatedAtMilliseconds,
+                isPresent: $0.isPresent,
+                isValid: $0.isValid
+            )
+        }
+        field(.lead, value: &lead, timestamp: &leadStamp,
+              present: lead != nil || leadStamp != nil, remote: remoteLead)
+        var parentLead = launchSpec.parentLead
+        var parentLeadStamp = launchSpec.parentLeadUpdatedAtMilliseconds
+        field(.parentLead, value: &parentLead, timestamp: &parentLeadStamp,
+              present: parentLead != nil || parentLeadStamp != nil, remote: remote.parentLead)
         result.launchSpec.title = title
         result.launchSpec.titleUpdatedAtMilliseconds = titleStamp
         result.launchSpec.note = note
         result.launchSpec.noteUpdatedAtMilliseconds = noteStamp
         result.launchSpec.isFocused = pinned ? true : nil
         result.launchSpec.todayPinUpdatedAtMilliseconds = pinStamp
+        result.launchSpec.isLead = lead
+        result.launchSpec.leadUpdatedAtMilliseconds = leadStamp
+        result.launchSpec.parentLead = parentLead
+        result.launchSpec.parentLeadUpdatedAtMilliseconds = parentLeadStamp
         return result
     }
 
@@ -304,6 +395,11 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
     let noteUpdatedAtMilliseconds: Int64?
     let todayPin: Bool?
     let todayPinUpdatedAtMilliseconds: Int64?
+    let lead: Bool?
+    let leadUpdatedAtMilliseconds: Int64?
+    /// Empty clears the register back to an untagged worker.
+    let parentLead: String?
+    let parentLeadUpdatedAtMilliseconds: Int64?
     let seenStateWireValue: String?
 
     init?(
@@ -311,6 +407,8 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
         includeNote: Bool = true,
         includeTodayPin: Bool = true,
         includeTitle: Bool = true,
+        includeLead: Bool = true,
+        includeParentLead: Bool = true,
         repairingTitle: HolyTmuxSessionTitleRepair? = nil
     ) {
         var encodedNote: String?
@@ -333,11 +431,35 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
             todayPinUpdatedAtMilliseconds = nil
         }
 
+        let lead: Bool?
+        let leadUpdatedAtMilliseconds: Int64?
+        if includeLead,
+           let timestamp = launchSpec.leadUpdatedAtMilliseconds {
+            lead = launchSpec.isLead ?? false
+            leadUpdatedAtMilliseconds = timestamp
+        } else {
+            lead = nil
+            leadUpdatedAtMilliseconds = nil
+        }
+
+        let parentLead: String?
+        let parentLeadUpdatedAtMilliseconds: Int64?
+        if includeParentLead,
+           let timestamp = launchSpec.parentLeadUpdatedAtMilliseconds,
+           launchSpec.parentLead.map(HolyTmuxSessionMetadataCodec.isValidParentLead) ?? true {
+            parentLead = launchSpec.parentLead ?? ""
+            parentLeadUpdatedAtMilliseconds = timestamp
+        } else {
+            parentLead = nil
+            parentLeadUpdatedAtMilliseconds = nil
+        }
+
         let encodedTitle = includeTitle && repairingTitle == nil && HolyTmuxSessionTitle.isUserAuthored(in: launchSpec)
             ? HolyTmuxSessionMetadataCodec.encodeNote(launchSpec.title) : nil
         let titleStamp = encodedTitle == nil ? nil : launchSpec.titleUpdatedAtMilliseconds
         guard noteUpdatedAtMilliseconds != nil || todayPinUpdatedAtMilliseconds != nil
-                || titleStamp != nil || repairingTitle != nil else {
+                || titleStamp != nil || leadUpdatedAtMilliseconds != nil
+                || parentLeadUpdatedAtMilliseconds != nil || repairingTitle != nil else {
             return nil
         }
         self.encodedTitle = encodedTitle
@@ -347,6 +469,10 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
         self.noteUpdatedAtMilliseconds = noteUpdatedAtMilliseconds
         self.todayPin = todayPin
         self.todayPinUpdatedAtMilliseconds = todayPinUpdatedAtMilliseconds
+        self.lead = lead
+        self.leadUpdatedAtMilliseconds = leadUpdatedAtMilliseconds
+        self.parentLead = parentLead
+        self.parentLeadUpdatedAtMilliseconds = parentLeadUpdatedAtMilliseconds
         seenStateWireValue = nil
     }
 
@@ -358,6 +484,10 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
         noteUpdatedAtMilliseconds = nil
         todayPin = nil
         todayPinUpdatedAtMilliseconds = nil
+        lead = nil
+        leadUpdatedAtMilliseconds = nil
+        parentLead = nil
+        parentLeadUpdatedAtMilliseconds = nil
         seenStateWireValue = seenState.wireValue
     }
 
@@ -369,6 +499,10 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
         noteUpdatedAtMilliseconds: Int64?,
         todayPin: Bool?,
         todayPinUpdatedAtMilliseconds: Int64?,
+        lead: Bool?,
+        leadUpdatedAtMilliseconds: Int64?,
+        parentLead: String?,
+        parentLeadUpdatedAtMilliseconds: Int64?,
         seenStateWireValue: String?
     ) {
         self.encodedTitle = encodedTitle
@@ -378,6 +512,10 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
         self.noteUpdatedAtMilliseconds = noteUpdatedAtMilliseconds
         self.todayPin = todayPin
         self.todayPinUpdatedAtMilliseconds = todayPinUpdatedAtMilliseconds
+        self.lead = lead
+        self.leadUpdatedAtMilliseconds = leadUpdatedAtMilliseconds
+        self.parentLead = parentLead
+        self.parentLeadUpdatedAtMilliseconds = parentLeadUpdatedAtMilliseconds
         self.seenStateWireValue = seenStateWireValue
     }
 
@@ -385,6 +523,8 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
         let hasNewerTitle = newer.titleUpdatedAtMilliseconds != nil || newer.titleRepair != nil
         let hasNewerNote = newer.noteUpdatedAtMilliseconds != nil
         let hasNewerTodayPin = newer.todayPinUpdatedAtMilliseconds != nil
+        let hasNewerLead = newer.leadUpdatedAtMilliseconds != nil
+        let hasNewerParentLead = newer.parentLeadUpdatedAtMilliseconds != nil
         let hasNewerSeenState = newer.seenStateWireValue != nil
         return .init(
             encodedTitle: hasNewerTitle ? newer.encodedTitle : encodedTitle,
@@ -398,6 +538,14 @@ struct HolyTmuxSessionMetadataPayload: Equatable, Sendable {
             todayPinUpdatedAtMilliseconds: hasNewerTodayPin
                 ? newer.todayPinUpdatedAtMilliseconds
                 : todayPinUpdatedAtMilliseconds,
+            lead: hasNewerLead ? newer.lead : lead,
+            leadUpdatedAtMilliseconds: hasNewerLead
+                ? newer.leadUpdatedAtMilliseconds
+                : leadUpdatedAtMilliseconds,
+            parentLead: hasNewerParentLead ? newer.parentLead : parentLead,
+            parentLeadUpdatedAtMilliseconds: hasNewerParentLead
+                ? newer.parentLeadUpdatedAtMilliseconds
+                : parentLeadUpdatedAtMilliseconds,
             seenStateWireValue: hasNewerSeenState
                 ? newer.seenStateWireValue
                 : seenStateWireValue
@@ -416,19 +564,20 @@ struct HolyTmuxSessionMetadataUpdateCommand: Sendable, Equatable {
         payload: HolyTmuxSessionMetadataPayload
     ) -> Self? {
         // Session metadata is user-authored authority. Never realize missing
-        // identity or fall back to an ambient/default tmux server.
+        // identity. A missing socket name explicitly denotes tmux's default
+        // socket; it does not relax the exact session-name check below.
         guard let tmux = launchSpec.tmux?.normalized,
-              let socketName = tmux.socketName?.holyMetadataTrimmed.nilIfEmpty,
               let sessionName = tmux.sessionName?.holyMetadataTrimmed.nilIfEmpty else {
             return nil
         }
+        let socketName = tmux.socketName?.holyMetadataTrimmed.nilIfEmpty ?? "default"
 
         if launchSpec.transport.isRemote {
             guard let route = launchSpec.transport.sshDestination, HolyHostLinkLaunch.isValidDestination(route) else { return nil }
             return .init(executableURL: URL(fileURLWithPath: "/"), arguments: [], remoteSpec: launchSpec, remotePayload: payload)
         }
 
-        let tmuxArguments = ["tmux", "-L", socketName]
+        let tmuxArguments = ["tmux"] + HolyTmuxSource.arguments(socketName)
         let tmuxCommandPrefix = shellCommand(tmuxArguments)
         let resolveSessionID = shellCommand(tmuxArguments + [
             "display-message", "-p", "-t", sessionName, "#{session_id}",
@@ -463,6 +612,18 @@ struct HolyTmuxSessionMetadataUpdateCommand: Sendable, Equatable {
             commands.append(versionedWrite(
                 prefix: tmuxCommandPrefix, option: "@holy_today_pin_v1", stampOption: "@holy_today_pin_updated_at_v1",
                 value: pin ? "1" : "0", stamp: stamp
+            ))
+        }
+        if let lead = payload.lead, let stamp = payload.leadUpdatedAtMilliseconds {
+            commands.append(versionedWrite(
+                prefix: tmuxCommandPrefix, option: "@holy_lead_v1", stampOption: "@holy_lead_updated_at_v1",
+                value: lead ? "1" : "0", stamp: stamp
+            ))
+        }
+        if let parentLead = payload.parentLead, let stamp = payload.parentLeadUpdatedAtMilliseconds {
+            commands.append(versionedWrite(
+                prefix: tmuxCommandPrefix, option: "@holy_parent_lead_v1", stampOption: "@holy_parent_lead_updated_at_v1",
+                value: parentLead, stamp: stamp
             ))
         }
         if let seenStateWireValue = payload.seenStateWireValue {
@@ -565,6 +726,12 @@ struct HolyTmuxSessionMetadataUpdateCommand: Sendable, Equatable {
         }
         if let value = payload.todayPin, let stamp = payload.todayPinUpdatedAtMilliseconds {
             arguments["pin"] = value ? "1" : "0"; arguments["pin_stamp"] = String(stamp)
+        }
+        if let value = payload.lead, let stamp = payload.leadUpdatedAtMilliseconds {
+            arguments["lead"] = value ? "1" : "0"; arguments["lead_stamp"] = String(stamp)
+        }
+        if let value = payload.parentLead, let stamp = payload.parentLeadUpdatedAtMilliseconds {
+            arguments["parent_lead"] = value; arguments["parent_lead_stamp"] = String(stamp)
         }
         if let value = payload.seenStateWireValue {
             arguments["seen"] = value

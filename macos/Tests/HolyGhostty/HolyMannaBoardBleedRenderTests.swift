@@ -4,11 +4,8 @@ import SwiftUI
 import Testing
 @testable import Ghostty
 
-/// 2026-11-02: Erik's board showed a digest drawn through the TRACK column
-/// and the "‹ terminal" crumb pushed off the left edge. The row was grep
-/// filtered to one item, under the `all` filter, with `[claim & build]`
-/// showing. This draws exactly that state offscreen from a captured
-/// `manna state --json` so the defect can be seen, then fixed, then proven.
+/// Render a grep-filtered board row with its worker button offscreen. The digest must stay
+/// within its column and the terminal breadcrumb must remain reachable.
 struct HolyMannaBoardBleedRenderTests {
     @Test @MainActor func grepFilteredRowWithWorkerButtonRendersOffscreen() async throws {
         let environment = ProcessInfo.processInfo.environment
@@ -36,8 +33,8 @@ struct HolyMannaBoardBleedRenderTests {
         let client = HolyMannaBoardClient { _, _ in
             .init(stdout: stateJSON, stderr: "", exitCode: 0)
         }
-        let store = HolyMannaBoardModeStore(client: client, digestService: BleedDigestStub())
-        store.present(context: .init(boardRoot: "/Users/erik/Custom-Coding/aldebaran-group", remoteHost: nil))
+        let store = HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, digestService: BleedDigestStub())
+        store.present(context: .init(boardRoot: "/Users/operator/Custom-Coding/acme-platform", remoteHost: nil))
         for _ in 0 ..< 400 where store.state == nil {
             try await Task.sleep(nanoseconds: 5_000_000)
         }

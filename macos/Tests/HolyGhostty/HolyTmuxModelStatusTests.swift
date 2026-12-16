@@ -18,14 +18,86 @@ private let holyTmuxAvailableForModelStatusTests: Bool = {
 }()
 
 struct HolyTmuxModelStatusTests {
-    @Test func managedGreenBarShowsTitleLeftAndGlobalUsageByTheClock() {
+    @Test(.enabled(if: holyTmuxAvailableForModelStatusTests))
+    func threeProviderFormatsFitFullCompactAndTinyWidthsOnPrivateServer() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("holy-status-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = root.appendingPathComponent("probe.py")
+        try HolyClaudeUsageBridge.probeScript.write(to: probe, atomically: true, encoding: .utf8)
+        let tmux = try #require(runLoginShellOutput("command -v tmux"))
+        let harness = #"""
+        import json, os, re, runpy, subprocess, sys, time, uuid
+        m = runpy.run_path(sys.argv[1], run_name="private_status_fixture")
+        tmux, root, status = sys.argv[2:5]
+        socket = "holy-usage-fixture-" + uuid.uuid4().hex
+        os.environ["HOLY_TMUX_BIN"] = tmux
+        os.environ["HOLY_TMUX_SOCKET"] = socket
+        for key in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR"):
+            os.environ.pop(key, None)
+        def run(*args):
+            return subprocess.check_output([tmux, "-L", socket, *args], timeout=5, text=True).strip()
+        run("-f", "/dev/null", "new-session", "-d", "-s", "proof", "sleep 300")
+        try:
+            run("has-session", "-t", "=proof")
+            now = time.time()
+            snapshot = {"buckets": [
+                {"key": "session", "percent": 30}, {"key": "weekly_all", "percent": 40},
+                {"key": "codex:codex:primary", "percent": 8, "short": "wk"}],
+                "codex": {"reset_credits": 3,
+                          "credits": {"balance": 58467, "has": True, "on_credits": False}},
+                "gemini": m["normalize_gemini"]({"product": "antigravity", "email": "fixture@example.com",
+                    "quota": {"gemini-weekly": {"remaining_fraction": 0.9378}}}, now)}
+            m["publish_tmux"](root, snapshot, m["load_policy"](root), now, 5)
+            for width in (160, 80, 40):
+                # Synthetic client dimensions, real tmux format expansion.
+                # Installed rendering remains a separate acceptance gate.
+                run("set-option", "-g", "status-right", status.replace("#{client_width}", str(width)))
+                print(json.dumps({"width": width, "rendered": run("display-message", "-p", "-t", "=proof", "#{T:status-right}")}))
+        finally:
+            run("kill-server")
+        """#
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-c", harness, probe.path, tmux, root.path, HolyTmuxCommandBuilder.managedTmuxStatusRightForTesting]
+        process.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin"]
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        let error = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0, "\(String(data: error, encoding: .utf8) ?? "")")
+        let lines = (String(data: data, encoding: .utf8) ?? "").split(separator: "\n")
+        try #require(lines.count == 3)
+        var rendered: [String] = []
+        for line in lines {
+            let row = try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+            let value = try #require(row["rendered"] as? String)
+            let width = try #require(row["width"] as? Int)
+            let plain = value.replacingOccurrences(of: #"#\[[^\]]*\]"#, with: "", options: .regularExpression)
+            #expect(plain.count <= width - 8)
+            #expect(plain.contains("claude"))
+            #expect(plain.contains("codex"))
+            #expect(plain.contains("gemini"))
+            rendered.append(plain)
+        }
+        #expect(rendered[0].contains("wk 6%"))
+        #expect(rendered[1].contains("wk6%"))
+        #expect(rendered[1].contains("58,467"))
+        #expect(rendered[1].contains("↻3"))
+        #expect(!rendered[0].contains("%%"))
+        #expect(rendered[2].contains("gemini…"))
+    }
+
+    @Test func managedGreenBarRemovesTitleAndReservedSpaceButKeepsUsageAndClock() throws {
         let left = HolyTmuxCommandBuilder.managedTmuxStatusLeftForTesting
         let right = HolyTmuxCommandBuilder.managedTmuxStatusRightForTesting
 
-        // Left: session name (sliced), then the quoted pane title.
-        #expect(left.contains("session_name}"))
-        #expect(left.contains("#{=21:pane_title}"))
-        #expect(left.range(of: "session_name")!.lowerBound < left.range(of: "pane_title")!.lowerBound)
+        #expect(left.isEmpty)
+        #expect(HolyTmuxCommandBuilder.managedTmuxStatusLeftLengthForTesting == "0")
 
         // Right: the machine-global usage segment beside the clock — and no
         // model or effort, which live only in the pane's printed status row.
@@ -33,6 +105,12 @@ struct HolyTmuxModelStatusTests {
         #expect(right.contains("%H:%M"))
         #expect(!right.contains("@holy_model_label"))
         #expect(!right.contains("pane_title"))
+        #expect(right.contains("@holy_usage_compact_v1"))
+        #expect(right.contains("@holy_usage_tiny_v1"))
+        let remote = try HolyHostLinkLaunch.bundledProgram("holy_managed_tmux", extension: "conf")
+        #expect(remote.contains("set -g status-left-length 0\nset -g status-left ''"))
+        #expect(remote.contains("set -g status-right '\(right)'"))
+        #expect(remote.contains("set -g status-right-length 512"))
     }
 
     @Test func updateTargetsStoredExactSessionWithoutRealizingIdentity() throws {
@@ -55,8 +133,8 @@ struct HolyTmuxModelStatusTests {
         #expect(script.contains("unset TMUX TMUX_PANE TMUX_TMPDIR"))
         #expect(script.contains("'tmux' '-L' 'holy'"))
         #expect(script.contains("'-t' '=demo-model-session:'"))
-        #expect(script.contains("'@holy_model_label' 'gpt-5.6-sol · ultra'"))
-        #expect(script.contains("'@holy_model_source' 'app'"))
+        #expect(script.contains(HolyHostStateMirror.quote("'@holy_model_label' 'gpt-5.6-sol · ultra'").dropFirst().dropLast()))
+        #expect(script.contains(HolyHostStateMirror.quote("'@holy_model_source' 'app'").dropFirst().dropLast()))
         #expect(script.contains("'status-right'"))
 
         var missingName = launchSpec
@@ -83,7 +161,7 @@ struct HolyTmuxModelStatusTests {
         launchSpec.transport = .init(
             kind: .ssh,
             hostLabel: "Studio",
-            sshDestination: "erik@studio"
+            sshDestination: "operator@studio"
         )
         launchSpec.tmux = .init(
             socketName: "holy",

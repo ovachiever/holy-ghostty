@@ -1,7 +1,7 @@
 # Holy Ghostty Engineering Spec
 
 Holy Ghostty embeds Ghostty terminal surfaces in a native macOS workspace.
-The Swift layer owns session lifecycle, Board, Archive, remote transport,
+The Swift layer owns session lifecycle, Board, Library, remote transport,
 persistence, and attention state. Ghostty owns terminal emulation and rendering.
 
 ## Workspace Composition
@@ -11,15 +11,29 @@ persistence, and attention state. Ghostty owns terminal emulation and rendering.
 GitHub dock. Paths in this spec are relative to `macos/Sources/HolyGhostty/`
 unless stated otherwise.
 
-The terminal area displays live panes, Board, or Archive. Switching to Board or
-Archive preserves the roster and session attachments. Single, Split Right,
+The terminal area displays live panes, Board, or Library. Switching to Board or
+Library preserves the roster and session attachments. Single, Split Right,
 Split Down, and Quad arrange complete Holy sessions. Pane layout and roster
 width persist. Restored frames are constrained to visible screens.
 
-`Workspace/HolySessionRosterView.swift` exposes Classic, Triage, and Focus sorts.
+`Workspace/HolySessionRosterView.swift` exposes Classic, Triage, Focus, and Lead sorts.
 Classic groups by runtime; Triage groups by attention; Focus leads with Today
-pins. The actions row contains New, Clear, Sync, and Hosts. Archive, Board, and
+pins. The actions row contains New, Clear, Attach, and Restore. Library, Board, and
 Inbox occupy the next row. Pane controls remain in the footer.
+
+Lead mode uses `Workspace/HolyLeadParentage.swift` as the shared owner of
+roster grouping, parent choices, and Board launch assignment. Explicit
+`parentLead` identity takes precedence, including across repositories; a missing
+explicit parent leaves the worker unassigned. Untagged workers use the most
+recently active Lead in the same host/repository. Unmatched workers appear in
+Unassigned Workers. `HolyLeadWorkerDrawerState` keeps a new worker visible for
+213 seconds (3m33s), unless manually collapsed, and always exposes the selected
+worker and workers needing attention.
+
+Library uses `Command-L`, Board `Command-B`, War Plan `Command-W`, Inbox
+`Command-I`, and Restore `Command-R`. `Help > Welcome & Setup…` reopens the guided
+tour. `HolyCLIRuntimeReadiness` reports host-specific executable, authentication,
+and lifecycle facts for Claude Code, Codex, Antigravity, and OpenCode v2.
 
 `Board/HolyLedgerColumns.swift` provides shared ledger geometry. Column drags
 modify the adjacent pair and preserve the drop result. Width constraints fold
@@ -40,6 +54,18 @@ profiles, hosts, templates, tasks, and derived presentation.
 persistence. Local sessions attach to a local tmux server. SSH sessions attach
 to the selected host and socket. Session options retain Holy launch metadata
 for later discovery. Closing a viewer attachment leaves tmux running.
+
+`HolyManagedTmuxServer` in the command builder starts the default local
+`tmux -L holy` server through the user launchd job `org.holyghostty.tmux`.
+The job gives the server its own macOS process coalition, so an app
+force-quit does not kill a server started through that job. An already running
+server is left in place. A host reboot still ends its processes; recovery uses
+the recorded session and provider identities.
+
+The four coding harnesses are Claude Code, Codex, Antigravity, and OpenCode v2.
+Optional Holy Shoggoth (experimental) continuation workspaces use the `holy-shoggoth` runtime
+with local or remote profiles, for example `Local continuation` and
+`Remote continuation`.
 
 `Profiles/HolyLaunchProfileRepository.swift` stores generated local and SSH
 profiles and the default New target. `Templates/HolySessionTemplateCatalog.swift`
@@ -63,9 +89,16 @@ callbacks cannot drive workspace-close behavior.
 
 `AgentState/HolyAgentStateBridge.swift` generates provider hooks and metadata
 helpers. `HolyAgentStateBridgeInstaller.swift` merges exact-owned handlers.
-Claude Code and Codex publish lifecycle hooks; Codex also uses a committed-turn
-notifier; OpenCode uses a plugin. Installation requires the app menu action.
-Codex handler trust is approved through `/hooks`.
+Claude Code, Codex, and Antigravity publish lifecycle hooks; Codex also uses a
+committed-turn notifier; OpenCode uses a plugin. Installation requires the app
+menu action. Codex handler trust is approved through `/hooks`. OpenCode v2
+launch and resume default to `--standalone`. The generation-19 plugin at
+`~/.config/opencode/plugins/holy-agent-state.ts` also handles shared-service
+callbacks, including foreground `opencode attach` clients.
+`Remote/HostLink/holy_host_hook.py` owns `hook_opencode_route` and
+`hook_opencode_clients`: routing uses a live socket census, foreground process
+evidence, conversation identity, and a unique directory match when unbound.
+Ambiguity, foreign live identity, or changed census blocks publication.
 
 The wire format is bounded metadata:
 
@@ -187,22 +220,130 @@ in the app environment. Presentation warm-up observes the Claude usage guard.
 handoff. It rejects dreams, existing claims, absent roots, and missing handoff
 bindings. Confirmation names the runtime, model, repository, and item.
 
-The launch specification creates a Claude or Codex tmux worker on the board's
-host. The startup brief is one quoted argument. It instructs the worker to claim
+The launch specification creates a Claude Code, Codex, or Antigravity tmux worker
+on the board's host. The startup brief is one quoted argument. It instructs the worker to claim
 first, verify the handoff binding, establish coordination, and obey repository
 instructions. Dispatch does not claim on the worker's behalf. CLI claim refusal
 must stop the worker.
 
-## Archive
+`HolyMannaBoardItem` decodes each row's `dispatch` and `dispatch_resolved`
+blocks and the payload's top-level `staffing` snapshot. Decoding is tolerant: an
+unreadable block is an unknown staffing, never an unreadable board. Selecting an
+item whose resolved block names a launchable lab sets `workerRuntime`,
+`workerModel`, and `workerLevel` from it. While they show a ticket's staffing,
+nothing chosen in the pickers is written to `holy.board.worker.*`; selecting an
+unstaffed item restores the saved values. A row's own `[claim & build]` selects
+the row first, so the confirmed profile is always that row's.
 
-`Archive/HolyArchiveProviders.swift` implements Claude Code, Codex, Droid,
-Cursor, and OpenCode readers. `HolyArchiveProviderRegistry` discovers available
+Headless dispatch uses `agent-do manna dispatch` with the board's staffing
+configuration. `Coord/HolyCoordWakeConsumer.swift` owns host-pushed
+`coord-wake/1` delivery, with readiness checks and a durable send journal.
+`Session > Sweep Done Workers…` uses `HolyWorkerSweep` and the execution host's
+reap policy. It rechecks completion and session identity before closing workers;
+Leads, Today pins, and uncertain rows remain open. CLI cleanup uses
+`agent-do manna reap`.
+
+### War Plan
+
+`HolyWarPlan.build` derives the wave plan from one `manna state` payload.
+Nothing is stored between reads. Depth is measured across the whole board:
+
+```text
+wave(item) = max(1 + max(wave(standing blocker)), dispatch.wave_hint, 1)
+```
+
+`blockers` is the core's list of blockers that still stand. A blocker the board
+does not hold counts as one wave. A finished row takes its `wave_hint`. Manna's
+`finish_issue_unlocked` removes a finished row from every dependent's
+`blocked_by`, so a finished row without a hint has no wave on record and is
+listed under `Done earlier`. Rows in or behind a dependency cycle are listed
+under `Unplaced`. Items are rows; tracks and dreams stand in the graph only.
+The track filter and search choose rows after depth is known.
+
+Each row carries `peerIDs`: the other unfinished rows of its wave. Each wave
+carries `ready`, `active`, `waitsOnWave` (the nearest earlier wave with open
+rows), and `isFinalGate` (the last numbered wave, one row, no dependents), from
+which `cadence` is worded. `HolyWarPlan.tracks` lists the parent tracks of the
+scope's unfinished rows.
+
+War Plan is not a `HolyMannaBoardSheet`. It is a popup: `HolyWarPlanOverlay` is
+mounted in the root `ZStack` of `HolyWorkspaceRootView`, above the roster, the
+panes, the Board, the Library, and the right panel. `HolyWarPlanMetrics` holds
+its margins (28 pt sides and bottom, 38 pt top) and `closesOnClick` decides
+whether a click on the backdrop is outside the card.
+
+`HolyMannaBoardModeStore` serves both faces from one focused board. The popup
+has its own published state: `isWarPlanPresented`, `warPlanSearch`,
+`warPlanTrackFilter`, and `warPlanPreflight`. `presentWarPlan` keeps the store's
+board when the Board is presented and otherwise prepares the focused session's;
+it never sets `isPresented`, `surface`, or `selectedSheet`. `selectWarPlanBoard`
+switches boards through `selectEstateBoard`, so a Board underneath follows. The
+live refresh runs while either face is presented. With the popup alone on
+screen every read is `.fast`; `presentFace` then schedules the Board's
+coordination read for a board that was only read fast.
+
+`HolyWorkspaceWindowController.toggleWarPlan` is the action of bare Command-W
+while `window.attachedSheet == nil`, and of `View ▸ War Plan`. While the popup
+is up, `warPlanKey` classifies each key equivalent before any other branch:
+Command-W toggles, Escape closes, Command-F and Command-K focus the popup's
+search, Command-B and Command-L close the popup and continue to their face,
+session keys (Command-Delete, Control-Tab, Command-1…9, Option-Q, Command-I)
+are consumed, and the rest pass to the menu. `closeSelectedSessionIfAvailable`
+closes the popup first, so File ▸ Close never detaches a session behind it.
+
+The store reports the popup to `HolyWorkspaceWindow.setMode(.warPlan, …)`. On
+present the window remembers the first responder (a field editor as its field)
+and resigns it; `makeFirstResponder` refuses terminal surfaces while any mode is
+up. On dismiss it restores that responder when the Board or Library is still
+presented, and otherwise returns focus to the selected pane.
+
+File ▸ Close carries Command-W from Ghostty's `close_surface` binding and remains
+the key's route for sheets and other windows. `HolyWarPlanMenuKey` moves the
+displayed equivalent to View ▸ War Plan only while the menu bar is tracking
+over a workspace window with no sheet, and returns it when tracking ends. The
+two items never carry the equivalent at once.
+
+`HolyWarPlanPresentation` holds the table's rules as pure functions. Each cell
+is a list of `HolyWarPlanToken` (text, role, bold, italic, struck); a role maps
+to one color in `HolyWarPlanPalette`. `prose` marks Manna ids, backticked spans,
+paths, flags, and code-shaped identifiers. `scopeText` falls back from the
+dispatch rationale to the summary to `lead(description)`, which takes whole
+sentences until one ends past `scopeLeadFloor`. `columnWidths` gives six columns
+a share and a floor and `scope` the remainder; a table narrower than
+`minimumTableWidth` scrolls horizontally. `entries` flattens the plan into
+rows, folded-wave lines, and messages.
+
+`HolyWarPlanRowView` is `Equatable` on what it shows, and
+`HolyWarPlanCellCache` keeps each row's styled `AttributedString` cells until
+the row changes, so a refresh, a keystroke in the search, or a hover does not
+tokenize descriptions again. Rows are an eager `VStack` (mn-15fcc3). The column
+rules are one `HolyWarPlanGridRules` shape behind the rows.
+
+`requestWaveLaunch` and `requestRowLaunch` both open `HolyWarPlanPreflight`,
+scoped `.wave(n)` or `.item(id)`. A wave's sheet lists its rows that are
+builders and pass `HolyMannaWorkerDispatch.refusal`; reviewer and operator rows
+are excluded and counted. A row is staffed from its ticket, or from the saved
+picker values when the ticket has no dispatch block. `confirmWaveLaunch` reads
+canonical state once, then runs `verifiedLaunch` for each included row: the same
+function a single confirmed dispatch runs. Any refusal stops the launch before
+the first spawn. Closing the sheet or the popup during the check cancels it.
+
+`holy.warPlan.foldFinished.v1` stores the fold preference; it defaults to on.
+
+## Library
+
+The interface names this subsystem Library: `View ▸ Library Mode`, `Command-L`,
+the roster button, and the face's own text. Types, source paths, defaults keys,
+and `holy-archive.sqlite3` keep the Archive name.
+
+`Archive/HolyArchiveProviders.swift` implements Claude Code, Codex, Antigravity,
+Droid, Cursor, OpenCode, and Shoggoth (experimental) readers. `HolyArchiveProviderRegistry` discovers available
 sources. Parsers retain provider identity, directory metadata, role, message
 order, timestamps, and parent-child relationships. Provider history is read as
 source data.
 
 `HolyArchiveModeStore` loads indexed results immediately. Incremental indexing
-starts by default when Archive prepares. `holy.archive.autoIndex` controls this
+starts by default when Library prepares. `holy.archive.autoIndex` controls this
 default; interrupted stored progress can resume. The UI also exposes incremental
 update, full reindex, and embedding generation.
 
@@ -228,6 +369,20 @@ Archive writes use the archive database. Workspace saves do not queue behind
 archive ingestion on the workspace writer. Cancellation and partial ingest leave
 published session data readable.
 
+`HolyArchiveAgentSessionsImport.swift` imports the history the standalone
+`agent-sessions` index retained, including conversations whose provider files
+are gone. It reads a pinned consistent copy through a read-only connection
+(`HolyArchivePredecessorDatabase.swift`), publishes each session through the
+indexer's staged path, keeps a resumable cursor in `archive_index_meta`, and
+records completion only after a read-only reconciliation of every predecessor
+row. `HolyArchivePredecessorAlignment.swift` proves which predecessor messages
+a session Holy indexed itself already holds, by exact bytes, role, order, and
+time; every other message is stored in a retained-text session beside the
+conversation. Retained sessions carry their origin in `extra` and are never
+offered for resume. Table dispositions,
+outcomes, rehearsal, and rollback are in
+[agent-sessions interoperability](agent-sessions-interoperability.md#retained-history-import).
+
 ### Search and Research
 
 `HolyArchiveSearch.swift` combines full-text and semantic matches. Filters accept
@@ -239,7 +394,7 @@ provider requires its API key in the app environment. Vectors are stored with
 model identity. OpenAI inputs are bounded before request batching.
 
 `HolyArchiveResearch.swift` runs saved research conversations through the OpenAI
-Responses API. Archive tools search and retrieve supporting history. Model,
+Responses API. Library tools search and retrieve supporting history. Model,
 reasoning effort, chat messages, and tool calls persist. Research requires
 `OPENAI_API_KEY`. Retrieved history is sent to the selected research model.
 
@@ -285,6 +440,13 @@ remain retryable.
 `HolyRestoreExecutableSearch` checks the runtime environment and supported
 fallback locations. The restore sheet groups sessions by shutdown, shows notes,
 and supports exact row and group restores.
+
+`Restore/HolyRestoreLivenessLedger.swift` retains liveness observations for
+both visible and Clear-detached sessions. Routine workspace saves coalesce
+through `Persistence/HolyWorkspaceSaveQueue.swift`; explicit mutation and quit
+boundaries wait for earlier saves. `Database/HolyDatabaseBackupScheduler.swift`
+creates a daily recovery copy and retains seven automatic backups. These are
+separate persistence mechanisms, not a timed provider-conversation snapshot.
 
 ## SSH Transport and Convergence
 
@@ -391,28 +553,40 @@ the clock. API-derived labels are sanitized before format expansion, and literal
 percent signs are escaped. The roster menu opens the usage details sheet.
 Manual wrap-up expires after one lead window or an account change.
 
+`HolyGeminiUsageStatus` carries Antigravity's native quota buckets and credits
+outside Claude's enforceable usage buckets. `HolyGeminiUsagePresentation`
+requires a fresh supported observation and labels unavailable or stale data.
+OpenCode v2 has lifecycle integration without a quota headroom reading.
+
 ## Build and Validation
 
-The core build requires Zig 0.15.2. The macOS app requires Xcode 26 or newer and
-the Metal Toolchain component. On the current macOS 26 SDK, build the engine
-core only in CI through the **Build Holy macOS core** workflow
-(`.github/workflows/build-holy-macos.yml`). The pinned local Zig toolchain cannot
-link that SDK. CI uses `scripts/build-holy-ghostty-core.sh build` to produce a
-verified ReleaseFast framework and generated resources in the commit-addressed
-`HolyGhostty-Core-ReleaseFast-<sha>` artifact.
-
-Download an artifact whose core inputs match the checkout and import its
-contained zip. Run each command only after the preceding command succeeds:
+The 1.0 release baseline is Ghostty 1.4.0 and Zig 0.17. The macOS app requires
+Xcode 26 or newer and the Metal Toolchain component. Install Zig with
+`brew install zig` and check its version against the checkout's requirement.
+Build and install through the canonical scripts, stopping if either fails:
 
 ```bash
-scripts/build-holy-ghostty-core.sh import /path/to/HolyGhostty-Core-ReleaseFast.zip && \
-scripts/build-holy-ghostty-core.sh verify && \
+./scripts/build-holy-ghostty-core.sh build
+./scripts/install-holy-ghostty.sh
+```
+
+The core builder produces a universal ReleaseFast `GhosttyKit.xcframework`,
+generated resources, and cryptographic source/payload receipts. The installer
+verifies those receipts, builds the Swift app with ReleaseLocal, and retains
+the prior app until signing, registration, and final verification succeed.
+It does not launch the app.
+
+The **Build Holy macOS core** workflow (`.github/workflows/build-holy-macos.yml`)
+uses the same core script. A matching artifact can be imported instead of
+building the core locally. Run each command only after the prior succeeds:
+
+```bash
+./scripts/build-holy-ghostty-core.sh import /path/to/HolyGhostty-Core-ReleaseFast.zip
+./scripts/build-holy-ghostty-core.sh verify
 xcodebuild -project macos/Ghostty.xcodeproj -scheme Ghostty -configuration ReleaseLocal SYMROOT=build build
 ```
 
-The importer checks current core inputs and all packaged payload hashes. A
-mismatch blocks the release path: obtain a matching CI artifact before
-continuing. Do not fall back to a local engine build for this release.
+Source or payload mismatch blocks the build/install path.
 `scripts/test-holy-ghostty-build-contract.sh` is the focused shell contract suite
 used by `.github/workflows/holy-build-contract.yml`; its installer checks use
 isolated fixtures.
@@ -426,7 +600,7 @@ from the installer's `macos/build`. SwiftLint rules are in `macos/.swiftlint.yml
 
 The Ghostty scheme defaults to `HolyQuiet`. It runs GhosttyTests serially,
 with the debug host using accessory activation policy before AppKit startup.
-Board and Archive copy tests use a private named pasteboard. Their windows stay
+Board and Library copy tests use a private named pasteboard. Their windows stay
 unordered, and synthetic key equivalents go directly to the window or store.
 The production copy destinations still default to the general pasteboard.
 
@@ -450,6 +624,23 @@ selection with Xcode's `-enumerate-tests` output after changing a plan. Native
 keyboard assertions remain unchanged; moving them does not count as passing
 interactive acceptance. GhosttyUITests is absent from both plans because its
 runner bootstrap remains broken (`mn-3a4538`), not because it passed.
+
+`HolyArchiveLegacyImportRehearsalTests` is in both plans and reports one
+skipped test unless `HOLY_ARCHIVE_IMPORT_REHEARSAL` names a configuration of
+database copies. That skip is the rehearsal not having been asked for; it is
+not a result.
+
+The quiet runner isolates HOME and configuration/state directories. Before
+isolation, it resolves `agent-do` from the invoking process's PATH and prepends
+that executable's directory to the test host's baseline PATH
+(`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`). The same PATH
+is written to the isolated `.zprofile` and `.profile`, so login-shell lookup in
+`HolyBoardExecutableResolver` can find the real CLI without loading the user's
+startup files. Other caller PATH entries are not inherited. Real CLI tests,
+including `HolyMannaBoardLinkDestinationTests/realCLIThirtyFiveBoardClickToItem`,
+require an executable `agent-do` on the invoking PATH; if absent, the baseline
+PATH remains and the runner does not silently skip those tests. Headless harness
+regressions run with `python3 -B -m unittest discover -s scripts -p 'test_holy_quiet_host.py' -v`.
 
 From the repository root, a worker executes only the affected quiet suites:
 
@@ -492,16 +683,16 @@ commit, with all skips stated. Compilation alone is not acceptance.
 
 ### Release procedure
 
-Release preparation leaves the `1.0.0` changelog header, date placeholder, and
-summary in an HTML comment immediately above `Unreleased`. The certified test
-run, installed visual acceptance, screenshots, and tag belong to Erik's
-coordinated release ceremony, after the other release gates are accepted.
+`CHANGELOG.md` records the `1.0.0 (2026-12-15)` release entry. The dated entry
+does not certify a binary. The certified test run, installed visual acceptance,
+screenshots, and tag belong to the release maintainer's coordinated release
+ceremony, after the other release gates are accepted.
 No preparation lane launches, installs, captures screenshots, or runs app-hosted
 tests. Compile-only test builds are not executed-test receipts.
 
 1. Agree on a live acceptance window after all workers have stopped editing.
-   Import and verify the matching CI ReleaseFast core as above. A failed import
-   or verification stops the procedure.
+   Build the ReleaseFast core or import and verify a matching CI artifact as
+   above. A failed build, import, or verification stops the procedure.
 2. From the repository root, install and launch the verified app by path:
 
    ```bash
@@ -516,13 +707,10 @@ tests. Compile-only test builds are not executed-test receipts.
    without launching. The explicit bundle path prevents LaunchServices from
    selecting another registered copy.
 3. Complete the installed visual acceptance and capture the agreed Board,
-   fleet, Archive, and Hosts screenshots under `docs/holy-ghostty/assets/`.
-   At this ceremony, promote the commented `1.0.0` header and summary, replace
-   the date placeholder, and move the existing Unreleased entries under that
-   release header without duplicating the summary. Set the Holy app's marketing
-   version in `macos/Ghostty.xcodeproj/project.pbxproj`, commit the release
-   candidate, and reinstall if the app inputs changed. Preparation does not
-   make these version or heading changes.
+   fleet, Library, and Hosts screenshots under `docs/holy-ghostty/assets/`.
+   Verify the `1.0.0` changelog against the integrated release candidate and
+   confirm the app marketing version in `macos/Ghostty.xcodeproj/project.pbxproj`.
+   Commit any release corrections and reinstall if app inputs changed.
 4. On that clean, final release commit, run `HolyQuiet` serially and
    `HolyInteractive` in the isolated test login session. Start at the repository root. The following command retains each
    attempt in a new directory under `.dev/release/`, separate from the installer
@@ -564,7 +752,7 @@ tests. Compile-only test builds are not executed-test receipts.
 
    GhosttyUITests exits before connecting to the test runner (early unexpected
    exit, signal kill), tracked by `mn-3a4538`; cite that bootstrap failure and
-   skip in the ceremony receipt. The [preserved September 23 failure receipt](../../.handoff/mn-3a4538-p2-tests-ghosttyuitests-target-crashes-at-bootstrap-every-serial.md#report-2026-09-29-documented-exclusion)
+   skip in the ceremony receipt. The preserved September 23 failure receipt
    identifies `.dev/release-readiness/full.xcresult`, the exact failure log line,
    and the log's SHA-256. This exclusion does not claim the UI target is repaired
    or that its tests passed. Record every other skip and its accepted reason. A
@@ -581,11 +769,34 @@ tests. Compile-only test builds are not executed-test receipts.
    a locked-console failure blocks certification. Preserve that receipt and
    coordinate the missing session prerequisite. Do not rerun on the operator's
    desktop or silently drop interactive cases to obtain a green quiet result.
-5. Once the recorded commit has its certified green run and visual acceptance,
-   create the annotated `v1.0.0` tag at that exact commit only on Erik's explicit
-   instruction. Any later release change requires a new commit and certified
-   run. Pushing the commit or tag and publishing the release require separate
-   explicit instructions; preparation ends ready-to-install.
+5. Build the notarized DMG for distribution:
+
+   ```bash
+   HOLY_DEVELOPER_ID_APPLICATION='Developer ID Application: ...' \
+     HOLY_NOTARY_PROFILE=profile \
+     HOLY_AGENT_DO_MIN_REF=<commit-or-tag> \
+     scripts/package-holy-ghostty-dmg.sh 1.0.0
+   ```
+
+   The script builds the app, signs it with the Developer ID identity,
+   notarizes with the named profile, and produces
+   `.dev/dist/Holy-Ghostty-<version>.dmg`. It requires the same verified core
+   import and ReleaseLocal configuration the installer uses. The
+   `HOLY_AGENT_DO_MIN_REF` names the minimum compatible agent-do commit. Append
+   `--skip-notarize --local-unsigned` for a local-only unsigned layout kept
+   under a temporary `.dev/` work directory. The script never installs,
+   registers, stops, or opens a desktop app.
+   Set `HOLY_SOURCE_PACKAGES_CACHE` to an existing non-symlink directory of
+   pre-verified Swift packages to copy them into the build's SourcePackages
+   directory and disable automatic package resolution.
+   `scripts/test-package-holy-ghostty-dmg.sh` validates the packaging script
+   with fixtures.
+6. Once the recorded commit has its certified green run, visual acceptance, and
+   notarized DMG, create the annotated `v1.0.0` tag at that exact commit only
+   with explicit maintainer sign-off. Any later release change requires a new
+   commit and certified run. Pushing the commit or tag and publishing the
+   release require separate explicit instructions; preparation ends
+   ready-to-install.
 
 ## Host Administration
 

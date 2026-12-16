@@ -206,18 +206,26 @@ enum HolyGitHubRemoteParser {
 /// One `git remote get-url origin` per (host, repository root) per app
 /// lifetime; remotes do not churn while a session runs.
 ///
-/// The estate is host-local (mn-7fbb07): a remote session's repository
+/// The estate is host-local: a remote session's repository
 /// root is a path on ITS host, so the git query rides the same BatchMode
 /// SSH rail remote discovery uses. Resolving a remote session's path
 /// against the local disk silently emptied the project tab on the
 /// MacBook — the path simply does not exist there.
 actor HolyGitHubRepoSlugResolver {
+    private static let negativeCacheTTL: TimeInterval = 600
+
     private struct Key: Hashable {
         let sshDestination: String?
         let root: String
     }
 
-    private var cache: [Key: String?] = [:]
+    private struct CachedEntry {
+        let slug: String?
+        let expiresAt: Date?
+    }
+
+    private var cache: [Key: CachedEntry] = [:]
+    private var inFlight: [Key: Task<String?, Never>] = [:]
 
     private static let logger = Logger(
         subsystem: "org.holyghostty.app",
@@ -227,15 +235,39 @@ actor HolyGitHubRepoSlugResolver {
     func slug(forRepositoryRoot root: String, sshDestination: String? = nil) async -> String? {
         let key = Key(sshDestination: sshDestination, root: root)
         if let cached = cache[key] {
-            return cached
+            if let expiresAt = cached.expiresAt, Date() >= expiresAt {
+                cache.removeValue(forKey: key)
+            } else {
+                return cached.slug
+            }
+        }
+        if let existing = inFlight[key] {
+            return await existing.value
         }
 
+        let task = Task<String?, Never> {
+            await self.resolveUncached(key: key)
+        }
+        inFlight[key] = task
+        let value = await task.value
+        inFlight.removeValue(forKey: key)
+        return value
+    }
+
+    private func resolveUncached(key: Key) async -> String? {
+        let root = key.root
+        let sshDestination = key.sshDestination
         let result: HolyRestoreProcessResult
         if let sshDestination {
             do {
                 let reply = try await HolyHostLinkHostsAdapter.routes.perform(route: sshDestination, operation: .init(
                     kind: .repositoryOrigin, arguments: ["directory": root], budgetMilliseconds: 10_000))
                 result = .success(.init(stdout: try reply.require("origin"), stderr: "", exitCode: 0))
+            } catch let failure as HolyHostLinkFailure where failure.code == "tmux_exit_2" || failure.code == "tmux_exit_128" {
+                // Definitive git exit 2/128 (not a git repository or no `origin` remote):
+                // cache with a bounded TTL so non-git directories do not spam SSH forever.
+                cache[key] = .init(slug: nil, expiresAt: Date().addingTimeInterval(Self.negativeCacheTTL))
+                return nil
             } catch {
                 Self.logger.error("Host Link origin query failed: \(error.localizedDescription, privacy: .public)")
                 return nil
@@ -248,19 +280,20 @@ actor HolyGitHubRepoSlugResolver {
             )
         }
 
-        // Only success is cached. A laptop's first attempt can fail for
-        // reasons that heal themselves (post-wake network, Tailscale DNS
-        // still settling) — a cached nil would blank the project tab for
-        // the whole app run. Failures log loudly and retry on next ask.
+        // Transient transport/network errors stay uncached so post-wake Wi-Fi or
+        // Tailscale settles cleanly; definitive git exit 2/128 caches with a TTL.
         switch result {
         case let .success(output) where output.exitCode == 0:
             let slug = HolyGitHubRemoteParser.slug(fromRemoteURL: output.stdout)
-            cache[key] = slug
+            cache[key] = .init(slug: slug, expiresAt: nil)
             Self.logger.log(
                 "slug resolved: \(root, privacy: .public) via \(sshDestination ?? "local", privacy: .public) -> \(slug ?? "unparseable", privacy: .public)"
             )
             return slug
         case let .success(output):
+            if output.exitCode == 2 || output.exitCode == 128 {
+                cache[key] = .init(slug: nil, expiresAt: Date().addingTimeInterval(Self.negativeCacheTTL))
+            }
             Self.logger.error(
                 "slug query exited \(output.exitCode) for \(root, privacy: .public) via \(sshDestination ?? "local", privacy: .public): \(output.stderr.trimmingCharacters(in: .whitespacesAndNewlines), privacy: .public)"
             )
@@ -278,8 +311,8 @@ actor HolyGitHubRepoSlugResolver {
 
 /// The admission law for GitHub rows. Attention-first sections from live
 /// reason semantics; bot authors collapse to one digest per repo; the focused
-/// session's repo sorts first but never filters — what waits on Erik
-/// elsewhere still waits on Erik.
+/// session's repo sorts first but never filters — what waits on the operator
+/// elsewhere still waits on the operator.
 enum HolyGitHubInboxSectioner {
     static let sourceID = "gh"
 
@@ -290,7 +323,7 @@ enum HolyGitHubInboxSectioner {
     ) -> [HolyInboxSection] {
         // Stage mode: when the sweep carries engine-computed next actions
         // (stage_contract 1), rows group by whose move it is — the badge
-        // then counts exactly what waits on Erik. A legacy sweep (no
+        // then counts exactly what waits on the operator. A legacy sweep (no
         // next_action anywhere) keeps the reason-based sections unchanged.
         let stageMode = items.contains {
             $0.nextAction != nil && !Set($0.reasons).contains("bot_author")
@@ -394,7 +427,7 @@ enum HolyGitHubInboxSectioner {
             if reasons.contains("bot_author") {
                 bots.append(item)
             } else if reasons.contains("authored_changes_requested") {
-                // Another human has acted on Erik's work and handed the ball
+                // Another human has acted on the operator's work and handed the ball
                 // back. This is direct attention, not generic authored-open
                 // inventory, so it must not hide in a collapsed section.
                 authoredChanges.append(item)

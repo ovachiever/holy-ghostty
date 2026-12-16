@@ -26,9 +26,10 @@ struct HolyCoordWakeBoundaryTests {
 
     @Test func deliveryProgramNeverTypesIntoATerminal() throws {
         let text = try String(contentsOf: Self.notifyProgram, encoding: .utf8)
-        for token in ["send-keys", "paste-buffer", "load-buffer", "pipe-pane", "capture-pane", "/dev/tty", "osascript", "CGEvent"] {
+        for token in ["send-keys", "paste-buffer", "load-buffer", "pipe-pane", "/dev/tty", "osascript", "CGEvent"] {
             #expect(!text.contains(token), "the delivery program must not contain \(token)")
         }
+        #expect(text.contains("capture-pane"), "reload readiness inspects drafts without typing")
         #expect(text.contains("socket.AF_UNIX"))
         #expect(text.contains("\"type\": \"user\""))
         #expect(text.contains("\"session_id\": request[\"expected_session\"]"))
@@ -65,7 +66,7 @@ struct HolyCoordWakeBoundaryTests {
         // agent, carry its claim proof or anchor to its pane: every such variable is removed,
         // and the helper removes the same names on a remote host.
         let stripped = Set(HolyCoordWakeCLILedger.strippedEnvironment)
-        for name in ["TMUX_PANE", "CLAUDE_SESSION_ID", "CLAUDE_THREAD_ID", "CLAUDE_AGENT_ID", "CLAUDECODE", "CODEX_THREAD_ID",
+        for name in ["TMUX_PANE", "CLAUDE_SESSION_ID", "CLAUDE_THREAD_ID", "CLAUDE_AGENT_ID", "CLAUDECODE", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID", "OPENCODE", "OPENCODE_CLIENT",
                      "MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "MANNA_OPERATOR", "AGENT_DO_COORD_SESSION", "AGENT_DO_COORD_PID",
                      "AGENT_DO_COORD_PID_START"] {
             #expect(stripped.contains(name), "\(name)")
@@ -85,7 +86,7 @@ struct HolyCoordWakeBoundaryTests {
         #expect(Array(unset) == HolyCoordWakeCLILedger.strippedEnvironment.flatMap { ["-u", $0] })
         #expect(Array(invocation.arguments.dropFirst(unset.count)) == [
             "AGENT_DO_COORD_SESSION=holy1a2b3c4d", "AGENT_DO_COORD_PID=4242", "AGENT_DO_COORD_PID_START=Tue Nov  3 11:05:03 2026",
-            "AGENT_DO_COORD_RUNTIME=other", "/opt/agent-do", "coord", "drops", "--wake", "--json",
+            "AGENT_DO_COORD_RUNTIME=other", "AGENT_DO_COORD_WAKE_RUNTIMES=claude,antigravity,codex,opencode", "/opt/agent-do", "coord", "drops", "--wake", "--json",
         ])
     }
 

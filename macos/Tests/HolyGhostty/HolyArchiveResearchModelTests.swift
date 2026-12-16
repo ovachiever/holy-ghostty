@@ -76,14 +76,18 @@ struct HolyArchiveResearchModelTests {
     }
 
     @Test func signedThinkingAndParallelToolResultsSurviveRestart() throws {
+        let option = HolyArchiveResearchModelOption(id: "claude-test", title: "Claude", efforts: ["default"])
+        let firstBody = try HolyArchiveAnthropicResearchModel.body(request(), option: option)
         let content: [[String: Any]] = [
             ["type": "thinking", "thinking": "plan", "signature": "signed-content"],
+            ["type": "thinking", "thinking": "", "signature": "opaque-empty-thinking"],
+            ["type": "redacted_thinking", "data": "opaque-redacted-thinking"],
             ["type": "tool_use", "id": "a", "name": "today", "input": [:]],
             ["type": "tool_use", "id": "b", "name": "today", "input": [:]],
         ]
         let response = try HolyArchiveAnthropicResearchModel.response(
             ["id": "msg-first", "stop_reason": "tool_use", "content": content],
-            messages: [["role": "user", "content": [["type": "text", "text": "question"]]]]
+            requestBody: firstBody
         )
         #expect(response.toolCalls.map(\.callID) == ["a", "b"])
         var next = request()
@@ -99,20 +103,60 @@ struct HolyArchiveResearchModelTests {
         #expect(messages.count == 3)
         let preserved = try #require(messages[1]["content"] as? [[String: Any]])
         #expect(preserved[0]["signature"] as? String == "signed-content")
+        #expect(NSArray(array: preserved).isEqual(to: content))
+        #expect(body["system"] as? String == firstBody["system"] as? String)
+        #expect(NSArray(array: try #require(body["tools"] as? [Any])).isEqual(to: try #require(firstBody["tools"] as? [Any])))
         let outputs = try #require(messages[2]["content"] as? [[String: Any]])
         #expect(outputs.compactMap { $0["tool_use_id"] as? String } == ["a", "b"])
         #expect(outputs.last?["text"] as? String == "Finish now")
         #expect((body["tool_choice"] as? [String: String])?["type"] == "none")
+
+        let completed = try HolyArchiveAnthropicResearchModel.response([
+            "id": "msg-finished", "stop_reason": "end_turn", "content": [["type": "text", "text": "Answer"]],
+        ], requestBody: body)
+        var followUp = request()
+        followUp.stateJSON = try #require(completed.stateJSON)
+        let resumed = try HolyArchiveAnthropicResearchModel.body(followUp, option: option)
+        let resumedMessages = try #require(resumed["messages"] as? [[String: Any]])
+        #expect(NSArray(array: Array(resumedMessages.prefix(messages.count))).isEqual(to: messages))
+    }
+
+    @Test func changedOrMissingClaudePrefixCannotReuseSignedThinking() throws {
+        let option = HolyArchiveResearchModelOption(id: "claude-test", title: "Claude", efforts: ["default"])
+        let original = request()
+        let body = try HolyArchiveAnthropicResearchModel.body(original, option: option)
+        let response = try HolyArchiveAnthropicResearchModel.response([
+            "id": "msg", "stop_reason": "end_turn",
+            "content": [["type": "thinking", "thinking": "", "signature": "bound-to-original-prefix"]],
+        ], requestBody: body)
+        let state = try #require(response.stateJSON)
+        #expect(HolyArchiveAnthropicResearchModel.canContinue(stateJSON: state, instructions: original.instructions, tools: original.tools))
+        #expect(!HolyArchiveAnthropicResearchModel.canContinue(stateJSON: state, instructions: "new date", tools: original.tools))
+        #expect(!HolyArchiveAnthropicResearchModel.canContinue(stateJSON: state, instructions: original.instructions, tools: []))
+        #expect(!HolyArchiveAnthropicResearchModel.canContinue(stateJSON: #"{"messages":[]}"#, instructions: original.instructions, tools: original.tools))
+        let changed = HolyArchiveResearchRequest(
+            model: original.model, reasoningEffort: original.reasoningEffort, instructions: "new date",
+            input: original.input, previousResponseID: nil, tools: original.tools, allowTools: true, stateJSON: state
+        )
+        #expect(throws: (any Error).self) { try HolyArchiveAnthropicResearchModel.body(changed, option: option) }
+    }
+
+    @Test func currentTimeBelongsToTheNewTurnAndNeverTheSystemPrefix() {
+        let first = HolyArchiveResearchAgent.turnContext(now: Date(timeIntervalSince1970: 0))
+        let next = HolyArchiveResearchAgent.turnContext(now: Date(timeIntervalSince1970: 86_400))
+        #expect(first != next)
+        #expect(!HolyArchiveResearchAgent.systemPrompt.contains(first))
+        #expect(!HolyArchiveResearchAgent.systemPrompt.contains(next))
     }
 
     @Test func truncatedAndMalformedResponsesFailClosed() {
         #expect(throws: (any Error).self) {
-            try HolyArchiveAnthropicResearchModel.response(["id": "msg", "stop_reason": "max_tokens", "content": []], messages: [])
+            try HolyArchiveAnthropicResearchModel.response(["id": "msg", "stop_reason": "max_tokens", "content": []], requestBody: [:])
         }
         #expect(throws: (any Error).self) {
             try HolyArchiveAnthropicResearchModel.response([
                 "id": "msg", "stop_reason": "tool_use", "content": [["type": "tool_use", "name": "today"]],
-            ], messages: [])
+            ], requestBody: [:])
         }
     }
 

@@ -58,6 +58,12 @@ private struct StubEnvironment: HolyRestoreEnvironmentProbing {
 
 @MainActor
 private final class ProvenanceAdapter: HolyRestoreWorkspaceAdapting {
+    func rosterOwnsConversation(_ id: String, spec: HolySessionLaunchSpec) -> Bool { false }
+    func launchSibling(_ spec: HolySessionLaunchSpec) -> UUID? {
+        Issue.record("Unexpected sibling launch in this fixture")
+        return nil
+    }
+
     var fresh: [HolyArchivedSession]
     var older: [HolyArchivedSession]
     private(set) var deletedArchiveIDs: [UUID] = []
@@ -123,7 +129,7 @@ struct HolyRestoreProvenanceTests {
 
     private func parent(_ index: Int, note: String? = nil) -> HolyArchivedSession {
         archived(
-            title: "Versova Research \(index)",
+            title: "Acme Research \(index)",
             sessionName: "holy-parent-\(index)",
             note: note
         )
@@ -160,7 +166,7 @@ struct HolyRestoreProvenanceTests {
     // MARK: - The heuristic itself
 
     @Test(arguments: [
-        // Live evidence from Erik's own board: Holy's adoption titles.
+        // Representative Board adoption titles from live-format evidence.
         "holy-shell-12-shell-EC0053C9",
         "holy-shell-9-shell-837CC2E3",
         // The pattern is the suffix, not the "holy-" prefix.
@@ -174,7 +180,7 @@ struct HolyRestoreProvenanceTests {
 
     @Test(arguments: [
         // Human titles, including ones that talk about shells.
-        "Versova Research",
+        "Acme Research",
         "Agent Do",
         "shell",
         "shell scripts",
@@ -203,7 +209,7 @@ struct HolyRestoreProvenanceTests {
 
         engine.buildPlan()
 
-        #expect(engine.freshParentRows.map(\.archived.title) == ["Versova Research 0"])
+        #expect(engine.freshParentRows.map(\.archived.title) == ["Acme Research 0"])
         #expect(engine.freshHelperRows.map(\.archived.title) == [helperTitle(1)])
         #expect(engine.freshHelperRows.allSatisfy { $0.isHelperSession })
         #expect(engine.freshParentRows.allSatisfy { !$0.isHelperSession })
@@ -222,9 +228,8 @@ struct HolyRestoreProvenanceTests {
     }
 
     @Test func helperVolumeNeverSuppressesParentPreselection() {
-        // Forty helpers plus two parents: the old fresh-count limit would
-        // have opened the sheet with nothing selected. The limit counts the
-        // rows that can actually preselect, so both parents open checked.
+        // Forty helpers plus two parents: only the parents open checked,
+        // regardless of the total batch size.
         let helpers = (0 ..< 40).map { helper($0) }
         let (engine, _, _) = makeEngine(fresh: [parent(100), parent(101)] + helpers)
 
@@ -235,13 +240,15 @@ struct HolyRestoreProvenanceTests {
         #expect(engine.freshHelperRows.allSatisfy { !$0.isSelected })
     }
 
-    @Test func tooManyParentsStillOpensWithNothingSelected() {
-        let parents = (0 ..< HolyRestoreEngine.freshPreselectionLimit + 1).map { parent($0) }
+    @Test func largeParentBatchPreselectsEveryParentAndNoHelpers() {
+        let parents = (0 ..< 64).map { parent($0) }
         let (engine, _, _) = makeEngine(fresh: parents + [helper(500)])
 
         engine.buildPlan()
 
-        #expect(engine.selectedCount == 0)
+        #expect(engine.selectedCount == parents.count)
+        #expect(engine.freshParentRows.allSatisfy { $0.isSelected })
+        #expect(engine.freshHelperRows.allSatisfy { !$0.isSelected })
     }
 
     // MARK: - Honest counts

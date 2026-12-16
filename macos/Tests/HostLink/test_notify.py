@@ -23,10 +23,13 @@ from test_agent import AGENT, AgentProcess, agent
 from test_operations import operation_result
 
 INSTRUCTION = "The ledger has entries concerning you; run `agent-do coord interrupts` and `agent-do coord drops --for-me`."
-REAL_AGENT_DO = "/Users/erik/Custom-Coding/agent-do-mn-88d1ac-coord-wake"
+REAL_AGENT_DO = str(Path(os.environ.get("HOLY_TEST_AGENT_DO") or shutil.which("agent-do") or "/optional-tool-unavailable/agent-do").resolve().parent)
 HARNESS = r'''
-import os, socket, sys, time
+import os, socket, subprocess, sys, time
 directory, log = sys.argv[1], sys.argv[2]
+if "--shell-child" in sys.argv:
+    shell = subprocess.Popen(["/bin/sh", "-c", "read line"], stdin=subprocess.PIPE)
+    open(log + ".shell", "w").write(str(shell.pid))
 bind = "--no-inbox" not in sys.argv
 if bind:
     path = os.path.join(directory, str(os.getpid()) + ".sock")
@@ -55,6 +58,14 @@ here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "tmux-calls.log"), "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
 args = sys.argv[1:]
+if "capture-pane" in args:
+    sys.stdout.write(open(os.path.join(here, "screen.txt")).read())
+    sys.exit(0)
+if "respawn-pane" in args:
+    path = os.path.join(here, "respawn-exit")
+    sys.exit(int(open(path).read()) if os.path.exists(path) else 0)
+if "clear-history" in args:
+    sys.exit(0)
 if "display-message" not in args:
     sys.exit(1)
 rest = args[args.index("display-message") + 1:]
@@ -85,7 +96,7 @@ def wait_for(predicate, what):
 
 class Worker:
     """A fixture process that binds `<dir>/<pid>.sock` like the runtime, and the stub pane row that describes it."""
-    def __init__(self, extra_args=()):
+    def __init__(self, extra_args=(), wrapper=False):
         self.folder = tempfile.mkdtemp(prefix="holy-notify-")
         self.home = os.path.join(self.folder, "home")
         self.sockets = os.path.join(self.folder, "socks")
@@ -97,9 +108,14 @@ class Worker:
         self.tmux = os.path.join(self.folder, "tmux")
         Path(self.tmux).write_text(STUB_TMUX)
         os.chmod(self.tmux, 0o755)
-        self.process = subprocess.Popen(["/usr/bin/python3", script, self.sockets, self.log, *extra_args], stdin=subprocess.DEVNULL)
-        wait_for(lambda: os.path.exists(self.log + ".ready"), "the fixture harness")
-        self.pid = self.process.pid
+        command = ["/usr/bin/python3", script, self.sockets, self.log, *extra_args]
+        self.wrapper = wrapper
+        if wrapper:
+            command = ["/bin/sh", "-c", '"$@"; exit "$?"', "holy-notify-wrapper", *command]
+        self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=wrapper)
+        ready = Path(self.log + ".ready")
+        wait_for(lambda: ready.exists() and ready.read_text().isdigit(), "the fixture harness")
+        self.pid = int(ready.read_text())
         self.pid_start = lstart(self.pid)
         self.pane = "%5"
         self.session = "fixture-" + uuid.uuid4().hex
@@ -108,7 +124,7 @@ class Worker:
     def row(self, lifecycle="finished", reason="turn-finished", source="claude", **overrides):
         """Writes the pane the stub tmux reports. Overrides replace whole fields."""
         pane = {
-            "pane_id": self.pane, "pane_dead": "0", "pane_pid": str(self.pid), "pane_current_command": "python3.9",
+            "pane_id": self.pane, "pane_dead": "0", "pane_in_mode": "0", "cursor_x": "2", "cursor_y": "0", "pane_pid": str(self.pid), "pane_current_command": "python3.9",
             "session_id": "$1", "session_name": "worker", "@holy_runtime": "claude",
             "@holy_agent_state_v1": "v1|%s|%s|%d|%d-1|%s|%s" % (source, lifecycle, now_ms(), now_ms(), self.session, reason),
             "@holy_harness_identity_v1": "v1|claude|idle|%d|%d-identity|%s|identity" % (now_ms(), now_ms(), self.session),
@@ -159,7 +175,10 @@ class Worker:
     def close(self):
         # The fixture's own child process; nothing here is a tmux command.
         if self.process.poll() is None:
-            self.process.kill()
+            if self.wrapper:
+                os.killpg(self.process.pid, 9)
+            else:
+                self.process.kill()
         self.process.wait()
         shutil.rmtree(self.folder, ignore_errors=True)
 
@@ -289,7 +308,7 @@ class DeliveryProgramTests(unittest.TestCase):
             (dict(lifecycle="needs-user", reason="permission"), {}, "lifecycle_needs_user"),
             (dict(lifecycle="ended", reason="session-ended"), {}, "lifecycle_ended"),
             (dict(source="codex"), {}, "lifecycle_source_mismatch"),
-            ({}, {"runtime": "codex"}, "runtime_without_inbox"),
+            ({}, {"runtime": "shoggoth"}, "runtime_without_inbox"),
             ({"@holy_agent_state_v1": ""}, {}, "no_lifecycle_register"),
             # The pinned recipient, part by part: process start, process, harness session, pane.
             ({}, {"expected_pid_start": "Mon Jan  1 00:00:00 2001"}, "process_recycled"),
@@ -625,6 +644,242 @@ class SessionNotifyOperationTests(unittest.TestCase):
         self.assertEqual(len(worker.settle(1)), 1)
 
 
+def opencode_screen(*inputs, meta="Build · GPT-6 Astra Pro OpenAI · xhigh", footer="~/repo:main      3.9K (2%)  ctrl+p commands",
+                    above=("     Build · GPT-6 Astra Pro · 2.9s", ""), sidebar="", bar=2, below=()):
+    """OpenCode 2.5.1's composer as `capture-pane` returns it (captured live 2026-12-15), and the cursor of an empty one."""
+    pad, width = " " * bar, 80
+    def row(text):
+        return (pad + "┃" + (("  " + text) if text else "")).ljust(bar + width) + sidebar
+    rows = [*above, row(""), *(row(text) for text in (inputs or ("",))), row(""), row(meta), pad + "╹" + "▀" * (width - 1) + sidebar,
+            pad + footer, *below]
+    return "\n".join(rows) + "\n", bar + 3, len(above) + 1
+
+
+class NotifyReloadTests(unittest.TestCase):
+    RUNTIMES = ("antigravity", "codex", "opencode")
+
+    def setUp(self):
+        self.worker = Worker(extra_args=("--no-inbox", "--dangerously-skip-permissions"))
+        self.addCleanup(self.worker.close)
+
+    def screen(self, runtime, draft="", footer="", cursor="2"):
+        worker = self.worker
+        if runtime == "opencode":
+            text, x, y = opencode_screen(*draft.split("\n"), **({"footer": footer + "  ctrl+p commands"} if footer else {}))
+            worker.row(source=runtime, cursor_x=cursor if cursor != "2" else str(x), cursor_y=str(y))
+            Path(worker.folder, "screen.txt").write_text(text)
+            return
+        worker.row(source=runtime, cursor_x=cursor)
+        text = ("─" * 20 + "\n> " + draft + "\n" + "─" * 20 + "\n" + footer) if runtime == "antigravity" else (
+            "Done.\n\n› " + draft + "\n\n" + (footer or "? for shortcuts  95% context left"))
+        Path(worker.folder, "screen.txt").write_text(text)
+
+    def request(self, runtime, **extra):
+        return self.worker.request(runtime=runtime, working_directory=self.worker.folder,
+                                   bootstrap_command="exec fixture-runtime 'resume prompt'", **extra)
+
+    def test_reload_and_exclusive_replay_and_receipt_for_every_runtime(self):
+        worker = self.worker
+        for runtime in self.RUNTIMES:
+            with self.subTest(runtime=runtime):
+                self.screen(runtime)
+                request = self.request(runtime)
+                dispatched = []
+                result = worker.execute(request, lambda: dispatched.append(True))
+                self.assertEqual(result["status"], "submitted")
+                self.assertIn("conversation reload respawned pane %5", result["evidence"])
+                self.assertEqual(dispatched, [True])
+                record = worker.record(request["request_id"])
+                self.assertEqual((record["delivery"], record["runtime"], record["state"], record["detail"]),
+                                 ("reload", runtime, "written", "pane_respawned"))
+                self.assertNotIn("socket", record)
+                self.assertIn(["respawn-pane", "-k", "-t", "%5", "-c", worker.folder, request["bootstrap_command"]], worker.tmux_calls())
+                calls = len(worker.tmux_calls())
+                self.assertEqual(worker.execute(request)["replayed"], "send record")
+                self.assertEqual(worker.execute(dict(mode="receipt", request_id=request["request_id"]))["status"], "submitted")
+                self.assertEqual(len(worker.tmux_calls()), calls)
+
+    def test_refusals_do_not_claim_or_dispatch_and_can_retry(self):
+        worker = self.worker
+        cases = [("pane_in_scroll_mode", {"pane_in_mode": "1"}, {}, None),
+                 ("lifecycle_working", {"lifecycle": "working"}, {}, None),
+                 ("lifecycle_failed", {"lifecycle": "failed"}, {}, None),
+                 ("harness_identity_mismatch", {}, {"expected_session": "other-session"}, None),
+                 ("process_recycled", {}, {"expected_pid_start": "old start"}, None),
+                 ("working_directory_missing", {}, {"working_directory": "/nonexistent/holy-test-directory"}, None),
+                 ("unsent_draft_or_not_idle", {}, {}, "my unsent draft"),
+                 ("unsent_draft_or_not_idle", {}, {}, "\nmultiline draft")]
+        for runtime in self.RUNTIMES:
+            for reason, row, overrides, draft in cases:
+                with self.subTest(runtime=runtime, reason=reason, draft=draft):
+                    self.screen(runtime, draft=draft or "")
+                    cursor = json.loads(Path(worker.folder, "panes.json").read_text())[worker.pane]
+                    worker.row(**dict({"source": runtime, "cursor_x": cursor["cursor_x"], "cursor_y": cursor["cursor_y"]}, **row))
+                    request = dict(self.request(runtime), **overrides)
+                    result = worker.execute(request, lambda: self.fail("refusal dispatched"))
+                    self.assertEqual((result["status"], result["reason"]), ("not_sent", reason))
+                    self.assertIsNone(worker.record(request["request_id"]))
+            for footer in {"antigravity": ("esc to cancel", "2 tasks", "/tasks"), "codex": ("esc to interrupt",),
+                           "opencode": ("■■■⬝⬝⬝⬝⬝ esc interrupt", "■■■⬝⬝⬝⬝⬝ esc again to interrupt", "esc to interrupt", "esc to cancel")}[runtime]:
+                self.screen(runtime, footer=footer)
+                self.assertEqual(worker.execute(self.request(runtime))["reason"], "unsent_draft_or_not_idle")
+        self.assertFalse(any("respawn-pane" in call for call in worker.tmux_calls()))
+
+    def test_codex_01571_two_line_footer_is_idle_and_delivers(self):
+        status = "  GPT-6-Astra high · ~/Custom-Coding/holy-ghostty · Claim and build mn-f4b3a7"
+        for hint in ("  ? for shortcuts", "  ? for shortcuts  95% context left", "  95% context left",
+                     "  ← for agents · ? for shortcuts   ⚠ 2 warnings · f2 to view",
+                     "  ? for shortcuts   ⚠ 1 warning · f2 to view",
+                     "  ← for agents · ? for shortcuts  95% context left"):
+            with self.subTest(hint=hint):
+                self.screen("codex", draft="Ask Codex to do anything", footer=status + "\n" + hint)
+                self.assertEqual(self.worker.execute(self.request("codex"))["status"], "submitted")
+
+    def test_codex_two_line_footer_does_not_admit_multiline_drafts(self):
+        footer = "  GPT-6-Astra high · ~/Custom-Coding/holy-ghostty · Claim and build mn-f4b3a7\n  ← for agents · ? for shortcuts   ⚠ 2 warnings · f2 to view"
+        for draft in ("Ask Codex to do anything\nunsent continuation", "\nunsent continuation",
+                      "Ask Codex to do anything\n  my draft · still unsent"):
+            with self.subTest(draft=draft):
+                self.screen("codex", draft=draft, footer=footer)
+                request = self.request("codex")
+                result = self.worker.execute(request, lambda: self.fail("draft dispatched"))
+                self.assertEqual((result["status"], result["reason"]), ("not_sent", "unsent_draft_or_not_idle"))
+                self.assertIsNone(self.worker.record(request["request_id"]))
+        # A blank separator alone does not admit an arbitrary two-line footer.
+        for invalid in ("  unsent continuation\n  ? for shortcuts", footer + "\nextra draft text",
+                        "  › my draft · still unsent\n  ? for shortcuts",
+                        "  > my draft · still unsent\n  ? for shortcuts"):
+            with self.subTest(footer=invalid):
+                self.screen("codex", draft="Ask Codex to do anything", footer=invalid)
+                self.assertEqual(self.worker.execute(self.request("codex"))["reason"], "unsent_draft_or_not_idle")
+        self.assertFalse(any("respawn-pane" in call for call in self.worker.tmux_calls()))
+
+    def test_placeholder_cursor_and_multiline_draft_guards(self):
+        for runtime, hint in (("antigravity", "Try something (shift+tab to cycle)"), ("codex", "Explain this codebase"),
+                              ("opencode", 'Ask anything… "Fix a TODO in the codebase"')):
+            self.screen(runtime, draft=hint)
+            self.assertEqual(self.worker.execute(self.request(runtime))["status"], "submitted")
+            self.screen(runtime, draft=hint, cursor="15")
+            self.assertEqual(self.worker.execute(self.request(runtime))["reason"], "unsent_draft_or_not_idle")
+            self.screen(runtime, draft=hint + "\nunsent continuation")
+            self.assertEqual(self.worker.execute(self.request(runtime))["reason"], "unsent_draft_or_not_idle")
+        self.screen("antigravity")
+        self.worker.row(source="gemini")
+        self.assertEqual(self.worker.execute(self.request("antigravity"))["status"], "submitted")
+
+    def test_opencode_reload_pins_the_exact_session(self):
+        worker, session = self.worker, "ses_d8613e73effe43hu5aPKhDjRe5"
+        self.screen("opencode")
+        pane = json.loads(Path(worker.folder, "panes.json").read_text())[worker.pane]
+        identity = {"@holy_harness_identity_v1": "v1|opencode|idle|%d|1-identity|%s|identity" % (now_ms(), session)}
+        worker.row(**dict({"source": "opencode", "cursor_x": pane["cursor_x"], "cursor_y": pane["cursor_y"]}, **identity))
+        # A `ses_` id carries no shared hex key: a sibling id, a prefix and a coord label are all strangers.
+        for other in ("ses_d8613e73effe43hu5aPKhDjRe6", "ses_d8613e73effe", "opencode-d8613e73effe", "session-d8613e73effe"):
+            result = worker.execute(dict(self.request("opencode"), expected_session=other))
+            self.assertEqual((result["status"], result["reason"]), ("not_sent", "harness_identity_mismatch"), other)
+        self.assertEqual(worker.execute(dict(self.request("opencode"), expected_session=session))["status"], "submitted")
+
+    def test_opencode_idle_screens(self):
+        idle = agent.notify_reload_prompt_idle
+        placeholder = 'Ask anything… "Fix a TODO in the codebase"'
+        home = dict(bar=18, footer="~/repo:main      shift+tab agents  ctrl+p commands", above=("",) * 30)
+        sidebar = "    Claude, GPT, Gemini etc"
+        for name, (screen, x, y) in {
+            "session": opencode_screen(),
+            "home": opencode_screen(placeholder, below=("",) * 25 + (" " * 100 + "2.5.1",), **home),
+            "ascii placeholder": opencode_screen('Ask anything... "Fix a TODO in the co', **home),
+            "plan agent with auto approval": opencode_screen(meta="Plan auto · Big Pickle OpenCode"),
+            "sidebar": opencode_screen(sidebar=sidebar),
+        }.items():
+            with self.subTest(accepted=name):
+                self.assertTrue(idle("opencode", screen, x, y))
+                # The same picture without the cursor in the composer is a dialog drawn over it.
+                for cursor in ((None, None), (x, None), (x + 24, y), (x, y - 8), (x, y + 1), (110, 29)):
+                    self.assertFalse(idle("opencode", screen, *cursor), cursor)
+
+    def test_opencode_refuses_everything_but_an_empty_focused_composer(self):
+        idle = agent.notify_reload_prompt_idle
+        screen, x, y = opencode_screen()
+        for name, refused in {
+            "draft": opencode_screen("my draft")[0],
+            "draft beside a sidebar": opencode_screen("my draft", sidebar="    Claude, GPT, Gemini etc")[0],
+            "draft that starts like the placeholder": opencode_screen("Ask anything about the build")[0],
+            "multiline draft": opencode_screen("", "second line")[0],
+            "blank newline draft": opencode_screen("", "")[0],
+            "slash menu": opencode_screen("/")[0],
+            "shell mode": opencode_screen(meta="Shell", footer="~/repo:main      esc exit shell mode")[0],
+            "model still loading": opencode_screen(meta="")[0],
+            "active turn": opencode_screen(footer="⬝⬝■■■■■■ esc interrupt    3.9K (2%)  ctrl+p commands")[0],
+            "no idle footer": opencode_screen(footer="~/repo:main  3.9K (2%)")[0],
+            "overlay below the footer": opencode_screen(below=("  Switch session",))[0],
+            "no bottom border": screen.replace("╹", " "),
+            "no composer": "     hello\n\n  ~/repo:main      3.9K (2%)  ctrl+p commands\n",
+            "permission prompt": "\n".join(("  ┃  △ Permission required", "  ┃", "  ┃  $ date", "  ┃", "  ┃",
+                                            "  ┃   Allow once   Always allow   Reject      ⇆ select  enter confirm", "  ┃")),
+            "empty": "",
+        }.items():
+            with self.subTest(refused=name):
+                self.assertFalse(idle("opencode", refused, x, y))
+
+    def test_respawn_failure_and_timeout_remain_unknown_and_never_resend(self):
+        worker = self.worker
+        for runtime in self.RUNTIMES:
+            self.screen(runtime)
+            Path(worker.folder, "respawn-exit").write_text("1")
+            request = self.request(runtime)
+            self.assertEqual(worker.execute(request)["status"], "unknown")
+            self.assertEqual(worker.record(request["request_id"])["state"], "interrupted")
+            self.assertEqual(worker.execute(dict(mode="receipt", request_id=request["request_id"]))["status"], "unknown")
+            calls = len(worker.tmux_calls())
+            self.assertEqual(worker.execute(request)["status"], "unknown")
+            self.assertEqual(len(worker.tmux_calls()), calls)
+            original = agent.notify_probe
+            def timeout(argv, *args):
+                if "respawn-pane" in argv:
+                    raise agent.NotifyError("verification_timed_out")
+                return original(argv, *args)
+            with mock.patch.object(agent, "notify_probe", side_effect=timeout):
+                request = self.request(runtime)
+                self.assertEqual(worker.execute(request)["status"], "unknown")
+                self.assertEqual(worker.record(request["request_id"])["state"], "interrupted")
+
+    def test_host_link_reload_uses_same_journal_and_reconciles_without_pane(self):
+        worker = self.worker
+        for runtime in self.RUNTIMES:
+            self.screen(runtime)
+            request = self.request(runtime)
+            operation = agent.Operation.__new__(agent.Operation)
+            operation.request = {"op": "session.notify", "args": dict(request, socket="holy-fixture")}
+            operation.deadline = time.monotonic() + 30
+            operation.dispatched = False
+            mutations = []
+            operation.collector = types.SimpleNamespace(tmux=worker.tmux, environment={},
+                children=types.SimpleNamespace(require_mutation=lambda scope: mutations.append(scope)))
+            operation.target_row = lambda: {"session_id": "$1"}
+            with mock.patch.dict(os.environ, {"HOME": worker.home}):
+                result = operation.session_notify()
+                self.assertEqual((result["status"], result["outcome"]), ("applied", "submitted"))
+                self.assertEqual(mutations, ["holy-fixture"])
+                self.assertTrue(operation.dispatched)
+                calls = len(worker.tmux_calls())
+                operation.target_row = lambda: self.fail("reconciliation consulted pane")
+                self.assertEqual(operation.session_notify(reconcile=True)["outcome"], "submitted")
+                self.assertEqual(len(worker.tmux_calls()), calls)
+
+    def test_reload_request_requires_bounded_bootstrap_and_absolute_directory(self):
+        for runtime in self.RUNTIMES:
+            request = self.request(runtime)
+            for invalid in ({k: v for k, v in request.items() if k != "working_directory"},
+                            {k: v for k, v in request.items() if k != "bootstrap_command"},
+                            dict(request, working_directory="relative"), dict(request, bootstrap_command=""),
+                            dict(request, bootstrap_command="x" * 32769), dict(request, bootstrap_command="x\0y")):
+                with self.assertRaises(agent.NotifyError):
+                    agent.notify_request(invalid)
+            args = dict(request, socket="holy-fixture", server_epoch="0" * 64, session_id="$1", created="1700000000", uid=str(os.getuid()))
+            agent.Operation.validate(dict(op="session.notify", args=args, budget_ms=5000,
+                                          operation_id=str(uuid.uuid4()), operation_order="1"))
+
+
 class CoordWakeOperationTests(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.mkdtemp(prefix="holy-coord-wake-")
@@ -643,7 +898,7 @@ class CoordWakeOperationTests(unittest.TestCase):
         stub.chmod(0o755)
 
     def environment(self, **extra):
-        clean = {key: value for key, value in os.environ.items() if not key.startswith(("MANNA_", "AGENT_DO_", "CLAUDE", "CODEX_", "TMUX"))}
+        clean = {key: value for key, value in os.environ.items() if not key.startswith(("MANNA_", "AGENT_DO_", "CLAUDE", "CODEX_", "OPENCODE_", "TMUX"))}
         return dict(clean, PATH=self.bin + ":" + clean.get("PATH", ""), HOME=self.home, **extra)
 
     def test_every_verb_runs_in_the_pinned_root_as_the_consumer_identity(self):
@@ -692,9 +947,9 @@ class CoordWakeOperationTests(unittest.TestCase):
         # its manna pins, its coord identity. None of it may reach the consumer's coord call.
         leaked = {"TMUX_PANE": "%185", "TMUX": "/tmp/tmux-501/default,1,0", "CLAUDE_SESSION_ID": "leaked-session",
                   "CLAUDE_CODE_SESSION_ID": "leaked-session", "CLAUDE_THREAD_ID": "leaked-thread", "CLAUDE_AGENT_ID": "leaked-agent",
-                  "CLAUDECODE": "1", "CODEX_THREAD_ID": "leaked-codex", "MANNA_SESSION_ID": "claude-leaked", "MANNA_SESSION_TOKEN": "secret",
+                  "CLAUDECODE": "1", "CODEX_THREAD_ID": "leaked-codex", "OPENCODE_SESSION_ID": "leaked-opencode", "OPENCODE": "1", "OPENCODE_CLIENT": "leaked", "MANNA_SESSION_ID": "claude-leaked", "MANNA_SESSION_TOKEN": "secret",
                   "MANNA_OPERATOR": "1", "AGENT_DO_COORD_SESSION": "leaked-session", "AGENT_DO_COORD_PID": "1", "AGENT_DO_COORD_PID_START": "never",
-                  "AGENT_DO_COORD_RUNTIME": "claude", "AGENT_DO_COORD_MODEL": "leaked-model"}
+                  "AGENT_DO_COORD_RUNTIME": "claude", "AGENT_DO_COORD_MODEL": "leaked-model", "AGENT_DO_COORD_WAKE_RUNTIMES": "leaked"}
         self.assertEqual(set(leaked), set(agent.Operation.COORD_CONSUMER_STRIP))
         helper = AgentProcess(environment=self.environment(**leaked))
         try:
@@ -704,7 +959,8 @@ class CoordWakeOperationTests(unittest.TestCase):
             self.assertEqual(seen["AGENT_DO_COORD_PID"], result["helper_pid"])
             self.assertNotEqual(seen["AGENT_DO_COORD_PID_START"], "never")
             self.assertEqual(seen["AGENT_DO_COORD_RUNTIME"], "other")
-            for name in set(leaked) - {"AGENT_DO_COORD_SESSION", "AGENT_DO_COORD_PID", "AGENT_DO_COORD_PID_START", "AGENT_DO_COORD_RUNTIME"}:
+            self.assertEqual(seen["AGENT_DO_COORD_WAKE_RUNTIMES"], "claude,antigravity,codex,opencode")
+            for name in set(leaked) - {"AGENT_DO_COORD_SESSION", "AGENT_DO_COORD_PID", "AGENT_DO_COORD_PID_START", "AGENT_DO_COORD_RUNTIME", "AGENT_DO_COORD_WAKE_RUNTIMES"}:
                 self.assertNotIn(name, seen, name)
         finally:
             helper.close()
@@ -725,7 +981,7 @@ class RealCoordWakeTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", self.board], check=True)
 
     def helper(self, **leaked):
-        clean = {key: value for key, value in os.environ.items() if not key.startswith(("MANNA_", "AGENT_DO_", "CLAUDE", "CODEX_", "TMUX"))}
+        clean = {key: value for key, value in os.environ.items() if not key.startswith(("MANNA_", "AGENT_DO_", "CLAUDE", "CODEX_", "OPENCODE_", "TMUX"))}
         return AgentProcess(environment=dict(clean, PATH=self.bin + ":" + clean.get("PATH", ""), HOME=self.home,
                                              AGENT_DO_HOME=os.path.join(self.home, "agent-do"), AGENT_DO_TELEMETRY_SUPPRESS="1",
                                              AGENT_DO_HOOK_AI="off", **leaked))
@@ -747,8 +1003,8 @@ class RealCoordWakeTests(unittest.TestCase):
             # What the first build pinned: one name per host. Coord keeps twelve characters, and
             # these two differ only after them. This is the collision, read from the real CLI.
             legacy = [self.listed(helper, number, name)["consumer"]["agent_id"]
-                      for number, name in ((4, "holy:eriks-mac-studio.local"), (5, "holy:eriks-macbook-pro-1.local"))]
-            self.assertEqual(legacy, ["session-holyeriksmac", "session-holyeriksmac"])
+                      for number, name in ((4, "holy:alpha-mac-studio.local"), (5, "holy:alpha-macbook-pro-1.local"))]
+            self.assertEqual(legacy, ["session-holyalphamac", "session-holyalphamac"])
         finally:
             helper.close()
 
@@ -767,6 +1023,130 @@ class RealCoordWakeTests(unittest.TestCase):
         self.assertEqual(record["runtime"], "other")
         self.assertIsNone(record.get("pane"), "no pane: a consumer must never tombstone or stand in for a pane's worker")
         self.assertIsNone(record.get("manna"), "no claim proof: a consumer must never resolve as an item's recipient")
+
+
+class WrapperProcessSnapshotTests(unittest.TestCase):
+    def check(self, snapshot, returncode=0):
+        deadline = time.monotonic() + 5
+        with mock.patch.object(agent, "notify_probe", return_value=types.SimpleNamespace(
+                returncode=returncode, stdout=snapshot)) as probe:
+            result = agent.notify_harness_foreground_under_wrapper(30, 10, deadline)
+        probe.assert_called_once_with(["ps", "-ax", "-o", "pid=,ppid=,state=,comm="], deadline)
+        return result
+
+    def test_only_a_complete_active_chain_is_admitted(self):
+        chain = "10 1 S /bin/sh\n20 10 S /bin/sh\n30 20 S harness\n"
+        self.assertTrue(self.check(chain))
+        for snapshot in ("", chain.replace("30 20 S harness\n", ""),
+                         chain.replace("20 10 S /bin/sh\n", ""),
+                         chain.replace("20 10", "20 99"), chain.replace("20 10", "20 30"),
+                         chain + "unparseable\n", chain + "30 20 S harness\n"):
+            with self.subTest(snapshot=snapshot):
+                self.assertFalse(self.check(snapshot))
+        self.assertFalse(self.check(chain, returncode=1))
+        for pid, parent in ((10, 1), (20, 10), (30, 20)):
+            for state in ("T", "T+", "Z", "Z+"):
+                with self.subTest(pid=pid, state=state):
+                    self.assertFalse(self.check(chain.replace("%d %d S" % (pid, parent), "%d %d %s" % (pid, parent, state))))
+
+    def test_live_shell_descendants_are_refused_at_any_depth(self):
+        chain = "10 1 S /bin/sh\n30 10 S harness\n40 30 S worker\n"
+        for shell in agent.NOTIFY_SHELLS:
+            for command in (shell, "-" + shell.upper(), "/bin/" + shell, "/bin/-" + shell):
+                for state in ("S", "R", "T"):
+                    with self.subTest(command=command, state=state):
+                        self.assertFalse(self.check(chain + "50 40 %s %s\n" % (state, command)))
+        self.assertTrue(self.check(chain + "50 40 Z /bin/sh\n60 1 S /bin/bash\n"))
+        self.assertTrue(self.check(chain + "50 40 S /opt/a path/worker\n"))
+
+    def test_the_shell_itself_is_never_admitted(self):
+        with mock.patch.object(agent, "notify_probe") as probe:
+            self.assertFalse(agent.notify_harness_foreground_under_wrapper(10, 10, time.monotonic() + 5))
+        probe.assert_not_called()
+
+
+class WrapperDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.worker = Worker(wrapper=True)
+        self.addCleanup(self.worker.close)
+        self.assertNotEqual(self.worker.pid, self.worker.process.pid)
+        self.assertTrue(agent.notify_process_in_pane(self.worker.pid, self.worker.process.pid, time.monotonic() + 5))
+
+    def request(self, runtime="claude", shell="sh", **row):
+        worker = self.worker
+        extra, (opencode, x, y) = {}, opencode_screen()
+        if runtime == "opencode":
+            row = dict({"cursor_x": str(x), "cursor_y": str(y)}, **row)
+        worker.row(source=runtime, pane_pid=str(worker.process.pid), pane_current_command=shell, **row)
+        if runtime in agent.NOTIFY_RELOAD_RUNTIMES:
+            screen = {"antigravity": "────────────────────\n> \n────────────────────\n", "codex": "Done.\n\n› \n", "opencode": opencode}[runtime]
+            Path(worker.folder, "screen.txt").write_text(screen)
+            extra = dict(working_directory=worker.folder, bootstrap_command="exec fixture-runtime 'resume prompt'")
+        return worker.request(runtime=runtime, **extra)
+
+    def assert_refused(self, request, reason="harness_not_in_foreground"):
+        worker = self.worker
+        result = worker.execute(request, lambda: self.fail("refusal dispatched"))
+        self.assertEqual((result["status"], result["reason"]), ("not_sent", reason))
+        self.assertIsNone(worker.record(request["request_id"]))
+        self.assertEqual(worker.frames(), [])
+        self.assertFalse(any("respawn-pane" in call for call in worker.tmux_calls()))
+
+    def test_active_wrapper_delivers_to_the_owned_inbox(self):
+        for count, shell in enumerate(("sh", "bash"), 1):
+            with self.subTest(shell=shell):
+                request = self.request(shell=shell)
+                self.assertEqual(self.worker.execute(request)["status"], "submitted")
+                self.assertEqual(len(self.worker.settle(count)), count)
+                self.assertEqual(self.worker.record(request["request_id"])["state"], "written")
+
+    def test_active_wrapper_reloads_every_idle_runtime(self):
+        for runtime in agent.NOTIFY_RELOAD_RUNTIMES:
+            for shell in ("sh", "bash"):
+                with self.subTest(runtime=runtime, shell=shell):
+                    request = self.request(runtime, shell)
+                    self.assertEqual(self.worker.execute(request)["status"], "submitted")
+                    record = self.worker.record(request["request_id"])
+                    self.assertEqual((record["delivery"], record["state"], record["detail"]),
+                                     ("reload", "written", "pane_respawned"))
+                    self.assertIn(["respawn-pane", "-k", "-t", "%5", "-c", self.worker.folder,
+                                   request["bootstrap_command"]], self.worker.tmux_calls())
+
+    def test_stopped_harness_and_wrapper_are_refused_before_dispatch(self):
+        import signal
+        for pid in (self.worker.pid, self.worker.process.pid):
+            with self.subTest(stopped_pid=pid):
+                os.kill(pid, signal.SIGSTOP)
+                try:
+                    wait_for(lambda: agent.notify_ps(pid, "state", time.monotonic() + 5).startswith("T"), "stopped fixture")
+                    for runtime in ("claude", *agent.NOTIFY_RELOAD_RUNTIMES):
+                        for shell in ("sh", "bash"):
+                            self.assert_refused(self.request(runtime, shell))
+                finally:
+                    os.kill(pid, signal.SIGCONT)
+
+    def test_live_shell_beneath_harness_is_refused_before_dispatch(self):
+        worker = Worker(wrapper=True, extra_args=("--shell-child",))
+        self.addCleanup(worker.close)
+        self.worker = worker
+        shell_pid = int(Path(worker.log + ".shell").read_text())
+        self.assertTrue(agent.notify_process_in_pane(shell_pid, worker.pid, time.monotonic() + 5))
+        self.assertEqual(os.path.basename(agent.notify_ps(shell_pid, "comm", time.monotonic() + 5)), "sh")
+        for runtime in ("claude", *agent.NOTIFY_RELOAD_RUNTIMES):
+            for shell in ("sh", "bash"):
+                self.assert_refused(self.request(runtime, shell))
+
+    def test_wrapper_admission_keeps_remaining_readiness_gates(self):
+        for runtime in ("claude", *agent.NOTIFY_RELOAD_RUNTIMES):
+            self.assert_refused(self.request(runtime, shell=""))
+            self.assert_refused(self.request(runtime, lifecycle="working"), "lifecycle_working")
+            self.assert_refused(self.request(runtime, **{"@holy_harness_identity_v1": ""}), "harness_identity_unpublished")
+        for runtime in agent.NOTIFY_RELOAD_RUNTIMES:
+            request = self.request(runtime)
+            Path(self.worker.folder, "screen.txt").write_text("draft in progress")
+            self.assert_refused(request, "unsent_draft_or_not_idle")
+        os.rename(self.worker.sockets, self.worker.sockets + "-unavailable")
+        self.assert_refused(self.request(), "inbox_socket_missing")
 
 
 if __name__ == "__main__":

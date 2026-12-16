@@ -22,6 +22,32 @@ private let holyTmuxAvailableForExactTargetTests: Bool = {
 /// existing `lane-2` (receipt: lane mn-e6e3d0, tmux 3.7c). Every target the
 /// builder emits for a session name must be the exact form.
 struct HolyTmuxCommandBuilderTests {
+    @MainActor
+    @Test(arguments: [nil, "", "  ", "default", "holy", " holy "] as [String?], [true, false])
+    func testSurfacesRefuseProductionSockets(socket: String?, createIfMissing: Bool) throws {
+        var spec = Self.spec(createIfMissing: createIfMissing, ssh: false)
+        spec.tmux?.socketName = socket
+        spec.initialInput = "must not be delivered"
+        let config = HolyTmuxCommandBuilder.surfaceConfiguration(for: spec, isTesting: true)
+        #expect(config.command == "printf '%s\\n' 'Test surface refused: production tmux socket is forbidden under XCTest.' >&2; exit 1")
+        #expect(config.initialInput == nil)
+        #expect(!Self.allCommands(in: try #require(config.command)).contains(where: Self.isTmux))
+    }
+
+    @MainActor
+    @Test func testSurfacesAllowPrivateSocketsAndNonTmuxCommands() throws {
+        let spec = Self.spec(socketName: "holy-test-\(UUID())", createIfMissing: true, ssh: false)
+        let config = HolyTmuxCommandBuilder.surfaceConfiguration(for: spec, isTesting: true)
+        #expect(Self.allCommands(in: try #require(config.command)).contains(where: Self.isTmux))
+        var sleeping = spec
+        sleeping.tmux = nil
+        sleeping.command = "/bin/sleep 60"
+        sleeping.initialInput = "test input"
+        let isolated = HolyTmuxCommandBuilder.surfaceConfiguration(for: sleeping, isTesting: true)
+        #expect(isolated.command == sleeping.command)
+        #expect(isolated.initialInput == sleeping.initialInput)
+    }
+
     /// `lane` is a prefix of `lane-2`, the collision the bare form falls into.
     private static let sessionName = "lane"
     private static let sessionTarget = "=lane"
@@ -41,7 +67,7 @@ struct HolyTmuxCommandBuilderTests {
         spec.workingDirectory = "/tmp/lane"
         spec.tmux = .init(socketName: socketName, sessionName: sessionName, createIfMissing: createIfMissing)
         if ssh {
-            spec.transport = .init(kind: .ssh, hostLabel: "Mac", sshDestination: "erik@mac")
+            spec.transport = .init(kind: .ssh, hostLabel: "Mac", sshDestination: "operator@mac")
         }
         return spec
     }
@@ -120,20 +146,24 @@ struct HolyTmuxCommandBuilderTests {
 
     @MainActor
     @Test func remoteLaunchRefusesCreationAndOnlyAttachesAfterIdentityIsBound() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("htb-" + UUID().uuidString.prefix(8))
+        let pool = HolySSHPanePool(directory: directory) { _, _, _ in [:] }
+        defer { pool.drain() }
         var spec = Self.spec(createIfMissing: true, ssh: true)
-        let pending = try #require(HolyTmuxCommandBuilder.command(for: spec))
+        let pending = try #require(HolyTmuxCommandBuilder.command(for: spec, panePool: pool))
         #expect(pending.contains("identity must be prepared"))
         #expect(!pending.contains("new-session"))
         spec.tmux?.createIfMissing = false
         spec.tmux?.observedIdentity = .init(socket: "mn-8905ec", serverEpoch: String(repeating: "a", count: 64),
                                           sessionID: "$42", created: "10")
-        let attached = try #require(HolyTmuxCommandBuilder.command(for: spec))
+        let attached = try #require(HolyTmuxCommandBuilder.command(for: spec, panePool: pool))
+        #expect(!attached.hasPrefix("exec "))
         #expect(attached.contains("Pane-only OpenSSH owner"))
         #expect(!attached.contains("new-session"))
         #expect(!attached.contains("@holy_agent_state_owner_v1"))
         #expect(!attached.contains("journal_main()"))
         spec.tmux?.pendingCreateID = UUID()
-        #expect(try #require(HolyTmuxCommandBuilder.command(for: spec)).contains("identity must be prepared"))
+        #expect(try #require(HolyTmuxCommandBuilder.command(for: spec, panePool: pool)).contains("identity must be prepared"))
     }
 
     @Test func detachedCreateEmitsOnlyExactTargets() throws {
@@ -190,6 +220,57 @@ struct HolyTmuxCommandBuilderTests {
         let targets = Self.targets(in: Self.allCommands(in: script))
         #expect(!targets.isEmpty)
         #expect(targets.allSatisfy { $0.target == Self.paneTarget }, "\(targets)")
+    }
+
+    @Test func managedServerJobIsAnOnDemandInteractiveLaunchdJob() throws {
+        let config = "/tmp/Holy Ghostty/managed-tmux.conf"
+        let data = try HolyManagedTmuxServer.propertyList(configPath: config)
+        #expect(String(bytes: data, encoding: .utf8)?.hasPrefix("<?xml") == true)
+        let job = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        #expect(job["Label"] as? String == "org.holyghostty.tmux")
+        #expect(job["RunAtLoad"] as? Bool == false)
+        #expect(job["KeepAlive"] as? Bool == false)
+        #expect(job["ProcessType"] as? String == "Interactive")
+        #expect(job["SoftResourceLimits"] as? [String: Int] == ["NumberOfFiles": 65_536])
+        #expect(job["ProgramArguments"] as? [String] == [
+            "/bin/zsh", "-lc",
+            "unset TMUX TMUX_PANE TMUX_TMPDIR; ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true; exec tmux -L holy -f \"$1\" -D",
+            "holy-tmux-server", config,
+        ])
+    }
+
+    /// The probe guards the whole launchd block, so an answering server is
+    /// never bootstrapped, kicked or replaced.
+    @Test func managedCreateProbesTheServerBeforeLaunchd() throws {
+        let script = try #require(HolyTmuxCommandBuilder.detachedCreateCommand(
+            for: Self.spec(socketName: "holy", createIfMissing: true, ssh: false), isTesting: false
+        )?.arguments.last)
+        var rest = script[...]
+        for step in [
+            "'has-session' '-t' '=lane' 2>/dev/null || { ",
+            "'display-message' '-p' '#{pid}' >/dev/null 2>&1 || { ",
+            "launchctl bootstrap \"$holy_domain\" ",
+            "org.holyghostty.tmux.plist'",
+            "launchctl kickstart \"$holy_domain/org.holyghostty.tmux\"",
+            "'display-message' '-p' '#{pid}' >/dev/null 2>&1 && break",
+            "'new-session' '-d' '-s' 'lane'",
+            "'set-option' '-s' 'exit-empty' 'on'",
+        ] {
+            let match = try #require(rest.range(of: step), "missing or out of order: \(step)")
+            rest = rest[match.upperBound...]
+        }
+        #expect(!script.contains("kickstart -k"))
+        #expect(!script.contains("bootout"))
+    }
+
+    @Test(arguments: [("holy", true), ("mn-8905ec", false), ("mn-8905ec", true)])
+    func launchdIsUntouchedByTestsAndOtherSockets(socketName: String, isTesting: Bool) throws {
+        let script = try #require(HolyTmuxCommandBuilder.detachedCreateCommand(
+            for: Self.spec(socketName: socketName, createIfMissing: true, ssh: false), isTesting: isTesting
+        )?.arguments.last)
+        #expect(script.contains("'new-session'"))
+        #expect(!script.contains("launchctl"))
+        #expect(!script.contains("exit-empty"))
     }
 
     /// Live receipt on a throwaway socket (never `holy`): with only `lane-2`
@@ -252,7 +333,9 @@ struct HolyTmuxCommandBuilderTests {
             Self.isTmux($0) && $0.contains("has-session")
         })
         let hasSession = Array(hasSessionCommand.drop { $0 != "tmux" })
-        #expect(hasSession == ["tmux", "-L", socket, "has-session", "-t", Self.sessionTarget])
+        let support = try #require(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+        let configPath = support.appendingPathComponent("Holy Ghostty/managed-tmux.conf").path
+        #expect(hasSession == ["tmux", "-L", socket, "-f", configPath, "has-session", "-t", Self.sessionTarget])
 
         // Control: the fixture reproduces the hazard the fix removes.
         #expect(tmux(["has-session", "-t", Self.sessionName]).status == 0,

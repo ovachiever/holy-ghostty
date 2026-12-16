@@ -79,10 +79,34 @@ actor HolyRemoteAgentStateBridgeService {
         try await perform(.remove, on: host)
     }
 
+    func install(runtime: String, on host: HolyRemoteHostRecord) async throws -> HolyRemoteAgentStateBridgeResult {
+        try await perform(.install, on: host, runtime: runtime)
+    }
+
+    func remove(runtime: String, from host: HolyRemoteHostRecord) async throws -> HolyRemoteAgentStateBridgeResult {
+        try await perform(.remove, on: host, runtime: runtime)
+    }
+
+    func readiness(on host: HolyRemoteHostRecord, directory: String?) async throws -> Data {
+        try await performData(.inspect, on: host, readiness: true, directory: directory)
+    }
+
     private func perform(
         _ action: Action,
-        on host: HolyRemoteHostRecord
+        on host: HolyRemoteHostRecord,
+        runtime: String? = nil
     ) async throws -> HolyRemoteAgentStateBridgeResult {
+        let data = try await performData(action, on: host, runtime: runtime)
+        return try Self.decodeTransactionResult(.completed(stdout: data, stderr: Data(), exitCode: 0, overflowed: false))
+    }
+
+    private func performData(
+        _ action: Action,
+        on host: HolyRemoteHostRecord,
+        runtime: String? = nil,
+        readiness: Bool = false,
+        directory: String? = nil
+    ) async throws -> Data {
         let destination = try Self.validatedDestination(host.normalized().sshDestination)
         let identity = try await HolyHostLinkHostsAdapter.routes.perform(route: destination, operation: .init(
             kind: .bridgeHome, arguments: [:], budgetMilliseconds: Int(Self.probeTimeout * 1000)))
@@ -91,8 +115,10 @@ actor HolyRemoteAgentStateBridgeService {
         let helperURL = URL(fileURLWithPath: home, isDirectory: true)
             .appendingPathComponent(".local/share/holy-ghostty", isDirectory: true)
             .appendingPathComponent("agent-state-hook.sh")
-        let manifest = try HolyAgentStateBridge.remoteInstallationManifest(helperURL: helperURL)
-        let request = try Self.requestData(action: action, expectedHome: home, manifest: manifest)
+        let manifest = try HolyAgentStateBridge.remoteInstallationManifest(helperURL: helperURL, runtime: runtime)
+        let request = try Self.requestData(action: action, expectedHome: home, manifest: manifest,
+                                          readiness: readiness, directory: directory,
+                                          readinessSocket: host.normalized().tmuxSocketName ?? "default")
         guard request.count <= Self.maximumRequestBytes else { throw HolyRemoteAgentStateBridgeServiceError.outputTooLarge }
         let kind: HolyHostLinkOperation.Kind = switch action {
         case .inspect: .bridgeProbe
@@ -112,7 +138,7 @@ actor HolyRemoteAgentStateBridgeService {
             result = try await HolyHostLinkHostsAdapter.routes.perform(route: destination, operation: operation)
         }
         guard let code = Int32(try result.require("exit_code")) else { throw HolyRemoteAgentStateBridgeServiceError.malformedResponse }
-        return try Self.decodeTransactionResult(.completed(stdout: Data(try result.require("stdout").utf8),
+        return try Self.completedStdout(from: .completed(stdout: Data(try result.require("stdout").utf8),
             stderr: Data(try result.require("stderr").utf8), exitCode: code, overflowed: false))
     }
 
@@ -173,10 +199,13 @@ actor HolyRemoteAgentStateBridgeService {
         }
     }
 
-    private static func requestData(
+    static func requestData(
         action: Action,
         expectedHome: String,
-        manifest: Data
+        manifest: Data,
+        readiness: Bool = false,
+        directory: String? = nil,
+        readinessSocket: String = "holy"
     ) throws -> Data {
         guard let manifestObject = try JSONSerialization.jsonObject(with: manifest) as? [String: Any] else {
             throw HolyRemoteAgentStateBridgeServiceError.malformedResponse
@@ -186,6 +215,9 @@ actor HolyRemoteAgentStateBridgeService {
                 "action": action.rawValue,
                 "expectedHome": expectedHome,
                 "manifest": manifestObject,
+                "readiness": readiness,
+                "readinessSocket": readinessSocket,
+                "directory": directory ?? expectedHome,
             ],
             options: [.sortedKeys]
         )
@@ -381,7 +413,8 @@ extension HolyRemoteAgentStateBridgeService {
     static func runTransactionForTesting(
         action: Action,
         home: URL,
-        failAt: Int? = nil
+        failAt: Int? = nil,
+        runtime: String? = nil
     ) async throws -> (result: HolyRemoteAgentStateBridgeResult, stdout: Data) {
         guard let resolvedPointer = Darwin.realpath(home.path, nil) else {
             throw HolyRemoteAgentStateBridgeServiceError.invalidRemoteHome
@@ -391,7 +424,7 @@ extension HolyRemoteAgentStateBridgeService {
         let helperURL = resolvedHome
             .appendingPathComponent(".local/share/holy-ghostty", isDirectory: true)
             .appendingPathComponent("agent-state-hook.sh")
-        let manifest = try HolyAgentStateBridge.remoteInstallationManifest(helperURL: helperURL)
+        let manifest = try HolyAgentStateBridge.remoteInstallationManifest(helperURL: helperURL, runtime: runtime)
         let original = try requestData(action: action, expectedHome: resolvedHome.path, manifest: manifest)
         guard var object = try JSONSerialization.jsonObject(with: original) as? [String: Any] else {
             throw HolyRemoteAgentStateBridgeServiceError.malformedResponse
@@ -402,6 +435,10 @@ extension HolyRemoteAgentStateBridgeService {
         let request = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         var environment = ProcessInfo.processInfo.environment
         environment["HOME"] = resolvedHome.path
+        // Each fixture owns its configuration roots, independently of the test host.
+        for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR"] {
+            environment.removeValue(forKey: key)
+        }
         if let failAt {
             environment["HOLY_AGENT_STATE_TEST_FAIL_AT"] = String(failAt)
         } else {
