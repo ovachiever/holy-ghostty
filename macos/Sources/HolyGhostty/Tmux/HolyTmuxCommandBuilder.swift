@@ -72,7 +72,7 @@ enum HolyTmuxCommandBuilder {
 
     /// Create-only variant for the crash-restore engine: identical tmux
     /// create/metadata/ownership script, no attach, no surface. Deliberately
-    /// never realizes the spec — restore must target the exact persisted
+    /// never realizes the spec: restore must target the exact persisted
     /// identity, not a synthesized one. Local transport only (restore v1).
     static func detachedCreateCommand(
         for launchSpec: HolySessionLaunchSpec,
@@ -196,7 +196,8 @@ enum HolyTmuxCommandBuilder {
                 for: launchSpec, tmuxPrefix: tmuxPrefix, target: paneTarget
             )
             let ensureSessionCommand = "\(shellCommand(hasSessionArguments)) 2>/dev/null || { "
-                + ensureServerCommand + createCommands.joined(separator: " && ") + "; }"
+                + ensureServerCommand + "ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true; "
+                + createCommands.joined(separator: " && ") + "; }"
 
             if metadataCommands.isEmpty {
                 lines.append(ensureSessionCommand)
@@ -353,8 +354,8 @@ enum HolyTmuxCommandBuilder {
             // Earlier builds centred the usage segment through a custom
             // status-format[0]; the segment rides status-right now, so heal
             // any server still carrying the override. Unset the whole array:
-            // unsetting only index 0 of an array option deletes the index —
-            // a blank first status line — instead of restoring the default.
+            // unsetting only index 0 of an array option deletes the index,
+            // a blank first status line: instead of restoring the default.
             ["set-option", "-gqu", "status-format"],
             ["set-window-option", "-gq", "aggressive-resize", "on"],
         ]

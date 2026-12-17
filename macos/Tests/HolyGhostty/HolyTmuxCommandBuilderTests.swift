@@ -260,6 +260,7 @@ struct HolyTmuxCommandBuilderTests {
             "org.holyghostty.tmux.plist'",
             "launchctl kickstart \"$holy_domain/org.holyghostty.tmux\"",
             "'display-message' '-p' '#{pid}' >/dev/null 2>&1 && break",
+            "ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true; ",
             "'new-session' '-d' '-s' 'lane'",
             "'set-option' '-s' 'exit-empty' 'on'",
         ] {
@@ -275,7 +276,9 @@ struct HolyTmuxCommandBuilderTests {
         let script = try #require(HolyTmuxCommandBuilder.detachedCreateCommand(
             for: Self.spec(socketName: socketName, createIfMissing: true, ssh: false), isTesting: isTesting
         )?.arguments.last)
-        #expect(script.contains("'new-session'"))
+        let guardRange = try #require(script.range(of: "ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true; "))
+        let createRange = try #require(script.range(of: "'new-session'"))
+        #expect(guardRange.upperBound <= createRange.lowerBound)
         #expect(!script.contains("launchctl"))
         #expect(!script.contains("exit-empty"))
     }

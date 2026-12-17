@@ -34,6 +34,105 @@ extension HolyHostLinkProcessTests {
         #expect(!HolyRepairBackoff.canRetry(CancellationError()))
     }
 
+    @Test func incompleteMutationTargetRetriesButChangedIdentityStops() async throws {
+        let fixture = try MonitoringSSHFixture()
+        let launch = try fixture.launch()
+        let registry = HolyHostLinkRegistry(launch: { _ in launch })
+        let adapter = HolyHostLinkOperationsAdapter(databaseURL: fixture.folder.appendingPathComponent("target.sqlite3"),
+            registry: registry, hosts: .init(registry: registry))
+        do {
+            let before = try await fixture.read(registry, owner: "target", journal: false)
+            let identity = try #require(HolyHostLinkEvidence(route: fixture.route, observation: before).completePanes.first?.identity)
+            let missing = "missing-" + UUID().uuidString
+            do {
+                _ = try await adapter.target(route: fixture.route,
+                    tmux: .init(socketName: missing, sessionName: "preserved", createIfMissing: false, observedIdentity: identity))
+                Issue.record("An incomplete census must refuse mutation")
+            } catch let failure as HolyHostLinkFailure {
+                #expect(failure.code == "observation_incomplete")
+                #expect(failure.stage == "transport")
+                #expect(HolyRepairBackoff.canRetry(failure))
+            }
+            _ = try fixture.tmux(["rename-session", "-t", "preserved", "original"])
+            _ = try fixture.tmux(["new-session", "-d", "-s", "preserved", "sleep 600"])
+            _ = try fixture.tmux(["kill-session", "-t", "original"])
+            do {
+                _ = try await adapter.target(route: fixture.route,
+                    tmux: .init(socketName: fixture.socket, sessionName: "preserved", createIfMissing: false, observedIdentity: identity),
+                    minimumInterval: 0)
+                Issue.record("A reused session name must refuse mutation")
+            } catch let failure as HolyHostLinkFailure {
+                #expect(failure.code == "identity_changed")
+                #expect(failure.stage == "precondition")
+                #expect(!HolyRepairBackoff.canRetry(failure))
+            }
+        } catch {
+            await registry.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        await registry.remove(route: fixture.route)
+        try await fixture.close()
+    }
+
+    @Test func staleViewerDetachIntentRecoversOnlyForTheStillPresentTarget() async throws {
+        let fixture = try MonitoringSSHFixture()
+        let launch = try fixture.launch()
+        let registry = HolyHostLinkRegistry(launch: { _ in launch })
+        let databaseURL = fixture.folder.appendingPathComponent("detach.sqlite3")
+        let database = try HolyDatabase.openDurableWriter(at: databaseURL)
+        defer { database.close() }
+        try database.execute("CREATE TABLE app_state(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        let adapter = HolyHostLinkOperationsAdapter(databaseURL: databaseURL, registry: registry, hosts: .init(registry: registry))
+        do {
+            let before = try await fixture.read(registry, owner: "detach", journal: false)
+            let identity = try #require(HolyHostLinkEvidence(route: fixture.route, observation: before).completePanes.first?.identity)
+            let spec = HolySessionTmuxSpec(socketName: fixture.socket, sessionName: "preserved", createIfMissing: false,
+                                          observedIdentity: identity)
+            let viewerID = UUID(), key = "host_link_viewer_" + viewerID.uuidString
+            var arguments = try await adapter.target(route: fixture.route, tmux: spec)
+            arguments["server_epoch"] = String(repeating: "0", count: 64)
+            arguments["viewer_id"] = viewerID.uuidString
+            let stale = HolyHostLinkMutationIntent(id: UUID(), order: 1, route: fixture.route, kind: .viewerDetach,
+                                                  arguments: arguments, state: .unknown)
+            let saved = try #require(String(data: JSONEncoder().encode(stale), encoding: .utf8))
+            try database.execute("INSERT INTO app_state VALUES (?, ?, ?)", bindings: [.text(key), .text(saved), .text("fixture")])
+            try database.execute("INSERT INTO app_state VALUES ('unrelated', '{}', 'fixture')")
+            var incomplete = spec
+            incomplete.socketName = "missing-" + UUID().uuidString
+            do {
+                try await adapter.detachViewer(route: fixture.route, tmux: incomplete, viewerID: viewerID, budgetMilliseconds: 5000)
+                Issue.record("An incomplete observation must not discard an unresolved intent")
+            } catch let failure as HolyHostLinkFailure {
+                #expect(failure.code == "observation_incomplete")
+            }
+            var preservedKeys = 0
+            try database.query("SELECT key FROM app_state") { _ in preservedKeys += 1 }
+            #expect(preservedKeys == 2)
+            try await adapter.detachViewer(route: fixture.route, tmux: spec, viewerID: viewerID, budgetMilliseconds: 5000)
+            #expect(try fixture.tmux(["display-message", "-p", "-t", "preserved", "#{session_id}"]) == identity.sessionID)
+            // A genuinely ended incarnation stays refused, but its poisoned
+            // durable intent is removed and other app state is untouched.
+            _ = try fixture.tmux(["new-session", "-d", "-s", "survivor", "sleep 600"])
+            _ = try fixture.tmux(["kill-session", "-t", "preserved"])
+            do {
+                try await adapter.detachViewer(route: fixture.route, tmux: spec, viewerID: viewerID, budgetMilliseconds: 5000)
+                Issue.record("An ended target must not be replaced")
+            } catch let failure as HolyHostLinkFailure {
+                #expect(failure.code == "identity_changed")
+            }
+            var remainingKeys = 0
+            try database.query("SELECT key FROM app_state") { _ in remainingKeys += 1 }
+            #expect(remainingKeys == 1)
+        } catch {
+            await registry.remove(route: fixture.route)
+            try await fixture.close()
+            throw error
+        }
+        await registry.remove(route: fixture.route)
+        try await fixture.close()
+    }
+
     @Test func hostsRefreshUsesHealthyScopesAndReleasesItsObserverAfterRichInspection() async throws {
         let fixture = try MonitoringSSHFixture()
         let launch = try fixture.launch()

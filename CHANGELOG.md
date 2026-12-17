@@ -2,6 +2,13 @@
 
 All notable Holy Ghostty changes are recorded in this file.
 
+## 1.0.3 (2026-12-17)
+
+- **Hotspot-safe bulk remote `Attach All` & lazy viewer hibernation:** Bulk remote attaches now cap active SSH PTY viewers at `9` (`1` foreground plus `8` warm background panes) and adopt overflow rows (`10+`) immediately in hibernated mode with live HostLink orbs and metadata, waking any hibernated session on click instead of flooding mobile hotspots with dozens of simultaneous SSH channels.
+- **Isolated SSH pane-pool passenger timeouts:** Raised per-passenger observation budgets from `8s` to `20s`, replaced empty `TimeoutError` `passenger_feedback_lost` fallbacks with explicit `viewer_observe_timeout`, `passenger_spawn_timeout`, and `passenger_channel_timeout` codes, and scoped route circuit breakers strictly to shared master-transport failures so a single slow pane never cascades across queued siblings.
+- **Stable active-fleet `sessions.inspect` & 1-click `Clear Selection`:** HostLink socket verification now keys session stability on immutable `(session_created, session_name)` identity (with one turnover retry) so active agents changing directories mid-sweep no longer trigger `Last known · refresh to verify` stalls, and the `Attach` sheet adds a 1-click `Clear Selection` action whenever a subset of sessions remains selected.
+- **Self-healing remote `viewer.detach`, retryable `.unknown` socket probes & FD guard:** Transient `.unknown` socket probes now classify as retryable `observation_incomplete` (`stage: "transport"`) instead of permanent `identity_changed` black panes. `viewer.detach` clears stale `host_link_viewer_<id>` records before retrying against fresh observation, WAN target/viewer verification budgets expand to `15-20s`, and fallback `tmux new-session` commands apply a `ulimit -n 65536` file-descriptor ceiling guard.
+
 ## 1.0.2 (2026-12-17)
 
 - **Explicit paid-API & Keychain intent boundary:** Library semantic search now defaults to `Keyword Only (Offline)` instead of OpenAI Embeddings, `Auto (Signed-in Lab)` routes strictly across signed-in subscription CLIs without falling through to metered API keys, passive readiness and availability checks query Keychain metadata (`kSecReturnAttributes` without `kSecReturnData`) with zero password prompts, passive Library model-catalog fetches and `didBecomeActive` re-check loops are removed, and intentional API reads memoize approvals and latch denials in memory for the current app session so `Always Allow` is never required.

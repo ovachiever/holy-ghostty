@@ -50,10 +50,34 @@ struct HolyRemoteWarmCacheTests {
         await fixture.viewers.panePool.launches.complete(session.viewerID)
     }
 
+    @Test func bulkOverflowKeepsLiveMetadataAndWakesOnSelection() async throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        let rows = (0..<10).map { fixture.remote("bulk-cold-\($0)", on: host, identity: fixture.identity("$\($0 + 1)")) }
+        for row in rows { fixture.server.script(row.id, .present(attachedClientCount: 0)) }
+        fixture.server.scriptViewer(route: host.sshDestination, "attached")
+        #expect((await store.restoreDiscoveredSessions(rows, on: host)).failed.isEmpty)
+        #expect(fixture.viewers.launches.count == 9)
+        let cold = try #require(store.sessions.first { $0.isRemoteViewerHibernated })
+        let viewerID = cold.viewerID
+        let envelope = try HolyAgentStateEnvelope(source: "codex", lifecycle: .working,
+            occurredAtMilliseconds: 1_795_000_000_000, eventToken: "bulk-cold-working")
+        #expect(cold.applyAgentStateEnvelope(envelope))
+        #expect(cold.agentStateEnvelope?.eventToken == "bulk-cold-working")
+        store.handleRosterSelect(cold.id)
+        #expect(await holyHostsWait { !cold.isRemoteViewerHibernated && cold.viewerState == .running })
+        #expect(cold.viewerID == viewerID)
+        #expect(fixture.viewers.launches.count == 10)
+        for session in store.sessions { await fixture.viewers.panePool.launches.complete(session.viewerID) }
+    }
+
     @Test func warmCacheEvictsOnlyColdRemoteViewersBeyondVisibleAndEightWarmRecent() async throws {
         let fixture = try HolyHostsStoreFixture()
         defer { fixture.close() }
         let store = fixture.store
+        store.setBulkAttachWarmViewerCapForTesting(nil)
         let host = fixture.remoteHost()
         let route = host.normalized().sshDestination
 

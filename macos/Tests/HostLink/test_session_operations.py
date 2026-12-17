@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock
 import uuid
 
 from private_home import unlink_tmux_socket
@@ -51,6 +52,67 @@ class Viewer:
 
 
 class SessionOperationTests(unittest.TestCase):
+    def test_fleet_inspect_tolerates_live_pane_path_and_pid_changes(self):
+        fixture = TmuxFixture()
+        with tempfile.TemporaryDirectory(prefix='holy-fleet-') as folder:
+            # Change the real fixture pane after rich inspection but before the
+            # second census. The production identity checks remain unchanged.
+            mutation = ('            self.command([self.collector.tmux, "-L", args["socket"], '
+                        '"respawn-pane", "-k", "-t", "=test:", "-c", ' + repr(folder) + ', "sleep 600"])\n')
+            source = helper_source().replace(b'            after = self.socket_rows()',
+                mutation.encode() + b'            after = self.socket_rows()')
+            helper = AgentProcess(source=source)
+            try:
+                args = target(helper, fixture)
+                old_pid = fixture.run('display-message', '-p', '-t', '=test:', '#{pane_pid}').strip()
+                result = operation_result(helper, 2, 'sessions.inspect',
+                    {key: args[key] for key in ('socket', 'server_epoch', 'uid')})
+                self.assertEqual(set(json.loads(result['sessions'])), {args['session_id']})
+                self.assertNotEqual(fixture.run('display-message', '-p', '-t', '=test:', '#{pane_pid}').strip(), old_pid)
+                self.assertEqual(Path(fixture.run('display-message', '-p', '-t', '=test:', '#{pane_current_path}').decode().strip()).resolve(), Path(folder).resolve())
+            finally:
+                helper.close()
+                fixture.close()
+
+    def test_fleet_inspect_retries_once_for_new_sibling(self):
+        fixture = TmuxFixture()
+        mutation = '''            if attempt == 0:
+                self.command([self.collector.tmux, "-L", args["socket"], "new-session", "-d", "-s", "sibling", "sleep 600"])
+'''
+        source = helper_source().replace(b'            after = self.socket_rows()',
+            mutation.encode() + b'            after = self.socket_rows()')
+        helper = AgentProcess(source=source)
+        try:
+            args = target(helper, fixture)
+            result = operation_result(helper, 2, 'sessions.inspect',
+                {key: args[key] for key in ('socket', 'server_epoch', 'uid')})
+            sessions = json.loads(result['sessions'])
+            self.assertEqual(len(sessions), 2)
+            self.assertEqual({row.split('\x1f')[0] for row in sessions.values()}, {'test', 'sibling'})
+        finally:
+            helper.close()
+            fixture.close()
+
+    def test_fleet_inspect_keeps_membership_and_epoch_guards(self):
+        original = {'$0': ('1', 'test')}
+        changed = dict(original, **{'$1': ('2', 'sibling')})
+        cases = (
+            ([original, changed, changed, original], '$0\trow\n', 2),
+            ([original, original], '$1\twrong member\n', 1),
+            ([original, original], '$0\trow\n$0\tduplicate\n', 1),
+            ([original, agent.LinkError('identity_changed', 'precondition')], '$0\trow\n', 1),
+        )
+        for snapshots, output, attempts in cases:
+            with self.subTest(snapshots=snapshots, output=output):
+                operation = object.__new__(agent.Operation)
+                operation.request = {'args': {'socket': 'fixture'}}
+                operation.socket_rows = Mock(side_effect=snapshots)
+                operation.command = Mock(return_value=output)
+                with self.assertRaises(agent.LinkError) as failure:
+                    operation.sessions_inspect()
+                self.assertEqual(failure.exception.code, 'identity_changed')
+                self.assertEqual(operation.command.call_count, attempts)
+
     def test_absolute_source_keeps_identity_through_inspection_and_attachment(self):
         fixture = TmuxFixture()
         helper = AgentProcess()

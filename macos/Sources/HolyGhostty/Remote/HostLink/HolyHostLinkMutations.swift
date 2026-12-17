@@ -34,20 +34,53 @@ final class HolyHostLinkOperationsAdapter: Sendable {
         }
     }
 
-    func target(route: String, tmux: HolySessionTmuxSpec) async throws -> [String: String] {
+    func target(route: String, tmux: HolySessionTmuxSpec,
+                minimumInterval: TimeInterval = HolyHostLinkRegistry.observationReuseInterval) async throws -> [String: String] {
         guard HolyHostLinkLaunch.isValidDestination(route), let name = tmux.normalized.sessionName else {
             throw HolyHostLinkFailure(code: "missing_target", stage: "admission")
         }
         let scope = tmux.normalized.socketName ?? "default"
         let request = HolyHostLinkHostRequest(id: UUID(), route: route, scopes: [scope], configurationRevision: .now)
-        let evidence = try await hosts.evidence(request, timeout: 10,
-            minimumInterval: HolyHostLinkRegistry.observationReuseInterval)
-        guard case let .present(identity) = evidence.presence(scope: scope, name: name, expected: tmux.observedIdentity),
-              let pane = evidence.completePanes.first(where: { $0.identity == identity }) else {
+        let evidence = try await hosts.evidence(request, timeout: 20, minimumInterval: minimumInterval)
+        let identity: HolyHostLinkSessionIdentity
+        switch evidence.presence(scope: scope, name: name, expected: tmux.observedIdentity) {
+        case let .present(present): identity = present
+        case let .unknown(reason) where !["server_identity_changed", "socket_identity_changed", "session_name_reused"].contains(reason):
+            throw HolyHostLinkFailure(code: "observation_incomplete", stage: "transport", evidence: reason)
+        case .absent, .unknown:
             throw HolyHostLinkFailure(code: "identity_changed", stage: "precondition")
+        }
+        guard let pane = evidence.completePanes.first(where: { $0.identity == identity }) else {
+            throw HolyHostLinkFailure(code: "observation_incomplete", stage: "transport", evidence: "pane_not_observed")
         }
         return ["socket": identity.socket, "server_epoch": identity.serverEpoch,
                 "session_id": identity.sessionID, "created": identity.created, "uid": pane["socket_owner"]]
+    }
+
+    /// Retire only this viewer. A rejected durable intent may belong to an
+    /// older incarnation; discard it and prove the caller's unchanged target
+    /// again before issuing its detach. Missing evidence never permits repair.
+    func detachViewer(route: String, tmux: HolySessionTmuxSpec, viewerID: UUID,
+                      budgetMilliseconds: Int) async throws {
+        let key = "host_link_viewer_" + viewerID.uuidString
+        for attempt in 0..<2 {
+            do {
+                var arguments = try await target(route: route, tmux: tmux, minimumInterval: 0)
+                arguments["viewer_id"] = viewerID.uuidString
+                _ = try await mutate(route: route, operation: .init(kind: .viewerDetach,
+                    arguments: arguments, budgetMilliseconds: budgetMilliseconds), key: key)
+                return
+            } catch let failure as HolyHostLinkFailure where failure.code == "identity_changed" {
+                try deleteIntent(key: key)
+                if attempt == 1 { throw failure }
+            }
+        }
+    }
+
+    func deleteIntent(key: String) throws {
+        let database = try HolyDatabase.openDurableWriter(at: databaseURL)
+        defer { database.close() }
+        try database.execute("DELETE FROM app_state WHERE key = ?", bindings: [.text(key)])
     }
 
     /// Read the durable target first. Reconnecting an unchanged row must not

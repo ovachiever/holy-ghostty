@@ -378,6 +378,15 @@ struct HolyRemoteHostsSheet: View {
                 .foregroundStyle(selected.isEmpty ? HolyGhosttyTheme.textTertiary : HolyGhosttyTheme.textPrimary)
                 .lineLimit(1)
 
+            if !hosts.selection.isEmpty {
+                Button("Clear Selection") { hosts.selection.removeAll() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(HolyGhosttyTheme.halo)
+                    .disabled(isRestoring)
+                    .accessibilityIdentifier("hosts-clear-selection")
+            }
+
             Spacer(minLength: 8)
 
             if let bulk {

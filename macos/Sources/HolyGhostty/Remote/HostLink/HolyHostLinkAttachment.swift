@@ -66,7 +66,7 @@ extension HolyHostLinkRegistry {
         do {
             let observation = try await read(route: route, owner: "pane-pool:" + route,
                 scopes: Array(Set(batch.map { $0.identity.socket })).sorted(),
-                budgetMilliseconds: 5_000, minimumInterval: Self.observationReuseInterval)
+                budgetMilliseconds: 15_000, minimumInterval: Self.observationReuseInterval)
             let evidence = try HolyHostLinkEvidence(route: route, observation: observation)
             var queries: [[String: String]] = []
             var admitted: [ViewerQuery] = []
@@ -84,7 +84,7 @@ extension HolyHostLinkRegistry {
                 let data = try JSONSerialization.data(withJSONObject: queries, options: [.sortedKeys])
                 guard let text = String(data: data, encoding: .utf8) else { throw HolyHostLinkWireError.invalidEnvelope }
                 let result = try await perform(route: route, operation: .init(kind: .viewersInspect,
-                    arguments: ["queries": text], budgetMilliseconds: 5_000))
+                    arguments: ["queries": text], budgetMilliseconds: 15_000))
                 let body = Data(try result.require("viewers").utf8)
                 guard let replies = try JSONSerialization.jsonObject(with: body) as? [String: [String: String]],
                       Set(replies.keys) == Set(admitted.map(\.key)) else {

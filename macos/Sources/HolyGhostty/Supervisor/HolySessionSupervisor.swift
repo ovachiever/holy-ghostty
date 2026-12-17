@@ -39,7 +39,7 @@ private struct LocalHolyTmuxProbe {
     var unavailableReason: String?
     /// When the live server was born (`#{start_time}`). A roster session
     /// absent from a server YOUNGER than the session's last activity died
-    /// with a previous server — cold-boot semantics, never "no longer
+    /// with a previous server: cold-boot semantics, never "no longer
     /// available". Nil when the probe could not read it (conservative:
     /// the validator decides).
     var serverStartedAt: Date?
@@ -225,7 +225,7 @@ final class HolySessionSupervisor {
         let coldBootBatchID = UUID()
         // The restore resolver anchors on lastActivityAt, so it must say
         // when the CONVERSATION last spoke, not when the app last touched
-        // the record — record.updatedAt rides at "a moment ago" for every
+        // the record: record.updatedAt rides at "a moment ago" for every
         // live pane (preview churn, git refresh), which collapsed all
         // anchors to crash time and let timestamp pairing rotate three
         // same-cwd sessions onto each other's conversations (2026-08-31).
@@ -338,7 +338,7 @@ final class HolySessionSupervisor {
     }
 
     /// Lists sessions live on the local managed `holy` tmux server, plus stable
-    /// `@holy_*` metadata. Synchronous on purpose — the result feeds the very
+    /// `@holy_*` metadata. Synchronous on purpose: the result feeds the very
     /// first restoreWorkspace decision.
     private static func probeLocalHolyTmuxSessions() -> LocalHolyTmuxProbe {
         let process = Process()
@@ -455,10 +455,10 @@ final class HolySessionSupervisor {
     /// restorably under one boot-batch id) instead of the per-session
     /// validator. Two doors lead there, both proven by real losses:
     ///
-    /// 1. The server is DEAD — every session merely looks individually
+    /// 1. The server is DEAD: every session merely looks individually
     ///    missing (`tmux list-sessions` exits 1 either way; 2026-08-12
     ///    drill).
-    /// 2. The server is ALIVE but YOUNGER than the record's last activity —
+    /// 2. The server is ALIVE but YOUNGER than the record's last activity,
     ///    the session died with a PREVIOUS server; something (a manual
     ///    resume, a remote spawn) rebooted the server before Holy's first
     ///    launch. Asking a 13-minute-old server about yesterday's sessions
@@ -468,12 +468,12 @@ final class HolySessionSupervisor {
     /// An unknown server birth stays with the validator (conservative), and
     /// a session PRESENT on the live server is never swept regardless.
     /// `recoverActiveRecords` and `restoreWorkspace` must share this
-    /// predicate — the two sites deciding differently is what strands real
+    /// predicate: the two sites deciding differently is what strands real
     /// sessions in the graveyard while the batch holds only helper shells.
     /// When the provider conversation in this session last spoke, from hook
     /// events alone: user prompts (`lastUsedAt`), finished turns, and the
     /// newest authoritative lifecycle event. `lastSeenAt` is deliberately
-    /// absent — a human glancing at a pane is not conversation activity.
+    /// absent: a human glancing at a pane is not conversation activity.
     /// Nil when the session never published an envelope.
     nonisolated private static func providerActivityAnchor(
         _ metadata: HolySessionAttentionMetadata?
@@ -752,7 +752,8 @@ final class HolySessionSupervisor {
         origin: HolySessionEventOrigin,
         sourceTemplateID: UUID? = nil,
         relaunchedFrom archivedSession: HolyArchivedSession? = nil,
-        userAction: Bool = false
+        userAction: Bool = false,
+        hibernateRemoteViewer: Bool = false
     ) -> HolySessionCreationResult? {
         guard let app = ghostty.app else { return nil }
         var realizedLaunchSpec = HolyTmuxCommandBuilder.realizedLaunchSpec(launchSpec)
@@ -771,7 +772,8 @@ final class HolySessionSupervisor {
             record = .init(launchSpec: realizedLaunchSpec)
         }
         let session = HolySession(
-            record: record, app: app, paneLaunchIsUserAction: userAction, environment: sessionEnvironment
+            record: record, app: app, hibernateRemoteViewer: hibernateRemoteViewer,
+            paneLaunchIsUserAction: userAction, environment: sessionEnvironment
         )
 
         var nextState = state
@@ -816,7 +818,8 @@ final class HolySessionSupervisor {
         _ archivedSession: HolyArchivedSession,
         with launchSpec: HolySessionLaunchSpec,
         in state: HolySessionStoreState,
-        userAction: Bool = false
+        userAction: Bool = false,
+        hibernateRemoteViewer: Bool = false
     ) -> HolySessionCreationResult? {
         guard launchSpec.tmux?.createIfMissing == false,
               launchSpec.tmux?.pendingCreateID == nil,
@@ -836,7 +839,8 @@ final class HolySessionSupervisor {
             updatedAt: .now
         )
         let session = HolySession(
-            record: record, app: app, paneLaunchIsUserAction: userAction, environment: sessionEnvironment
+            record: record, app: app, hibernateRemoteViewer: hibernateRemoteViewer,
+            paneLaunchIsUserAction: userAction, environment: sessionEnvironment
         )
         var nextState = state
         nextState.archivedSessions.removeAll { $0.sourceSessionID == archivedSession.sourceSessionID }
@@ -1571,7 +1575,7 @@ private final class HolyTmuxRecoveryValidator {
         fi
 
         # Exit 1 means the server is unreachable ("no server running…"), never
-        # an empty list — a tmux server exits with its last session, so an
+        # an empty list: a tmux server exits with its last session, so an
         # alive server always lists at least one. Propagate the failure with
         # tmux's own message; remapping it to an empty list once misfiled
         # every session on a dead server as individually vanished.
@@ -1630,7 +1634,7 @@ private final class HolySessionAlertCoordinator {
 
     /// One launch-time sweep: collision alerts are retired (2026-08-10), and
     /// the accumulated backlog would otherwise sit unacknowledged in the
-    /// inbox forever. Acknowledge, never delete — history stays queryable.
+    /// inbox forever. Acknowledge, never delete: history stays queryable.
     private func retireCollisionAlertBacklogIfNeeded() {
         guard !collisionBacklogRetired else { return }
         collisionBacklogRetired = true

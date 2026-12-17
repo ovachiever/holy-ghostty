@@ -13,6 +13,54 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct HolyHostsRestoreTests {
+    @Test(arguments: [0, 4])
+    func bulkRemoteAttachCountsExistingViewersAndConfirmsColdOverflow(existingCount: Int) async throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let store = fixture.store
+        let host = fixture.remoteHost()
+        store.setRemoteHostsForTesting([host])
+        let rows = (0..<12).map { fixture.remote("warm-cap-\($0)", on: host, identity: fixture.identity("$\($0 + 1)")) }
+        for row in rows { fixture.server.script(row.id, .present(attachedClientCount: 1)) }
+        fixture.server.scriptViewer(route: host.sshDestination, "attached")
+        for row in rows.prefix(existingCount) {
+            #expect((await store.restoreDiscoveredSession(row, on: host)).isSuccess)
+        }
+        store.hosts.setSessions(rows, for: .remote(host.id))
+        store.hosts.selection = Set(rows.map(\.id))
+        let report = await store.restoreDiscoveredSessions(rows, on: host)
+        #expect(report.isFinished && report.failed.isEmpty)
+        #expect(store.sessions.count == 12)
+        #expect(fixture.viewers.launches.count == 9)
+        #expect(store.sessions.filter(\.isRemoteViewerHibernated).count == 3)
+        #expect(store.hosts.selection.isEmpty)
+        #expect(rows.allSatisfy { store.hosts.status(for: $0.id) == .open })
+        for session in store.sessions where session.isRemoteViewerHibernated {
+            #expect(session.surfaceView.surface == nil && !session.paneAttachmentQueued)
+        }
+        // Repeating the bulk action must not wake the cold rows.
+        let repeated = await store.restoreDiscoveredSessions(rows, on: host)
+        #expect(repeated.failed.isEmpty)
+        #expect(fixture.viewers.launches.count == 9)
+
+        // Readoption goes through the same cap and preserves the roster UUID.
+        let cold = try #require(store.sessions.first { $0.isRemoteViewerHibernated })
+        let coldID = cold.id
+        store.close(cold)
+        let readopted = await store.restoreDiscoveredSessions(rows, on: host)
+        #expect(readopted.failed.isEmpty)
+        #expect(store.session(withID: coldID)?.isRemoteViewerHibernated == true)
+        #expect(fixture.viewers.launches.count == 9)
+
+        // A single explicit attachment is never held back by the bulk cap.
+        let single = fixture.remote("single-live", on: host, identity: fixture.identity("$99"))
+        fixture.server.script(single.id, .present(attachedClientCount: 1))
+        #expect((await store.restoreDiscoveredSession(single, on: host)).isSuccess)
+        #expect(fixture.session(named: single.sessionName)?.isRemoteViewerHibernated == false)
+        #expect(fixture.viewers.launches.count == 10)
+        for session in store.sessions { await fixture.viewers.panePool.launches.complete(session.viewerID) }
+    }
+
     // MARK: Isolation
 
     @Test func theTestHostAndItsFixturesCannotReachLiveState() throws {

@@ -17,6 +17,13 @@ extension HolyHostLinkOperationsAdapter {
         return (route, try await shared.target(route: route, tmux: tmux))
     }
 
+    static func detachViewer(_ spec: HolySessionLaunchSpec, viewerID: UUID, budgetMilliseconds: Int) async throws {
+        guard let route = spec.transport.normalized.sshDestination, let tmux = spec.tmux?.normalized else {
+            throw HolyHostLinkFailure(code: "missing_target", stage: "admission")
+        }
+        try await shared.detachViewer(route: route, tmux: tmux, viewerID: viewerID, budgetMilliseconds: budgetMilliseconds)
+    }
+
     static func create(_ record: HolySessionRecord, restoringArchive: Bool = false) async throws -> HolyHostLinkOperationResult {
         try requirePersisted(record, includingArchived: restoringArchive)
         let spec = record.launchSpec

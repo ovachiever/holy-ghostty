@@ -27,7 +27,7 @@ OPENINGS = 16
 FOREGROUND_MASTER_CAP = 4
 SHARED_MASTER_CAP = 12
 CONNECT_SECONDS = 8
-OBSERVE_SECONDS = 8
+OBSERVE_SECONDS = 20
 DIAGNOSTIC_SECONDS = 5
 ALIVE_INTERVAL = 15
 ALIVE_COUNT = 4
@@ -414,7 +414,10 @@ class Pool:
         self.changed.set()
 
     async def viewer(self, request):
-        result = await asyncio.wait_for(self.observe(request), OBSERVE_SECONDS)
+        try:
+            result = await asyncio.wait_for(self.observe(request), OBSERVE_SECONDS)
+        except asyncio.TimeoutError as error:
+            raise PoolError("viewer_observe_timeout") from error
         if result.get("status") not in ("prepared", "attached"):
             raise PoolError("viewer_evidence_invalid")
         if result["status"] == "attached" and any(not result.get(k) for k in ("client_pid", "client_name", "client_created")):
@@ -501,10 +504,22 @@ class Pool:
                 lease["uncertain"] = True
                 master.state = "suspect"
                 self.counts["uncertain"] += 1
-            if request and permit:
-                self.circuit(request["route"], str(error) or "passenger_feedback_lost")
+            reason = str(error) or (
+                "passenger_feedback_lost" if isinstance(error, (EOFError, ConnectionError))
+                else "passenger_cancelled" if isinstance(error, asyncio.CancelledError)
+                else type(error).__name__
+            )
+            # Viewer proof and passenger IPC failures are local to this lease.
+            # Only shared transport failures reject the queued route wave.
+            if request and permit and (
+                reason.startswith(("master_connect_", "mux_diagnostic_"))
+                or reason in ("master_socket_identity_changed", "new_master_not_empty",
+                              "private_master_path_invalid", "fresh_master_channel_rejected",
+                              "unaccounted_channels")
+            ):
+                self.circuit(request["route"], reason)
             try:
-                await send(writer, dict(action="error", reason=str(error) or "passenger_feedback_lost"))
+                await send(writer, dict(action="error", reason=reason))
             except (ConnectionError, OSError):
                 pass
         finally:
@@ -518,13 +533,19 @@ class Pool:
             self.record("passenger_connection_closed", viewer=request["viewer"] if request else None)
 
     async def open_passenger(self, reader, writer, request, master, lease):
-        spawned = await asyncio.wait_for(receive(reader), OBSERVE_SECONDS)
+        try:
+            spawned = await asyncio.wait_for(receive(reader), OBSERVE_SECONDS)
+        except asyncio.TimeoutError as error:
+            raise PoolError("passenger_spawn_timeout") from error
         if spawned.get("event") != "spawned" or type(spawned.get("pid")) is not int:
             raise PoolError("passenger_spawn_unknown")
         lease.update(stage="opening", pid=spawned["pid"])
         self.counts["spawned"] += 1
         self.record("process_spawned", viewer=request["viewer"], pid=spawned["pid"])
-        event = await asyncio.wait_for(receive(reader), OBSERVE_SECONDS)
+        try:
+            event = await asyncio.wait_for(receive(reader), OBSERVE_SECONDS)
+        except asyncio.TimeoutError as error:
+            raise PoolError("passenger_channel_timeout") from error
         if event.get("event") == "accepted" and type(event.get("channel")) is int:
             lease["channel"] = event["channel"]
             self.counts["accepted"] += 1

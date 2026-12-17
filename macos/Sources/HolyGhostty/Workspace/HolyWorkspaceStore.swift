@@ -202,7 +202,7 @@ final class HolyWorkspaceStore: ObservableObject {
     /// One identity read before a lifecycle action: the kill preflight above,
     /// and the check a Hosts restore makes before it starts or reconnects a
     /// viewer.
-    nonisolated static let lifecycleIdentityBudget: TimeInterval = 10
+    nonisolated static let lifecycleIdentityBudget: TimeInterval = 20
     @Published var paneLayout: HolyPaneLayout = .single {
         didSet {
             refreshSessionPresentationState()
@@ -358,6 +358,7 @@ final class HolyWorkspaceStore: ObservableObject {
     private var repairBackoff = HolyRepairBackoff()
     private var repairTasks: [UUID: Task<Void, Never>] = [:]
     nonisolated static let warmRemoteViewerLimit = 8
+    private var bulkAttachWarmViewerCap: Int? = 1 + HolyWorkspaceStore.warmRemoteViewerLimit
     nonisolated static let coldRemoteViewerGraceInterval: TimeInterval = 20
     private var remotePresentationMRU: [UUID] = []
     private var remoteHibernationsInFlight: Set<UUID> = []
@@ -599,7 +600,7 @@ final class HolyWorkspaceStore: ObservableObject {
     /// Memoized normalized pane layout + per-session labels.
     ///
     /// Both values are O(sessions) to derive and were previously recomputed for
-    /// every roster row on every layout pass — O(rows²) per frame, which froze
+    /// every roster row on every layout pass: O(rows²) per frame, which froze
     /// the main thread while scrolling a large roster. They only change when the
     /// session id list, the pane layout, or the selection changes, so cache them
     /// keyed on exactly those inputs and rebuild only when one of them moves.
@@ -1115,12 +1116,9 @@ final class HolyWorkspaceStore: ObservableObject {
                    try await HolyHostLinkHostsAdapter.routes.inspectViewer(route: route, identity: identity,
                        viewer: session.viewerID)["status"] == "attached",
                    sessions.contains(where: { $0 === session && $0.record.launchSpec == intendedSpec }) { return true }
-                let (route, target) = try await HolyHostLinkOperationsAdapter.target(intendedSpec)
-                var arguments = target
-                arguments["viewer_id"] = session.viewerID.uuidString
-                _ = try await HolyHostLinkOperationsAdapter.mutate(route: route,
-                    operation: .init(kind: .viewerDetach, arguments: arguments, budgetMilliseconds: 12_000),
-                    key: "host_link_viewer_" + session.viewerID.uuidString)
+                try await HolyHostLinkOperationsAdapter.detachViewer(
+                    intendedSpec, viewerID: session.viewerID, budgetMilliseconds: 12_000
+                )
             } catch {
                 session.remoteAttachmentIssue = "Could not safely detach this terminal: \(error.localizedDescription)"
                 if HolyRepairBackoff.canRetry(error) {
@@ -2409,7 +2407,7 @@ final class HolyWorkspaceStore: ObservableObject {
     func setFocus(_ session: HolySession, _ focused: Bool) {
         session.setFocused(focused)
         // The roster's Focus layout groups by session.isFocused, but that lives on
-        // the session, not a @Published store property — so toggling it does not by
+        // the session, not a @Published store property: so toggling it does not by
         // itself re-run the roster body. Republish the store so the session moves
         // into/out of the Today section immediately, instead of only after the next
         // unrelated store change (e.g. selecting another session).
@@ -2747,8 +2745,8 @@ final class HolyWorkspaceStore: ObservableObject {
         return .init(fresh: fresh, older: older)
     }
 
-    /// When the last shutdown is known, fresh is exactly its batch — possibly
-    /// empty once everything in it was restored — and never an older group
+    /// When the last shutdown is known, fresh is exactly its batch: possibly
+    /// empty once everything in it was restored: and never an older group
     /// promoted by recency. Without a ledger (first launch of this build)
     /// the newest-batch law above still governs.
     nonisolated static func crashRestoreBatch(
@@ -3025,8 +3023,8 @@ final class HolyWorkspaceStore: ObservableObject {
     /// The banner speaks only for the freshest boot batch, parents only:
     /// older unrestored interruptions never inflate its count or summon it,
     /// and neither do the helper shells a sub-agent run left behind. A boot
-    /// batch made entirely of helpers raises no alarm — nothing a human
-    /// named was lost — and stays reachable through the View menu and
+    /// batch made entirely of helpers raises no alarm: nothing a human
+    /// named was lost: and stays reachable through the View menu and
     /// Session History, which enable on any cold-boot archive.
     nonisolated static func shouldOfferCrashRestore(
         bannerDismissed: Bool,
@@ -3875,8 +3873,9 @@ final class HolyWorkspaceStore: ObservableObject {
     }
 
     /// Adopt a census as one workspace mutation. These specs attach only:
-    /// they cannot create a tmux session. Remote viewers enter the pane queue;
-    /// local viewers start directly. Publish and save the complete roster once.
+    /// they cannot create a tmux session. Remote viewers within the warm cap
+    /// enter the pane queue; overflow retains verified roster bindings without
+    /// starting a PTY. Publish and save the complete roster once.
     /// Existing viewers still take the ordinary identity/turnover path below.
     private func prepareHostsAttachments(
         _ discovered: [HolyDiscoveredTmuxSession],
@@ -3888,19 +3887,32 @@ final class HolyWorkspaceStore: ObservableObject {
         var state = currentSessionStoreState
         var events: [HolySessionEventDraft] = []
         var prepared: [String: HostsPreparedAttachment] = [:]
+        var liveRemoteViewers = state.sessions.filter {
+            $0.record.launchSpec.transport.isRemote && !$0.isRemoteViewerHibernated
+                && ($0.viewerState == .running || $0.viewerState == .starting || $0.paneAttachmentQueued)
+        }.count
         for row in discovered {
             let spec = host.map { remoteTmuxLaunchSpec(for: row, on: $0) } ?? localTmuxLaunchSpec(for: row)
             guard hostsRestoreTasks[row.id] == nil,
                   case .some(.present) = observations[row.id],
                   spec.tmux?.createIfMissing == false,
-                  let key = HolyTmuxSessionKey(launchSpec: spec),
-                  !state.sessions.contains(where: {
-                      HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == key
-                          || (host != nil && row.liveIdentity != nil
-                              && $0.record.launchSpec.transport.normalized.sshDestination == host?.normalized().sshDestination
-                              && $0.record.launchSpec.tmux?.observedIdentity == row.liveIdentity)
-                  }) else { continue }
-
+                  let key = HolyTmuxSessionKey(launchSpec: spec) else { continue }
+            if let existing = state.sessions.first(where: {
+                HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == key
+                    || (host != nil && row.liveIdentity != nil
+                        && $0.record.launchSpec.transport.normalized.sshDestination == host?.normalized().sshDestination
+                        && $0.record.launchSpec.tmux?.observedIdentity == row.liveIdentity)
+            }) {
+                // Repeating Attach All keeps an already adopted cold row cold.
+                // Single-row Attach takes the ordinary wake path instead.
+                if host != nil, existing.isRemoteViewerHibernated, row.liveIdentity != nil,
+                   existing.record.launchSpec.tmux?.observedIdentity == row.liveIdentity {
+                    prepared[row.id] = .init(sessionID: existing.id, viewerID: existing.viewerID)
+                }
+                continue
+            }
+            let hibernate = host != nil && row.liveIdentity != nil
+                && bulkAttachWarmViewerCap.map { liveRemoteViewers >= $0 } == true
             let result: HolySessionCreationResult?
             if let archived = state.archivedSessions.first(where: {
                 HolyTmuxSessionKey(launchSpec: $0.record.launchSpec) == key
@@ -3909,16 +3921,19 @@ final class HolyWorkspaceStore: ObservableObject {
                 let reconciled = reconciledArchivedLaunchSpec(
                     archived, discoveredLaunchSpec: spec, synchronizedMetadata: row.synchronizedMetadata
                 )
-                result = sessionSupervisor.readoptArchivedSession(archived, with: reconciled, in: state, userAction: true)
+                result = sessionSupervisor.readoptArchivedSession(archived, with: reconciled, in: state,
+                    userAction: true, hibernateRemoteViewer: hibernate)
                 if let result {
                     result.state.sessions.first(where: { $0.id == result.sessionID })?
                         .applyDiscoveredLaunchMetadata(from: reconciled, synchronizedMetadata: row.synchronizedMetadata,
                                                       refreshGitSnapshot: false)
                 }
             } else {
-                result = sessionSupervisor.createSession(with: spec, in: state, origin: .directLaunch, userAction: true)
+                result = sessionSupervisor.createSession(with: spec, in: state, origin: .directLaunch,
+                    userAction: true, hibernateRemoteViewer: hibernate)
             }
             guard let result, let viewer = result.state.sessions.first(where: { $0.id == result.sessionID }) else { continue }
+            if host != nil, !viewer.isRemoteViewerHibernated { liveRemoteViewers += 1 }
             state = result.state
             events.append(contentsOf: result.pendingEvents)
             prepared[row.id] = .init(sessionID: result.sessionID, viewerID: viewer.viewerID)
@@ -4136,6 +4151,11 @@ final class HolyWorkspaceStore: ObservableObject {
             guard let session = sessions.first(where: { $0.id == sessionID }) else {
                 return .failed(.closedBeforeConnecting)
             }
+            if session.isRemoteViewerHibernated, target.route != nil, target.identity != nil,
+               session.record.launchSpec.tmux?.observedIdentity == target.identity,
+               let outcome = confirmedHostsViewer(session.viewerID, of: sessionID, target: target) {
+                return outcome
+            }
             switch session.viewerState {
             case let .failed(reason):
                 return .failed(.viewerFailed(reason))
@@ -4154,13 +4174,13 @@ final class HolyWorkspaceStore: ObservableObject {
                     // for no other the record might be bound to.
                     if let identity = session.record.launchSpec.tmux?.observedIdentity, identity == target.identity,
                        (try? await hostsRestore.remoteViewerStatus(route, identity, viewerID)) == "attached",
-                       let outcome = confirmedHostsViewer(viewerID, of: sessionID, rowID: target.rowID) {
+                       let outcome = confirmedHostsViewer(viewerID, of: sessionID, target: target) {
                         return outcome
                     }
                 } else {
                     switch await hostsRestore.observeTarget(target) {
                     case let .present(count) where count > clientCountBefore:
-                        if let outcome = confirmedHostsViewer(viewerID, of: sessionID, rowID: target.rowID) {
+                        if let outcome = confirmedHostsViewer(viewerID, of: sessionID, target: target) {
                             return outcome
                         }
                     case .absent:
@@ -4196,14 +4216,20 @@ final class HolyWorkspaceStore: ObservableObject {
     private func confirmedHostsViewer(
         _ viewerID: UUID,
         of sessionID: UUID,
-        rowID: String
+        target: HolyHostsRestoreTarget
     ) -> HolyHostsRestoreOutcome? {
         guard let session = sessions.first(where: { $0.id == sessionID }) else {
             return .failed(.closedBeforeConnecting)
         }
-        guard session.viewerID == viewerID, session.viewerState == .running else { return nil }
-        hostsUnprovenViewers[rowID] = nil
-        if hosts.containsRow(rowID) { hostsConfirmedViewers[rowID] = (viewerID, .now) }
+        let verifiedHibernation = session.isRemoteViewerHibernated && target.route != nil && target.identity != nil
+            && session.record.launchSpec.tmux?.observedIdentity == target.identity
+        guard session.viewerID == viewerID, session.viewerState == .running || verifiedHibernation else { return nil }
+        hostsUnprovenViewers[target.rowID] = nil
+        if hosts.containsRow(target.rowID) {
+            // A cold roster binding proves adoption, not a live PTY. Once it
+            // wakes, the new viewer must earn its own attachment proof.
+            hostsConfirmedViewers[target.rowID] = verifiedHibernation ? nil : (viewerID, .now)
+        }
         return .restored(sessionID: sessionID)
     }
 
@@ -4212,8 +4238,9 @@ final class HolyWorkspaceStore: ObservableObject {
     /// A restore that failed keeps its reason on the row until that row is
     /// tried again, whatever attaches to the session in the meantime.
     ///
-    /// A row says Open only on evidence about Holy's own viewer. For a remote
-    /// row that is the proof a restore or an open recorded for this exact
+    /// A verified hibernated remote row is Open for on-demand viewing. A live
+    /// row requires evidence about Holy's own viewer. For a remote row that
+    /// is the proof a restore or an open recorded for this exact
     /// viewer: a client another machine holds on the same session counts for
     /// nothing. A local tmux server reports its clients only as a count, so a
     /// local row also accepts the converge rule, a running viewer on a session
@@ -4250,11 +4277,14 @@ final class HolyWorkspaceStore: ObservableObject {
                 }
                 if let key = HolyTmuxSessionKey(discovered: row.session, sshDestination: destination),
                    let session = rosterByKey[key],
-                   Self.identity(of: session.record.launchSpec, admits: row.session),
-                   session.viewerState == .running,
-                   hostsConfirmedViewers[row.id]?.viewerID == session.viewerID
-                       || (clientCountIsEvidence && row.session.attachedClientCount > 0) {
-                    next[row.id] = .open
+                   Self.identity(of: session.record.launchSpec, admits: row.session) {
+                    let verifiedHibernation = session.isRemoteViewerHibernated && destination != nil
+                        && row.session.liveIdentity != nil && !row.session.isStale
+                        && session.record.launchSpec.tmux?.observedIdentity == row.session.liveIdentity
+                    let verifiedViewer = session.viewerState == .running
+                        && (hostsConfirmedViewers[row.id]?.viewerID == session.viewerID
+                            || (clientCountIsEvidence && row.session.attachedClientCount > 0))
+                    if verifiedHibernation || verifiedViewer { next[row.id] = .open }
                 }
             }
         }
@@ -4772,7 +4802,7 @@ final class HolyWorkspaceStore: ObservableObject {
             return .init(
                 kind: .needsUser,
                 symbolName: agentFailed ? "exclamationmark.bubble.fill" : "questionmark.bubble.fill",
-                title: agentFailed ? "Needs you — agent failed" : "Needs you",
+                title: agentFailed ? "Needs you: agent failed" : "Needs you",
                 detail: currentDetail,
                 isProminent: true,
                 becameAvailableAt: eventOccurredAt
@@ -5457,13 +5487,8 @@ final class HolyWorkspaceStore: ObservableObject {
             if let detachRemoteViewer {
                 try await detachRemoteViewer(intendedSpec, viewerID)
             } else {
-                let (route, target) = try await HolyHostLinkOperationsAdapter.target(intendedSpec)
-                var arguments = target
-                arguments["viewer_id"] = viewerID.uuidString
-                _ = try await HolyHostLinkOperationsAdapter.mutate(
-                    route: route,
-                    operation: .init(kind: .viewerDetach, arguments: arguments, budgetMilliseconds: 8_000),
-                    key: "host_link_viewer_" + viewerID.uuidString
+                try await HolyHostLinkOperationsAdapter.detachViewer(
+                    intendedSpec, viewerID: viewerID, budgetMilliseconds: 8_000
                 )
             }
         } catch {
@@ -6526,7 +6551,7 @@ final class HolyWorkspaceStore: ObservableObject {
             title = "Agent replied"
             requestAttention = false
         case .failed:
-            title = "Agent failed — needs you"
+            title = "Agent failed: needs you"
             requestAttention = true
         case .needsUser:
             title = "Agent needs you"
@@ -7341,6 +7366,10 @@ extension HolyWorkspaceStore {
     func setLaunchProfilesForTesting(_ profiles: [HolyLaunchProfile], defaultProfileID: UUID? = nil) {
         launchProfiles = profiles
         defaultLaunchProfileID = defaultProfileID ?? profiles.first?.id
+    }
+
+    func setBulkAttachWarmViewerCapForTesting(_ cap: Int?) {
+        bulkAttachWarmViewerCap = cap
     }
 
     /// Restores still in flight. Zero once every request has an outcome.

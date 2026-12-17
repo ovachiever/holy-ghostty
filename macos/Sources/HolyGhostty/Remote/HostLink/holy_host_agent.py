@@ -3060,12 +3060,10 @@ class Operation:
             item = dict(zip(fields, row))
             if item["uid"] != args["uid"] or item["session_id"] in mapped:
                 raise LinkError("identity_changed", "precondition")
+            # Active pane, cwd and process changes do not replace the session.
             mapped[item["session_id"]] = (
                 item["session_created"],
                 item["session_name"],
-                item["pane_id"],
-                item["pane_current_path"],
-                item["pane_pid"],
             )
         if set(mapped.items()) != {(m[0], mapped.get(m[0])) for m in members} or any(
             mapped.get(m[0], (None,))[0] != m[1] for m in members
@@ -3075,24 +3073,27 @@ class Operation:
 
     def sessions_inspect(self):
         args = self.request["args"]
-        before = self.socket_rows()
-        if not before:
-            return {"sessions": "{}"}
-        output = self.command(
-            [
-                "/bin/zsh",
-                "-c",
-                INSPECT_PROGRAM,
-                "holy-session-inspect",
-                args["socket"],
-                "",
-                "1",
-                "",
-                "1",
-            ]
-        )
-        after = self.socket_rows()
-        if before != after:
+        for attempt in range(2):
+            before = self.socket_rows()
+            if not before:
+                return {"sessions": "{}"}
+            output = self.command(
+                [
+                    "/bin/zsh",
+                    "-c",
+                    INSPECT_PROGRAM,
+                    "holy-session-inspect",
+                    args["socket"],
+                    "",
+                    "1",
+                    "",
+                    "1",
+                ]
+            )
+            after = self.socket_rows()
+            if before == after:
+                break
+        else:
             raise LinkError("identity_changed", "precondition")
         parsed = {}
         for line in output.splitlines():

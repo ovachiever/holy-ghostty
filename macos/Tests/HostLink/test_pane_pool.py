@@ -16,6 +16,7 @@ import termios
 import time
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
 import uuid
 
 from test_agent import AgentProcess
@@ -149,6 +150,118 @@ class Lab:
 
 
 class PanePoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_viewer_failure_isolated_from_concurrent_and_queued_siblings(self):
+        for error, reason in ((asyncio.TimeoutError(), 'viewer_observe_timeout'),
+                              (pool.PoolError('attachment_identity_missing'), 'attachment_identity_missing')):
+            with self.subTest(reason=reason):
+                lab = await Lab().start(4)
+                try:
+                    request = lab.request()
+                    observe = lab.owner.observe
+                    entered, release = asyncio.Event(), asyncio.Event()
+
+                    async def failing_observe(value):
+                        if value['viewer'] == request['viewer']:
+                            entered.set()
+                            await release.wait()
+                            raise error
+                        return await observe(value)
+
+                    lab.owner.observe = failing_observe
+                    with patch.object(pool, 'OPENINGS', 2):
+                        failed = await Terminal().start(lab.owner, request)
+                        lab.terminals.append(failed)
+                        await asyncio.wait_for(entered.wait(), 5)
+                        siblings = await asyncio.gather(*(lab.terminal() for _ in range(5)))
+                        await until(lambda: bool(lab.owner.queue))
+                        release.set()
+                        self.assertEqual(await asyncio.wait_for(failed.process.wait(), 5), 255)
+                        await until(lambda: reason.encode() in failed.output)
+                        self.assertNotIn(b'passenger_feedback_lost', failed.output)
+                        await until(lambda: lab.owner.counts['attached'] == 5)
+                        self.assertEqual(lab.owner.circuits, {})
+                        self.assertEqual(lab.owner.opening, 0)
+                        self.assertEqual(lab.owner.routes_opening, {})
+                        for terminal in siblings:
+                            self.assertEqual(await terminal.detach(), 0)
+                        await until(lambda: not lab.owner.masters)
+                finally:
+                    await lab.close()
+
+    async def test_master_errors_still_trip_route_circuit(self):
+        reasons = ('master_connect_timeout', 'master_connect_failed:fixture',
+                   'master_socket_identity_changed', 'mux_diagnostic_timeout',
+                   'mux_diagnostic_failed:fixture', 'new_master_not_empty',
+                   'private_master_path_invalid', 'fresh_master_channel_rejected',
+                   'unaccounted_channels')
+        for reason in reasons:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory(prefix='hlp-') as folder:
+                owner = pool.Pool(folder, AsyncMock(return_value={'status': 'prepared'}))
+                owner.create_master = AsyncMock(side_effect=pool.PoolError(reason))
+                await owner.start()
+                reader, writer = await asyncio.open_unix_connection(str(Path(folder) / 'pool.sock'))
+                try:
+                    request = dict(route='fixture', target=dict(socket='holy', server_epoch='a' * 64,
+                                   session_id='$0', created='1'), viewer=str(uuid.uuid4()), priority='batch')
+                    await pool.send(writer, request)
+                    self.assertEqual(await pool.receive(reader), dict(action='error', reason=reason))
+                    await until(lambda: owner.opening == 0)
+                    self.assertEqual(owner.circuits['fixture']['reason'], reason)
+                finally:
+                    writer.close(); await writer.wait_closed()
+                    owner.server.close(); await owner.server.wait_closed()
+                    owner.scheduler.cancel(); owner.janitor.cancel()
+                    await asyncio.gather(owner.scheduler, owner.janitor, return_exceptions=True)
+
+    async def test_each_passenger_read_timeout_has_its_own_diagnostic(self):
+        for spawned, reason in ((False, 'passenger_spawn_timeout'), (True, 'passenger_channel_timeout')):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory(dir=ROOT / '.dev') as folder:
+                owner = pool.Pool(folder, AsyncMock())
+                reader = asyncio.StreamReader()
+                if spawned:
+                    reader.feed_data(pool.encode(dict(event='spawned', pid=123)))
+                lease = dict(stage='reserved')
+                with patch.object(pool, 'OBSERVE_SECONDS', .01):
+                    with self.assertRaisesRegex(pool.PoolError, '^' + reason + '$'):
+                        await owner.open_passenger(reader, None, dict(viewer='fixture'), None, lease)
+                self.assertEqual(lease['stage'], 'opening' if spawned else 'reserved')
+
+    async def test_passenger_read_timeout_retains_uncertainty_without_blocking_sibling(self):
+        for spawned, reason in ((False, 'passenger_spawn_timeout'), (True, 'passenger_channel_timeout')):
+            with self.subTest(reason=reason):
+                lab = await Lab().start(4)
+                reader, writer = await asyncio.open_unix_connection(str(lab.folder / 'pool.sock'))
+                try:
+                    request = lab.request()
+                    with patch.object(pool, 'OBSERVE_SECONDS', .2):
+                        await pool.send(writer, request)
+                        self.assertEqual((await pool.receive(reader))['action'], 'launch')
+                        if spawned:
+                            await pool.send(writer, dict(event='spawned', pid=os.getpid()))
+                        failure = await asyncio.wait_for(pool.receive(reader), 5)
+                    self.assertEqual(failure, dict(action='error', reason=reason))
+                    await until(lambda: lab.owner.opening == 0)
+                    self.assertEqual(lab.owner.circuits, {})
+                    master = lab.owner.masters[0]
+                    self.assertTrue(master.leases[request['viewer']]['uncertain'])
+                    self.assertEqual(master.state, 'suspect')
+                    sibling = await lab.terminal()
+                    await until(lambda: lab.owner.counts['attached'] == 1)
+                    self.assertIsNone(master.process.returncode)
+                    self.assertEqual(await sibling.detach(), 0)
+                    await until(lambda: lab.owner.masters == [master])
+                finally:
+                    writer.close(); await writer.wait_closed()
+                    await lab.close()
+
+    async def test_viewer_wait_expiry_has_explicit_diagnostic(self):
+        async def observe(_):
+            await asyncio.Event().wait()
+        owner = pool.Pool(Path('.'), observe)
+        with patch.object(pool, 'OBSERVE_SECONDS', .01):
+            with self.assertRaisesRegex(pool.PoolError, '^viewer_observe_timeout$'):
+                await owner.viewer({})
+
     async def test_large_bracketed_pastes_are_byte_exact_local_tmux_and_ssh(self):
         # A receiver-owned digest is independent of PTY write completion. No
         # desktop app, model, production SSH identity or production tmux socket.
@@ -494,6 +607,7 @@ time.sleep(60)
 class FeedbackTests(unittest.TestCase):
     def test_established_pane_keepalive_contract_is_preserved(self):
         self.assertEqual((pool.ALIVE_INTERVAL, pool.ALIVE_COUNT, pool.CONNECT_SECONDS), (15, 4, 8))
+        self.assertEqual(pool.OBSERVE_SECONDS, 20)
 
     def test_transport_options_enable_compression_and_expedited_qos(self):
         owner = pool.Pool(Path('/tmp'), lambda _: {})

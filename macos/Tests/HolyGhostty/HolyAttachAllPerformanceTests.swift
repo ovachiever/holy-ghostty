@@ -87,6 +87,7 @@ struct HolyAttachAllPerformanceTests {
                 .init(endpoint: endpoint, observedAt: .now, observations: [:], failure: nil)
             }), hostsRestore: dependencies,
             repositories: .init(saveRemoteHosts: { _ in }, saveLaunchProfiles: { _ in }, saveTasks: { _ in }))
+        store.setBulkAttachWarmViewerCapForTesting(nil)
         defer { store.applySessionStoreStateForTesting(.empty) }
         let history = (0..<256).map { index -> HolyArchivedSession in
             let record = HolySessionRecord(launchSpec: .interactiveShell(title: "History \(index)"))
