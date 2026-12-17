@@ -170,7 +170,7 @@ struct HolyArchiveModeView: View {
         .overlay(alignment: .bottom) { rule }
     }
 
-    /// sessions | ask — the TUI's `?` opens the researcher; here it is
+    /// sessions | ask: the TUI's `?` opens the researcher; here it is
     /// also a tab beside the crumb.
     private var tabs: some View {
         HStack(spacing: 0) {
@@ -225,7 +225,7 @@ struct HolyArchiveModeView: View {
             .padding(.leading, Metrics.s6 - Metrics.s4)
     }
 
-    /// N sessions | ● indexed | reindex ▾ — the mark spins while the archive
+    /// N sessions | ● indexed | reindex ▾: the mark spins while the archive
     /// is being read.
     private var topbarRight: some View {
         HStack(spacing: Metrics.s1) {
@@ -752,12 +752,6 @@ struct HolyArchiveModeView: View {
         }
         .padding(.vertical, Metrics.s2)
         .overlay(alignment: .top) { rule }
-        .task {
-            if store.researchShortlist.isEmpty { await store.refreshResearchCatalogs() }
-        }
-        .task(id: "\(store.researchProvider.rawValue):\(store.researchModel)") {
-            await store.resolveResearchModel()
-        }
     }
 
     /// `model gpt-6.1-sol ▾ · intelligence xhigh ▾`: the menus hang off the

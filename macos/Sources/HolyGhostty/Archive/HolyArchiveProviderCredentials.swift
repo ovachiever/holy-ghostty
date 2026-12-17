@@ -8,6 +8,28 @@ import Security
 enum HolyArchiveProviderCredentials {
     static let service = "org.holyghostty.app.provider-keys"
 
+    typealias KeychainReader = (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+
+    private struct SessionKey: Hashable {
+        let service: String
+        let name: String
+    }
+
+    // Hold the lock through each native read/save so concurrent requests cannot
+    // prompt twice or restore an old value after a replacement has been saved.
+    private final class SessionCache: @unchecked Sendable {
+        let lock = NSLock()
+        var entries: [SessionKey: Result<String, CredentialError>] = [:]
+    }
+
+    private static let session = SessionCache()
+
+    static func resetSessionCacheForTesting() {
+        session.lock.lock()
+        defer { session.lock.unlock() }
+        session.entries.removeAll()
+    }
+
     /// The test host is another binary than the installed app and is signed
     /// afresh on every build, so macOS asks the operator before it lets that
     /// binary read Holy's Keychain entry. Under tests nothing here opens
@@ -51,23 +73,51 @@ enum HolyArchiveProviderCredentials {
          kSecAttrAccount as String: name]
     }
 
-    /// Automatic catalog refresh and availability checks must never ask to
-    /// unlock the shared agent key. Only this app's own entry is read here.
-    static func read(_ name: String, serviceName: String = service) throws -> String? {
-        guard mayOpen(serviceName: serviceName) else { return nil }
+    /// Passive readiness inspects attributes only, with authentication UI disabled.
+    static func hasStoredKey(
+        _ name: String, serviceName: String = service,
+        copyMatching: KeychainReader = SecItemCopyMatching
+    ) -> Bool {
+        guard mayOpen(serviceName: serviceName) else { return false }
         var query = query(name, serviceName: serviceName)
-        query[kSecReturnData as String] = true
+        query[kSecReturnAttributes as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         let context = LAContext()
         context.interactionNotAllowed = true
         query[kSecUseAuthenticationContext as String] = context
+        let status = copyMatching(query as CFDictionary, nil)
+        return status == errSecSuccess || status == errSecInteractionNotAllowed
+    }
+
+    static func hasConfiguredKey(_ name: String) -> Bool {
+        hasStoredKey(name) || (!isHostedByTests && HolyLoginShellEnvironment.Lookup.shared.peek(name) != nil)
+    }
+
+    /// Only intentional API operations read secret bytes. One-time permission
+    /// and denial both last for this app session; neither reaches disk or env.
+    static func read(
+        _ name: String, serviceName: String = service,
+        copyMatching: KeychainReader = SecItemCopyMatching
+    ) throws -> String? {
+        guard mayOpen(serviceName: serviceName) else { return nil }
+        session.lock.lock()
+        defer { session.lock.unlock() }
+        let key = SessionKey(service: serviceName, name: name)
+        if let cached = session.entries[key] { return try cached.get() }
+        var query = query(name, serviceName: serviceName)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = copyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
+        if [errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed].contains(status) {
+            session.entries[key] = .failure(.keychain(status))
+        }
         guard status == errSecSuccess else { throw CredentialError.keychain(status) }
         guard let data = result as? Data, let value = String(data: data, encoding: .utf8)?.holyArchiveNilIfBlank else {
             throw CredentialError.empty
         }
+        session.entries[key] = .success(value)
         return value
     }
 
@@ -76,6 +126,8 @@ enum HolyArchiveProviderCredentials {
         guard mayOpen(serviceName: serviceName) else {
             throw CredentialError.keychain(errSecInteractionNotAllowed)
         }
+        session.lock.lock()
+        defer { session.lock.unlock() }
         let query = query(provider.keyName, serviceName: serviceName)
         let attributes: [String: Any] = [kSecValueData as String: Data(value.utf8)]
         let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
@@ -89,6 +141,7 @@ enum HolyArchiveProviderCredentials {
         } else if status != errSecSuccess {
             throw CredentialError.keychain(status)
         }
+        session.entries[SessionKey(service: serviceName, name: provider.keyName)] = .success(value)
     }
 
     static func importStoredKey(for provider: HolyArchiveResearchProvider) async throws {

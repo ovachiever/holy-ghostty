@@ -2,6 +2,10 @@
 
 All notable Holy Ghostty changes are recorded in this file.
 
+## 1.0.2 (2026-12-17)
+
+- **Explicit paid-API & Keychain intent boundary:** Library semantic search now defaults to `Keyword Only (Offline)` instead of OpenAI Embeddings, `Auto (Signed-in Lab)` routes strictly across signed-in subscription CLIs without falling through to metered API keys, passive readiness and availability checks query Keychain metadata (`kSecReturnAttributes` without `kSecReturnData`) with zero password prompts, passive Library model-catalog fetches and `didBecomeActive` re-check loops are removed, and intentional API reads memoize approvals and latch denials in memory for the current app session so `Always Allow` is never required.
+
 ## 1.0.1 (2026-12-16)
 
 - **Unified 5-tab Settings window (`Command-,`) & clean macOS menus:** `Holy Ghostty > Settings…` now opens a native five-tab Settings window (**General**, **AI & Models**, **Harnesses & Indicators**, **Security & Automation**, and **Data & Recovery**) rather than raw text configuration, removing eleven loose toggles and maintenance items from the `Holy Ghostty` app menu and aligning `File`, `View` (`Board`, `War Plan`, `Library`, `GitHub Inbox`), `Session` (`Restore Sessions…`), and `Help` (`Holy Ghostty Documentation` and `Ghostty Terminal Config Reference`).

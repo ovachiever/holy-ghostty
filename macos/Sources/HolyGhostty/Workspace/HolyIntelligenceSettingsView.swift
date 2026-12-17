@@ -41,7 +41,7 @@ struct HolyIntelligenceSettingsView: View {
     @ObservedObject var archive: HolyArchiveModeStore
     var embedded = false
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("holy.archive.embedding.provider") private var embeddingProvider = "openai"
+    @AppStorage("holy.archive.embedding.provider") private var embeddingProvider = "off"
     @AppStorage("holy.intelligence.embed.model") private var openAIEmbeddingModel = "text-embedding-3-small"
     @AppStorage("holy.archive.embedding.voyage.model") private var voyageEmbeddingModel = "voyage-3.5"
     @AppStorage("holy.archive.embedding.cohere.model") private var cohereEmbeddingModel = "embed-v4.0"
@@ -53,7 +53,7 @@ struct HolyIntelligenceSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if !embedded { Text("AI & Models").font(.title2.weight(.semibold)) }
-            Text("Auto uses your signed-in CLIs first, then configured API keys. Leave Model blank to use the source default.")
+            Text("Auto uses your signed-in CLIs. Paid APIs require an explicit source selection. Leave Model blank to use the source default.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if embedded {
@@ -75,9 +75,6 @@ struct HolyIntelligenceSettingsView: View {
         .onChange(of: voyageEmbeddingModel) { _ in archive.refreshEmbeddingConfiguration() }
         .onChange(of: cohereEmbeddingModel) { _ in archive.refreshEmbeddingConfiguration() }
         .task { await checkReadiness() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await checkReadiness() }
-        }
     }
 
     private var settings: some View {
@@ -201,7 +198,7 @@ struct HolyIntelligenceSettingsView: View {
         defer { checking = false }
         readiness = try? await HolyCLIReadinessService.shared.check(host: nil, directory: nil)
         for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "VOYAGE_API_KEY", "COHERE_API_KEY"] {
-            keyReadiness[key] = await HolyArchiveProviderCredentials.lookup.value(key) != nil
+            keyReadiness[key] = HolyArchiveProviderCredentials.hasConfiguredKey(key)
         }
     }
 }

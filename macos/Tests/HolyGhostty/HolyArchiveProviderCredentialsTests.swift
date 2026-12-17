@@ -1,12 +1,94 @@
 import Foundation
+import LocalAuthentication
 import Security
 import Testing
 @testable import Ghostty
 
+@Suite(.serialized)
 struct HolyArchiveProviderCredentialsTests {
+    @Test(arguments: [errSecSuccess, errSecItemNotFound, errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled])
+    func existenceQueriesOnlyMetadataWithoutAuthenticationUI(status: OSStatus) {
+        var calls = 0
+        let exists = HolyArchiveProviderCredentials.hasStoredKey("OPENAI_API_KEY", serviceName: "test-metadata") { query, _ in
+            calls += 1
+            let query = query as NSDictionary
+            #expect(query[kSecReturnData] == nil)
+            #expect(query[kSecReturnAttributes] as? Bool == true)
+            #expect((query[kSecUseAuthenticationContext] as? LAContext)?.interactionNotAllowed == true)
+            #expect(query[kSecAttrService] as? String == "test-metadata")
+            #expect(query[kSecAttrAccount] as? String == "OPENAI_API_KEY")
+            return status
+        }
+        #expect(exists == (status == errSecSuccess || status == errSecInteractionNotAllowed))
+        #expect(calls == 1)
+    }
+
+    @Test func intentionalReadMemoizesAndSeparatesServicesAndNames() throws {
+        typealias Credentials = HolyArchiveProviderCredentials
+        Credentials.resetSessionCacheForTesting()
+        defer { Credentials.resetSessionCacheForTesting() }
+        var calls = 0
+        let reader: Credentials.KeychainReader = { query, result in
+            calls += 1
+            let query = query as NSDictionary
+            #expect(query[kSecReturnData] as? Bool == true)
+            #expect(query[kSecReturnAttributes] == nil)
+            #expect(query[kSecUseAuthenticationContext] == nil)
+            result?.pointee = Data("fixture-\(calls)".utf8) as CFData
+            return errSecSuccess
+        }
+        for _ in 0..<3 {
+            #expect(try Credentials.read("OPENAI_API_KEY", serviceName: "one", copyMatching: reader) == "fixture-1")
+        }
+        #expect(calls == 1)
+        #expect(try Credentials.read("OPENAI_API_KEY", serviceName: "two", copyMatching: reader) == "fixture-2")
+        #expect(try Credentials.read("ANTHROPIC_API_KEY", serviceName: "one", copyMatching: reader) == "fixture-3")
+        Credentials.resetSessionCacheForTesting()
+        #expect(try Credentials.read("OPENAI_API_KEY", serviceName: "one", copyMatching: reader) == "fixture-4")
+    }
+
+    @Test(arguments: [errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed])
+    func deniedReadsLatchUntilReset(status: OSStatus) throws {
+        typealias Credentials = HolyArchiveProviderCredentials
+        Credentials.resetSessionCacheForTesting()
+        defer { Credentials.resetSessionCacheForTesting() }
+        var calls = 0
+        let reader: Credentials.KeychainReader = { _, _ in calls += 1; return status }
+        for _ in 0..<3 {
+            #expect(throws: Credentials.CredentialError.self) {
+                try Credentials.read("OPENAI_API_KEY", serviceName: "denied", copyMatching: reader)
+            }
+        }
+        #expect(calls == 1)
+        Credentials.resetSessionCacheForTesting()
+        #expect(throws: Credentials.CredentialError.self) {
+            try Credentials.read("OPENAI_API_KEY", serviceName: "denied", copyMatching: reader)
+        }
+        #expect(calls == 2)
+    }
+
+    @Test func concurrentIntentionalReadsReachTheReaderOnce() {
+        typealias Credentials = HolyArchiveProviderCredentials
+        Credentials.resetSessionCacheForTesting()
+        defer { Credentials.resetSessionCacheForTesting() }
+        let counter = CredentialReadCounter()
+        DispatchQueue.concurrentPerform(iterations: 20) { _ in
+            do {
+                #expect(try Credentials.read("OPENAI_API_KEY", serviceName: "concurrent") { _, result in
+                    counter.increment()
+                    result?.pointee = Data("fixture".utf8) as CFData
+                    return errSecSuccess
+                } == "fixture")
+            } catch {
+                Issue.record(error)
+            }
+        }
+        #expect(counter.count == 1)
+    }
+
     @Test func nativeKeychainStoresAndReplacesAnAppKeyWithoutAnEnvironmentExport() throws {
         // Synthetic secret in a unique test service, never the user's app or
-        // agent-do entries. Exercise the native ACL and noninteractive read.
+        // agent-do entries. Exercise native saves and session replacement.
         let service = "org.holyghostty.tests.provider-keys.\(UUID().uuidString)"
         defer {
             let status = SecItemDelete([
@@ -17,8 +99,15 @@ struct HolyArchiveProviderCredentialsTests {
             #expect(status == errSecSuccess || status == errSecItemNotFound)
         }
         #expect(try HolyArchiveProviderCredentials.read("OPENAI_API_KEY", serviceName: service) == nil)
+        #expect(throws: HolyArchiveProviderCredentials.CredentialError.self) {
+            try HolyArchiveProviderCredentials.read("OPENAI_API_KEY", serviceName: service) { _, _ in errSecUserCanceled }
+        }
         try HolyArchiveProviderCredentials.save("synthetic-first", for: .openai, serviceName: service)
-        #expect(try HolyArchiveProviderCredentials.read("OPENAI_API_KEY", serviceName: service) == "synthetic-first")
+        #expect(HolyArchiveProviderCredentials.hasStoredKey("OPENAI_API_KEY", serviceName: service))
+        #expect(try HolyArchiveProviderCredentials.read("OPENAI_API_KEY", serviceName: service) { _, _ in
+            Issue.record("Successful save must replace the session denial")
+            return errSecUserCanceled
+        } == "synthetic-first")
         try HolyArchiveProviderCredentials.save("synthetic-replacement", for: .openai, serviceName: service)
         #expect(try HolyArchiveProviderCredentials.read("OPENAI_API_KEY", serviceName: service) == "synthetic-replacement")
         #expect(try HolyArchiveProviderCredentials.read("ANTHROPIC_API_KEY", serviceName: service) == nil)
@@ -35,6 +124,11 @@ struct HolyArchiveProviderCredentialsTests {
         // one: nothing below may reach the operator's Keychain.
         try #require(Credentials.isHostedByTests)
         #expect(Credentials.mayOpen(serviceName: Credentials.service) == false)
+        #expect(!Credentials.hasStoredKey("OPENAI_API_KEY", copyMatching: { _, _ in
+            Issue.record("Test host inspected the operator's Keychain")
+            return errSecSuccess
+        }))
+        #expect(!Credentials.hasConfiguredKey("OPENAI_API_KEY"))
         #expect(try Credentials.read("OPENAI_API_KEY") == nil)
         #expect(try Credentials.read("ANTHROPIC_API_KEY") == nil)
         #expect(throws: Credentials.CredentialError.self) {
@@ -79,5 +173,22 @@ struct HolyArchiveProviderCredentialsTests {
         #expect(await lookup.value("OPENAI_API_KEY") == nil)
         #expect(await HolyArchiveOpenAIResearchModel(keyLookup: lookup).resolvedAPIKey() == nil)
         #expect(!HolyOpenAIEmbeddingProvider(apiKey: nil, keyLookup: lookup).isAvailable)
+    }
+}
+
+private final class CredentialReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

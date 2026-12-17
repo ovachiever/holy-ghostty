@@ -20,7 +20,7 @@ enum HolyIntelligenceRole: String, Sendable {
 enum HolyIntelligenceSource: String, CaseIterable, Sendable {
     case auto, claudeCLI, codexCLI, antigravityCLI, openAIAPI, anthropicAPI, off
 
-    static let automaticOrder: [Self] = [.claudeCLI, .codexCLI, .antigravityCLI, .openAIAPI, .anthropicAPI]
+    static let automaticOrder: [Self] = [.claudeCLI, .codexCLI, .antigravityCLI]
 
     var title: String {
         switch self {
@@ -766,7 +766,7 @@ actor HolyIntelligenceRouter {
         runner: @escaping Runner = { try await HolyMannaProcessRunner.run($0, $1) },
         hasKey: @escaping @Sendable (HolyIntelligenceSource) async -> Bool = { source in
             let key = source == .openAIAPI ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"
-            return await HolyArchiveProviderCredentials.lookup.value(key) != nil
+            return HolyArchiveProviderCredentials.hasConfiguredKey(key)
         },
         apiCompletion: @escaping APICompletion = { source, model, effort, instructions, prompt, timeout in
             let request = HolyArchiveResearchRequest(

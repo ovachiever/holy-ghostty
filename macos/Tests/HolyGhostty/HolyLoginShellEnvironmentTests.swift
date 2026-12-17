@@ -108,15 +108,30 @@ struct HolyLoginShellEnvironmentTests {
         #expect(message.contains("Library → Ask"))
     }
 
+    @Test func embeddingsRequireAnExplicitProviderEvenWhenKeysExist() throws {
+        let name = "HolyEmbeddingDefaults-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let lookup = HolyLoginShellEnvironment.Lookup(
+            peek: { _ in Issue.record("Disabled embeddings inspected a key"); return "fixture" },
+            value: { _ in Issue.record("Disabled embeddings read a key"); return "fixture" }
+        )
+        #expect(HolyArchiveEmbeddingProviderFactory.makeConfigured(defaults: defaults, keyLookup: lookup) == nil)
+        for selection in ["off", "none", "disabled", "", "unknown"] {
+            defaults.set(selection, forKey: "holy.archive.embedding.provider")
+            #expect(HolyArchiveEmbeddingProviderFactory.makeConfigured(defaults: defaults, keyLookup: lookup) == nil)
+        }
+    }
+
     @Test func embeddingProvidersBecomeAvailableThroughTheLookup() {
         let shell = HolyLoginShellEnvironment.Lookup.fixed([
             "OPENAI_API_KEY": "sk-o", "VOYAGE_API_KEY": "sk-v", "COHERE_API_KEY": "sk-c",
         ])
-        #expect(HolyOpenAIEmbeddingProvider(apiKey: nil, keyLookup: .none).isAvailable == false)
+        #expect(HolyOpenAIEmbeddingProvider(apiKey: nil, keyLookup: HolyLoginShellEnvironment.Lookup.none).isAvailable == false)
         #expect(HolyOpenAIEmbeddingProvider(apiKey: nil, keyLookup: shell).isAvailable)
         #expect(HolyVoyageEmbeddingProvider(apiKey: nil, keyLookup: shell).isAvailable)
         #expect(HolyCohereEmbeddingProvider(apiKey: nil, keyLookup: shell).isAvailable)
-        #expect(HolyCohereEmbeddingProvider(apiKey: "", keyLookup: .none).isAvailable == false)
+        #expect(HolyCohereEmbeddingProvider(apiKey: "", keyLookup: HolyLoginShellEnvironment.Lookup.none).isAvailable == false)
 
         let defaults = UserDefaults(suiteName: "HolyLoginShellEnvironmentTests-\(UUID().uuidString)")!
         defaults.set("openai", forKey: "holy.archive.embedding.provider")
@@ -125,7 +140,7 @@ struct HolyLoginShellEnvironmentTests {
         )
         #expect(configured?.isAvailable == true)
         let unconfigured = HolyArchiveEmbeddingProviderFactory.makeConfigured(
-            defaults: defaults, environment: [:], keyLookup: .none
+            defaults: defaults, environment: [:], keyLookup: HolyLoginShellEnvironment.Lookup.none
         )
         #expect(unconfigured?.isAvailable == false)
     }
