@@ -276,7 +276,8 @@ print(json.dumps({'contract': 'antigravity-hooks-status/1', 'ready': not pathlib
             fake_tmux,
             """import json, pathlib, sys
 (pathlib.Path(%r) / 'tmux_probe.json').write_text(json.dumps(sys.argv[1:]))
-if len(sys.argv) == 5 and sys.argv[1:4] == ['-L', 'holy', 'run-shell'] and '/usr/bin/env -i' in sys.argv[4]:
+if len(sys.argv) == 6 and sys.argv[1:5] == ['-N', '-L', 'holy', 'run-shell'] and '/usr/bin/env -i' in sys.argv[5]:
+    print('HOLY_AGY_MODELS_EXIT=0')
     sys.exit(0)
 sys.exit(1)
 """
@@ -296,9 +297,10 @@ sys.exit(1)
             )
             self.assertEqual(argv[0], str(self.binary))
             recorded = json.loads((self.root / "tmux_probe.json").read_text())
-            self.assertEqual(recorded[:3], ["-L", "holy", "run-shell"])
-            self.assertNotIn("CLAUDE_SESSION_ID", recorded[3])
-            self.assertNotIn("SSH_CONNECTION", recorded[3])
+            self.assertEqual(recorded[:4], ["-N", "-L", "holy", "run-shell"])
+            self.assertNotIn("CLAUDE_SESSION_ID", recorded[4])
+            self.assertNotIn("SSH_CONNECTION", recorded[4])
+            self.assertIn("HOLY_AGY_MODELS_EXIT=%s", recorded[4])
             # Launch mode is already inside the pane and never masks a direct auth failure.
             with self.assertRaises(agy.AntigravityLaunchError) as launch_err:
                 agy.agy_prepare(
@@ -310,17 +312,18 @@ sys.exit(1)
                     tmux_socket="holy",
                 )
             self.assertEqual(launch_err.exception.code, "authentication_required")
-            # Absent or unauthenticated target tmux server still refuses cleanly.
-            with self.assertRaises(agy.AntigravityLaunchError) as wrong_sock:
-                agy.agy_prepare(
-                    "agy",
-                    str(self.project),
-                    env,
-                    mode="check",
-                    tmux_path=str(fake_tmux),
-                    tmux_socket="absent",
-                )
-            self.assertEqual(wrong_sock.exception.code, "authentication_required")
+            # An absent selected socket can reach the existing Holy GUI server.
+            argv, _, _ = agy.agy_prepare(
+                "agy",
+                str(self.project),
+                env,
+                mode="check",
+                tmux_path=str(fake_tmux),
+                tmux_socket="absent",
+            )
+            self.assertEqual(argv[0], str(self.binary))
+            recorded = json.loads((self.root / "tmux_probe.json").read_text())
+            self.assertEqual(recorded[:4], ["-N", "-L", "holy", "run-shell"])
 
     def test_tmux_resolution_prefers_explicit_then_path_then_standard_locations(self):
         for explicit, found, available, expected in (

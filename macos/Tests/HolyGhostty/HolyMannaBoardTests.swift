@@ -3,6 +3,27 @@ import Testing
 @testable import Ghostty
 
 struct HolyMannaBoardTests {
+    @Test func disabledDigestKeepsCachedTextAndSkipsGenerationQuietly() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("holy.sqlite3")
+        let database = try HolyDatabase.open(at: url)
+        try HolyDatabaseMigrator.migrate(database)
+        let service = HolyMannaBoardDigestService(databaseURL: url, generationEnabled: { false }, completion: { _, _, _, _ in
+            Issue.record("Off must not generate a digest")
+            throw HolyIntelligenceError.disabled
+        })
+        let attached = try HolyMannaBoardFixtures.item(id: "mn-attached", title: "Attached", description: "Known",
+                                                      digest: "Saved digest", summary: "Saved summary")
+        let missing = try HolyMannaBoardFixtures.item(id: "mn-missing", title: "Missing", description: "Unknown")
+        let results = try await service.presentations(for: [attached, missing],
+            context: .init(boardRoot: "/fixture", remoteHost: nil), allowGeneration: true)
+        #expect(results[0].summary == "Saved summary")
+        #expect(results[1].summary == nil)
+        #expect(results[1].digest == nil)
+    }
+
     @Test func canonicalStateAndEstateContractsDecodeWithoutLegacyList() async throws {
         let recorder = HolyMannaInvocationRecorder()
         let client = HolyMannaBoardClient { invocation, _ in
@@ -871,9 +892,12 @@ struct HolyMannaBoardTests {
             client: client, digestService: digestService,
             pacer: .init(isForeground: { false }, sleep: { _ in }), retrySleep: retrySleep
         )
-        let store = HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, prewarmer: warmer, usageAssessmentProvider: {
+        let defaults = UserDefaults(suiteName: "holy-board-tests-" + directory.lastPathComponent)!
+        defaults.set(HolyIntelligenceSource.claudeCLI.rawValue, forKey: "holy.intelligence.fast.source")
+        let store = HolyMannaBoardModeStore(workerPlanner: .fixture, client: client, workerDefaults: defaults, prewarmer: warmer, usageAssessmentProvider: {
             .init(level: usageLevel, decidingBucket: nil, reason: "account at cap")
         })
+        defaults.removePersistentDomain(forName: "holy-board-tests-" + directory.lastPathComponent)
         return (store, warmer)
     }
 }

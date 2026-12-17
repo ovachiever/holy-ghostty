@@ -1,11 +1,11 @@
 <div align="center">
-  <img src="./docs/holy-ghostty/assets/holy-ghostty-logo.jpeg" alt="Holy Ghostty logo" width="128">
+  <img src="./docs/holy-ghostty/assets/holy-ghostty-crest.png" alt="Holy Ghostty crest" width="148">
   <h1>Holy Ghostty</h1>
   <h3>The native macOS terminal operating system for cross-lab AI coding fleets.</h3>
   <p>
     <a href="#quickstart">Quickstart</a>
     ·
-    <a href="#why-teams-run-holy-ghostty">Why Holy Ghostty</a>
+    <a href="#why-my-teams-run-holy-ghostty">Why Holy Ghostty</a>
     ·
     <a href="#five-core-capabilities">Five Core Capabilities</a>
     ·
@@ -18,37 +18,41 @@
     <a href="https://erikfritsch.substack.com/p/the-terminal-became-the-holy-ghost">The Essay</a>
   </p>
   <p>
-    <kbd><strong>Companion Runtime:</strong> <a href="#companion-runtime-agent-do"><strong>agent-do</strong></a> &nbsp;·&nbsp; 104 tools, Manna work boards, and kernel-verified coordination across 5 agent runtimes</kbd>
+    <kbd><strong>Required Runtime:</strong> <a href="#required-runtime-agent-do"><strong>agent-do (v2+)</strong></a> &nbsp;·&nbsp; 104 tools, Manna work boards, and kernel-verified coordination across 5 agent runtimes</kbd>
   </p>
   <img src="./docs/holy-ghostty/assets/holy-ghostty-app.jpg" alt="Holy Ghostty workspace with an AI session roster and live terminal panes" width="920">
 </div>
 
-Running 20 to 60 AI coding sessions across labs, repositories, and Macs turns attention into the bottleneck: which agent needs you, which worker belongs to which Lead, and what survives when a window closes? **Holy Ghostty** brings that fleet into one native macOS workspace. Its Metal-accelerated **Ghostty 1.4.0** terminal core pairs with launchd-isolated tmux persistence, cross-lab Lead/Worker drawers, authoritative host-owned lifecycle orbs, an embedded Manna Board and War Plan, a seven-provider searchable Library, Reboot Restore, and live provider headroom gauges.
+Single-vendor wrappers lock you into one lab and let the same model grade its own homework. **Holy Ghostty** (built on **Ghostty 1.4.0**) is the unified macOS command center for every major coding harness: **Claude Code**, **Codex**, **Antigravity**, and **OpenCode**. A Lead agent from one frontier lab scopes work, dispatches parallel workers onto rival labs, and verifies their diffs independently so no model ever checks its own work. Scale to **50+ live sessions** across repositories and Macs from an embedded work-order board (**Manna**) and multi-track wave launcher (**War Plan**), with workers nested directly under the Lead that spawned them. Detached `tmux` persistence, live status orbs synced across machines, searchable seven-provider history with **Reboot Restore**, and real-time quota gauges keep the entire fleet running without babysitting tabs.
 
 ---
 
 ## Quickstart
 
-Download **Holy-Ghostty-1.0.0.dmg** from [GitHub Releases](https://github.com/ovachiever/holy-ghostty/releases), open the notarized, Developer ID-signed disk image, and drag **Holy Ghostty** into **Applications**. Open `/Applications/Holy Ghostty.app`.
+### 1. Install the required runtime (`agent-do` v2+) on each session host
 
-The first-run **Welcome & Setup** wizard has four steps:
-
-1. **How Holy works:** sessions, hosts, and the workspace.
-2. **Tools, sign-in and indicators:** check tmux and runtime readiness, sign in through the provider CLIs, and enable lifecycle hooks.
-3. **Library search keys (optional):** configure semantic search if you want it. Keyword search works without model credentials.
-4. **Start working:** choose a host and launch your first session.
-
-Reopen the wizard from **Help > Welcome & Setup…** at any time.
-
-**Requirements:** macOS 15 or newer; tmux and your selected runtime on each session host. Remote hosts need SSH access and Python 3 with SQLite support. Board requires [agent-do](https://github.com/ovachiever/agent-do) on the selected host; GitHub Inbox also needs authenticated GitHub access.
-
-To add the optional companion runtime, follow its [installation requirements](https://github.com/ovachiever/agent-do#installation--verification), then run:
+Follow the [agent-do installation requirements](https://github.com/ovachiever/agent-do#installation--verification), then install and register lifecycle hooks:
 
 ```bash
 git clone https://github.com/ovachiever/agent-do.git
 cd agent-do
 ./install.sh --yes --register-hooks
 ```
+
+### 2. Install Holy Ghostty on your Mac
+
+Download the latest **Holy-Ghostty-*.dmg** from [GitHub Releases](https://github.com/ovachiever/holy-ghostty/releases), open the notarized, Developer ID-signed disk image, and drag **Holy Ghostty** into **Applications**. Open `/Applications/Holy Ghostty.app`.
+
+The first-run **Welcome & Setup** wizard has four steps:
+
+1. **How Holy works:** sessions, hosts, and the workspace.
+2. **Tools, sign-in and indicators:** check `agent-do`, tmux, and runtime readiness, sign in through the provider CLIs, and enable lifecycle hooks.
+3. **AI & models (optional):** choose which lab, model, and effort power Board AI summaries, Board Ask, Library Ask, semantic search, and default worker dispatch (`Auto` uses your signed-in CLI out of the box).
+4. **Start working:** choose a host and launch your first session.
+
+Reopen the wizard from **Help > Welcome & Setup…** or configure every Holy preference anytime in **Holy Ghostty > Settings… (`Command-,`)**.
+
+**Requirements:** macOS 15 or newer; [agent-do](https://github.com/ovachiever/agent-do) v2+, tmux, and your selected agent runtime on each session host. Remote hosts need SSH access and Python 3 with SQLite support. GitHub Inbox also needs authenticated GitHub access. Bare terminal panes and offline Library search open before host setup finishes, while Board, War Plan, Coord wakes, and fleet supervision require `agent-do`.
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -62,9 +66,9 @@ cd agent-do
 
 ---
 
-## Why Teams Run Holy Ghostty
+## Why My Teams Run Holy Ghostty
 
-| What breaks with raw terminals & single-lab wrappers | What Holy Ghostty replaces it with |
+| Raw terminals & single-lab apps | What Holy Ghostty replaces it with |
 | :--- | :--- |
 | **Tab explosion and single-vendor lock-in:** Every lab and worker needs another window to track. | **One fleet roster:** Claude Code, Codex, Antigravity CLI, OpenCode 2.x, and shells share a workspace, with workers grouped under their Leads. |
 | **Closing a window kills running agents:** The viewer owns the process lifetime. | **Detached tmux persistence:** The default local server runs in its own launchd job; closing or updating Holy leaves its sessions running. |
@@ -88,7 +92,7 @@ Run **Claude Code**, **Codex**, **Antigravity CLI**, **OpenCode 2.x**, and plain
 
 ### 2. Authoritative Host-Owned Orbs & Shared Session State
 
-Enable **Authoritative Agent Indicators** from the app menu. Hooks publish bounded lifecycle metadata without prompt or response text for Claude Code, Codex, Antigravity CLI, and OpenCode 2.x. Codex handlers require approval through `/hooks`. OpenCode's plugin supports standalone sessions and shared-service clients, including `opencode attach`; ambiguous pane routing is refused.
+Enable **Authoritative Agent Indicators** in **Settings (`Command-,`) > Harnesses & Indicators** (or during Welcome & Setup). Hooks publish bounded lifecycle metadata without prompt or response text for Claude Code, Codex, Antigravity CLI, and OpenCode 2.x. Codex handlers require approval through `/hooks`. OpenCode's plugin supports standalone sessions and shared-service clients, including `opencode attach`; ambiguous pane routing is refused.
 
 | Orb state | Meaning |
 | :--- | :--- |
@@ -110,7 +114,15 @@ Seen state belongs to the **tmux host**. Reading a visible session acknowledges 
 | **Library, Command-L** | Search conversations across providers and hosts, read transcripts and subagent trees, add notes, and resume supported sessions. |
 | **GitHub Inbox, Command-I** | Review the GitHub attention dock for all repositories or the selected session's repository. |
 
+<div align="center">
+  <img src="./docs/holy-ghostty/assets/holy-ghostty-board.jpg" alt="Holy Ghostty Manna Board showing tracks, active workers, ready work orders, and live AI ticket summaries" width="920">
+</div>
+
 **War Plan, Command-W** is a popup over the workspace. It arranges work into topological launch waves, showing each item's lab, parallelism, blockers, and what it unlocks. **Launch Wave** opens a pre-flight sheet to choose workers and models. Holy checks every included row before the first worker launches; a refusal stops the wave and names the cause.
+
+<div align="center">
+  <img src="./docs/holy-ghostty/assets/holy-ghostty-war-plan.jpg" alt="Holy Ghostty War Plan modal linking repositories into multi-lab dependency waves with live file-contention checks" width="920">
+</div>
 
 Board reads the canonical `agent-do manna state --json` and `agent-do manna estate --json` contracts on the selected host. Mutations and dispatch use confirmed CLI actions. **Session > Sweep Done Workers…** and `agent-do manna reap` remove finished workers after verification.
 
@@ -121,6 +133,10 @@ Board reads the canonical `agent-do manna state --json` and `agent-do manna esta
 **SSH fleet:** An OpenSSH multiplexed pane pool gives foreground typing an isolated lane, keeping background scrollback bursts off its connection. Import hosts from **SSH config** or **Tailscale**, then use **Attach All** to reconnect the discovered sessions on a connection, including rows hidden by search. Attach reconnects existing tmux sessions; it does not start agents or resume conversations. The [50-session attach test](macos/Tests/HolyGhostty/HolyAttachAllPerformanceTests.swift) completed in **about 3 seconds over loopback SSH**, with 32 MiB of workspace history, six multiplexed SSH masters, and one workspace save. Remote-host and network conditions affect timing.
 
 **Seven-provider Library:** Holy indexes **Claude Code, Codex, Antigravity, Droid, Cursor, OpenCode, and Shoggoth (experimental)** into `holy-archive.sqlite3`. Offline keyword search needs no model credentials. Optional semantic search uses configured embeddings. Remote libraries read the existing index on each host, retain source identity, and show freshness; annotations are edited on the owning host.
+
+<div align="center">
+  <img src="./docs/holy-ghostty/assets/holy-ghostty-library.jpg" alt="Holy Ghostty seven-provider Library indexing local and remote SSH sessions with subagent trees and one-key resume" width="920">
+</div>
 
 **Reboot Restore:** Sessions are grouped by shutdown. Captured provider IDs resume exact conversations; when identity is missing, Library resolves candidates and presents a picker for ambiguity. Missing history offers an explicit shell-only fallback. Claude Code, Codex, Antigravity, and OpenCode support roster resume. Droid, Cursor, and Shoggoth history is browsable. Unknown host state and resolver failures remain visible instead of being treated as missing sessions.
 
@@ -134,7 +150,7 @@ The tmux status bar shows provider usage beside the clock:
 - **Codex:** Rate limits, model windows, and credits from `codex app-server`.
 - **Antigravity:** Native Gemini quota buckets and credits, with background account-switch reload. Stale, signed-out, or unsupported observations remain unavailable.
 
-Enable **Claude Usage Guard…** from the app menu to apply its default thresholds:
+Enable **Claude Usage Guard** in **Settings (`Command-,`) > Harnesses & Indicators** to apply its default thresholds:
 
 | Usage | Claude action |
 | :--- | :--- |
@@ -146,22 +162,32 @@ Enable **Claude Usage Guard…** from the app menu to apply its default threshol
 
 ---
 
-## Companion Runtime: agent-do
+<a id="required-runtime-agent-do"></a>
+
+## Required Runtime: [agent-do](https://github.com/ovachiever/agent-do)
 
 <table>
   <tr>
-    <td><strong>COMPANION RUNTIME</strong> &nbsp;·&nbsp; <a href="https://github.com/ovachiever/agent-do"><strong>agent-do</strong></a> &nbsp;·&nbsp; Execution, coordination, and quality for AI coding fleets</td>
+    <td colspan="2">
+      <strong>REQUIRED RUNTIME (v2+)</strong> &nbsp;·&nbsp; <a href="https://github.com/ovachiever/agent-do"><strong>agent-do</strong></a> &nbsp;·&nbsp; Execution, Coordination &amp; Quality Engine for AI Coding Fleets
+    </td>
   </tr>
   <tr>
-    <td>
-      <p><strong>Holy Ghostty gives you the workspace; agent-do gives your agents a shared operating contract.</strong> Its 104 tools cover browsers, databases, cloud services, GitHub, credentials, and engineering checks across Claude Code, Codex, Cursor, Antigravity CLI, and OpenCode 2.x.</p>
-      <ul>
-        <li><strong>Manna work boards:</strong> Sealed handoffs, authenticated claims, dependency waves, isolated worker dispatch, and verified completion.</li>
-        <li><strong>Kernel-verified coordination:</strong> Live process identity, declared file ownership, contention notices, and durable Lead/Worker questions.</li>
-        <li><strong>Shared quality gates:</strong> Prose linting, repository hygiene, and structured tools that every runtime can call.</li>
-      </ul>
-      <p>Install agent-do on each host where you use Board or its other integrations. Terminal sessions and the native Library remain usable independently.</p>
-      <p><strong><a href="https://github.com/ovachiever/agent-do">Explore agent-do on GitHub &rarr;</a></strong></p>
+    <td width="136" valign="top">
+      <a href="https://github.com/ovachiever/agent-do">
+        <img src="./docs/holy-ghostty/assets/agent-do-logo.png" alt="agent-do" width="112">
+      </a>
+    </td>
+    <td valign="top">
+      <p><strong>Holy Ghostty is the native macOS workspace built on top of <a href="https://github.com/ovachiever/agent-do">agent-do</a>.</strong> While <code>agent-do</code> runs standalone in any terminal, Holy Ghostty depends on <code>agent-do</code> v2+ on each local or SSH session host to turn raw terminal sessions across Claude Code, Codex, Cursor, Antigravity CLI, and OpenCode 2.x into one deterministic engineering system:</p>
+      <ol>
+        <li><strong>Manna work-order boards &amp; dependency waves:</strong> Git-backed tracks and tickets (<code>.manna/</code>), cryptographically sealed handoffs, authenticated claims, isolated Git worktree worker dispatch, and verified completion receipts that drive Holy's <strong>Board</strong> (<code>Command-B</code>) and <strong>War Plan</strong> (<code>Command-W</code>).</li>
+        <li><strong>Kernel-verified Coord presence &amp; automatic wakes:</strong> Live process-verified file ownership, instant overlapping-writer contention alerts, durable Lead/Worker ruling drops, and host-pushed idle wakeups so orchestrators never burn tokens polling.</li>
+        <li><strong>104 machine-contracted tools &amp; Keychain secret injection:</strong> Uniform, schema-validated commands for headless browsers, databases, GitHub PR reviews, cloud providers, and design verification, with credentials injected directly from macOS Keychain instead of plaintext <code>.env</code> files.</li>
+        <li><strong>Five-runtime quality &amp; hygiene gates:</strong> Session-isolated anti-slop prose linting (<code>deai</code>), public/private repository leakage and sprawl checks (<code>hygiene</code>), and code-anchored sensor tripwires (<code>zpc</code>) enforced automatically before commits and pushes.</li>
+      </ol>
+      <p>Bare terminal panes and offline <strong>Library</strong> search open even before host setup finishes so you can bootstrap a fresh Mac cleanly.</p>
+      <p><strong><a href="https://github.com/ovachiever/agent-do">Install &amp; explore agent-do on GitHub &rarr;</a></strong></p>
     </td>
   </tr>
 </table>
@@ -215,7 +241,7 @@ HOLY_DEVELOPER_ID_APPLICATION='Developer ID Application: ...' \
   ./scripts/package-holy-ghostty-dmg.sh 1.0.0
 ```
 
-The packager builds, signs, notarizes, and staples the release, producing **`.dev/dist/Holy-Ghostty-1.0.0.dmg`**. It does not install or launch an app. `HOLY_AGENT_DO_MIN_REF` records the minimum compatible companion revision. See the [release procedure](docs/holy-ghostty/engineering-spec.md#release-procedure) for acceptance and publication gates.
+The packager builds, signs, notarizes, and staples the release, producing **`.dev/dist/Holy-Ghostty-1.0.0.dmg`**. It does not install or launch an app. `HOLY_AGENT_DO_MIN_REF` records the minimum required `agent-do` revision. See the [release procedure](docs/holy-ghostty/engineering-spec.md#release-procedure) for acceptance and publication gates.
 
 ### Data and automation
 

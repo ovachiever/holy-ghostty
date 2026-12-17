@@ -581,6 +581,15 @@ actor HolyBoardExecutableResolver {
         FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin/claude",
     ])
 
+    static let codex = HolyBoardExecutableResolver(name: "codex", candidates: [
+        "/opt/homebrew/bin/codex", "/usr/local/bin/codex",
+        FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin/codex",
+    ])
+    static let agy = HolyBoardExecutableResolver(name: "agy", candidates: [
+        "/opt/homebrew/bin/agy", "/usr/local/bin/agy",
+        FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin/agy",
+    ])
+
     private let probe: @Sendable () async -> String?
     private var resolution: Task<String?, Never>?
 
@@ -593,7 +602,7 @@ actor HolyBoardExecutableResolver {
     }
 
     func binaryPath() async -> String? {
-        if let resolution { return await resolution.value }
+        if let resolution, let path = await resolution.value { return path }
         let task = Task { [probe] in await probe() }
         resolution = task
         return await task.value

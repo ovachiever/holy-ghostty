@@ -583,6 +583,91 @@ struct HolyAgentStateBridgeTests {
         }
     }
 
+    @Test(arguments: [
+        #"notify = ["/Applications/Codex Computer Use/SkyComputerUseClient", "turn-ended"]"#,
+        #"  'notify' = [ '/Applications/Codex Computer Use/SkyComputerUseClient', 'turn-ended', ] # keep this"#,
+        #""notify" = ["/x/\"quoted\"/SkyComputerUseClient", "turn-ended"] # keep \ and #"#,
+        #"notify = ["/x/\u0041\U0001F31F/SkyComputerUseClient", "turn-ended"]"#,
+    ])
+    func computerUseFirstNotifyChainsIdempotentlyAndRestoresExactBytes(line: String) throws {
+        let adapter = URL(fileURLWithPath: "/Users/me/Library/Application Support/\"Holy\"\\星/holy-codex-turn-complete.py")
+        // Identical text in a multiline string or a table must not be rewritten.
+        let prefix = "developer_instructions = \"\"\"\n\(line)\n\"\"\"\n# user setup\n"
+        let suffix = "\n[tui]\n\(line)\n"
+        let original = prefix + line + suffix
+        let installed = try HolyAgentStateBridge.mergingCodexConfiguration(original, adapterURL: adapter)
+        #expect(installed.hasPrefix(prefix))
+        #expect(installed.hasSuffix(suffix))
+        #expect(installed.contains("com.holyghostty.codex-notify-delegation.v1"))
+        #expect(try HolyAgentStateBridge.mergingCodexConfiguration(installed, adapterURL: adapter) == installed)
+        #expect(try HolyAgentStateBridge.removingCodexConfiguration(installed, adapterURL: adapter) == original)
+    }
+
+    @Test func computerUseDelegationUsesTomlEncodedJsonArgument() throws {
+        let adapter = URL(fileURLWithPath: "/x/holy-codex-turn-complete.py")
+        let original = #"notify = ["/x/SkyComputerUseClient", "turn-ended"]"#
+        let installed = try HolyAgentStateBridge.mergingCodexConfiguration(original, adapterURL: adapter)
+        let expected = #"notify = ["/x/SkyComputerUseClient", "turn-ended", "--previous-notify", "[\"/x/holy-codex-turn-complete.py\"]"]"#
+        #expect(installed.split(separator: "\n").last == Substring(expected))
+        #expect(try HolyAgentStateBridge.removingCodexConfiguration(installed, adapterURL: adapter) == original)
+    }
+
+    @Test func computerUseDelegationEscapesAdapterAtBothEncodingLayers() throws {
+        let adapter = URL(fileURLWithPath: "/Users/me/Library/Application Support/\"Holy\"\\星/holy-codex-turn-complete.py")
+        let original = #"notify = ["/x/SkyComputerUseClient", "turn-ended"]"#
+        let installed = try HolyAgentStateBridge.mergingCodexConfiguration(original, adapterURL: adapter)
+        let line = try #require(installed.split(separator: "\n").last)
+        // The generated basic-string array is also valid JSON. Decode both
+        // layers independently to verify the command receives the original path.
+        let arguments = try #require(JSONSerialization.jsonObject(with: Data(line.dropFirst("notify = ".count).utf8)) as? [String])
+        #expect(Array(arguments.prefix(3)) == ["/x/SkyComputerUseClient", "turn-ended", "--previous-notify"])
+        let previous = try #require(JSONSerialization.jsonObject(with: Data(arguments[3].utf8)) as? [String])
+        #expect(previous == [adapter.path])
+    }
+
+    @Test(arguments: [
+        #"notify = ["/x/OtherClient", "turn-ended"]"#,
+        #"notify = ["/x/SkyComputerUseClient-extra", "turn-ended"]"#,
+        #"notify = ["/x/SkyComputerUseClient", "other-event"]"#,
+        #"notify = ["/x/SkyComputerUseClient", "turn-ended", "--previous-notify", "[\"mine\"]"]"#,
+        #"notify = ["/x/SkyComputerUseClient", "turn-ended", "--unknown"]"#,
+        #"notify = ["/x/SkyComputerUseClient", "turn-ended", 42]"#,
+        #"notify = ["/x/SkyComputerUseClient" "turn-ended"]"#,
+        #"notify = ["/x/SkyComputerUseClient", "turn-ended"] junk"#,
+        #"notify = ["/x/\q/SkyComputerUseClient", "turn-ended"]"#,
+        #"notify.command = ["/x/SkyComputerUseClient", "turn-ended"]"#,
+        #"notify = ["mine"] # holy-codex-turn-complete.py"#,
+        #"notify = ["/x/OtherClient", "holy-codex-turn-complete.py"]"#,
+    ])
+    func computerUseRecognitionRejectsForeignAndMalformedCommands(line: String) {
+        let adapter = URL(fileURLWithPath: "/x/holy-codex-turn-complete.py")
+        #expect(throws: HolyCodexNotifyConfigurationError.foreignNotify) {
+            try HolyAgentStateBridge.mergingCodexConfiguration(line, adapterURL: adapter)
+        }
+    }
+
+    @Test func computerUseRecognitionRejectsAmbiguousAssignments() {
+        let adapter = URL(fileURLWithPath: "/x/holy-codex-turn-complete.py")
+        let line = #"notify = ["/x/SkyComputerUseClient", "turn-ended"]"#
+        for original in [line + "\n" + line, "notify = [\n\"/x/SkyComputerUseClient\",\n\"turn-ended\"\n]", "\u{FEFF}" + line] {
+            #expect(throws: HolyCodexNotifyConfigurationError.ambiguousNotify) {
+                try HolyAgentStateBridge.mergingCodexConfiguration(original, adapterURL: adapter)
+            }
+        }
+    }
+
+    @Test func computerUseOwnedDelegationRemovalRefusesChangedArguments() throws {
+        let adapter = URL(fileURLWithPath: "/x/holy-codex-turn-complete.py")
+        let original = #"notify = ["/x/SkyComputerUseClient", "turn-ended"]"#
+        let installed = try HolyAgentStateBridge.mergingCodexConfiguration(original, adapterURL: adapter)
+        for changed in [installed.replacingOccurrences(of: "--previous-notify", with: "--other"),
+                        installed.replacingOccurrences(of: "/x/holy-codex", with: "/changed/holy-codex")] {
+            #expect(throws: HolyCodexNotifyConfigurationError.foreignNotify) {
+                try HolyAgentStateBridge.removingCodexConfiguration(changed, adapterURL: adapter)
+            }
+        }
+    }
+
     @Test func codexNotifyAdapterForwardsOnlyCommittedStructuredIdentity() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("holy-codex-notify-tests-\(UUID().uuidString)", isDirectory: true)

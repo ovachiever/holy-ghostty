@@ -59,7 +59,8 @@ struct HolyAgentStateBridgePaths {
 /// Explicit, ownership-safe installation of Holy's harness adapters.
 ///
 /// This mutates only exact Holy-owned handlers/files, preserves unrelated JSON
-/// and symlinks, and rolls all touched files back if any write fails. Codex's
+/// and symlinks, and rolls each installation transaction back if a write fails.
+/// A Codex notify conflict leaves independently installed runtimes enabled. Codex's
 /// hook trust store is deliberately outside this installer; Codex must ask the
 /// user to trust the exact commands through `/hooks`.
 enum HolyAgentStateBridgeInstaller {
@@ -446,6 +447,34 @@ enum HolyAgentStateBridgeInstaller {
             throw HolyAgentStateBridgeInstallerError.foreignCodexNotifyAdapter
         }
 
+        let codexConfig = try contentsIfPresent(at: paths.codexConfigURL, fileManager: fileManager) ?? ""
+        let desiredCodexConfig: String
+        do {
+            desiredCodexConfig = try HolyAgentStateBridge.mergingCodexConfiguration(
+                codexConfig,
+                adapterURL: paths.codexNotifyAdapterURL
+            )
+        } catch let conflict as HolyCodexNotifyConfigurationError {
+            // The all-runtime setup action must finish independent installations
+            // before reporting the notify conflict. Each runtime retains its own
+            // ownership checks and rollback; Codex's native trust is never edited.
+            ensureAutoInstalledRuntimes(paths: paths)
+            try? install(runtime: "shoggoth", paths: paths)
+            if let codex = try? loadJSONObject(at: paths.codexHooksURL, fileManager: fileManager),
+               let desiredCodex = try? HolyAgentStateBridge.mergingCodexHooks(codex, helperURL: paths.helperURL) {
+                let snapshot = try FileSnapshot(
+                    url: resolvedWriteURL(paths.codexHooksURL, fileManager: fileManager), fileManager: fileManager
+                )
+                do {
+                    try writeJSON(desiredCodex, to: paths.codexHooksURL, fileManager: fileManager)
+                } catch {
+                    try? snapshot.restore(fileManager: fileManager)
+                    throw error
+                }
+            }
+            throw conflict
+        }
+
         let claude = try loadJSONObject(at: paths.claudeSettingsURL, fileManager: fileManager)
         let codex = try loadJSONObject(at: paths.codexHooksURL, fileManager: fileManager)
         let desiredClaude = try HolyAgentStateBridge.mergingClaudeSettings(
@@ -456,12 +485,6 @@ enum HolyAgentStateBridgeInstaller {
             codex,
             helperURL: paths.helperURL
         )
-        let codexConfig = try contentsIfPresent(at: paths.codexConfigURL, fileManager: fileManager) ?? ""
-        let desiredCodexConfig = try HolyAgentStateBridge.mergingCodexConfiguration(
-            codexConfig,
-            adapterURL: paths.codexNotifyAdapterURL
-        )
-
         let shoggoth = try shoggothWrites(paths: paths, fileManager: fileManager)
         let antigravity = try antigravityWrites(paths: paths, fileManager: fileManager)
         let writeURLs = [

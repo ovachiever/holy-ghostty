@@ -108,14 +108,16 @@ final class HolyArchiveModeStore: ObservableObject {
     let registry: HolyArchiveProviderRegistry
     private let repository: HolyArchiveRepository?
     private let indexer: HolyArchiveIndexer?
-    private let embeddingWorker: HolyArchiveEmbeddingWorker?
+    private var embeddingWorker: HolyArchiveEmbeddingWorker?
     private let storageMigrator: HolyArchiveLegacyDatabaseMigrator?
     private let predecessorImporter: HolyArchiveAgentSessionsImporter?
-    private let search: HolyArchiveHybridSearch?
-    private let researchAgent: HolyArchiveResearchAgent?
+    private var search: HolyArchiveHybridSearch?
+    private var researchAgent: HolyArchiveResearchAgent?
     /// Owned by the store, never by a view's .task lifetime. Navigating away
     /// keeps the store and its turn alive until the answer has been saved.
     private(set) var researchTask: Task<Void, Never>?
+    private let embeddingPacer: HolyArchiveWritePacer
+    private let researchClient: (any HolyArchiveResearchModeling)?
     private let federation: HolyArchiveFederation
     private let remoteHostsProvider: @MainActor () -> [HolyRemoteHostRecord]
     private let resumeHandler: @MainActor (HolyArchiveSession) -> Bool
@@ -147,9 +149,7 @@ final class HolyArchiveModeStore: ObservableObject {
         self.remoteHostsProvider = remoteHostsProvider
         self.resumeHandler = resumeHandler
         self.copyPasteboard = copyPasteboard
-        let initialResearchModel = UserDefaults.standard.string(forKey: "holy.archive.research.model")
-            ?? UserDefaults.standard.string(forKey: "holy.intelligence.deep.model")
-            ?? HolyIntelligenceRole.deep.defaultModel
+        let initialResearchModel = Self.initialResearchModel(defaults: .standard)
         self.researchModel = initialResearchModel
         self.researchProvider = UserDefaults.standard.string(forKey: "holy.archive.research.provider")
             .flatMap(HolyArchiveResearchProvider.init(rawValue:)) ?? .infer(initialResearchModel)
@@ -157,6 +157,8 @@ final class HolyArchiveModeStore: ObservableObject {
         let pacer = HolyArchiveWritePacer(isForeground: {
             await MainActor.run { NSApp.isActive }
         })
+        self.embeddingPacer = pacer
+        self.researchClient = researchClient
         self.federation = federation ?? HolyArchiveFederation(pacer: pacer)
         do {
             let repository = try HolyArchiveRepository(databaseURL: databaseURL)
@@ -210,6 +212,15 @@ final class HolyArchiveModeStore: ObservableObject {
             researchAgent = nil
             errorMessage = "Library storage could not open: \(error.localizedDescription)"
         }
+    }
+
+    static func initialResearchModel(defaults: UserDefaults) -> String {
+        if let saved = defaults.string(forKey: "holy.archive.research.model") { return saved }
+        if defaults.string(forKey: "holy.intelligence.deep.source") == nil,
+           let legacy = defaults.string(forKey: "holy.intelligence.deep.model")?.holyArchiveNilIfBlank,
+           legacy.hasPrefix("gpt-") || legacy.hasPrefix("claude-") { return legacy }
+        return defaults.string(forKey: "holy.archive.research.provider") == "anthropic"
+            ? "claude-opus-4-6" : HolyIntelligenceRole.deep.defaultModel
     }
 
     var availableHarnesses: [HolyArchiveHarness] {
@@ -510,6 +521,26 @@ final class HolyArchiveModeStore: ObservableObject {
             searchResponse = nil
             refreshSessions()
         }
+    }
+
+    var canChangeEmbeddingConfiguration: Bool { !isIndexing && !isSearching && !isResearching }
+
+    /// Rebind the canonical search, embedding worker and research tools together.
+    /// Changing configuration never starts a model request or an embedding backfill.
+    func refreshEmbeddingConfiguration() {
+        guard canChangeEmbeddingConfiguration, let repository else { return }
+        let embedder = HolyArchiveEmbeddingProviderFactory.makeConfigured()
+        let search = HolyArchiveHybridSearch(repository: repository, embedder: embedder)
+        self.search = search
+        embeddingWorker = HolyArchiveEmbeddingWorker(repository: repository, embedder: embedder, pacer: embeddingPacer)
+        researchAgent = HolyArchiveResearchAgent(repository: repository,
+            tools: HolyArchiveResearchTools(repository: repository, search: search, registry: registry), model: researchClient)
+        searchGeneration += 1
+        searchResponse = nil
+        selectedSearchResult = nil
+        semanticStatus = nil
+        statusMessage = "Search model updated. Run a search to use it."
+        refreshSessions()
     }
 
     func generateMissingEmbeddings() {

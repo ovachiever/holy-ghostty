@@ -332,11 +332,13 @@ enum HolyTmuxCommandBuilder {
         return arguments
     }
 
-    private static func managedServerConfigurationCommands(tmuxPrefix: [String]) -> [String] {
+    static func managedServerConfigurationCommands(tmuxPrefix: [String]) -> [String] {
         let optionCommands = [
             ["set-option", "-gq", "destroy-unattached", "off"],
             ["set-option", "-gq", "prefix", "`"],
             ["set-option", "-gq", "mouse", "on"],
+            ["set-option", "-gq", "window-size", "latest"],
+            ["set-option", "-gq", "focus-events", "on"],
             ["set-option", "-gq", "history-limit", managedTmuxHistoryLimit],
             ["set-option", "-sq", "escape-time", "0"],
             ["set-option", "-gq", "default-terminal", "tmux-256color"],

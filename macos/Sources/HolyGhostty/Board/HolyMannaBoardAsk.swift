@@ -27,12 +27,12 @@ struct HolyMannaBoardQuestion: Sendable {
     let allowedIDs: Set<String>
     let contentHash: String
     let context: HolyMannaBoardContext
-    let model: String
+    let selection: HolyIntelligenceSelection
 
-    init(question: String, state: HolyMannaStatePayload, context: HolyMannaBoardContext, model: String) throws {
+    init(question: String, state: HolyMannaStatePayload, context: HolyMannaBoardContext, selection: HolyIntelligenceSelection) throws {
         self.question = question.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         self.context = context
-        self.model = model
+        self.selection = selection
         let items = state.allVisibleItems.filter { $0.kind != "track" }.sorted { $0.id < $1.id }
         allowedIDs = Set(items.map(\.id))
         rows = try Self.rows(for: items)
@@ -71,7 +71,7 @@ struct HolyMannaBoardQuestion: Sendable {
     }
 
     var cacheKey: String {
-        Self.hash([context.remoteHost ?? "local", context.boardRoot ?? "", model, question, contentHash]
+        Self.hash([context.remoteHost ?? "local", context.boardRoot ?? "", selection.cacheIdentity, question, contentHash]
             .joined(separator: "\u{0}"))
     }
 }
@@ -101,7 +101,7 @@ struct HolyMannaBoardAnswer: Equatable, Sendable {
                 sanitized.replaceSubrange(range, with: "[unknown board item omitted]")
             }
         }
-        return .init(text: sanitized, citedIDs: cited, model: request.model, contentHash: request.contentHash)
+        return .init(text: sanitized, citedIDs: cited, model: request.selection.model.isEmpty ? request.selection.source.title + " · configured model" : request.selection.model, contentHash: request.contentHash)
     }
 }
 
@@ -120,7 +120,7 @@ actor HolyMannaBoardAskService: HolyMannaBoardAsking {
             role: .deep,
             prompt: "QUESTION: \(request.question)\n\nBOARD ROWS:\n\(request.rows)",
             workingDirectory: nil,
-            model: request.model,
+            selection: request.selection,
             systemPrompt: HolyMannaBoardQuestion.system
         ).text
     }) {
@@ -128,6 +128,7 @@ actor HolyMannaBoardAskService: HolyMannaBoardAsking {
     }
 
     func answer(_ request: HolyMannaBoardQuestion) async throws -> HolyMannaBoardAnswer {
+        guard request.selection.source != .off else { throw HolyIntelligenceError.disabled }
         guard !request.question.isEmpty else { throw HolyMannaAskError.unavailable("Type a board question first.") }
         if var cached = cache[request.cacheKey] {
             cached.wasCached = true

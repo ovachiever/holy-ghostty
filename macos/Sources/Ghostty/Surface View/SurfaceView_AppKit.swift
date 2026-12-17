@@ -576,6 +576,16 @@ extension Ghostty {
             }
         }
 
+        /// Reassert this viewer as tmux's latest client without resizing its grid.
+        /// Focus messages are delivered individually; a pixel nudge followed by
+        /// restoration is coalesced by the IO thread and may send no SIGWINCH.
+        @MainActor
+        func refreshTerminalClientSize() {
+            guard focused, !holyModeOwnsKeyboard, let surface = self.surface else { return }
+            ghostty_surface_set_focus(surface, false)
+            ghostty_surface_set_focus(surface, true)
+        }
+
         override func sizeDidChange(_ size: CGSize) {
             // Ghostty wants to know the actual framebuffer size... It is very important
             // here that we use "size" and NOT the view frame. If we're in the middle of

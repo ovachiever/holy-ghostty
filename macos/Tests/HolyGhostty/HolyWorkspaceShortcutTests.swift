@@ -20,10 +20,10 @@ struct HolyWorkspaceShortcutTests {
         let hostsMenu = try #require(mainMenu.item(withTitle: "Hosts")?.submenu)
 
         #expect(viewMenu.item(withTitle: "Archive Mode") == nil)
-        let library = try #require(viewMenu.item(withTitle: "Library Mode"))
-        let inbox = try #require(viewMenu.item(withTitle: "Inbox Panel"))
-        let restore = try #require(viewMenu.item(withTitle: "Restore Sessions…"))
-        let board = try #require(viewMenu.item(withTitle: "Board Mode"))
+        let library = try #require(viewMenu.item(withTitle: "Library"))
+        let inbox = try #require(viewMenu.item(withTitle: "GitHub Inbox"))
+        let restore = try #require(sessionMenu.item(withTitle: "Restore Sessions…"))
+        let board = try #require(viewMenu.item(withTitle: "Board"))
         let newSession = try #require(sessionMenu.item(withTitle: "New Session"))
         #expect(shortcut(of: library) == "⌘L")
         #expect(shortcut(of: inbox) == "⌘I")
@@ -50,7 +50,7 @@ struct HolyWorkspaceShortcutTests {
         // workspace owns it (HolyWarPlanMenuKey).
         let titles = viewMenu.items.map(\.title)
         let warPlan = try #require(viewMenu.item(withTitle: "War Plan"))
-        #expect(titles.firstIndex(of: "War Plan") == titles.firstIndex(of: "Board Mode").map { $0 + 1 })
+        #expect(titles.firstIndex(of: "War Plan") == titles.firstIndex(of: "Board").map { $0 + 1 })
         #expect(warPlan.action == #selector(HolyWorkspaceWindowController.toggleWarPlan(_:)))
         #expect(shortcut(of: warPlan) == "")
         // The name it had for a day is nowhere on the menu bar.

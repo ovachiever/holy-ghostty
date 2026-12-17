@@ -52,6 +52,15 @@ def attach():
     condition = "1"
     for key, value in zip(("pid", "start_time", "uid", "session_id", "session_created"), values):
         condition = "#{&&:#{==:#{" + key + "}," + value + "}," + condition + "}"
+    # Heal existing servers only after identity verification. Keep the same
+    # queue-time identity guard so a replaced server is never configured.
+    for option, value in (("window-size", "latest"), ("focus-events", "on")):
+        try:
+            subprocess.run(prefix + ["if-shell", "-F", "-t", target["session_id"] + ":", condition,
+                "set-option -gq " + option + " " + value],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # Optional configuration must not prevent a verified attachment.
     os.environ["HOLY_VIEWER_ID"] = target["viewer_id"]
     os.execv(binary, prefix + ["if-shell", "-F", "-t", target["session_id"] + ":", condition,
         "attach-session -t " + target["session_id"],

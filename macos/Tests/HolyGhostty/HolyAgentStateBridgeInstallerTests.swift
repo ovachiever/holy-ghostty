@@ -369,24 +369,78 @@ struct HolyAgentStateBridgeInstallerTests {
         #expect(try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8) == originalCodexConfig)
     }
 
-    @Test func foreignCodexNotifyBlocksBeforeAnyFileChanges() throws {
+    @Test func computerUseFirstInstallationChainsAndRemovalRestoresItsNotifier() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
-        let foreign = "# user notifier\nnotify = [\"terminal-notifier\"]\n"
-        try fixture.write(foreign, to: fixture.paths.codexConfigURL)
+        let original = "# Computer Use\n"
+            + #"notify = ["/Applications/Codex Computer Use/SkyComputerUseClient", "turn-ended"]"#
+            + "\n[hooks.state.keep]\ntrusted_hash = \"sha256:unchanged\"\n"
+        try fixture.write(original, to: fixture.paths.codexConfigURL)
 
-        let state = try HolyAgentStateBridgeInstaller.installationState(paths: fixture.paths)
-        guard case let .blocked(message) = state else {
-            Issue.record("A foreign top-level Codex notifier must block installation")
-            return
+        #expect(try HolyAgentStateBridgeInstaller.install(paths: fixture.paths) == .installed)
+        let installed = try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8)
+        #expect(installed.contains("--previous-notify"))
+        #expect(installed.contains("com.holyghostty.codex-notify-delegation.v1"))
+        #expect(try HolyAgentStateBridgeInstaller.installationState(paths: fixture.paths) == .installed)
+        #expect(try HolyAgentStateBridgeInstaller.install(paths: fixture.paths) == .alreadyInstalled)
+        #expect(try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8) == installed)
+
+        try HolyAgentStateBridgeInstaller.remove(paths: fixture.paths)
+        #expect(try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8) == original)
+        #expect(!FileManager.default.fileExists(atPath: fixture.paths.codexNotifyAdapterURL.path))
+    }
+
+    @Test(arguments: [false, true])
+    func foreignCodexNotifyReportsConflictAfterInstallingIndependentRuntimes(invalidHooks: Bool) throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let foreign = "# user notifier\nnotify = [\"terminal-notifier\"]\n[hooks.state.keep]\ntrusted_hash = \"sha256:unchanged\"\n"
+        try fixture.write(foreign, to: fixture.paths.codexConfigURL)
+        try fixture.writeJSON(["theme": "dark"], to: fixture.paths.claudeSettingsURL)
+        try fixture.writeJSON(["agent-do": ["Stop": [["command": "keep"]]]], to: fixture.paths.antigravityHooksURL)
+        if invalidHooks {
+            try fixture.write("{invalid", to: fixture.paths.codexHooksURL)
+        } else {
+            try fixture.writeJSON(["trust": ["external": true]], to: fixture.paths.codexHooksURL)
         }
-        #expect(message.contains("will not overwrite or chain"))
-        #expect(throws: HolyCodexNotifyConfigurationError.foreignNotify) {
-            _ = try HolyAgentStateBridgeInstaller.install(paths: fixture.paths)
+
+        #expect(try HolyAgentStateBridgeInstaller.installationState(paths: fixture.paths)
+            == .blocked(HolyCodexNotifyConfigurationError.foreignNotify.localizedDescription))
+        for _ in 0..<2 {
+            #expect(throws: HolyCodexNotifyConfigurationError.foreignNotify) {
+                try HolyAgentStateBridgeInstaller.install(paths: fixture.paths)
+            }
         }
         #expect(try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8) == foreign)
-        #expect(!FileManager.default.fileExists(atPath: fixture.paths.helperURL.path))
         #expect(!FileManager.default.fileExists(atPath: fixture.paths.codexNotifyAdapterURL.path))
+        #expect(try String(contentsOf: fixture.paths.helperURL, encoding: .utf8) == HolyAgentStateBridge.helperScript)
+        let claude = try fixture.readJSON(fixture.paths.claudeSettingsURL)
+        #expect(claude["theme"] as? String == "dark")
+        #expect(fixture.commands(in: claude).contains { $0.contains(" claude ") })
+        let antigravity = try fixture.readJSON(fixture.paths.antigravityHooksURL)
+        #expect(antigravity["agent-do"] != nil)
+        #expect(antigravity["holy-ghostty"] != nil)
+        #expect(try String(contentsOf: fixture.paths.antigravityAdapterURL, encoding: .utf8)
+            == HolyAgentStateBridge.antigravityAdapter(helperURL: fixture.paths.helperURL))
+        #expect(try String(contentsOf: fixture.paths.openCodePluginURL, encoding: .utf8)
+            == HolyAgentStateBridge.openCodePlugin(helperURL: fixture.paths.helperURL))
+        let home = fixture.paths.claudeSettingsURL.deletingLastPathComponent().deletingLastPathComponent()
+        for (path, content) in HolyAgentStateBridge.shoggothFiles(
+            helperURL: fixture.paths.helperURL, resourceDirectory: Bundle.main.resourceURL?.path
+        ) {
+            let url = home.appendingPathComponent(path)
+            #expect(try String(contentsOf: url, encoding: .utf8) == content)
+            #expect(FileManager.default.isExecutableFile(atPath: url.path))
+        }
+        if invalidHooks {
+            #expect(try String(contentsOf: fixture.paths.codexHooksURL, encoding: .utf8) == "{invalid")
+        } else {
+            let codex = try fixture.readJSON(fixture.paths.codexHooksURL)
+            #expect((codex["trust"] as? [String: Bool])?["external"] == true)
+            #expect(fixture.commands(in: codex).contains { $0.contains(" codex ") })
+        }
+        #expect(try HolyAgentStateBridgeInstaller.installationState(paths: fixture.paths)
+            == .blocked(HolyCodexNotifyConfigurationError.foreignNotify.localizedDescription))
     }
 
     @Test func foreignCodexNotifyAdapterBlocksBeforeAnyFileChanges() throws {

@@ -28,18 +28,11 @@ class AppDelegate: NSObject,
     @IBOutlet private var menuServices: NSMenu?
     @IBOutlet private var menuCheckForUpdates: NSMenuItem?
     @IBOutlet private var menuOpenConfig: NSMenuItem?
-    @IBOutlet private var menuReloadConfig: NSMenuItem?
-    @IBOutlet private var menuClaudeModelIndicator: NSMenuItem?
-    private var menuAgentStateIndicators: NSMenuItem?
-    private var menuClaudeUsageGuard: NSMenuItem?
-    private var menuAllowSpawnURL: NSMenuItem?
-    private var menuAllowSpawnURLCommands: NSMenuItem?
 
     /// Seams for the `holy-ghostty://` route. Production leaves every field
     /// nil; the entry-point tests fill them so both doors can be driven
     /// without a live launch (mn-e9f9a9).
     @MainActor var holyAutomationURLHooks = HolyAutomationURLHooks()
-    @IBOutlet private var menuSecureInput: NSMenuItem?
     @IBOutlet private var menuQuit: NSMenuItem?
 
     @IBOutlet private var menuNewWindow: NSMenuItem?
@@ -76,14 +69,8 @@ class AppDelegate: NSObject,
     @IBOutlet private var menuZoomSplit: NSMenuItem?
     @IBOutlet private var menuPreviousSplit: NSMenuItem?
     @IBOutlet private var menuNextSplit: NSMenuItem?
-    @IBOutlet private var menuSelectSplitAbove: NSMenuItem?
-    @IBOutlet private var menuSelectSplitBelow: NSMenuItem?
-    @IBOutlet private var menuSelectSplitLeft: NSMenuItem?
-    @IBOutlet private var menuSelectSplitRight: NSMenuItem?
-    @IBOutlet private var menuReturnToDefaultSize: NSMenuItem?
     @IBOutlet private var menuFloatOnTop: NSMenuItem?
     @IBOutlet private var menuUseAsDefault: NSMenuItem?
-    @IBOutlet private var menuSetAsDefaultTerminal: NSMenuItem?
 
     @IBOutlet private var menuIncreaseFontSize: NSMenuItem?
     @IBOutlet private var menuDecreaseFontSize: NSMenuItem?
@@ -274,7 +261,6 @@ class AppDelegate: NSObject,
                 policy: HolyClaudeUsagePolicy.fromUserDefaults()
             )
         }
-        refreshClaudeModelIndicatorMenu()
 
         // System settings overrides
         UserDefaults.ghostty.register(defaults: [
@@ -396,7 +382,6 @@ class AppDelegate: NSObject,
         // In-place compaction remains explicit. Online recovery copies start
         // after launch settles and never run on the main thread.
         if Self.isHolyGhosttyBundle {
-            installHolyDatabaseMaintenanceMenuItem()
             HolyDatabaseBackupScheduler.start()
         }
 
@@ -440,44 +425,8 @@ class AppDelegate: NSObject,
         }
     }
 
-    /// Keeps explicit compaction and verified recovery export together.
-    private func installHolyDatabaseMaintenanceMenuItem() {
-        guard let appMenu = NSApp.mainMenu?.item(at: 0)?.submenu else { return }
-
-        let title = "Compact Database Now"
-        // Guard against a second insertion if the delegate ever re-runs launch.
-        guard appMenu.item(withTitle: title) == nil else { return }
-
-        let item = NSMenuItem(
-            title: title,
-            action: #selector(holyCompactDatabase(_:)),
-            keyEquivalent: ""
-        )
-        item.target = self
-
-        let export = NSMenuItem(
-            title: "Export Recovery Backup…",
-            action: #selector(holyExportRecoveryBackup(_:)),
-            keyEquivalent: ""
-        )
-        export.target = self
-
-        // Sit just above Services so the command groups with the app-level
-        // actions rather than the window controls below it.
-        let servicesIndex = appMenu.indexOfItem(withTitle: "Services")
-        if servicesIndex > 0 {
-            appMenu.insertItem(item, at: servicesIndex)
-            appMenu.insertItem(.separator(), at: servicesIndex)
-            appMenu.insertItem(export, at: servicesIndex + 2)
-        } else {
-            appMenu.addItem(.separator())
-            appMenu.addItem(item)
-            appMenu.addItem(export)
-        }
-    }
-
     @objc
-    private func holyExportRecoveryBackup(_ sender: Any?) {
+    func holyExportRecoveryBackup(_ sender: Any?) {
         let panel = NSSavePanel()
         panel.title = "Export Recovery Backup"
         panel.nameFieldStringValue = "holy-recovery-\(HolyDatabaseBackupScheduler.dayString(for: .now)).sqlite"
@@ -508,8 +457,8 @@ class AppDelegate: NSObject,
     }
 
     @objc
-    private func holyCompactDatabase(_ sender: Any?) {
-        // Force past the bloat gate — the user asked for it explicitly — while
+    func holyCompactDatabase(_ sender: Any?) {
+        // The user explicitly requested compaction, so pass the bloat gate while
         // still honoring the disk-space gate. The rewrite runs off the main
         // thread so a large reclaim never spins the UI.
         DispatchQueue.global(qos: .userInitiated).async {
@@ -640,7 +589,7 @@ class AppDelegate: NSObject,
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         AppDelegate.logger.error(
-            "lifecycle: applicationShouldTerminate — windows=\(NSApplication.shared.windows.count) visible=\(NSApplication.shared.windows.filter(\.isVisible).count)"
+            "lifecycle: applicationShouldTerminate: windows=\(NSApplication.shared.windows.count) visible=\(NSApplication.shared.windows.filter(\.isVisible).count)"
         )
         let windows = NSApplication.shared.windows
         if windows.isEmpty { return .terminateNow }
@@ -681,7 +630,7 @@ class AppDelegate: NSObject,
         if !Self.isHolyGhosttyBundle {
             // Preserve upstream Ghostty behavior. Holy's authoritative agent
             // alerts must survive a clean relaunch because their event
-            // watermark has already been persisted as delivered — but only
+            // watermark has already been persisted as delivered, but only
             // those; generic surface-bound banners are purged at next launch
             // (purgeStaleDeliveredNotifications), since a scoped async removal
             // cannot be trusted to complete during terminate.
@@ -901,7 +850,19 @@ class AppDelegate: NSObject,
         }
     }
 
+    static func isSettingsShortcut(_ event: NSEvent) -> Bool {
+        event.type == .keyDown && event.charactersIgnoringModifiers == ","
+            && event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command
+    }
+
     private func localEventKeyDown(_ event: NSEvent) -> NSEvent? {
+        // Settings is app-owned, including when a terminal or no window has focus.
+        // Consume it before libghostty can interpret open_config as editing the file.
+        if Self.isHolyGhosttyBundle, Self.isSettingsShortcut(event) {
+            openConfig(nil)
+            return nil
+        }
+
         // If the tab overview is visible and escape is pressed, close it.
         // This can't POSSIBLY be right and is probably a FirstResponder problem
         // that we should handle elsewhere in our program. But this works and it
@@ -1301,14 +1262,17 @@ class AppDelegate: NSObject,
         case .toggle:
             input.global.toggle()
         }
-        self.menuSecureInput?.state = if input.global { .on } else { .off }
         UserDefaults.ghostty.set(input.global, forKey: "SecureInput")
     }
 
     // MARK: - IB Actions
 
     @IBAction func openConfig(_ sender: Any?) {
-        ghostty.openConfig()
+        if Self.isHolyGhosttyBundle {
+            preferredWorkspace(createIfNeeded: true)?.presentSettings(tab: .general)
+        } else {
+            ghostty.openConfig()
+        }
     }
 
     @IBAction func reloadConfig(_ sender: Any?) {
@@ -1346,62 +1310,9 @@ class AppDelegate: NSObject,
             alert.runModal()
         }
 
-        refreshClaudeModelIndicatorMenu()
-    }
-
-    @objc
-    private func toggleAgentStateIndicators(_ sender: Any?) {
-        presentManageHosts(sender)
-    }
-
-    private func installAgentStateIndicatorMenuIfNeeded() {
-        guard Self.isHolyGhosttyBundle,
-              menuAgentStateIndicators == nil,
-              let modelItem = menuClaudeModelIndicator,
-              let menu = modelItem.menu else { return }
-
-        let item = NSMenuItem(
-            title: "CLI Readiness and Agent Indicators…",
-            action: #selector(toggleAgentStateIndicators(_:)),
-            keyEquivalent: ""
-        )
-        item.target = self
-        let modelIndex = menu.index(of: modelItem)
-        menu.insertItem(item, at: max(0, modelIndex))
-        menuAgentStateIndicators = item
-
-        let usageItem = NSMenuItem(
-            title: "Enable Claude Usage Guard…",
-            action: #selector(toggleClaudeUsageGuard(_:)),
-            keyEquivalent: ""
-        )
-        usageItem.target = self
-        menu.insertItem(usageItem, at: max(0, menu.index(of: modelItem) + 1))
-        menuClaudeUsageGuard = usageItem
-
-        // The holy-ghostty://spawn route ships refused; these two checkboxes
-        // are the opt-in the gate reads (mn-e9f9a9).
-        let spawnItem = NSMenuItem(
-            title: "Allow Spawn URLs",
-            action: #selector(toggleAllowSpawnURL(_:)),
-            keyEquivalent: ""
-        )
-        spawnItem.target = self
-        menu.insertItem(spawnItem, at: max(0, menu.index(of: usageItem) + 1))
-        menuAllowSpawnURL = spawnItem
-
-        let commandsItem = NSMenuItem(
-            title: "Allow Commands in Spawn URLs",
-            action: #selector(toggleAllowSpawnURLCommands(_:)),
-            keyEquivalent: ""
-        )
-        commandsItem.target = self
-        menu.insertItem(commandsItem, at: max(0, menu.index(of: spawnItem) + 1))
-        menuAllowSpawnURLCommands = commandsItem
     }
 
     @IBAction func toggleAllowSpawnURL(_ sender: Any?) {
-        defer { refreshHolyAutomationURLMenu() }
         let key = HolyAutomationURLGate.Policy.DefaultsKey.allowSpawnURL
         if UserDefaults.standard.bool(forKey: key) {
             UserDefaults.standard.set(false, forKey: key)
@@ -1420,7 +1331,6 @@ class AppDelegate: NSObject,
     }
 
     @IBAction func toggleAllowSpawnURLCommands(_ sender: Any?) {
-        defer { refreshHolyAutomationURLMenu() }
         let key = HolyAutomationURLGate.Policy.DefaultsKey.allowSpawnURLCommands
         if UserDefaults.standard.bool(forKey: key) {
             UserDefaults.standard.set(false, forKey: key)
@@ -1438,21 +1348,7 @@ class AppDelegate: NSObject,
         UserDefaults.standard.set(true, forKey: key)
     }
 
-    private func refreshHolyAutomationURLMenu() {
-        guard Self.isHolyGhosttyBundle else {
-            menuAllowSpawnURL?.isHidden = true
-            menuAllowSpawnURLCommands?.isHidden = true
-            return
-        }
-        let policy = HolyAutomationURLGate.Policy.fromUserDefaults()
-        menuAllowSpawnURL?.isHidden = false
-        menuAllowSpawnURL?.state = policy.allowSpawnURL ? .on : .off
-        menuAllowSpawnURLCommands?.isHidden = false
-        menuAllowSpawnURLCommands?.state = policy.allowSpawnURLCommands ? .on : .off
-    }
-
     @IBAction func toggleClaudeUsageGuard(_ sender: Any?) {
-        defer { refreshClaudeUsageGuardMenu() }
         let policy = HolyClaudeUsagePolicy.fromUserDefaults()
         switch HolyClaudeUsageBridge.currentUserInstallationState() {
         case .notInstalled, .needsRepair:
@@ -1495,51 +1391,6 @@ class AppDelegate: NSObject,
         }
     }
 
-    private func refreshClaudeUsageGuardMenu() {
-        guard Self.isHolyGhosttyBundle else {
-            menuClaudeUsageGuard?.isHidden = true
-            return
-        }
-        menuClaudeUsageGuard?.isHidden = false
-        switch HolyClaudeUsageBridge.currentUserInstallationState() {
-        case .notInstalled:
-            menuClaudeUsageGuard?.title = "Enable Claude Usage Guard…"
-        case .installed:
-            menuClaudeUsageGuard?.title = "Disable Claude Usage Guard…"
-        case .needsRepair:
-            menuClaudeUsageGuard?.title = "Repair Claude Usage Guard…"
-        }
-    }
-
-    private func refreshAgentStateIndicatorMenu() {
-        installAgentStateIndicatorMenuIfNeeded()
-        guard Self.isHolyGhosttyBundle else {
-            menuAgentStateIndicators?.isHidden = true
-            return
-        }
-        menuAgentStateIndicators?.isHidden = false
-        menuAgentStateIndicators?.title = "CLI Readiness and Agent Indicators…"
-    }
-
-    private func refreshClaudeModelIndicatorMenu() {
-        refreshAgentStateIndicatorMenu()
-        refreshClaudeUsageGuardMenu()
-        refreshHolyAutomationURLMenu()
-        guard Self.isHolyGhosttyBundle else {
-            menuClaudeModelIndicator?.isHidden = true
-            return
-        }
-        menuClaudeModelIndicator?.isHidden = false
-        switch HolyClaudeModelBridge.currentUserInstallationState() {
-        case .notInstalled:
-            menuClaudeModelIndicator?.title = "Enable Claude Model Indicator…"
-        case .installed:
-            menuClaudeModelIndicator?.title = "Disable Claude Model Indicator…"
-        case .blockedByExistingStatusLine:
-            menuClaudeModelIndicator?.title = "Claude Model Indicator Unavailable…"
-        }
-    }
-
     @IBAction func checkForUpdates(_ sender: Any?) {
         updateController.checkForUpdates()
         // UpdateSimulator.happyPath.simulate(with: updateViewModel)
@@ -1562,7 +1413,7 @@ class AppDelegate: NSObject,
             ?? HolyWorkspaceWindowController.all.first
     }
 
-    // "New tmux" — mirrors the roster's New button: add a tmux-backed shell to
+    // "New Tab" mirrors the roster's New button: add a tmux-backed shell to
     // the current workspace in place. Only opens a window if none exists.
     @MainActor
     @IBAction func newTab(_ sender: Any?) {
@@ -1585,11 +1436,12 @@ class AppDelegate: NSObject,
 
     @MainActor
     @IBAction func close(_ sender: Any?) {
-        guard let keyWindow = NSApp.keyWindow,
-              let workspace = keyWindow.windowController as? HolyWorkspaceWindowController else {
+        guard let keyWindow = NSApp.keyWindow else { return }
+        if keyWindow === HolySettingsPresenter.shared.window {
+            keyWindow.performClose(sender)
             return
         }
-
+        guard let workspace = keyWindow.windowController as? HolyWorkspaceWindowController else { return }
         workspace.closeSelectedSessionIfAvailable()
     }
 
@@ -1621,6 +1473,13 @@ class AppDelegate: NSObject,
     }
 
     @IBAction func showHelp(_ sender: Any) {
+        let address = Self.isHolyGhosttyBundle
+            ? "https://github.com/ovachiever/holy-ghostty#readme" : "https://ghostty.org/docs"
+        guard let url = URL(string: address) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @IBAction func showTerminalConfigReference(_ sender: Any?) {
         guard let url = URL(string: "https://ghostty.org/docs") else { return }
         NSWorkspace.shared.open(url)
     }
@@ -1698,10 +1557,10 @@ class AppDelegate: NSObject,
         quickController.toggle()
     }
 
-    /// App-level fallback for View ▸ Restore Sessions…. The menu item
+    /// App-level fallback for Session ▸ Restore Sessions…. The menu item
     /// targets the first responder; when the key window's chain misses the
     /// workspace controller (an open sheet, a plain terminal window), the
-    /// chain still ends at this delegate — without this the "durable" entry
+    /// chain still ends at this delegate; without this the "durable" entry
     /// greys out and reads as gone (mn-9a6145 D5b).
     @IBAction func presentCrashRestore(_ sender: Any?) {
         guard let workspace = preferredWorkspace(createIfNeeded: false) else { return }
@@ -1709,7 +1568,7 @@ class AppDelegate: NSObject,
         workspace.workspaceStore.presentRestore()
     }
 
-    /// Keep the Inbox Panel action enabled so Command-I can restore its workspace.
+    /// Keep the GitHub Inbox action enabled so Command-I can restore its workspace.
     @IBAction func toggleInboxPanel(_ sender: Any?) {
         guard let workspace = preferredWorkspace(createIfNeeded: false) else { return }
         workspace.showAndActivate()
@@ -2043,8 +1902,6 @@ extension AppDelegate {
         self.menuAbout?.setImageIfDesired(systemSymbolName: "info.circle")
         self.menuCheckForUpdates?.setImageIfDesired(systemSymbolName: "square.and.arrow.down")
         self.menuOpenConfig?.setImageIfDesired(systemSymbolName: "gear")
-        self.menuReloadConfig?.setImageIfDesired(systemSymbolName: "arrow.trianglehead.2.clockwise.rotate.90")
-        self.menuSecureInput?.setImageIfDesired(systemSymbolName: "lock.display")
         self.menuNewWindow?.setImageIfDesired(systemSymbolName: "macwindow.badge.plus")
         self.menuNewTab?.setImageIfDesired(systemSymbolName: "macwindow")
         self.menuSplitRight?.setImageIfDesired(systemSymbolName: "rectangle.righthalf.inset.filled")
@@ -2061,17 +1918,12 @@ extension AppDelegate {
         self.menuChangeTabTitle?.setImageIfDesired(systemSymbolName: "pencil.line")
         self.menuTerminalInspector?.setImageIfDesired(systemSymbolName: "scope")
         self.menuReadonly?.setImageIfDesired(systemSymbolName: "eye.fill")
-        self.menuSetAsDefaultTerminal?.setImageIfDesired(systemSymbolName: "star.fill")
         self.menuToggleFullScreen?.setImageIfDesired(systemSymbolName: "square.arrowtriangle.4.outward")
         self.menuToggleVisibility?.setImageIfDesired(systemSymbolName: "eye")
         self.menuZoomSplit?.setImageIfDesired(systemSymbolName: "arrow.up.left.and.arrow.down.right")
         self.menuPreviousSplit?.setImageIfDesired(systemSymbolName: "chevron.backward.2")
         self.menuNextSplit?.setImageIfDesired(systemSymbolName: "chevron.forward.2")
         self.menuEqualizeSplits?.setImageIfDesired(systemSymbolName: "inset.filled.topleft.topright.bottomleft.bottomright.rectangle")
-        self.menuSelectSplitLeft?.setImageIfDesired(systemSymbolName: "arrow.left")
-        self.menuSelectSplitRight?.setImageIfDesired(systemSymbolName: "arrow.right")
-        self.menuSelectSplitAbove?.setImageIfDesired(systemSymbolName: "arrow.up")
-        self.menuSelectSplitBelow?.setImageIfDesired(systemSymbolName: "arrow.down")
         self.menuMoveSplitDividerUp?.setImageIfDesired(systemSymbolName: "arrow.up.to.line")
         self.menuMoveSplitDividerDown?.setImageIfDesired(systemSymbolName: "arrow.down.to.line")
         self.menuMoveSplitDividerLeft?.setImageIfDesired(systemSymbolName: "arrow.left.to.line")
@@ -2087,8 +1939,12 @@ extension AppDelegate {
         menuShortcutManager.reset()
 
         syncMenuShortcut(config, action: "check_for_updates", menuItem: self.menuCheckForUpdates)
-        syncMenuShortcut(config, action: "open_config", menuItem: self.menuOpenConfig)
-        syncMenuShortcut(config, action: "reload_config", menuItem: self.menuReloadConfig)
+        if Self.isHolyGhosttyBundle {
+            menuOpenConfig?.keyEquivalent = ","
+            menuOpenConfig?.keyEquivalentModifierMask = .command
+        } else {
+            syncMenuShortcut(config, action: "open_config", menuItem: self.menuOpenConfig)
+        }
         syncMenuShortcut(config, action: "quit", menuItem: self.menuQuit)
 
         if let shortcut = config.keyboardShortcut(for: "new_window"),
@@ -2130,16 +1986,11 @@ extension AppDelegate {
         syncMenuShortcut(config, action: "toggle_split_zoom", menuItem: self.menuZoomSplit)
         syncMenuShortcut(config, action: "goto_split:previous", menuItem: self.menuPreviousSplit)
         syncMenuShortcut(config, action: "goto_split:next", menuItem: self.menuNextSplit)
-        syncMenuShortcut(config, action: "goto_split:up", menuItem: self.menuSelectSplitAbove)
-        syncMenuShortcut(config, action: "goto_split:down", menuItem: self.menuSelectSplitBelow)
-        syncMenuShortcut(config, action: "goto_split:left", menuItem: self.menuSelectSplitLeft)
-        syncMenuShortcut(config, action: "goto_split:right", menuItem: self.menuSelectSplitRight)
         syncMenuShortcut(config, action: "resize_split:up,10", menuItem: self.menuMoveSplitDividerUp)
         syncMenuShortcut(config, action: "resize_split:down,10", menuItem: self.menuMoveSplitDividerDown)
         syncMenuShortcut(config, action: "resize_split:right,10", menuItem: self.menuMoveSplitDividerRight)
         syncMenuShortcut(config, action: "resize_split:left,10", menuItem: self.menuMoveSplitDividerLeft)
         syncMenuShortcut(config, action: "equalize_splits", menuItem: self.menuEqualizeSplits)
-        syncMenuShortcut(config, action: "reset_window_size", menuItem: self.menuReturnToDefaultSize)
 
         syncMenuShortcut(config, action: "increase_font_size:1", menuItem: self.menuIncreaseFontSize)
         syncMenuShortcut(config, action: "decrease_font_size:1", menuItem: self.menuDecreaseFontSize)
@@ -2151,8 +2002,6 @@ extension AppDelegate {
         syncMenuShortcut(config, action: "toggle_window_float_on_top", menuItem: self.menuFloatOnTop)
         syncMenuShortcut(config, action: "inspector:toggle", menuItem: self.menuTerminalInspector)
         syncMenuShortcut(config, action: "toggle_command_palette", menuItem: self.menuCommandPalette)
-
-        syncMenuShortcut(config, action: "toggle_secure_input", menuItem: self.menuSecureInput)
 
         // This menu item is NOT synced with the configuration because it disables macOS
         // global fullscreen keyboard shortcut. The shortcut in the Ghostty config will continue
@@ -2202,7 +2051,7 @@ extension AppDelegate {
         }
     }
 
-    @IBAction func setAsDefaultTerminal(_ sender: NSMenuItem) {
+    @IBAction func setAsDefaultTerminal(_ sender: Any?) {
         NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpen: .unixExecutable) { error in
             guard let error else { return }
             Task { @MainActor in

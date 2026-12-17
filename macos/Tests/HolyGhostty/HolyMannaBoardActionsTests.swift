@@ -731,7 +731,9 @@ struct HolyMannaBoardActionsTests {
         #expect(repeated.wasCached)
         _ = try await service.answer(fixtureQuestion(title: "Different work"))
         _ = try await service.answer(fixtureQuestion(model: "gpt-5.6"))
-        #expect(await calls.values.count == 3)
+        _ = try await service.answer(fixtureQuestion(source: .codexCLI))
+        _ = try await service.answer(fixtureQuestion(effort: "low"))
+        #expect(await calls.values.count == 5)
     }
 
     @Test @MainActor func typingGrepsAndOnlyEnterAsksThenCitationsSelectBoardRows() async throws {
@@ -1526,9 +1528,10 @@ private func stateJSON(timestamp: String = "now", title: String = "ready work", 
 }
 
 private func fixtureQuestion(timestamp: String = "now", title: String = "ready work",
-                             question: String = "what is ready?", model: String = "opus") throws -> HolyMannaBoardQuestion {
+                             question: String = "what is ready?", model: String = "opus",
+                             source: HolyIntelligenceSource = .auto, effort: String = "high") throws -> HolyMannaBoardQuestion {
     let state = try JSONDecoder().decode(HolyMannaStatePayload.self, from: Data(stateJSON(timestamp: timestamp, title: title).utf8))
-    return try .init(question: question, state: state, context: context, model: model)
+    return try .init(question: question, state: state, context: context, selection: .init(source: source, model: model, effort: effort))
 }
 
 private actor ActionCalls {

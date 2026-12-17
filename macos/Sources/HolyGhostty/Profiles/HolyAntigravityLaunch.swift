@@ -20,7 +20,7 @@ enum HolyAntigravityLaunch {
         socketName: String? = HolySessionTmuxSpec.defaultSocketName
     ) async throws {
         let trimmedSocket = socketName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedSocket = trimmedSocket.flatMap { $0.isEmpty ? nil : $0 } ?? "default"
+        let resolvedSocket = trimmedSocket.flatMap { $0.isEmpty ? nil : $0 } ?? HolySessionTmuxSpec.defaultSocketName
         let invocation: HolyMannaProcessInvocation
         if let remoteHost {
             invocation = .init(executablePath: "", arguments: [], currentDirectoryPath: nil, environment: [:], stdin: nil,

@@ -1,5 +1,6 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
 import os
@@ -8,8 +9,10 @@ import pty
 import shlex
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
+import termios
 import threading
 import time
 import types
@@ -269,6 +272,8 @@ class CreationTests(unittest.TestCase):
                 result = operation_result(helper, 2, "session.create", args, operation_id=str(uuid.uuid4()), order=1, body=body)
                 attach_args = {key: result[key] for key in ("socket", "server_epoch", "session_id", "created")}
                 attach_args["viewer_id"] = str(uuid.uuid4())
+                fixture.run("set-option", "-g", "window-size", "smallest")
+                fixture.run("set-option", "-g", "focus-events", "off")
                 master, slave = pty.openpty()
                 process = subprocess.Popen([sys.executable, str(AGENT.with_name("holy_host_attach.py")), json.dumps(attach_args)],
                     env=dict(fixture.env, HOME=folder, TERM="xterm-256color"), stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
@@ -278,23 +283,33 @@ class CreationTests(unittest.TestCase):
                     time.sleep(.01)
                 self.assertIsNone(process.poll())
                 self.assertEqual(fixture.run("list-clients", "-F", "#{I/e:HOLY_VIEWER_ID}").decode().strip(), attach_args["viewer_id"])
+                self.assertEqual(fixture.run("show-option", "-gv", "window-size").strip(), b"latest")
+                self.assertEqual(fixture.run("show-option", "-gv", "focus-events").strip(), b"on")
                 self.assertEqual((Path(folder) / "launches").read_text().splitlines(), ["started"])
                 process.terminate(); process.wait(timeout=5); os.close(master); master = None
                 # External replacement after preflight, before tmux's actual
                 # attach queue runs. The synchronous identity guard must fail.
-                source = AGENT.with_name("holy_host_identity.py").read_text() + "\n" + AGENT.with_name("holy_host_attach.py").read_text().replace('    os.execv(binary, prefix', '''    subprocess.check_call([binary, "-L", target["socket"], "kill-server"])
+                source = AGENT.with_name("holy_host_identity.py").read_text() + "\n" + AGENT.with_name("holy_host_attach.py").read_text().replace('    for option, value in', '''    subprocess.check_call([binary, "-L", target["socket"], "kill-server"])
     subprocess.check_call([binary, "-L", target["socket"], "-f", "/dev/null", "new-session", "-d", "-s", "created", "sleep 600"])
-    os.execv(binary, prefix''')
+    subprocess.check_call([binary, "-L", target["socket"], "set-option", "-g", "window-size", "smallest"])
+    subprocess.check_call([binary, "-L", target["socket"], "set-option", "-g", "focus-events", "off"])
+    for option, value in''')
                 raced = subprocess.run([sys.executable, "-c", source, json.dumps(attach_args)],
                     env=fixture.env, capture_output=True, timeout=5)
                 self.assertNotEqual(raced.returncode, 0)
+                self.assertEqual(fixture.run("show-option", "-gv", "window-size").strip(), b"smallest")
+                self.assertEqual(fixture.run("show-option", "-gv", "focus-events").strip(), b"off")
                 self.assertEqual(fixture.run("display-message", "-p", "-t", "=created:", "#{session_attached}").strip(), b"0")
                 fixture.run("kill-server")
                 fixture.run("-f", "/dev/null", "new-session", "-d", "-s", "created", "sleep 600")
+                fixture.run("set-option", "-g", "window-size", "smallest")
+                fixture.run("set-option", "-g", "focus-events", "off")
                 refused = subprocess.run([sys.executable, str(AGENT.with_name("holy_host_attach.py")), json.dumps(attach_args)],
                     env=fixture.env, capture_output=True, timeout=5)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertIn(b"HOLY_ATTACH_REFUSED", refused.stderr)
+                self.assertEqual(fixture.run("show-option", "-gv", "window-size").strip(), b"smallest")
+                self.assertEqual(fixture.run("show-option", "-gv", "focus-events").strip(), b"off")
                 self.assertEqual(fixture.run("display-message", "-p", "-t", "=created:", "#{session_attached}").strip(), b"0")
             finally:
                 if process and process.poll() is None:
@@ -392,6 +407,8 @@ class CreationPayloadTests(unittest.TestCase):
         identity = str(uuid.uuid4())
         result = operation_result(self.helper, 2, "session.create", args, operation_id=identity, order=1, body=body)
         self.assert_started_once(result)
+        for name, expected in (("window-size", b"latest"), ("focus-events", b"on")):
+            self.assertEqual(subprocess.check_output(self.prefix + ["show-option", "-gv", name], env=self.env).strip(), expected)
         self.assertEqual(subprocess.check_output(self.prefix + ["show-option", "-gv", "mouse"], env=self.env).strip(), b"on")
         self.assertEqual(operation_result(self.helper, 3, "session.create", args,
             operation_id=identity, order=1, body=body), result)
@@ -537,6 +554,52 @@ class AttachmentLocaleTests(unittest.TestCase):
 
     def run_tmux(self, *args):
         return subprocess.check_output(self.prefix + list(args), env=self.env, timeout=5).strip()
+
+    def test_attachment_policy_hands_width_to_the_focused_client_without_resize(self):
+        self.run_tmux("set-option", "-g", "window-size", "smallest")
+        self.run_tmux("set-option", "-g", "focus-events", "off")
+        clients = []
+
+        def assert_width(width):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                actual = self.run_tmux("display-message", "-p", "-t", self.target["session_id"] + ":", "#{window_width}")
+                if actual == str(width).encode():
+                    return
+                time.sleep(.01)
+            self.assertEqual(actual, str(width).encode())
+
+        try:
+            for width in (100, 160):
+                master, slave = pty.openpty()
+                try:
+                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, width, width * 10, 600))
+                    target = dict(self.target, viewer_id=str(uuid.uuid4()))
+                    process = subprocess.Popen([sys.executable, str(AGENT.with_name("holy_host_attach.py")), json.dumps(target)],
+                        env=self.env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+                except BaseException:
+                    os.close(master)
+                    raise
+                finally:
+                    os.close(slave)
+                clients.append((process, master))
+                assert_width(width)
+                self.assertIsNone(process.poll())
+
+            # Production attachment heals the old server. Focus reports alone
+            # must hand the shared pane between differently sized viewers.
+            self.assertEqual(self.run_tmux("show-option", "-gv", "window-size"), b"latest")
+            self.assertEqual(self.run_tmux("show-option", "-gv", "focus-events"), b"on")
+            # The other Mac can remain focused. Reassert only the selected
+            # client's focus, as SurfaceView's false/true refresh does.
+            for focused, width in ((0, 100), (1, 160), (0, 100)):
+                os.write(clients[focused][1], b"\x1b[O\x1b[I")
+                assert_width(width)
+        finally:
+            for process, master in clients:
+                if process.poll() is None:
+                    process.terminate(); process.wait(timeout=5)
+                os.close(master)
 
     def test_exact_attachment_in_c_locale_and_utf8_direct_and_bundled(self):
         source = AGENT.with_name("holy_host_identity.py").read_text() + "\n" + AGENT.with_name("holy_host_attach.py").read_text()

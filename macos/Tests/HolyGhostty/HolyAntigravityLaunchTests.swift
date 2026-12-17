@@ -77,6 +77,83 @@ struct HolyAntigravityLaunchTests {
         #expect(!probe.contains("command -v antigravity"))
     }
 
+    @Test(arguments: ["socket_fallback", "signed_out", "transport_failure", "missing_receipt",
+                      "invalid_socket", "custom_socket", "missing_tmux", "client_failure", "duplicate_receipt"])
+    func sshReadinessDistinguishesModelsExitFromTmuxTransport(scenario: String) async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("HostLink")
+        let script = #"""
+        import subprocess, sys
+        from unittest.mock import patch
+        from test_antigravity import AntigravityAdmissionTests, agy
+
+        scenario = sys.argv[1]
+        fixture = AntigravityAdmissionTests()
+        fixture.setUp()
+        try:
+            (fixture.root / 'auth-missing').touch()
+            calls = []
+            original_run = agy.agy_run
+            original_isfile = agy.os.path.isfile
+            tmux = str(fixture.root / 'tmux')
+            fixture.executable(fixture.root / 'tmux', 'raise SystemExit(99)')
+            selected = {'invalid_socket': '/invalid/socket', 'custom_socket': ' custom '}.get(scenario, 'default')
+            def run(argv, environment, directory, timeout=8):
+                if argv[0] != tmux:
+                    return original_run(argv, environment, directory, timeout)
+                assert argv[1:3] == ['-N', '-L'], argv
+                assert argv[4] == 'run-shell', argv
+                socket = argv[3]
+                calls.append(socket)
+                if scenario == 'transport_failure':
+                    return subprocess.CompletedProcess(argv, 1, '', '\x1b[31mserver exited unexpectedly\x1b[0m\n\x00')
+                if scenario in ('missing_receipt', 'duplicate_receipt', 'client_failure'):
+                    output = {'missing_receipt': '', 'duplicate_receipt': 'HOLY_AGY_MODELS_EXIT=0\n' * 2,
+                              'client_failure': 'HOLY_AGY_MODELS_EXIT=0\n'}[scenario]
+                    return subprocess.CompletedProcess(argv, int(scenario == 'client_failure'), output, '')
+                if socket == 'default' and scenario == 'socket_fallback':
+                    return subprocess.CompletedProcess(argv, 1, '', 'no server running')
+                if scenario != 'signed_out':
+                    (fixture.root / 'auth-missing').unlink()
+                # Execute the actual shell command against the owned fake agy.
+                return original_run(['/bin/sh', '-c', argv[5]], environment, directory, timeout)
+            def isfile(path):
+                return False if scenario == 'missing_tmux' and path.endswith('/tmux') else original_isfile(path)
+            with patch.object(agy.sys, 'platform', 'darwin'), patch.object(agy, 'agy_run', side_effect=run), \
+                 patch.object(agy.os.path, 'isfile', side_effect=isfile):
+                try:
+                    agy.agy_prepare('agy', str(fixture.project), fixture.env, mode='check',
+                                    tmux_path=tmux, tmux_socket=selected)
+                except agy.AntigravityLaunchError as error:
+                    expected = 'authentication_required' if scenario == 'signed_out' else 'tmux_unavailable'
+                    assert error.code == expected, (scenario, error.code, error.detail)
+                    if scenario == 'signed_out':
+                        assert error.detail == ('Sign in to Antigravity CLI on this execution host, then retry. '
+                                                'Holy did not open login or change the account.')
+                        assert calls == ['default'], calls
+                    else:
+                        assert 'Sign in' not in error.detail, error.detail
+                        assert '\x1b' not in error.detail and '\x00' not in error.detail, error.detail
+                        if scenario == 'transport_failure':
+                            assert 'server exited unexpectedly' in error.detail, error.detail
+                            assert 'open-file descriptor limit' in error.detail, error.detail
+                        assert calls == ([] if scenario == 'missing_tmux' else ['default', 'holy']), calls
+                else:
+                    assert scenario in ('socket_fallback', 'invalid_socket', 'custom_socket'), scenario
+                    expected = {'socket_fallback': ['default', 'holy'], 'invalid_socket': ['holy'],
+                                'custom_socket': ['custom']}[scenario]
+                    assert calls == expected, calls
+            print('verified ' + scenario)
+        finally:
+            fixture.tearDown()
+        """#
+        let output = try await HolyMannaProcessRunner.run(.init(executablePath: "/usr/bin/python3",
+            arguments: ["-c", script, scenario], currentDirectoryPath: fixture.path,
+            environment: ProcessInfo.processInfo.environment, stdin: nil, displayCommand: "SSH readiness fixture"), 30)
+        #expect(output.exitCode == 0, "\(output.stdout)\n\(output.stderr)")
+        #expect(output.stdout.contains("verified \(scenario)"))
+    }
+
     @Test func nativeLaunchIdentityOutvotesPromptAndModelNames() {
         for command in ["agy --model claude", "/host/.local/bin/agy --prompt-interactive 'repair codex'", "'/host with spaces/agy' --effort max"] {
             #expect(HolySession.inferredRuntimeForTesting(command: command) == .antigravity)

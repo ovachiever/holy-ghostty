@@ -178,9 +178,17 @@ final class HolyMannaBoardModeStore: ObservableObject {
     @Published private(set) var answer: HolyMannaBoardAnswer?
     @Published private(set) var askFailure: HolyMannaAskError?
     @Published private(set) var isAsking = false
-    @Published var deepModel: String {
+    @Published var fastIntelligence: HolyIntelligenceSelection {
         didSet {
-            UserDefaults.standard.set(deepModel, forKey: "holy.intelligence.deep.model")
+            fastIntelligence.save(.fast, defaults: workerDefaults)
+            digestFailures.removeAll()
+            loadSelectedDigest()
+            if let state { scheduleFocusedWarm(state, context: context) }
+        }
+    }
+    @Published var deepIntelligence: HolyIntelligenceSelection {
+        didSet {
+            deepIntelligence.save(.deep, defaults: workerDefaults)
             clearAnswer()
         }
     }
@@ -326,7 +334,8 @@ final class HolyMannaBoardModeStore: ObservableObject {
         self.checkoutInspector = checkoutInspector
         self.workerConvergence = workerConvergence
         self.workerDefaults = workerDefaults
-        self.deepModel = UserDefaults.standard.string(forKey: "holy.intelligence.deep.model") ?? "opus"
+        self.fastIntelligence = HolyIntelligenceSelection.load(.fast, defaults: workerDefaults)
+        self.deepIntelligence = HolyIntelligenceSelection.load(.deep, defaults: workerDefaults)
         let runtime = HolySessionRuntime(rawValue: workerDefaults.string(forKey: "holy.board.worker.runtime") ?? "codex") ?? .codex
         self.workerRuntime = runtime
         self.workerModel = workerDefaults.string(forKey: "holy.board.worker.\(runtime.rawValue).model") ?? ""
@@ -1390,11 +1399,10 @@ final class HolyMannaBoardModeStore: ObservableObject {
             askFailure = .unavailable("Read a board before asking a question.")
             return
         }
-        let model = deepModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let request: HolyMannaBoardQuestion
         do {
             request = try HolyMannaBoardQuestion(question: grep, state: state, context: context,
-                                                model: model.isEmpty ? "opus" : model)
+                                                selection: deepIntelligence)
         } catch {
             askFailure = .unavailable(error.localizedDescription)
             return
@@ -2487,7 +2495,7 @@ final class HolyMannaBoardModeStore: ObservableObject {
         digestText = nil
         digestModel = nil
         digestFailure = digestFailures[Self.failureKey(context: context, itemID: item.id)]
-        isDigestLoading = digestFailure == nil
+        isDigestLoading = fastIntelligence.source != .off && digestFailure == nil
     }
 
     private func applyDigest(_ presentation: HolyMannaPresentationResult) {
@@ -2533,14 +2541,16 @@ final class HolyMannaBoardModeStore: ObservableObject {
         context: HolyMannaBoardContext
     ) {
         let usage = usageAssessmentProvider()
+        let source = fastIntelligence.source
         let estate = estate
         let prewarmer = prewarmer
         let sink = warmSink()
         Task {
+            await HolyIntelligenceRouter.shared.setClaudeUsageReason(usage.level < .restrain ? nil : usage.reason ?? "cap protection is active")
             await prewarmer.enqueueFocused(
                 payload,
                 context: context,
-                allowGeneration: usage.level < .restrain,
+                allowGeneration: source != .claudeCLI || usage.level < .restrain,
                 usageGuardReason: usage.reason,
                 sink: sink
             )
@@ -2549,7 +2559,7 @@ final class HolyMannaBoardModeStore: ObservableObject {
                     estate,
                     baseContext: context,
                     focusedRoot: context.boardRoot,
-                    allowGeneration: usage.level < .restrain,
+                    allowGeneration: source != .claudeCLI || usage.level < .restrain,
                     usageGuardReason: usage.reason,
                     sink: sink
                 )
@@ -2559,15 +2569,17 @@ final class HolyMannaBoardModeStore: ObservableObject {
 
     private func scheduleEstateWarm(_ payload: HolyMannaEstatePayload) {
         let usage = usageAssessmentProvider()
+        let source = fastIntelligence.source
         let prewarmer = prewarmer
         let context = context
         let sink = warmSink()
         Task {
+            await HolyIntelligenceRouter.shared.setClaudeUsageReason(usage.level < .restrain ? nil : usage.reason ?? "cap protection is active")
             await prewarmer.enqueueEstate(
                 payload,
                 baseContext: context,
                 focusedRoot: context.boardRoot,
-                allowGeneration: usage.level < .restrain,
+                allowGeneration: source != .claudeCLI || usage.level < .restrain,
                 usageGuardReason: usage.reason,
                 sink: sink
             )

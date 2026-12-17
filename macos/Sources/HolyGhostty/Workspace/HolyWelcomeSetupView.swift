@@ -30,7 +30,7 @@ enum HolyWelcomeSetupStep: Int, CaseIterable, Sendable {
         switch self {
         case .howHolyWorks: "How Holy works"
         case .foundations: "Tools, sign-in and indicators"
-        case .libraryKeys: "Library search keys (optional)"
+        case .libraryKeys: "AI & models (optional)"
         case .start: "Start working"
         }
     }
@@ -391,9 +391,11 @@ enum HolyWelcomeStepOneContent {
 }
 
 struct HolyWelcomeSetupView: View {
-    static let libraryKeysNote = "Optional: only needed for semantic vector search and Library research chat; keyword search works offline with zero keys."
+    static let libraryKeysNote = "Optional: use signed-in CLIs for Board AI, or configure API models and Library search. Keyword search works offline with zero keys."
     @ObservedObject var store: HolyWorkspaceStore
     @ObservedObject var presenter: HolyWelcomeSetupPresenter
+    @ObservedObject var board: HolyMannaBoardModeStore
+    @ObservedObject var archive: HolyArchiveModeStore
     @State private var readiness: HolyCLIReadinessSnapshot?
     @State private var prerequisites: HolySetupPrerequisites?
     @State private var checking = false
@@ -648,7 +650,7 @@ struct HolyWelcomeSetupView: View {
             Text(Self.libraryKeysNote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HolyArchiveProviderKeysView(onSave: { _ in }, embedded: true)
+            HolyIntelligenceSettingsView(board: board, archive: archive, embedded: true)
         }
     }
 
@@ -734,7 +736,7 @@ struct HolyWelcomeSetupView: View {
             enabling = false
             var lines: [String] = []
             if outcome == nil {
-                lines.append("Holy could not enable indicators: a file it does not own sits where its hooks go. CLI Readiness and Agent Indicators… in the menu bar shows which.")
+                lines.append("Holy could not enable indicators: a file it does not own sits where its hooks go. Settings > Harnesses & Indicators shows readiness.")
             } else {
                 lines.append("Codex asks you to approve Holy's hooks once: type /hooks in a Codex session.")
             }

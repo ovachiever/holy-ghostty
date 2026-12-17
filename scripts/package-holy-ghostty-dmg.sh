@@ -24,11 +24,15 @@ done
 [[ "$SKIP_NOTARIZE" = "$LOCAL_UNSIGNED" ]] || fail '--skip-notarize and --local-unsigned must be used together'
 IDENTITY=${HOLY_DEVELOPER_ID_APPLICATION:-}
 PROFILE=${HOLY_NOTARY_PROFILE:-}
+NOTARY_KEYCHAIN=${HOLY_NOTARY_KEYCHAIN:-}
 MIN_AGENT_DO=${HOLY_AGENT_DO_MIN_REF:-}
 [[ "$MIN_AGENT_DO" =~ ^[A-Za-z0-9][A-Za-z0-9._/+:-]*$ ]] || fail 'HOLY_AGENT_DO_MIN_REF must name the approved minimum compatible agent-do commit or tag'
 if [[ "$LOCAL_UNSIGNED" = 0 ]]; then
   [[ "$IDENTITY" == 'Developer ID Application: '* ]] || fail 'HOLY_DEVELOPER_ID_APPLICATION must be an explicit Developer ID Application identity'
   [[ -n "$PROFILE" ]] || fail 'HOLY_NOTARY_PROFILE is required (configure a notarytool Keychain profile)'
+  if [[ -n "$NOTARY_KEYCHAIN" ]]; then
+    [[ -f "$NOTARY_KEYCHAIN" && ! -L "$NOTARY_KEYCHAIN" ]] || fail 'HOLY_NOTARY_KEYCHAIN must be an existing non-symlink keychain file'
+  fi
 else
   IDENTITY=-
 fi
@@ -163,7 +167,11 @@ sign_code "$APP" --entitlements "$ROOT_DIR/macos/GhosttyReleaseLocal.entitlement
 
 notarize() {
   local artifact=$1 label=$2
-  "${NOTARYTOOL[@]}" submit "$artifact" --keychain-profile "$PROFILE" --wait --output-format plist > "$WORK_DIR/notary-$label.plist" \
+  local notary_args=(submit "$artifact" --keychain-profile "$PROFILE" --wait --output-format plist)
+  if [[ -n "$NOTARY_KEYCHAIN" ]]; then
+    notary_args+=(--keychain "$NOTARY_KEYCHAIN")
+  fi
+  "${NOTARYTOOL[@]}" "${notary_args[@]}" > "$WORK_DIR/notary-$label.plist" \
     || fail "notarytool failed for $label; inspect $WORK_DIR/notary-$label.plist"
   [[ "$(/usr/bin/plutil -extract status raw -o - "$WORK_DIR/notary-$label.plist")" = Accepted ]] \
     || fail "Apple did not accept $label; inspect $WORK_DIR/notary-$label.plist"

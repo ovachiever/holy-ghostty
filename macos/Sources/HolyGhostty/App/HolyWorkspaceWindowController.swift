@@ -405,6 +405,11 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
         fatalError("init(coder:) has not been implemented")
     }
 
+    func presentSettings(tab: HolySettingsTab) {
+        showAndActivate()
+        HolySettingsPresenter.shared.present(in: self, tab: tab)
+    }
+
     func showAndActivate() {
         showWindow(nil)
         constrainToVisibleScreen()
@@ -453,7 +458,7 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
 
     func closeWorkspaceWindow() {
         HolyWorkspaceWindow.keyDebugLogger.error(
-            "lifecycle: closeWorkspaceWindow() — whole-window close requested"
+            "lifecycle: closeWorkspaceWindow(): whole-window close requested"
         )
         close()
     }
@@ -861,6 +866,9 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
     func windowDidBecomeKey(_ notification: Notification) {
         workspaceStore.rosterCommandHeld = NSEvent.modifierFlags.contains(.command)
         constrainToVisibleScreen()
+        for session in workspaceStore.visiblePaneSessions {
+            session.surfaceView.refreshTerminalClientSize()
+        }
         guard !boardModeStore.isPresented,
               !archiveModeStore.isPresented,
               let selected = workspaceStore.selectedSession else { return }
@@ -872,9 +880,10 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
     }
 
     func windowWillClose(_ notification: Notification) {
+        HolySettingsPresenter.shared.dismiss(for: workspaceStore)
         workspaceStore.rosterCommandHeld = false
         HolyWorkspaceWindow.keyDebugLogger.error(
-            "lifecycle: workspace windowWillClose — sessions=\(self.workspaceStore.sessions.count)"
+            "lifecycle: workspace windowWillClose: sessions=\(self.workspaceStore.sessions.count)"
         )
         window?.delegate = nil
         window?.windowController = nil
@@ -913,7 +922,7 @@ final class HolyWorkspaceWindowController: NSWindowController, NSWindowDelegate 
 
     /// NSWindow.windowController is an ASSIGN property and nothing else held
     /// these controllers, so every instance deallocated moments after launch
-    /// — silently killing the workspace key family (⌘P, ⌘W, ⌘1-9), both
+    /// silently killing the workspace key family (⌘P, ⌘W, ⌘1-9), both
     /// View-menu entries, and every `.preferred` lookup. Found via the
     /// instrumentation: `controllerWired=false` on every ⌘-key.
     /// The registry holds them for their window's lifetime.

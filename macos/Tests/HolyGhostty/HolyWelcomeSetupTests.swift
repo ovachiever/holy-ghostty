@@ -140,6 +140,7 @@ struct HolyWelcomeStepOneCopyAndMenuTests {
         .deletingLastPathComponent()
 
     @Test func stepOneContentMatchesApprovedFivePillarsAndHasZeroEmDashes() throws {
+        #expect(HolyWelcomeSetupStep.libraryKeys.title == "AI & models (optional)")
         #expect(HolyWelcomeStepOneContent.headerTitle == "Welcome to Holy Ghostty")
         #expect(
             HolyWelcomeStepOneContent.leadIn ==
@@ -178,7 +179,7 @@ struct HolyWelcomeStepOneCopyAndMenuTests {
         )
         #expect(
             HolyWelcomeSetupView.libraryKeysNote ==
-            "Optional: only needed for semantic vector search and Library research chat; keyword search works offline with zero keys."
+            "Optional: use signed-in CLIs for Board AI, or configure API models and Library search. Keyword search works offline with zero keys."
         )
 
         let strings = [

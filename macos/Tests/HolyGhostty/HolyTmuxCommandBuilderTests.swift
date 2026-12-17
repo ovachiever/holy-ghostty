@@ -22,6 +22,13 @@ private let holyTmuxAvailableForExactTargetTests: Bool = {
 /// existing `lane-2` (receipt: lane mn-e6e3d0, tmux 3.7c). Every target the
 /// builder emits for a session name must be the exact form.
 struct HolyTmuxCommandBuilderTests {
+    @Test func managedServerFollowsTheLatestFocusedClient() {
+        let commands = HolyTmuxCommandBuilder.managedServerConfigurationCommands(tmuxPrefix: ["tmux", "-L", "fixture"])
+        let arguments = commands.flatMap(Self.allCommands(in:))
+        #expect(arguments.contains(["tmux", "-L", "fixture", "set-option", "-gq", "window-size", "latest"]))
+        #expect(arguments.contains(["tmux", "-L", "fixture", "set-option", "-gq", "focus-events", "on"]))
+    }
+
     @MainActor
     @Test(arguments: [nil, "", "  ", "default", "holy", " holy "] as [String?], [true, false])
     func testSurfacesRefuseProductionSockets(socket: String?, createIfMissing: Bool) throws {

@@ -384,8 +384,12 @@ def agy_prepare(
             ),
             None,
         )
-        socket = tmux_socket or "holy"
-        if tmux and socket and "/" not in socket:
+        sockets = list(dict.fromkeys(
+            socket.strip() for socket in (tmux_socket, "holy", "default")
+            if isinstance(socket, str) and socket.strip() and "/" not in socket
+        ))
+        failures = []
+        if tmux:
             env_args = [
                 "/usr/bin/env",
                 "-i",
@@ -396,10 +400,38 @@ def agy_prepare(
                 val = clean.get(key) or environment.get(key)
                 if val:
                     env_args.append(key + "=" + val)
-            shell_cmd = shlex.join(env_args + [argv[0], "models"]) + " >/dev/null 2>&1"
-            models = agy_run(
-                [tmux, "-L", socket, "run-shell", shell_cmd], clean, directory
+            shell_cmd = (
+                shlex.join(env_args + [argv[0], "models"])
+                + ' >/dev/null 2>&1; printf "HOLY_AGY_MODELS_EXIT=%s\\n" "$?"'
             )
+            # run-shell expands tmux formats even inside shell quoting.
+            shell_cmd = shell_cmd.replace("#", "##")
+            for socket in sockets:
+                try:
+                    probe = agy_run(
+                        [tmux, "-N", "-L", socket, "run-shell", shell_cmd],
+                        clean, directory,
+                    )
+                except AntigravityLaunchError as error:
+                    failures.append(error.detail)
+                    continue
+                exits = re.findall(r"^HOLY_AGY_MODELS_EXIT=([0-9]+)$", probe.stdout, re.MULTILINE)
+                if probe.returncode == 0 and len(exits) == 1:
+                    # The client status alone never proves the models job ran.
+                    models.returncode = int(exits[0])
+                    break
+                detail = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", probe.stderr)
+                detail = " ".join("".join(c for c in detail if c.isprintable() or c.isspace()).split())
+                detail = detail.replace(str(user_home), "~")[:300]
+                failures.append(detail or "tmux did not return an Antigravity models exit status")
+            else:
+                tmux = None
+        if not tmux:
+            detail = "Cannot verify Antigravity authentication through the host tmux server. "
+            detail += "; ".join(dict.fromkeys(failures)) or "tmux executable is unavailable."
+            if "server exited unexpectedly" in detail.lower():
+                detail += " The host tmux server may have reached its open-file descriptor limit."
+            agy_refuse("tmux_unavailable", detail)
     if models.returncode:
         agy_refuse(
             "authentication_required",

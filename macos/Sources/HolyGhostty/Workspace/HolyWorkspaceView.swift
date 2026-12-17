@@ -235,7 +235,7 @@ struct HolyWorkspaceRootView: View {
             HolyManageHostsSheet(store: store)
         }
         .sheet(isPresented: welcomeSetup.isPresented(for: store)) {
-            HolyWelcomeSetupView(store: store, presenter: welcomeSetup)
+            HolyWelcomeSetupView(store: store, presenter: welcomeSetup, board: boardModeStore, archive: archiveModeStore)
         }
         // War Plan's Claim & build sheet when the popup is not up to carry
         // it: a terminal Command-click on an item id opens it over the panes. While the popup is up, the popup's own sheet shows it.
@@ -1123,6 +1123,7 @@ struct HolyWorkspaceRootView: View {
         guard let session = store.selectedSession else { return }
         lastFocusedSurface = Weak(session.surfaceView)
         Ghostty.moveFocus(to: session.surfaceView)
+        session.surfaceView.refreshTerminalClientSize()
     }
 
     private var focusedBoardContext: HolyMannaBoardContext {
@@ -1201,6 +1202,7 @@ struct HolyWorkspaceRootView: View {
         #endif
 
         Ghostty.moveFocus(to: session.surfaceView)
+        session.surfaceView.refreshTerminalClientSize()
     }
 
     private func sessionRiskStatusItems(

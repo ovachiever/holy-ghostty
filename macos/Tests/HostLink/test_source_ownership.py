@@ -36,7 +36,7 @@ class SourceOwnershipTests(unittest.TestCase):
         self.assertLess(create.index("try requirePersisted(record, includingArchived: restoringArchive)"),
                         create.index("return try await mutate("))
         attach = (REMOTE / "HostLink/holy_host_attach.py").read_text()
-        for forbidden in ("new-session", "set-option", "journal_main", "send-keys"):
+        for forbidden in ("new-session", "journal_main", "send-keys", "@holy_"):
             self.assertNotIn(forbidden, attach)
         supervisor = (ROOT / "macos/Sources/HolyGhostty/Supervisor/HolySessionSupervisor.swift").read_text()
         repair = supervisor.split("    func reattach(", 1)[1].split("    func archive(", 1)[0]

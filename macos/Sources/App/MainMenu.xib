@@ -18,7 +18,6 @@
                 <outlet property="menuBringAllToFront" destination="LE2-aR-0XJ" id="AP9-oK-60V"/>
                 <outlet property="menuChangeTitle" destination="24I-xg-qIq" id="kg6-kT-jNL"/>
                 <outlet property="menuCheckForUpdates" destination="GEA-5y-yzH" id="0nV-Tf-nJQ"/>
-                <outlet property="menuClaudeModelIndicator" destination="HCM-MD-Liv" id="HCM-OT-Liv"/>
                 <outlet property="menuClose" destination="DVo-aG-piG" id="R3t-0C-aSU"/>
                 <outlet property="menuCloseAllWindows" destination="yKr-Vi-Yqw" id="Zet-Ir-zbm"/>
                 <outlet property="menuCloseWindow" destination="W5w-UZ-crk" id="6ff-BT-ENV"/>
@@ -43,19 +42,11 @@
                 <outlet property="menuQuit" destination="4sb-4s-VLi" id="qYN-S1-6UW"/>
                 <outlet property="menuReadonly" destination="xpe-ia-Yjw" id="MMT-Sl-AfD"/>
                 <outlet property="menuRedo" destination="EX8-lB-4s7" id="wON-2J-yT1"/>
-                <outlet property="menuReloadConfig" destination="KKH-XX-5py" id="Wvp-7J-wqX"/>
                 <outlet property="menuResetFontSize" destination="Jah-MY-aLX" id="ger-qM-wrm"/>
-                <outlet property="menuReturnToDefaultSize" destination="Gbx-Vi-OGC" id="po9-qC-Iz6"/>
                 <outlet property="menuScrollToSelection" destination="1rN-4k-Dz3" id="aRr-aT-oe3"/>
-                <outlet property="menuSecureInput" destination="oC6-w4-qI7" id="PCc-pe-Mda"/>
                 <outlet property="menuSelectAll" destination="q2h-lq-e4r" id="s98-r1-Jcv"/>
-                <outlet property="menuSelectSplitAbove" destination="0yU-hC-8xF" id="aPc-lS-own"/>
-                <outlet property="menuSelectSplitBelow" destination="QDz-d9-CBr" id="FsH-Dq-jij"/>
-                <outlet property="menuSelectSplitLeft" destination="cTK-oy-KuV" id="Jpr-5q-dqz"/>
-                <outlet property="menuSelectSplitRight" destination="upj-mc-L7X" id="nLY-o1-lky"/>
                 <outlet property="menuSelectionForFind" destination="TDN-42-Bu7" id="zya-wG-CDo"/>
                 <outlet property="menuServices" destination="aQe-vS-j8Q" id="uWQ-Wo-T1L"/>
-                <outlet property="menuSetAsDefaultTerminal" destination="b1t-oB-7MI" id="6Eu-5G-OPo"/>
                 <outlet property="menuSplitDown" destination="UDZ-4y-6xL" id="ptr-mj-Azh"/>
                 <outlet property="menuSplitRight" destination="VUR-Ld-nLx" id="RxO-Zw-ovb"/>
                 <outlet property="menuTerminalInspector" destination="QwP-M5-fvh" id="wJi-Dh-S9f"/>
@@ -96,37 +87,6 @@
                                 </connections>
                             </menuItem>
                             <menuItem isSeparatorItem="YES" id="GOd-qX-exa"/>
-                            <menuItem title="Reload Configuration" id="KKH-XX-5py">
-                                <modifierMask key="keyEquivalentModifierMask"/>
-                                <connections>
-                                    <action selector="reloadConfig:" target="bbz-4X-AYv" id="h5x-tu-Izk"/>
-                                </connections>
-                            </menuItem>
-                            <menuItem title="Enable Claude Model Indicator…" id="HCM-MD-Liv">
-                                <modifierMask key="keyEquivalentModifierMask"/>
-                                <connections>
-                                    <action selector="toggleClaudeModelIndicator:" target="bbz-4X-AYv" id="HCM-AC-Liv"/>
-                                </connections>
-                            </menuItem>
-                            <menuItem title="Secure Keyboard Entry" id="oC6-w4-qI7">
-                                <modifierMask key="keyEquivalentModifierMask"/>
-                                <connections>
-                                    <action selector="toggleSecureInput:" target="bbz-4X-AYv" id="vWx-z8-5Sy"/>
-                                </connections>
-                            </menuItem>
-                            <menuItem title="Keep Mac Awake While Remote Sessions Attached" id="kAw-4d-It1">
-                                <modifierMask key="keyEquivalentModifierMask"/>
-                                <connections>
-                                    <action selector="toggleKeepAwakeWhileRemoteAttached:" target="-1" id="kAw-4d-Ac1"/>
-                                </connections>
-                            </menuItem>
-                            <menuItem title="Make Holy Ghostty the Default Terminal" id="b1t-oB-7MI" userLabel="Set Ghostty as Default Terminal App">
-                                <modifierMask key="keyEquivalentModifierMask"/>
-                                <connections>
-                                    <action selector="setAsDefaultTerminal:" target="bbz-4X-AYv" id="QHh-CA-Qho"/>
-                                </connections>
-                            </menuItem>
-                            <menuItem isSeparatorItem="YES" id="4je-JR-u6R"/>
                             <menuItem title="Services" id="rJe-5J-bwL">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <menu key="submenu" title="Services" id="aQe-vS-j8Q"/>
@@ -150,8 +110,7 @@
                                 </connections>
                             </menuItem>
                             <menuItem isSeparatorItem="YES" id="kCx-OE-vgT"/>
-                            <menuItem title="Quit Holy Ghostty" id="4sb-4s-VLi">
-                                <modifierMask key="keyEquivalentModifierMask"/>
+                            <menuItem title="Quit Holy Ghostty" keyEquivalent="q" id="4sb-4s-VLi">
                                 <connections>
                                     <action selector="terminate:" target="-1" id="Te7-pn-YzF"/>
                                 </connections>
@@ -169,7 +128,7 @@
                                     <action selector="newWindow:" target="-1" id="pnf-fE-gHi"/>
                                 </connections>
                             </menuItem>
-                            <menuItem title="New tmux" id="uTG-Vz-hJU">
+                            <menuItem title="New Tab" id="uTG-Vz-hJU">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>
                                     <action selector="newTab:" target="-1" id="KoW-K7-hw5"/>
@@ -349,7 +308,7 @@
                                     <action selector="toggleQuickTerminal:" target="bbz-4X-AYv" id="qDV-sz-Agc"/>
                                 </connections>
                             </menuItem>
-                            <menuItem title="Board Mode" keyEquivalent="b" id="bMd-4d-Bx1">
+                            <menuItem title="Board" keyEquivalent="b" id="bMd-4d-Bx1">
                                 <connections>
                                     <action selector="toggleBoardMode:" target="-1" id="bMd-4d-Ax2"/>
                                 </connections>
@@ -360,19 +319,14 @@
                                     <action selector="toggleWarPlan:" target="-1" id="wTw-4d-Ax2"/>
                                 </connections>
                             </menuItem>
-                            <menuItem title="Library Mode" keyEquivalent="l" id="aRc-4d-Bx1">
+                            <menuItem title="Library" keyEquivalent="l" id="aRc-4d-Bx1">
                                 <connections>
                                     <action selector="toggleArchiveMode:" target="-1" id="aRc-4d-Ax2"/>
                                 </connections>
                             </menuItem>
-                            <menuItem title="Inbox Panel" keyEquivalent="i" id="hIp-4d-Bx1">
+                            <menuItem title="GitHub Inbox" keyEquivalent="i" id="hIp-4d-Bx1">
                                 <connections>
                                     <action selector="toggleInboxPanel:" target="-1" id="hIp-4d-Ax2"/>
-                                </connections>
-                            </menuItem>
-                            <menuItem title="Restore Sessions…" keyEquivalent="r" id="rFc-4d-Bx1">
-                                <connections>
-                                    <action selector="presentCrashRestore:" target="-1" id="rFc-4d-Ax2"/>
                                 </connections>
                             </menuItem>
                             <menuItem isSeparatorItem="YES" id="bC9-n9-RbJ"/>
@@ -482,6 +436,11 @@
                                 </connections>
                             </menuItem>
                             <menuItem isSeparatorItem="YES" id="sEs-4d-Sp2"/>
+                            <menuItem title="Restore Sessions…" keyEquivalent="r" id="rFc-4d-Bx1">
+                                <connections>
+                                    <action selector="presentCrashRestore:" target="-1" id="rFc-4d-Ax2"/>
+                                </connections>
+                            </menuItem>
                             <menuItem title="Session History…" id="sEs-4d-It8">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>
@@ -584,9 +543,15 @@
                                     <action selector="presentWelcomeSetup:" target="bbz-4X-AYv" id="wSu-4d-Ac1"/>
                                 </connections>
                             </menuItem>
-                            <menuItem title="Holy Ghostty Help" keyEquivalent="?" id="FKE-Sm-Kum">
+                            <menuItem title="Holy Ghostty Documentation" keyEquivalent="?" id="FKE-Sm-Kum">
                                 <connections>
                                     <action selector="showHelp:" target="bbz-4X-AYv" id="tiy-ow-xSw"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Ghostty Terminal Config Reference" id="hCr-4d-It1">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="showTerminalConfigReference:" target="bbz-4X-AYv" id="hCr-4d-Ac1"/>
                                 </connections>
                             </menuItem>
                         </items>

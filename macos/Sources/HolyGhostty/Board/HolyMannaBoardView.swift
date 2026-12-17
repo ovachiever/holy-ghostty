@@ -331,7 +331,7 @@ struct HolyMannaBoardView: View {
             .padding(.leading, compact ? Metrics.s2 : Metrics.s6 - Metrics.s4)
     }
 
-    /// updated Ns ago | ● live | refresh — the mark is lit only while the
+    /// updated Ns ago | ● live | refresh: the mark is lit only while the
     /// board is being kept current and its last read landed.
     private var topbarRight: some View {
         TimelineView(.periodic(from: .now, by: clockInterval)) { timeline in
@@ -1295,12 +1295,10 @@ struct HolyMannaBoardView: View {
 
     @ViewBuilder
     private var answerInspector: some View {
-        HStack {
-            Text("deep model").foregroundStyle(Palette.muted)
-            TextField("opus (plan) or gpt-… (API)", text: $store.deepModel)
-                .textFieldStyle(.plain)
-                .help("Claude plan by default. An explicit gpt- or openai/ model uses OPENAI_API_KEY.")
-        }
+        HolyIntelligenceRoleControls(selection: $store.deepIntelligence, compact: true)
+            .disabled(store.isAsking)
+        Button("AI & Models…") { HolySettingsPresenter.shared.presentFromKeyWindow(tab: .aiAndModels) }
+            .buttonStyle(.plain)
         if store.isAsking {
             HStack { ProgressView().controlSize(.small); Text("thinking… · up to 60s") }
         } else if let failure = store.askFailure {
@@ -1508,6 +1506,9 @@ struct HolyMannaBoardView: View {
             }
             .buttonStyle(.plain)
             if summaryOpen {
+                HolyIntelligenceRoleControls(selection: $store.fastIntelligence, compact: true)
+                Button("AI & Models…") { HolySettingsPresenter.shared.presentFromKeyWindow(tab: .aiAndModels) }
+                    .buttonStyle(.plain)
                 Group {
                     if store.isDigestLoading {
                         Text("writing…").foregroundStyle(Palette.faint)
@@ -1526,7 +1527,7 @@ struct HolyMannaBoardView: View {
                             }
                         }
                     } else {
-                        Text(store.digestFailure ?? "no summary")
+                        Text(store.fastIntelligence.source == .off ? "AI summaries are off" : store.digestFailure ?? "no summary")
                             .foregroundStyle(Palette.faint)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -1548,7 +1549,7 @@ struct HolyMannaBoardView: View {
                 }
             }
             metaRow("track") {
-                metaValue(Present.shortTrack(item.trackTitle).isEmpty ? "—" : Present.shortTrack(item.trackTitle))
+                metaValue(Present.shortTrack(item.trackTitle).isEmpty ? "none" : Present.shortTrack(item.trackTitle))
             }
             if let steward = item.steward, !steward.isEmpty {
                 if let circuit = steward.circuitLabel ?? steward.circuit {

@@ -2,6 +2,15 @@
 
 All notable Holy Ghostty changes are recorded in this file.
 
+## 1.0.1 (2026-12-16)
+
+- **Unified 5-tab Settings window (`Command-,`) & clean macOS menus:** `Holy Ghostty > Settings…` now opens a native five-tab Settings window (**General**, **AI & Models**, **Harnesses & Indicators**, **Security & Automation**, and **Data & Recovery**) rather than raw text configuration, removing eleven loose toggles and maintenance items from the `Holy Ghostty` app menu and aligning `File`, `View` (`Board`, `War Plan`, `Library`, `GitHub Inbox`), `Session` (`Restore Sessions…`), and `Help` (`Holy Ghostty Documentation` and `Ghostty Terminal Config Reference`).
+- **Multi-lab `Auto` intelligence routing:** Board AI summaries and Board Ask now default to `Auto (Signed-in Lab)`, routing automatically across signed-in Claude Code, Codex, and Antigravity CLIs or configured OpenAI and Anthropic API keys (with an explicit `Off` option for summaries) instead of requiring Claude Code.
+- **Instant Two-Mac terminal width handoff:** Managed `tmux` servers now configure `window-size latest` and `focus-events on` (healing already-running remote servers on first verified SSH attach), and focusing a session or workspace window refreshes client focus so shared panes adopt the active Mac's width immediately.
+- **Remote SSH `Fresh Lead` socket fallback & honest `tmux` diagnostics:** Remote Antigravity preflight now defaults to the `holy` socket, probes candidate sockets `[selected, "holy", "default"]` without starting stray headless servers, verifies an explicit `agy models` exit sentinel, and reports `tmux` transport or open-file descriptor failures accurately rather than misreporting sign-out.
+- **Bilateral Codex Computer Use notify chaining & isolated hook setup:** Holy now chains existing single-line `SkyComputerUseClient` `notify` entries in `~/.codex/config.toml` byte-for-byte via `--previous-notify` and installs Claude Code, Antigravity, OpenCode, and Codex `hooks.json` indicators even when an unrecognized third-party Codex `notify` command is present.
+- **Documentation:** Updated `README.md` with `Required Runtime: agent-do (v2+)` framing, the new Holy Ghostty crest, and `1.0` workspace, Board, War Plan, and Library screenshots.
+
 ## 1.0.0 (2026-12-15)
 
 Holy Ghostty combines terminal sessions, Manna work orders, conversation history,
