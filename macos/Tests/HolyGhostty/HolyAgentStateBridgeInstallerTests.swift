@@ -394,7 +394,7 @@ struct HolyAgentStateBridgeInstallerTests {
     func foreignCodexNotifyReportsConflictAfterInstallingIndependentRuntimes(invalidHooks: Bool) throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
-        let foreign = "# user notifier\nnotify = [\"terminal-notifier\"]\n[hooks.state.keep]\ntrusted_hash = \"sha256:unchanged\"\n"
+        let foreign = "# user notifier\nnotify = [42]\n[hooks.state.keep]\ntrusted_hash = \"sha256:unchanged\"\n"
         try fixture.write(foreign, to: fixture.paths.codexConfigURL)
         try fixture.writeJSON(["theme": "dark"], to: fixture.paths.claudeSettingsURL)
         try fixture.writeJSON(["agent-do": ["Stop": [["command": "keep"]]]], to: fixture.paths.antigravityHooksURL)
@@ -441,6 +441,21 @@ struct HolyAgentStateBridgeInstallerTests {
         }
         #expect(try HolyAgentStateBridgeInstaller.installationState(paths: fixture.paths)
             == .blocked(HolyCodexNotifyConfigurationError.foreignNotify.localizedDescription))
+    }
+
+    @Test func customCodexNotifyInstallsAndUninstallsWithoutChangingOriginalBytes() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let original = "# user notifier\n  'notify' = ['terminal-notifier', 'arg', ] # keep\n[tui]\nnotifications = true\n"
+        try fixture.write(original, to: fixture.paths.codexConfigURL)
+        try HolyAgentStateBridgeInstaller.install(paths: fixture.paths)
+        let installed = try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8)
+        #expect(installed.contains("com.holyghostty.codex-notify-wrap.v1"))
+        #expect(try HolyAgentStateBridgeInstaller.installationState(paths: fixture.paths) == .installed)
+        try HolyAgentStateBridgeInstaller.install(paths: fixture.paths)
+        #expect(try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8) == installed)
+        try HolyAgentStateBridgeInstaller.remove(paths: fixture.paths)
+        #expect(try String(contentsOf: fixture.paths.codexConfigURL, encoding: .utf8) == original)
     }
 
     @Test func foreignCodexNotifyAdapterBlocksBeforeAnyFileChanges() throws {

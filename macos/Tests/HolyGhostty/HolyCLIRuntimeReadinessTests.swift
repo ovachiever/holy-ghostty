@@ -3,6 +3,28 @@ import Testing
 @testable import Ghostty
 
 struct HolyCLIRuntimeReadinessTests {
+    @Test func agentDoContractSupportIsExplicitAndLegacyOutputStaysCompatible() {
+        #expect(HolySetupPrerequisites.parse("agent-do=1").agentDoV2)
+        #expect(HolySetupPrerequisites.parse("agent-do=1\nagent-do-v2=1").agentDoV2)
+        let legacy = HolySetupPrerequisites.parse("agent-do=1\nagent-do-v2=0")
+        #expect(legacy.agentDo)
+        #expect(!legacy.agentDoV2)
+        #expect(!HolySetupPrerequisites.parse("agent-do-v2=0\nagent-do=1").agentDoV2)
+        #expect(HolySetupPrerequisites.probeScript.contains("\"$agent_do_bin\" manna state --help"))
+    }
+
+    @Test func unsupportedBinaryNeverOffersSignInEvenWhenAuthenticationIsPresent() throws {
+        var value = payload()
+        var rows = try #require(value["runtimes"] as? [[String: Any]])
+        rows[3]["binary"] = fact("unsupported", "version_unverified")
+        rows[3]["authentication"] = fact("healthy", "auth_present")
+        value["runtimes"] = rows
+        let row = try HolyCLIReadinessSnapshot.decode(JSONSerialization.data(withJSONObject: value)).runtimes[3]
+        #expect(HolyWelcomeHarnessStatus.of(row) == .unsupportedVersion(row.binary.explanation))
+        #expect(HolyCLIReadinessFact(state: .unsupported, code: "version_unsupported").explanation
+            == "Installed CLI version is older than Holy requires (OpenCode v2+ required). Upgrade this CLI, then Check Again.")
+    }
+
     private func payload() -> [String: Any] {
         ["protocolVersion": 1, "directory": "/owned/fixture", "runtimes": ["claude", "codex", "antigravity", "opencode", "shoggoth"].map { runtime in
             ["runtime": runtime, "executable": "/owned/fixture/\(runtime)", "version": "1.0.0", "expectedVersion": "1.0.0",

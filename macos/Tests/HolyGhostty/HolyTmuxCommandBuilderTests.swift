@@ -256,6 +256,7 @@ struct HolyTmuxCommandBuilderTests {
         for step in [
             "'has-session' '-t' '=lane' 2>/dev/null || { ",
             "'display-message' '-p' '#{pid}' >/dev/null 2>&1 || { ",
+            "launchctl bootout \"$holy_domain/org.holyghostty.tmux\" >/dev/null 2>&1 || true; ",
             "launchctl bootstrap \"$holy_domain\" ",
             "org.holyghostty.tmux.plist'",
             "launchctl kickstart \"$holy_domain/org.holyghostty.tmux\"",
@@ -268,7 +269,46 @@ struct HolyTmuxCommandBuilderTests {
             rest = rest[match.upperBound...]
         }
         #expect(!script.contains("kickstart -k"))
-        #expect(!script.contains("bootout"))
+    }
+
+    @Test(arguments: [true, false])
+    func launchdReloadRunsOnlyAfterFailedProbe(serverIsRunning: Bool) throws {
+        let command = HolyManagedTmuxServer.ensureServerRunningCommand(
+            tmuxPrefix: ["fixture_probe"], plistPath: "/fixture/current.plist"
+        )
+        let script = """
+        typeset -a events=()
+        server_running=\(serverIsRunning ? 1 : 0)
+        fixture_probe() { [[ $server_running == 1 ]]; }
+        launchctl() {
+            events+=("$*")
+            if [[ $1 == kickstart ]]; then server_running=1; fi
+            return 0
+        }
+        \(command)
+        print -l -- "${events[@]}"
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-f", "-c", script]
+        let output = Pipe()
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+        let text = try #require(String(bytes: data, encoding: .utf8))
+        let events = text.split(separator: "\n").map(String.init)
+        if serverIsRunning {
+            #expect(events.isEmpty)
+        } else {
+            let domain = "gui/\(getuid())"
+            #expect(events == [
+                "bootout \(domain)/org.holyghostty.tmux",
+                "bootstrap \(domain) /fixture/current.plist",
+                "kickstart \(domain)/org.holyghostty.tmux",
+            ])
+        }
     }
 
     @Test(arguments: [("holy", true), ("mn-8905ec", false), ("mn-8905ec", true)])

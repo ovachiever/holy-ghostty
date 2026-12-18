@@ -9,6 +9,7 @@ struct HolyCLIReadinessFact: Codable, Equatable, Sendable {
     var explanation: String {
         switch code {
         case "executable_missing": "CLI missing from this host's launch paths. Install it on this host, then Check again."
+        case "version_unsupported": "Installed CLI version is older than Holy requires (OpenCode v2+ required). Upgrade this CLI, then Check Again."
         case "version_unverified": "The CLI version could not be verified. Check the executable on this host."
         case "cli_help_verified": "The launcher successfully displayed Holy Shoggoth help on this host."
         case "backend_auth_unverified": "Backend access is checked when you choose and use a backend. No model request was made."
@@ -137,6 +138,7 @@ struct HolyCLIReadinessSnapshot: Sendable {
 struct HolySetupPrerequisites: Equatable, Sendable {
     var tmux = false
     var agentDo = false
+    var agentDoV2 = true
     var gh = false
     /// gh holds a token for some host. Read from gh's local store only.
     var ghSignedIn = false
@@ -144,16 +146,33 @@ struct HolySetupPrerequisites: Equatable, Sendable {
     /// One login shell answers every tool: a Dock launch inherits launchd's
     /// PATH, so `command -v` must run where the user's PATH is set. `gh auth
     /// token` reads gh's local credential store without a network request.
-    static let probeScript = """
-    for t in tmux agent-do gh; do if command -v "$t" >/dev/null 2>&1; then echo "$t=1"; else echo "$t=0"; fi; done
-    if command -v gh >/dev/null 2>&1 && gh auth token >/dev/null 2>&1; then echo "gh-auth=1"; else echo "gh-auth=0"; fi
-    """
+    static var probeScript: String {
+        """
+        tmux_bin=$(\(HolyHostToolchain.resolutionScript(name: "tmux")))
+        agent_do_bin=$(\(HolyHostToolchain.resolutionScript(name: "agent-do")))
+        gh_bin=$(\(HolyHostToolchain.resolutionScript(name: "gh")))
+        if [[ -n "$tmux_bin" ]]; then echo "tmux=1"; else echo "tmux=0"; fi
+        if [[ -n "$agent_do_bin" ]]; then
+          echo "agent-do=1"
+          if "$agent_do_bin" manna state --help >/dev/null 2>&1; then echo "agent-do-v2=1"; else echo "agent-do-v2=0"; fi
+        else
+          echo "agent-do=0"
+        fi
+        if [[ -n "$gh_bin" ]]; then echo "gh=1"; else echo "gh=0"; fi
+        if [[ -n "$gh_bin" ]] && "$gh_bin" auth token >/dev/null 2>&1; then echo "gh-auth=1"; else echo "gh-auth=0"; fi
+        """
+    }
 
     static func parse(_ stdout: String) -> Self {
         var found = Self()
         for line in stdout.split(whereSeparator: \.isNewline) {
             let parts = line.split(separator: "=", maxSplits: 1)
-            guard parts.count == 2, parts[1] == "1" else { continue }
+            guard parts.count == 2 else { continue }
+            if parts[0] == "agent-do-v2" {
+                found.agentDoV2 = parts[1] == "1"
+                continue
+            }
+            guard parts[1] == "1" else { continue }
             switch parts[0] {
             case "tmux": found.tmux = true
             case "agent-do": found.agentDo = true

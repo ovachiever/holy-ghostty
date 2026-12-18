@@ -7,6 +7,34 @@ import Testing
 // parse every legal shape exactly and collapse every illegal one into the
 // degraded resolver-unavailable state — never a guess, never a crash.
 struct HolyRestoreResolveClientTests {
+    @Test func outsideWindowPayloadCannotClaimAnAutomaticMatch() {
+        let payload = """
+        {"matched": true, "id": "older", "confidence": "exact", "candidates": [
+            {"id": "older", "timestamp_end": 100, "is_fallback_outside_window": true}
+        ]}
+        """
+        #expect(HolyRestoreResolution.parse(Data(payload.utf8)) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func fallbackFlagDecodesInSingleAndBatchWithLegacyDefault(flagPresent: Bool) throws {
+        let flag = flagPresent ? ", \"is_fallback_outside_window\": true" : ""
+        let candidate = "{\"id\": \"older\", \"timestamp_end\": 100\(flag)}"
+        let single = """
+        {"matched": false, "confidence": "ambiguous", "candidates": [\(candidate)]}
+        """
+        let batch = """
+        {"results": [{"cwd": "/project", "harness": "codex", "runtime": "codex", "candidates": [\(candidate)]}]}
+        """
+        let resolution = try #require(HolyRestoreResolution.parse(Data(single.utf8)))
+        let results = try #require(HolyRestoreBatchResolution.parse(Data(batch.utf8)))
+        #expect(resolution.candidates.first?.isFallbackOutsideWindow == flagPresent)
+        #expect(results.results.first?.candidates == resolution.candidates)
+        #expect(!resolution.matched)
+        #expect(resolution.providerSessionID == nil)
+        #expect(resolution.resumeCommand == nil)
+    }
+
     // MARK: - Query → argument array
 
     @Test func queryBuildsExactArgumentArrayAndAlwaysSkipsReindex() {

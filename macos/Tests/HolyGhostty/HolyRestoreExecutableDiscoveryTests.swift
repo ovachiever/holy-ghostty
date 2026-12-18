@@ -5,7 +5,7 @@ import Testing
 // The design law under test: the preflight check and the restored command must
 // share one truth about what is invocable. A row may only pass when the binary
 // was actually found, and whatever argv the pass produces must run under the
-// PATH the pane really gets — the tmux server's, not the app's.
+// PATH the pane really gets; the tmux server's, not the app's.
 //
 // The field failure this pins: `codex` installed under nvm v22.16.0 while
 // v24.19.0 was the newest installed node. Probing only the newest version left
@@ -306,5 +306,71 @@ struct HolyRestoreExecutableDiscoveryTests {
         ) ?? ""
         #expect(output == "-L\nholy socket'; touch /tmp/pwned; #\nshow-environment\n-g\nPATH\n")
         #expect(!FileManager.default.fileExists(atPath: "/tmp/pwned"))
+    }
+}
+
+struct HolyHostToolchainTests {
+    private func executable(_ relativePath: String, in home: URL) throws -> String {
+        let url = home.appendingPathComponent(relativePath)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url.path
+    }
+
+    private func resolve(_ name: String, home: URL, path: String = "/usr/bin:/bin") throws -> String? {
+        let process = Process(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        // The production caller supplies -lc. This fixture supplies the login
+        // shell's resulting PATH explicitly so no personal rc file is read.
+        process.arguments = ["-fc", HolyHostToolchain.probeScript(name: name, outputPrefix: "FOUND=")]
+        process.environment = ["HOME": home.path, "PATH": path]
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let text = try #require(String(data: data, encoding: .utf8)).trimmingCharacters(in: .newlines)
+        return text.hasPrefix("FOUND=") ? String(text.dropFirst(6)) : nil
+    }
+
+    @Test func shellPathPrecedesTrimmedBreadcrumbAndBreadcrumbPrecedesKnownDirectories() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("holy-toolchain-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let shell = try executable("shell/agent-do", in: home)
+        let custom = try executable("custom install/agent-do", in: home)
+        _ = try executable(".local/bin/agent-do", in: home)
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".agent-do"), withIntermediateDirectories: true)
+        try Data("  \(home.path)/custom install \n".utf8).write(to: home.appendingPathComponent(".agent-do/install-path"))
+        #expect(try resolve("agent-do", home: home, path: home.appendingPathComponent("shell").path) == shell)
+        #expect(try resolve("agent-do", home: home) == custom)
+    }
+
+    @Test func invalidBreadcrumbFallsThroughToKnownExecutableAndNvmSearchesEveryVersion() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("holy-toolchain-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let local = try executable(".local/bin/agent-do", in: home)
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".agent-do"), withIntermediateDirectories: true)
+        try Data("relative/missing\n".utf8).write(to: home.appendingPathComponent(".agent-do/install-path"))
+        #expect(try resolve("agent-do", home: home) == local)
+        let older = try executable(".nvm/versions/node/v22.16.0/bin/holy-fixture-cli", in: home)
+        _ = try executable(".nvm/versions/node/v9.9.0/bin/holy-fixture-cli", in: home)
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".nvm/versions/node/v24.0.0/bin"), withIntermediateDirectories: true)
+        #expect(try resolve("holy-fixture-cli", home: home) == older)
+        let newer = try executable(".nvm/versions/node/v24.0.0/bin/holy-fixture-cli", in: home)
+        #expect(try resolve("holy-fixture-cli", home: home) == newer)
+    }
+
+    @Test func npmCandidatesAreCanonicalAndHostileExecutableNamesFailClosed() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("holy-toolchain-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let npm = try executable(".npm-global/bin/holy-fixture-cli", in: home)
+        #expect(try resolve("holy-fixture-cli", home: home) == npm)
+        #expect(try resolve("../holy-fixture-cli", home: home) == nil)
+        #expect(try resolve("holy-missing-fixture", home: home) == nil)
+        let candidates = HolyRestoreExecutableSearch.wellKnownCandidates(name: "codex", home: home.path, nvmVersionDirectoryNames: [])
+        #expect(candidates.contains(home.path + "/.npm-global/bin/codex"))
+        #expect(candidates.contains(home.path + "/.npm/bin/codex"))
     }
 }

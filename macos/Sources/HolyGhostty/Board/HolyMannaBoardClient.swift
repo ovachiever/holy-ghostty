@@ -570,25 +570,10 @@ private struct HolyMannaOperatorIdentityReply: Decodable {
 /// while a shell probe is suspended: every caller must await that same task,
 /// including when its eventual result is genuinely missing.
 actor HolyBoardExecutableResolver {
-    static let agentDo = HolyBoardExecutableResolver(name: "agent-do", candidates: [
-        FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin/agent-do",
-        "/opt/homebrew/bin/agent-do",
-        "/usr/local/bin/agent-do",
-    ])
-    static let claude = HolyBoardExecutableResolver(name: "claude", candidates: [
-        "/opt/homebrew/bin/claude",
-        "/usr/local/bin/claude",
-        FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin/claude",
-    ])
-
-    static let codex = HolyBoardExecutableResolver(name: "codex", candidates: [
-        "/opt/homebrew/bin/codex", "/usr/local/bin/codex",
-        FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin/codex",
-    ])
-    static let agy = HolyBoardExecutableResolver(name: "agy", candidates: [
-        "/opt/homebrew/bin/agy", "/usr/local/bin/agy",
-        FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin/agy",
-    ])
+    static let agentDo = HolyBoardExecutableResolver(name: "agent-do")
+    static let claude = HolyBoardExecutableResolver(name: "claude")
+    static let codex = HolyBoardExecutableResolver(name: "codex")
+    static let agy = HolyBoardExecutableResolver(name: "agy")
 
     private let probe: @Sendable () async -> String?
     private var resolution: Task<String?, Never>?
@@ -597,8 +582,8 @@ actor HolyBoardExecutableResolver {
         self.probe = probe
     }
 
-    private init(name: String, candidates: [String]) {
-        self.probe = { await Self.locate(name: name, candidates: candidates) }
+    private init(name: String) {
+        self.probe = { await Self.locate(name: name) }
     }
 
     func binaryPath() async -> String? {
@@ -608,10 +593,10 @@ actor HolyBoardExecutableResolver {
         return await task.value
     }
 
-    private static func locate(name: String, candidates: [String]) async -> String? {
+    private static func locate(name: String) async -> String? {
         let probe = HolyMannaProcessInvocation(
             executablePath: "/bin/zsh",
-            arguments: ["-lc", "command -v " + name],
+            arguments: ["-lc", HolyHostToolchain.probeScript(name: name, outputPrefix: "HOLY_TOOL_EXECUTABLE=")],
             currentDirectoryPath: nil,
             environment: [:],
             stdin: nil,
@@ -619,10 +604,14 @@ actor HolyBoardExecutableResolver {
         )
         if let output = try? await HolyMannaProcessRunner.run(probe, 15),
            output.exitCode == 0 {
-            let path = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
+            let prefix = "HOLY_TOOL_EXECUTABLE="
+            if let line = output.stdout.components(separatedBy: .newlines).last(where: { $0.hasPrefix(prefix) }) {
+                let path = String(line.dropFirst(prefix.count))
+                if HolyMannaWorkerExecutableResolver.isAbsoluteExecutablePath(path),
+                   FileManager.default.isExecutableFile(atPath: path) { return path }
+            }
         }
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        return nil
     }
 }
 

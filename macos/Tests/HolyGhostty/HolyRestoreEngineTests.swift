@@ -272,6 +272,69 @@ private final class FakeAdapter: HolyRestoreWorkspaceAdapting {
 
 @MainActor
 struct HolyRestoreEngineTests {
+    @Test func outsideWindowSoleCandidateRequiresSelectionBeforeResume() async throws {
+        let archive = archived()
+        let suggestion = HolyRestoreResolveCandidate(
+            id: "older-thread", timestampEnd: Self.lastActivity - 50 * 3_600,
+            preview: "Older project work", isFallbackOutsideWindow: true
+        )
+        let (engine, _, tmux) = makeEngine(archives: [archive], resolver: FakeBatchResolver(
+            candidatesByCwd: ["/tmp/lane-a": [suggestion]]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(engine.rows.first?.state == .ambiguous(candidates: [suggestion]))
+        #expect(engine.rows.first?.canRecreateShell == true)
+        await engine.restoreAll()
+        #expect(tmux.createdSpecs.isEmpty)
+        #expect(engine.pickCandidates(rowID: archive.id, candidateIDs: [suggestion.id]))
+        #expect(engine.rows.first?.canRecreateShell == false)
+        await engine.restoreSelected()
+        #expect(tmux.createdSpecs.first?.providerSessionID == suggestion.id)
+    }
+
+    @Test(arguments: [false, true])
+    func unresolvedHistoryCanExplicitlyRecreateShell(hasCandidates: Bool) async throws {
+        let archive = archived()
+        let candidates: [HolyRestoreResolveCandidate] = hasCandidates ? [
+            .init(id: "older-thread", timestampEnd: Self.lastActivity - 96 * 3_600,
+                  preview: "Older work", isFallbackOutsideWindow: true),
+        ] : []
+        let (engine, _, tmux) = makeEngine(archives: [archive], resolver: FakeBatchResolver(
+            candidatesByCwd: ["/tmp/lane-a": candidates]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(engine.rows.first?.canRecreateShell == true)
+        await engine.recreateShell(rowID: archive.id)
+        let created = try #require(tmux.createdSpecs.first)
+        #expect(tmux.createdSpecs.count == 1)
+        #expect(created.runtime == .shell)
+        #expect(created.command == nil)
+        #expect(created.providerSessionID == nil)
+        #expect(created.workingDirectory == "/tmp/lane-a")
+        #expect(engine.rows.first?.canRecreateShell == false)
+    }
+
+    @Test func fallbackCandidatesKeepRecencyOrderAndCannotStealSharedIdentity() async throws {
+        let first = archived(sessionName: "first")
+        let second = archived(sessionName: "second")
+        let candidates: [HolyRestoreResolveCandidate] = [
+            .init(id: "newer", timestampEnd: Self.lastActivity + 96 * 3_600,
+                  preview: "Newer", isFallbackOutsideWindow: true),
+            .init(id: "older", timestampEnd: Self.lastActivity - 50 * 3_600,
+                  preview: "Older", isFallbackOutsideWindow: true),
+        ]
+        let (engine, _, tmux) = makeEngine(archives: [first, second], resolver: FakeBatchResolver(
+            candidatesByCwd: ["/tmp/lane-a": candidates]))
+        engine.buildPlan()
+        await engine.runPreflight()
+        #expect(engine.rows.allSatisfy { $0.state == .ambiguous(candidates: candidates) })
+        #expect(engine.pickCandidates(rowID: first.id, candidateIDs: ["newer"]))
+        #expect(!engine.pickCandidates(rowID: second.id, candidateIDs: ["newer"]))
+        await engine.restoreAll()
+        #expect(tmux.createdSpecs.count == 1)
+        #expect(tmux.createdSpecs.first?.providerSessionID == "newer")
+    }
+
     @Test func bothChoicesKeepPrimaryIdentityAndLaunchFreshSiblingOnlyOnRestore() async throws {
         var archive = archived()
         archive.record.launchSpec.note = "Primary note"

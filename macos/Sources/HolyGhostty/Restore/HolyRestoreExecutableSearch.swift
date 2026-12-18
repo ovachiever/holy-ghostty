@@ -1,6 +1,6 @@
 import Foundation
 
-/// Where a provider executable was found — and therefore whether the restored
+/// Where a provider executable was found, and therefore whether the restored
 /// pane may invoke it by bare name.
 ///
 /// The distinction is the whole point. Only the tmux server's own PATH is the
@@ -16,7 +16,7 @@ enum HolyRestoreExecutableDiscovery: Equatable, Sendable {
     /// that the runtime's PATH may not carry. argv must pin the path.
     case wellKnownDirectory(String)
     /// Found by a login-shell `command -v`, whose PATH is the app's, not the
-    /// pane's — `.zshrc` never ran for either. argv must pin the path.
+    /// pane's; `.zshrc` never ran for either. argv must pin the path.
     case loginShell(String)
     /// Every layer missed.
     case missing
@@ -58,7 +58,7 @@ enum HolyRestoreExecutableSearch {
 
     /// The first directory of a colon-separated PATH that holds an executable
     /// `name`, rendered as an absolute path. Empty entries mean "the current
-    /// directory" to a POSIX shell; restore refuses to honor that — a relative
+    /// directory" to a POSIX shell. Restore refuses to honor that: a relative
     /// hit is never worth baking into a restored command.
     static func resolve(
         name: String,
@@ -78,7 +78,7 @@ enum HolyRestoreExecutableSearch {
     }
 
     /// Install locations of the managers that only initialize in `.zshrc`,
-    /// which no login shell and no Dock launch ever sources — listed before
+    /// which no login shell and no Dock launch ever sources; listed before
     /// the system directories, because a name still missing from the tmux
     /// server's PATH by this point is precisely the kind these managers own.
     /// Each entry names the real installer that produces it; extend only with
@@ -99,6 +99,8 @@ enum HolyRestoreExecutableSearch {
             "\(home)/.local/bin/\(name)",       // pipx / uv / user installs
             "/opt/homebrew/bin/\(name)",        // homebrew (Apple Silicon)
             "/usr/local/bin/\(name)",           // homebrew (Intel) / manual
+            "\(home)/.npm-global/bin/\(name)",  // npm custom prefix
+            "\(home)/.npm/bin/\(name)",         // npm user prefix
         ]
         if name == "holy-shoggoth" {
             if let resources = Bundle.main.resourceURL {
@@ -124,5 +126,63 @@ enum HolyRestoreExecutableSearch {
             }
             .sorted { $1.components.lexicographicallyPrecedes($0.components) }
             .map(\.name)
+    }
+}
+
+/// One local host discovery contract for Setup, Settings, Board and dispatch.
+/// Run inside a zsh login shell. Every hit is an executable absolute file path.
+enum HolyHostToolchain {
+    static func resolutionScript(name: String) -> String {
+        guard HolyRestoreExecutableSearch.isSafeExecutableName(name) else { return "false" }
+        let candidates = HolyRestoreExecutableSearch.wellKnownCandidates(
+            name: name, home: "$HOME", nvmVersionDirectoryNames: []
+        ).map { candidate in
+            if candidate.hasPrefix("$HOME/") {
+                return "\"$HOME\"" + quote(String(candidate.dropFirst(5)))
+            }
+            return quote(candidate)
+        }.joined(separator: " ")
+        let breadcrumb = name == "agent-do" ? #"""
+          if [[ -r "$HOME/.agent-do/install-path" ]]; then
+            holy_tool_dir=$(<"$HOME/.agent-do/install-path")
+            holy_tool_dir="${holy_tool_dir#"${holy_tool_dir%%[![:space:]]*}"}"
+            holy_tool_dir="${holy_tool_dir%"${holy_tool_dir##*[![:space:]]}"}"
+            holy_tool_path="$holy_tool_dir/agent-do"
+            if [[ "$holy_tool_dir" == /* && -f "$holy_tool_path" && -x "$holy_tool_path" ]]; then
+              printf '%s\n' "$holy_tool_path"
+              return 0
+            fi
+          fi
+        """# : ""
+        return """
+        holy_resolve_tool() {
+          local holy_tool_path holy_tool_dir
+          holy_tool_path=$(command -v \(name) 2>/dev/null)
+          if [[ "$holy_tool_path" == /* && -f "$holy_tool_path" && -x "$holy_tool_path" ]]; then
+            printf '%s\\n' "$holy_tool_path"
+            return 0
+          fi
+        \(breadcrumb)
+          for holy_tool_path in "$HOME"/.nvm/versions/node/v*/bin/\(name)(NnOn) \(candidates); do
+            if [[ -f "$holy_tool_path" && -x "$holy_tool_path" ]]; then
+              printf '%s\\n' "$holy_tool_path"
+              return 0
+            fi
+          done
+          return 1
+        }
+        holy_resolve_tool
+        """
+    }
+
+    static func probeScript(name: String, outputPrefix: String) -> String {
+        """
+        holy_tool_result=$(\(resolutionScript(name: name))) || exit 1
+        printf '%s%s\\n' \(quote(outputPrefix)) "$holy_tool_result"
+        """
+    }
+
+    private static func quote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

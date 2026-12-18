@@ -554,6 +554,29 @@ struct HolyArchiveRepository: Sendable {
         ) { statement in
             rows.append(Self.session(from: statement))
         }
+        // With no nearby history, offer recent project conversations for an
+        // explicit choice. The resolver marks these as outside the window.
+        guard rows.isEmpty, limit > 0 else { return rows }
+        try database.query(
+            """
+            SELECT \(Self.sessionColumns("s"))
+            FROM archive_sessions s
+            WHERE s.harness = ?
+              AND s.project_path = ?
+              AND s.is_child = 0
+              AND s.extra_json NOT LIKE ?
+              AND ABS(COALESCE(s.timestamp_end, s.timestamp) - ?) > ?
+            ORDER BY COALESCE(s.timestamp_end, s.timestamp) DESC, s.id ASC
+            LIMIT ?;
+            """,
+            bindings: [
+                .text(harness.rawValue), .text(projectPath),
+                .text("%\(HolyArchiveOrigin.retainedExtraFragment)%"),
+                .double(near.timeIntervalSince1970), .double(window), .int64(Int64(min(limit, 5))),
+            ]
+        ) { statement in
+            rows.append(Self.session(from: statement))
+        }
         return rows
     }
 

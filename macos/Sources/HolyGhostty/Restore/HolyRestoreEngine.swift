@@ -146,6 +146,14 @@ struct HolyRestoreRow: Identifiable, Equatable {
     var launchedSiblings: [String: UUID] = [:]
     var siblingLaunchError: String?
 
+    var canRecreateShell: Bool {
+        guard phase == .ready, selectedCandidateIDs.isEmpty else { return false }
+        switch state {
+        case .missingHistory, .ambiguous: return true
+        default: return false
+        }
+    }
+
     /// The directory line the row shows: the path restore will use, naming
     /// its source whenever the first recorded directory no longer exists.
     var workingDirectoryDisplay: String {
@@ -834,10 +842,24 @@ final class HolyRestoreEngine: ObservableObject {
                 ))
             }
 
-            let verdicts = HolyRestoreAssignment.assign(
+            var verdicts = HolyRestoreAssignment.assign(
                 rows: assignmentRows,
                 spentProviderSessionIDs: preassignedProviderSessionIDs
             )
+            // Preserve global identity exclusions, but never grant an automatic
+            // match from history outside the lookup window, even for one result.
+            for row in assignmentRows where row.candidates.contains(where: \.isFallbackOutsideWindow) {
+                switch verdicts[row.id] {
+                case let .exact(id):
+                    verdicts[row.id] = .ambiguous(candidates: row.candidates.filter { $0.id == id })
+                case let .ambiguous(candidates):
+                    verdicts[row.id] = .ambiguous(candidates: candidates.sorted {
+                        $0.timestampEnd == $1.timestampEnd ? $0.id < $1.id : $0.timestampEnd > $1.timestampEnd
+                    })
+                case .unmatched, nil:
+                    break
+                }
+            }
 
             for item in pending {
                 if let error = errorsByRowID[item.rowID] {
@@ -1330,10 +1352,10 @@ final class HolyRestoreEngine: ObservableObject {
         var errorDescription: String? { reason }
     }
 
-    /// Explicit per-row choice when conversation history is absent.
+    /// Explicit per-row choice when history is absent or still unselected.
     func recreateShell(rowID: UUID) async {
-        guard let row = rows.first(where: { $0.id == rowID }),
-              row.state == .missingHistory else { return }
+        guard !isRestoring, let row = rows.first(where: { $0.id == rowID }),
+              row.canRecreateShell else { return }
         updateRow(rowID) {
             $0.route = .shellRecreation
             $0.state = .shellOnly

@@ -982,12 +982,13 @@ private struct RestoreRowView: View {
                             return accepted
                         }
                     }
-            } else if case .missingHistory = row.state {
-                Button("Recreate Shell", action: onRecreateShell)
-                    .buttonStyle(HolyGhosttyActionButtonStyle())
-                    .disabled(isBusy)
             } else if case .alreadyRestored = row.state {
                 Button("Attach", action: onAttach)
+                    .buttonStyle(HolyGhosttyActionButtonStyle())
+                    .disabled(isBusy)
+            }
+            if row.canRecreateShell {
+                Button("Recreate Shell", action: onRecreateShell)
                     .buttonStyle(HolyGhosttyActionButtonStyle())
                     .disabled(isBusy)
             }
@@ -1029,7 +1030,9 @@ private struct RestoreRowView: View {
         case .ambiguous:
             return candidates.isEmpty
                 ? "Matching conversations are already selected or running elsewhere."
-                : "\(candidates.count) conversations match. Pick one or more to resume."
+                : candidates.contains(where: \.isFallbackOutsideWindow)
+                    ? "Older project history is available. Pick a conversation or recreate a shell."
+                    : "\(candidates.count) conversations match. Pick one or more to resume."
         case .shellOnly:
             return "Shell only — recreates the directory and command. Processes and scrollback are gone."
         case .missingHistory:

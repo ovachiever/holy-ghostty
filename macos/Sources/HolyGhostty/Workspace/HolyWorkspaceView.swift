@@ -166,12 +166,11 @@ struct HolyWorkspaceRootView: View {
     var body: some View {
         ZStack {
             HolyGhosttyBackdrop()
-            workspaceContent
-            if welcomeSetup.isSuspended(for: store) {
-                VStack {
-                    Spacer()
-                    HolyWelcomeSetupResumeChip(presenter: welcomeSetup)
+            VStack(spacing: 0) {
+                if welcomeSetup.isSuspended(for: store) {
+                    HolyWelcomeSetupResumeBar(presenter: welcomeSetup)
                 }
+                workspaceContent
             }
             if !boardModeStore.isPresented,
                !boardModeStore.isWarPlanPresented,

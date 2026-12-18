@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import sys
 import subprocess
 import tempfile
 import time
@@ -1147,6 +1148,32 @@ class WrapperDeliveryTests(unittest.TestCase):
             self.assert_refused(request, "unsent_draft_or_not_idle")
         os.rename(self.worker.sockets, self.worker.sockets + "-unavailable")
         self.assert_refused(self.request(), "inbox_socket_missing")
+
+
+
+
+class CodexPreviousNotifyTests(unittest.TestCase):
+    def test_generated_adapter_publishes_before_failing_notifier_and_forwards_exact_payload(self):
+        import textwrap
+        source = Path(__file__).resolve().parents[2] / "Sources/HolyGhostty/AgentState/HolyAgentStateBridge.swift"
+        template = source.read_text().split('static func codexNotifyAdapter(helperURL: URL) -> String {', 1)[1]
+        template = textwrap.dedent(template.split('return #"""\n', 1)[1].split('\n        """#', 1)[0])
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            helper, previous, log, adapter = [home / name for name in ("helper", "previous", "order", "adapter.py")]
+            helper.write_text('#!/bin/sh\nprintf "holy\\n" >> ' + str(log) + '\n')
+            helper.chmod(0o700)
+            previous.write_text('import sys\nfrom pathlib import Path\np=Path(sys.argv[1])\nassert p.read_text()=="holy\\n"\np.write_text(p.read_text()+sys.argv[-1])\nraise SystemExit(9)\n')
+            adapter.write_text(template.replace(r'\#(helperLiteral)', json.dumps(str(helper))).replace(
+                r'\#(codexNotifyAdapterOwnershipMarker)', '# fixture generation 20'))
+            payload = json.dumps({"type": "agent-turn-complete", "thread-id": "root", "turn-id": "turn1", "message": "exact payload"})
+            result = subprocess.run([sys.executable, str(adapter), "--previous-notify",
+                json.dumps([sys.executable, str(previous), str(log)]), payload], capture_output=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+            self.assertEqual(log.read_text(), "holy\n" + payload)
+            result = subprocess.run([sys.executable, str(adapter), "--previous-notify",
+                json.dumps([str(home / "missing")]), payload], capture_output=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
 
 
 if __name__ == "__main__":

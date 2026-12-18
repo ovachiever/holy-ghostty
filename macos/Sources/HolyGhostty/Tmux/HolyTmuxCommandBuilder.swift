@@ -532,14 +532,16 @@ enum HolyManagedTmuxServer {
         return url.path
     }
 
-    /// A server that answers is never touched. Otherwise load and start the
-    /// job, then wait for its socket. Both launchctl calls may fail (already
+    /// A server that answers is never touched. Otherwise unload the cached
+    /// definition before loading the current plist and starting the job.
+    /// The launchctl calls may fail (already
     /// loaded by a concurrent launch, or no GUI domain); `new-session` follows
     /// either way and starts a server itself if none appeared.
     static func ensureServerRunningCommand(tmuxPrefix: [String], plistPath: String) -> String {
         let probe = HolyTmuxCommandBuilder.shellCommand(tmuxPrefix + ["display-message", "-p", "#{pid}"])
             + " >/dev/null 2>&1"
         return "\(probe) || { holy_domain=\"gui/$(id -u)\"; "
+            + "launchctl bootout \"$holy_domain/\(label)\" >/dev/null 2>&1 || true; "
             + "launchctl bootstrap \"$holy_domain\" \(HolyTmuxCommandBuilder.posixQuote(plistPath)) >/dev/null 2>&1 || true; "
             + "launchctl kickstart \"$holy_domain/\(label)\" >/dev/null 2>&1 || true; "
             + "for _ in {1..25}; do \(probe) && break; sleep 0.02; done; }"

@@ -8,6 +8,7 @@ arguments or payload text are retained or published; transcripts are never read.
 The returned tmux condition guards later writes too.
 """
 import glob
+import fcntl
 import stat
 import hashlib
 import base64
@@ -400,6 +401,9 @@ def hook_shoggoth_process(name):
 
 def hook_binding(source, conversation, environment, facts, rows, pid, reason="", metadata=None, native=False):
     """Pure admission shared by the real producer and recorded-process fixtures."""
+    if metadata is not None and (metadata.get("hook_event_name") == "SubagentStop"
+            or any(metadata.get(key) for key in ("agent_id", "parent_session_id", "subagent"))):
+        raise HookRefused("subagent metadata cannot bind the root pane")
     if not hook_identifier(conversation):
         raise HookRefused("native conversation identity is missing or malformed")
     target = environment.get("TMUX_PANE", "")
@@ -446,18 +450,16 @@ def hook_binding(source, conversation, environment, facts, rows, pid, reason="",
         fields = previous.split("|")
         if len(fields) != 8 or fields[0] != "v1" or not all(hook_identifier(v) for v in fields[1:]):
             raise HookRefused("producer binding is malformed")
-        # A live root may change conversations only after its exact previous
-        # owner ended. Subagents and late callbacks cannot reopen that owner.
+        # Only authoritative root events can rebind the exact live process.
+        # Tool callbacks and nested runtimes never rename the root owner.
         old = rows.get(int(fields[5])) if fields[5].isdigit() else None
         if old is not None and hook_start_token(old) == fields[6]:
-            root_start = reason in ("session-start", "user-prompt") and (metadata is None or (
-                metadata.get("hook_event_name") in ("SessionStart", "UserPromptSubmit")
-                and not any(metadata.get(key) for key in ("agent_id", "parent_session_id", "subagent"))))
+            root_event = reason in ("session-start", "user-prompt", "stop", "turn-complete", "turn-finished") and (
+                metadata is None or metadata.get("hook_event_name") in ("SessionStart", "UserPromptSubmit", "Stop"))
             if source == "shoggoth" and reason == "turn-complete" and metadata is None:
-                root_start = True
-            ended = hook_decode_metadata(facts.get(HOOK_METADATA, ""))
-            if not (fields[1:7] == incarnation and root_start
-                    and ended.get("owner") == previous and ended.get("ended") is True):
+                ended = hook_decode_metadata(facts.get(HOOK_METADATA, ""))
+                root_event = ended.get("owner") == previous and ended.get("ended") is True
+            if not (fields[1:7] == incarnation and root_event):
                 raise HookRefused("a different conversation already owns this live incarnation")
     return owner
 
@@ -503,7 +505,7 @@ def hook_native_metadata(payload, source=None):
     """
     if not isinstance(payload, dict) or not hook_identifier(payload.get("session_id")):
         raise HookRefused("native conversation identity is missing or malformed")
-    if any(payload.get(key) for key in ("agent_id", "parent_session_id", "subagent")):
+    if payload.get("hook_event_name") == "SubagentStop" or any(payload.get(key) for key in ("agent_id", "parent_session_id", "subagent")):
         raise HookRefused("subagent metadata cannot bind the root pane")
     metadata = {"conversation": payload["session_id"]}
     for field in ("hook_event_name", "turn_id", "tool_use_id", "status"):
@@ -652,7 +654,7 @@ def hook_admit(source, conversation, environment, pid=None, metadata=None, obser
             if len(fields) != 7 or len(legacy) > 512 or fields[0] != "v1":
                 raise HookRefused("legacy identity is malformed")
             previous_identity = (fields[1], fields[5])
-            if previous_identity != (source, conversation) and reason not in ("session-start", "user-prompt"):
+            if previous_identity != (source, conversation) and reason not in ("session-start", "user-prompt", "stop", "turn-complete", "turn-finished"):
                 raise HookRefused("legacy conversation cannot be replaced by a late event")
     preserve_model = facts["@holy_model_source"] == source and previous_identity in (None, (source, conversation))
     model_conditions = []
@@ -733,29 +735,58 @@ def hook_admit(source, conversation, environment, pid=None, metadata=None, obser
     return condition, rebound, pane, environment["TMUX"]
 
 
+def hook_observer_diagnostic(reason):
+    """Best-effort bounded diagnostics contain only the fixed refusal reason."""
+    home = os.path.expanduser("~")
+    mac = os.path.join(home, "Library", "Application Support", "Holy Ghostty")
+    directory = mac if sys.platform == "darwin" and os.path.isdir(mac) else os.path.join(home, ".local", "share", "holy-ghostty")
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        path = os.path.join(directory, "hook-diagnostics.log")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "ab") as log:
+            fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            entry = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " REFUSED|" + reason + "\n").encode()
+            if os.fstat(log.fileno()).st_size + len(entry) > 65536:
+                os.ftruncate(log.fileno(), 0)
+            log.write(entry)
+    except (OSError, ValueError):
+        pass
+
+
 def hook_main():
+    argv = sys.argv[1:]
+    observer = bool(argv and argv[-1] == "--observer")
+    if observer:
+        argv = argv[:-1]
+    identity = ""
     try:
         observed_ms = time.time_ns() // 1000000
-        identity, metadata = sys.argv[2], None
+        identity, metadata = argv[1], None
         if identity == "--native":
             raw = sys.stdin.buffer.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
                 raise HookRefused("native hook payload exceeds its bound")
-            metadata = hook_native_metadata(json.loads(raw), sys.argv[1])
+            metadata = hook_native_metadata(json.loads(raw), argv[0])
             identity = metadata["conversation"]
-        condition, rebound, pane, resolved_tmux = hook_admit(sys.argv[1], identity, os.environ,
+        condition, rebound, pane, resolved_tmux = hook_admit(argv[0], identity, os.environ,
                                        metadata=metadata, observed_ms=observed_ms,
-                                       reason=sys.argv[3] if len(sys.argv) > 3 else "metadata",
-                                       lifecycle=sys.argv[4] if len(sys.argv) > 4 else "")
+                                       reason=argv[2] if len(argv) > 2 else "metadata",
+                                       lifecycle=argv[3] if len(argv) > 3 else "")
         print(condition)
         print("1" if rebound else "0")
         print(identity)
         print(observed_ms)
         print(pane)
         print(resolved_tmux)
-    except (HookRefused, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
+    except (HookRefused, OSError, subprocess.SubprocessError, KeyError, ValueError, IndexError) as error:
         # Never echo input values, process details, model payloads or stdin.
         reason = str(error) if isinstance(error, HookRefused) else "ownership evidence unavailable"
+        reason = " ".join(reason.split())[:512]
+        if observer:
+            print("REFUSED|" + reason)
+            hook_observer_diagnostic(reason)
+            return 0
         if not isinstance(error, HookAmbiguous) or hook_log_ambiguity(error, identity, os.environ):
             print("Holy agent state: " + reason + "; no pane state was published.", file=sys.stderr)
         return 1

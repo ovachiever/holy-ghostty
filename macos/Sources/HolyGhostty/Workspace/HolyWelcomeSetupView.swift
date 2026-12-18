@@ -38,30 +38,53 @@ enum HolyWelcomeSetupStep: Int, CaseIterable, Sendable {
 
 /// One app-wide presenter, so the Holy Ghostty and Help menus and the first-run check reach the
 /// same sheet. A sign-in or install pane needs the keyboard, so opening one
-/// steps the sheet aside; it comes back when Holy is active again (the return
-/// from the browser) or from the workspace's "Back to Setup" chip.
+/// steps the sheet aside until the task ends or the user chooses Back to Setup.
 @MainActor
 final class HolyWelcomeSetupPresenter: ObservableObject {
     static let shared = HolyWelcomeSetupPresenter()
 
     @Published private(set) var presentedOwner: ObjectIdentifier?
     @Published private(set) var suspendedOwner: ObjectIdentifier?
+    @Published private(set) var suspendedCommand: HolySetupCommand?
+    @Published private(set) var suspendedSessionID: UUID?
+    @Published private(set) var resumeRevision = 0
+    var shouldAutoResumeOnActivation: (UUID) -> Bool = { _ in false }
     @Published var step: HolyWelcomeSetupStep = .howHolyWorks
     let defaults: UserDefaults
     private var activationObserver: NSObjectProtocol?
+    private let notificationCenter: NotificationCenter
 
     init(defaults: UserDefaults = .standard, notificationCenter: NotificationCenter = .default) {
         self.defaults = defaults
+        self.notificationCenter = notificationCenter
         activationObserver = notificationCenter.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resume() }
+            MainActor.assumeIsolated { self?.resumeAfterActivationIfReady() }
         }
+    }
+
+    deinit {
+        if let activationObserver { notificationCenter.removeObserver(activationObserver) }
+    }
+
+    private func clearSuspendedTask() {
+        suspendedOwner = nil
+        suspendedCommand = nil
+        suspendedSessionID = nil
+        shouldAutoResumeOnActivation = { _ in false }
+    }
+
+    private func resumeAfterActivationIfReady() {
+        guard case .signIn = suspendedCommand,
+              let suspendedSessionID,
+              shouldAutoResumeOnActivation(suspendedSessionID) else { return }
+        resume()
     }
 
     func present(for owner: AnyObject) {
         step = .howHolyWorks
-        suspendedOwner = nil
+        clearSuspendedTask()
         presentedOwner = ObjectIdentifier(owner)
     }
 
@@ -78,8 +101,10 @@ final class HolyWelcomeSetupPresenter: ObservableObject {
         return true
     }
 
-    func suspend() {
+    func suspend(for command: HolySetupCommand, sessionID: UUID) {
         guard let presentedOwner else { return }
+        suspendedCommand = command
+        suspendedSessionID = sessionID
         suspendedOwner = presentedOwner
         self.presentedOwner = nil
     }
@@ -87,13 +112,14 @@ final class HolyWelcomeSetupPresenter: ObservableObject {
     func resume() {
         guard let suspendedOwner else { return }
         presentedOwner = suspendedOwner
-        self.suspendedOwner = nil
+        clearSuspendedTask()
+        resumeRevision += 1
     }
 
     /// Finish, Skip and Escape all end setup for good: it never nags again.
     func finish() {
         presentedOwner = nil
-        suspendedOwner = nil
+        clearSuspendedTask()
         step = .howHolyWorks
         defaults.set(true, forKey: HolyWelcomeSetupGate.finishedKey)
     }
@@ -174,11 +200,14 @@ enum HolySetupTool: String, CaseIterable, Sendable {
 enum HolySetupCommand: Equatable, Sendable {
     case signIn(HolySetupAccount)
     case install(HolySetupTool)
+    case updateAgentDo
 
     var commandLine: String {
         switch self {
         case let .signIn(account): account.loginCommand
         case let .install(tool): tool.installCommand
+        case .updateAgentDo:
+            #"cd "$(cat ~/.agent-do/install-path 2>/dev/null || echo ~/agent-do)" && git pull --ff-only && ./install.sh"#
         }
     }
 
@@ -191,6 +220,7 @@ enum HolySetupCommand: Equatable, Sendable {
         switch self {
         case let .signIn(account): "Sign in · \(account.title)"
         case let .install(tool): "Install · \(tool.title)"
+        case .updateAgentDo: "Update · agent-do"
         }
     }
 
@@ -215,10 +245,14 @@ enum HolyWelcomeHarnessStatus: Equatable, Sendable {
     case signInRequired
     case signedIn
     case unverified(String)
+    case unsupportedVersion(String)
 
     static func of(_ row: HolyCLIRuntimeReadiness?) -> Self {
         guard let row else { return .notChecked }
         if row.binary.code == "executable_missing" { return .notInstalled }
+        if row.binary.code == "version_unsupported" || row.binary.state == .unsupported {
+            return .unsupportedVersion(row.binary.explanation)
+        }
         switch row.authentication.code {
         case "auth_required": return .signInRequired
         case "auth_present": return .signedIn
@@ -427,6 +461,7 @@ struct HolyWelcomeSetupView: View {
             loadLibraryCount()
             if step == .foundations || step == .start { check() }
         }
+        .onChange(of: presenter.resumeRevision) { _ in check() }
         .onChange(of: presenter.step) { next in
             if (next == .foundations || next == .start) && readiness == nil && !checking { check() }
         }
@@ -590,7 +625,14 @@ struct HolyWelcomeSetupView: View {
     private func toolRow(_ tool: HolySetupTool, installed: Bool?, note: String) -> some View {
         setupRow(title: tool.title, note: note) {
             switch installed {
-            case true?: ready("Installed")
+            case true?:
+                if tool == .agentDo && prerequisites?.agentDoV2 == false {
+                    Label("Update to v2+ required", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(HolyGhosttyTheme.warning)
+                    Button("Open Update Command in Terminal") { open(.updateAgentDo) }
+                } else {
+                    ready("Installed")
+                }
             case false?:
                 Button("Open Install Command in Terminal") { open(.install(tool)) }
                     .help(tool == .tmux ? "Types \(tool.installCommand) (needs Homebrew) for you to run." : "Types the install command for you to run.")
@@ -608,6 +650,10 @@ struct HolyWelcomeSetupView: View {
             case .notInstalled: Text("Not installed").foregroundStyle(.secondary)
             case .signInRequired: Button("Sign In…") { open(.signIn(account)) }
             case .signedIn: ready("Signed in")
+            case let .unsupportedVersion(explanation):
+                Label("Requires v2+", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(HolyGhosttyTheme.warning)
+                    .help(explanation)
             case let .unverified(explanation):
                 Button("Sign In…") { open(.signIn(account)) }.help(explanation)
             }
@@ -748,12 +794,16 @@ struct HolyWelcomeSetupView: View {
     }
 
     private func open(_ command: HolySetupCommand) {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        guard store.createSession(with: command.launchSpec(homeDirectory: home), origin: .directLaunch) != nil else {
+        guard let session = store.openOrFocusSetupSession(for: command, board: board, archive: archive) else {
             checkFailure = "Holy could not open a terminal pane for \(command.title)."
             return
         }
-        presenter.suspend()
+        presenter.shouldAutoResumeOnActivation = { [weak store] sessionID in
+            guard let store else { return false }
+            guard let session = store.sessions.first(where: { $0.id == sessionID }) else { return true }
+            return session.surfaceView.processProvablyExited
+        }
+        presenter.suspend(for: command, sessionID: session.id)
     }
 
     private func chooseAndLaunch() {
@@ -777,22 +827,25 @@ struct HolyWelcomeSetupView: View {
 }
 
 /// Shown on the workspace while setup has stepped aside for a pane.
-struct HolyWelcomeSetupResumeChip: View {
+struct HolyWelcomeSetupResumeBar: View {
     @ObservedObject var presenter: HolyWelcomeSetupPresenter
 
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "checklist").foregroundStyle(HolyGhosttyTheme.accent)
-            Text("Setup is waiting")
+            Text("Setup paused · \(presenter.suspendedCommand?.title ?? "Terminal task")")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(HolyGhosttyTheme.textPrimary)
+            Spacer()
             Button("Back to Setup") { presenter.resume() }
                 .controlSize(.small)
         }
-        .padding(.horizontal, 14)
+        // The workspace extends under the titlebar; keep native window controls clear.
+        .padding(.leading, 80)
+        .padding(.trailing, 14)
         .padding(.vertical, 8)
-        .background(Capsule().fill(HolyGhosttyTheme.bgSurface))
-        .overlay(Capsule().stroke(HolyGhosttyTheme.borderActive))
-        .padding(.bottom, 40)
+        .frame(maxWidth: .infinity, minHeight: HolyWorkspaceLayout.titlebarControlInset)
+        .background(HolyGhosttyTheme.bgSurface)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }

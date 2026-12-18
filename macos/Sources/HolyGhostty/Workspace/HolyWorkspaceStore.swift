@@ -2451,6 +2451,31 @@ final class HolyWorkspaceStore: ObservableObject {
         duplicate(session)
     }
 
+    /// Setup tasks reuse their live shell and always reveal the terminal.
+    @MainActor
+    @discardableResult
+    func openOrFocusSetupSession(
+        for command: HolySetupCommand,
+        board: HolyMannaBoardModeStore,
+        archive: HolyArchiveModeStore,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> HolySession? {
+        board.dismissWarPlan()
+        board.dismiss()
+        archive.dismiss()
+        if let existing = sessions.first(where: {
+            $0.title == command.title && !$0.surfaceView.processProvablyExited
+        }) {
+            revealAndFocusNewSession(existing)
+            return existing
+        }
+        guard let session = createSession(with: command.launchSpec(homeDirectory: homeDirectory), origin: .directLaunch) else {
+            return nil
+        }
+        revealAndFocusNewSession(session)
+        return session
+    }
+
     @discardableResult
     func createSessionFromDefaultLaunchProfile() -> HolySession? {
         guard let session = createSession(with: newDefaultLaunchProfileSpec(), origin: .directLaunch) else {

@@ -159,25 +159,7 @@ actor HolyMannaWorkerExecutableResolver {
     /// The same bounded zsh login-shell probe runs on the execution host.
     /// Reuse restore's known installer locations, including every nvm version.
     static func probeScript(runtime: HolySessionRuntime) -> String {
-        let name = runtime.executableName
-        let candidates = HolyRestoreExecutableSearch.wellKnownCandidates(
-            name: name, home: "$HOME", nvmVersionDirectoryNames: []
-        ) + ["$HOME/.npm-global/bin/\(name)", "$HOME/.npm/bin/\(name)"]
-        let candidateArguments = candidates.map { "\"\($0)\"" }.joined(separator: " ")
-        return """
-        holy_worker_path=$(command -v \(name) 2>/dev/null)
-        if [[ "$holy_worker_path" == /* && -f "$holy_worker_path" && -x "$holy_worker_path" ]]; then
-          printf 'HOLY_WORKER_EXECUTABLE=%s\\n' "$holy_worker_path"
-          exit 0
-        fi
-        for holy_worker_path in "$HOME"/.nvm/versions/node/v*/bin/\(name)(NnOn) \(candidateArguments); do
-          if [[ -f "$holy_worker_path" && -x "$holy_worker_path" ]]; then
-            printf 'HOLY_WORKER_EXECUTABLE=%s\\n' "$holy_worker_path"
-            exit 0
-          fi
-        done
-        exit 1
-        """
+        HolyHostToolchain.probeScript(name: runtime.executableName, outputPrefix: "HOLY_WORKER_EXECUTABLE=")
     }
 
     static func probeInvocation(runtime: HolySessionRuntime, remoteHost: String?) throws -> HolyMannaProcessInvocation {
@@ -196,26 +178,7 @@ actor HolyMannaWorkerExecutableResolver {
                      displayCommand: "locate \(runtime.rawValue)")
     }
 
-    private static func fastLocalExecutable(runtime: HolySessionRuntime) -> String? {
-        let name = runtime.executableName
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let nvmRoot = URL(fileURLWithPath: home).appendingPathComponent(".nvm/versions/node", isDirectory: true)
-        let nvmDirs = ((try? fm.contentsOfDirectory(atPath: nvmRoot.path)) ?? [])
-            .filter { $0.hasPrefix("v") }
-            .sorted(by: >)
-        let candidates = HolyRestoreExecutableSearch.wellKnownCandidates(
-            name: name,
-            home: home,
-            nvmVersionDirectoryNames: nvmDirs
-        ) + ["\(home)/.npm-global/bin/\(name)", "\(home)/.npm/bin/\(name)"]
-        return candidates.first { fm.isExecutableFile(atPath: $0) }
-    }
-
     private static func locate(runtime: HolySessionRuntime, remoteHost: String?) async throws -> String? {
-        if remoteHost == nil, let localPath = fastLocalExecutable(runtime: runtime) {
-            return localPath
-        }
         let invocation = try probeInvocation(runtime: runtime, remoteHost: remoteHost)
         let output = try await HolyMannaProcessRunner.run(invocation, probeTimeout)
         if output.exitCode == 1 { return nil }

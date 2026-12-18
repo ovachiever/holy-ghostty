@@ -2,6 +2,13 @@
 
 All notable Holy Ghostty changes are recorded in this file.
 
+## 1.0.4 (2026-12-18)
+
+- **Unified `HolyHostToolchain` & `agent-do` / OpenCode v2 contract checks:** Setup, Settings, Board, and Worker Dispatch now share one canonical executable discovery chain (login-shell `PATH`, `~/.agent-do/install-path` breadcrumb, and version-manager/user directories including `~/.local/bin`, `~/.opencode/bin`, and `~/.nvm`), distinguishing `Not installed`, `Update to v2+ required`, `Sign-in required`, and `Ready` instead of missing `~/.local/bin/agent-do` or offering `Sign In…` on OpenCode 1.x.
+- **Non-interfering observer hooks & live-PID root conversation rebinding:** Holy's passive lifecycle hook (`agent-state-hook.sh`) now runs in `--observer` mode (always returning exit `0` with silent `stderr` while logging diagnostic refusals to a bounded 64 KB local log so Holy never triggers `Stop hook failed` inside Claude Code or Codex), and cleanly rebinds root conversation ownership when an already-running foreground CLI switches conversations in place (`/clear`, `/resume`, or enabling indicators mid-session) while still rejecting subagent payloads.
+- **Zero-occlusion top Setup bar & idempotent foreground session routing:** Suspended Setup tasks now render a structural top bar above the terminal viewport instead of floating a pill over active bottom terminal lines, avoid auto-reopening the Setup modal over active terminal installs on Cmd-Tab, re-check tool readiness automatically on `Back to Setup`, and reuse/focus existing Setup panes in the foreground without creating duplicates.
+- **Generic reversible Codex `notify` chaining, self-healing `launchd` reload & `>48h` Restore picker:** Holy now wraps and byte-reversibly restores any valid single-line user `notify = [...]` command in `~/.codex/config.toml`, reloads stale cached `org.holyghostty.tmux` `launchd` definitions (`bootout` before `bootstrap`) whenever no managed `tmux` server is running so the `65,536` file-descriptor ceiling always applies, and presents up to five recent `>48h` project conversations for manual selection (plus 1-click `Recreate Shell`) in `Restore` instead of reporting missing history.
+
 ## 1.0.3 (2026-12-17)
 
 - **Hotspot-safe bulk remote `Attach All` & lazy viewer hibernation:** Bulk remote attaches now cap active SSH PTY viewers at `9` (`1` foreground plus `8` warm background panes) and adopt overflow rows (`10+`) immediately in hibernated mode with live HostLink orbs and metadata, waking any hibernated session on click instead of flooding mobile hotspots with dozens of simultaneous SSH channels.

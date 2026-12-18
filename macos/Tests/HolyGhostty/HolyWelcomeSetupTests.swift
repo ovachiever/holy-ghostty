@@ -80,7 +80,7 @@ struct HolyWelcomeSetupPresenterTests {
         #expect(presenter.isPresented(for: owner).wrappedValue)
     }
 
-    @Test func steppingAsideForAPaneIsNotAFinishAndReturnsOnActivation() {
+    @Test func signInOnlyReturnsOnActivationAfterItsSessionFinishes() {
         let defaults = WelcomeDefaults()
         let center = NotificationCenter()
         let owner = NSObject()
@@ -88,7 +88,8 @@ struct HolyWelcomeSetupPresenterTests {
         let presenter = HolyWelcomeSetupPresenter(defaults: defaults, notificationCenter: center)
         presenter.present(for: owner)
         presenter.step = .foundations
-        presenter.suspend()
+        let sessionID = UUID()
+        presenter.suspend(for: .signIn(.opencode), sessionID: sessionID)
 
         #expect(!presenter.isPresented(for: owner).wrappedValue)
         #expect(presenter.isSuspended(for: owner))
@@ -100,6 +101,14 @@ struct HolyWelcomeSetupPresenterTests {
         #expect(!presenter.presentIfFirstRun(for: owner, environment: cleanEnvironment))
 
         center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(presenter.isSuspended(for: owner))
+        #expect(presenter.suspendedSessionID == sessionID)
+        #expect(presenter.suspendedCommand == .signIn(.opencode))
+        presenter.shouldAutoResumeOnActivation = { $0 == sessionID }
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(presenter.resumeRevision == 1)
+        #expect(presenter.suspendedCommand == nil)
+        #expect(presenter.suspendedSessionID == nil)
         #expect(presenter.isPresented(for: owner).wrappedValue)
         #expect(!presenter.isSuspended(for: owner))
         #expect(presenter.step == .foundations)
@@ -112,8 +121,8 @@ struct HolyWelcomeSetupPresenterTests {
 
         presenter.present(for: owner)
         presenter.step = .foundations
-        presenter.suspend()
-        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        presenter.suspend(for: .install(.agentDo), sessionID: UUID())
+        presenter.resume()
         #expect(presenter.isPresented(for: owner).wrappedValue)
         #expect(presenter.step == .foundations)
 
@@ -121,6 +130,39 @@ struct HolyWelcomeSetupPresenterTests {
         presenter.present(for: owner)
         #expect(presenter.isPresented(for: owner).wrappedValue)
         #expect(presenter.step == .howHolyWorks)
+    }
+
+    @Test(arguments: [HolySetupCommand.install(.agentDo), .updateAgentDo])
+    func installNeverResumesOnActivationEvenWhenItsSessionHasFinished(command: HolySetupCommand) {
+        let center = NotificationCenter()
+        let owner = NSObject()
+        let presenter = HolyWelcomeSetupPresenter(defaults: WelcomeDefaults(), notificationCenter: center)
+        presenter.present(for: owner)
+        presenter.suspend(for: command, sessionID: UUID())
+        presenter.shouldAutoResumeOnActivation = { _ in true }
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(presenter.isSuspended(for: owner))
+        #expect(presenter.resumeRevision == 0)
+        presenter.resume()
+        #expect(presenter.isPresented(for: owner).wrappedValue)
+        #expect(presenter.resumeRevision == 1)
+        presenter.resume()
+        #expect(presenter.resumeRevision == 1)
+    }
+
+    @Test func finishClearsSuspendedTaskWithoutResuming() {
+        let center = NotificationCenter()
+        let owner = NSObject()
+        let presenter = HolyWelcomeSetupPresenter(defaults: WelcomeDefaults(), notificationCenter: center)
+        presenter.present(for: owner)
+        presenter.suspend(for: .signIn(.codex), sessionID: UUID())
+        presenter.shouldAutoResumeOnActivation = { _ in true }
+        presenter.finish()
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(presenter.presentedOwner == nil)
+        #expect(presenter.suspendedCommand == nil)
+        #expect(presenter.suspendedSessionID == nil)
+        #expect(presenter.resumeRevision == 0)
     }
 
     @Test func activationWithoutASuspendedSheetPresentsNothing() {
@@ -291,6 +333,17 @@ struct HolySetupCommandTests {
         #expect(spec.tmux == nil)
     }
 
+    @Test func updateUsesTheInstalledCheckoutAndWaitsForUserConfirmation() throws {
+        let command = HolySetupCommand.updateAgentDo
+        let spec = command.launchSpec(homeDirectory: home)
+        #expect(!command.runsImmediately)
+        #expect(spec.initialInput == command.commandLine)
+        #expect(command.commandLine.contains("~/.agent-do/install-path"))
+        #expect(command.commandLine.contains("git pull --ff-only && ./install.sh"))
+        #expect(!hasControlBytes(try #require(spec.initialInput)))
+        #expect(spec.tmux == nil)
+    }
+
     @Test func typeableStripsHiddenControlBytes() {
         #expect(HolySetupCommand.typeable(" claude\u{1B}[31m auth\r login\n\u{7} ") == "claude[31m auth login")
     }
@@ -317,6 +370,8 @@ struct HolyWelcomeSetupReadinessTests {
         #expect(HolyWelcomeHarnessStatus.of(try snapshot(auth: "auth_required").runtimes[0]) == .signInRequired)
         #expect(HolyWelcomeHarnessStatus.of(try snapshot(auth: "auth_present").runtimes[1]) == .signedIn)
         #expect(HolyWelcomeHarnessStatus.of(try snapshot(binary: "executable_missing", auth: "auth_required").runtimes[2]) == .notInstalled)
+        let unsupported = try snapshot(binary: "version_unsupported", auth: "auth_required").runtimes[3]
+        #expect(HolyWelcomeHarnessStatus.of(unsupported) == .unsupportedVersion(unsupported.binary.explanation))
         let unverified = try snapshot(auth: "auth_unverified").runtimes[0]
         #expect(HolyWelcomeHarnessStatus.of(unverified) == .unverified(unverified.authentication.explanation))
     }
@@ -331,8 +386,8 @@ struct HolyWelcomeSetupReadinessTests {
 
     @Test func prerequisiteProbeReadsOnlyLocalState() {
         let script = HolySetupPrerequisites.probeScript
-        #expect(script.contains("command -v \"$t\""))
-        #expect(script.contains("gh auth token"))
+        #expect(script.contains("command -v agent-do"))
+        #expect(script.contains("\"$gh_bin\" auth token"))
         #expect(!script.contains("gh auth status"))
     }
 }
@@ -481,5 +536,48 @@ struct HolyMannaBoardInitTests {
         #expect(await eventually { store.boardFailure != nil })
         #expect(store.initializableBoardRoot == nil)
         #expect(await calls.initCount() == 0)
+    }
+}
+
+@MainActor
+@Suite(.serialized)
+struct HolySetupSessionRoutingTests {
+    @Test func repeatedSetupActionsReuseAndRevealTheirOwnLiveSession() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let board = HolyMannaBoardModeStore(
+            workerPlanner: .fixture, client: initClient(calls: InitCalls()),
+            workerDefaults: WelcomeDefaults(), prewarmer: NoPrewarm()
+        )
+        let archive = HolyArchiveModeStore(
+            registry: .init(homeDirectory: fixture.directory),
+            databaseURL: fixture.directory.appendingPathComponent("archive.sqlite3"),
+            copyPasteboard: NSPasteboard(name: .init("holy-setup-routing-\(UUID())")),
+            resumeHandler: { _ in false }
+        )
+        defer { board.dismissWarPlan(); board.dismiss(); archive.dismiss() }
+        let context = HolyMannaBoardContext(boardRoot: fixture.directory.path, remoteHost: nil)
+        board.present(context: context)
+        board.presentWarPlan(context: context)
+        archive.present()
+        let signIn = try #require(fixture.store.openOrFocusSetupSession(
+            for: .signIn(.opencode), board: board, archive: archive, homeDirectory: fixture.directory.path
+        ))
+        #expect(!board.isPresented)
+        #expect(!board.isWarPlanPresented)
+        #expect(!archive.isPresented)
+        #expect(fixture.store.selectedSessionID == signIn.id)
+        #expect(signIn.record.launchSpec.tmux == nil)
+        let install = try #require(fixture.store.openOrFocusSetupSession(
+            for: .install(.agentDo), board: board, archive: archive, homeDirectory: fixture.directory.path
+        ))
+        #expect(install.id != signIn.id)
+        #expect(fixture.store.selectedSessionID == install.id)
+        let reused = try #require(fixture.store.openOrFocusSetupSession(
+            for: .signIn(.opencode), board: board, archive: archive, homeDirectory: fixture.directory.path
+        ))
+        #expect(reused === signIn)
+        #expect(fixture.store.sessions.count == 2)
+        #expect(fixture.store.selectedSessionID == signIn.id)
     }
 }

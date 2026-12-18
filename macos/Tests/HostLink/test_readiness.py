@@ -412,6 +412,9 @@ class ReadinessTests(unittest.TestCase):
             calls = []
             def run(argv, *args, **kwargs):
                 calls.append(argv[1:])
+                if "auth" in argv:
+                    self.assertGreater(args[1] - time.monotonic(), 5.5)
+                    self.assertLessEqual(args[1] - time.monotonic(), 6)
                 return (0, b"opencode v" + version.encode()) if "--version" in argv else auth
             with patch.object(bridge, "readiness_run", run), patch.dict(os.environ, environment(home) if environment else {}):
                 result = bridge.readiness_snapshot({"manifest": manifest, "directory": str(home), "budgetMs": 16000,
@@ -441,6 +444,7 @@ class ReadinessTests(unittest.TestCase):
         for version in ("1.19.5", "0.9.0"):
             row, calls = self.opencode(version=version)
             self.assertEqual(row["version"], version)
+            self.assertEqual(row["binary"], {"state": "unsupported", "code": "version_unsupported"})
             self.assertEqual(row["capabilities"], {"state": "unsupported", "code": "events_unsupported"})
             self.assertNotEqual(row["hooks"]["state"], "healthy")
             self.assertEqual(calls, [["--version"]])

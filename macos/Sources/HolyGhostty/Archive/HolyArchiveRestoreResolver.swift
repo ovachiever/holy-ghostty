@@ -96,12 +96,15 @@ struct HolyArchiveRestoreResolver: HolyRestoreBatchResolving, HolyRestoreResolvi
             .standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    fileprivate static func candidate(_ session: HolyArchiveSession) -> HolyRestoreResolveCandidate {
+    fileprivate static func candidate(
+        _ session: HolyArchiveSession, near: TimeInterval, window: TimeInterval
+    ) -> HolyRestoreResolveCandidate {
         .init(
             id: session.id,
             timestampEnd: Int(session.activityAt.timeIntervalSince1970),
             preview: HolyArchiveText.preview(session.firstPrompt, limit: 120),
-            resumeCommand: session.resumeCommand
+            resumeCommand: session.resumeCommand,
+            isFallbackOutsideWindow: abs(session.activityAt.timeIntervalSince1970 - near) > window
         )
     }
 
@@ -110,6 +113,7 @@ struct HolyArchiveRestoreResolver: HolyRestoreBatchResolving, HolyRestoreResolvi
         near: TimeInterval
     ) -> HolyRestoreResolution.Confidence {
         guard let first = candidates.first else { return .none }
+        guard !candidates.contains(where: \.isFallbackOutsideWindow) else { return .ambiguous }
         guard candidates.count > 1 else { return .exact }
         let firstDistance = abs(TimeInterval(first.timestampEnd) - near)
         let secondDistance = abs(TimeInterval(candidates[1].timestampEnd) - near)
@@ -161,13 +165,14 @@ actor HolyArchiveRestoreResolutionWorker {
                 try await prepareStorage()
                 let repository = try HolyArchiveRepository(databaseURL: databaseURL, accounting: accounting)
                 let near = TimeInterval(query.nearUnixSeconds)
+                let window = TimeInterval(max(0, query.windowSeconds ?? Int(HolyArchiveRestoreResolver.defaultWindow)))
                 let candidates = try repository.resolveCandidates(
                     projectPath: path,
                     harness: harness,
                     near: Date(timeIntervalSince1970: near),
-                    window: TimeInterval(max(0, query.windowSeconds ?? Int(HolyArchiveRestoreResolver.defaultWindow))),
+                    window: window,
                     limit: max(0, query.limit ?? HolyArchiveRestoreResolver.defaultLimit)
-                ).map(HolyArchiveRestoreResolver.candidate)
+                ).map { HolyArchiveRestoreResolver.candidate($0, near: near, window: window) }
                 let confidence = HolyArchiveRestoreResolver.confidence(candidates: candidates, near: near)
                 let matched = confidence == .exact ? candidates.first : nil
                 return .resolved(.init(
@@ -237,7 +242,11 @@ actor HolyArchiveRestoreResolutionWorker {
                         cwd: request.cwd,
                         harness: harness.rawValue,
                         runtime: runtime,
-                        candidates: (candidates[index] ?? []).map(HolyArchiveRestoreResolver.candidate),
+                        candidates: (candidates[index] ?? []).map {
+                            HolyArchiveRestoreResolver.candidate(
+                                $0, near: TimeInterval(request.near), window: HolyArchiveRestoreResolver.defaultWindow
+                            )
+                        },
                         error: nil
                     ))
                 }

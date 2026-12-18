@@ -228,9 +228,15 @@ private struct HolySettingsHarnessesView: View {
                 HStack {
                     Text(account.title)
                     Spacer()
-                    Text(status(account)).foregroundStyle(.secondary)
-                    Button("Sign In…") { signIn(account) }
-                        .disabled(!canSignIn(account))
+                    if case let .unsupportedVersion(explanation) = harnessStatus(account) {
+                        Label("Requires v2+", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(HolyGhosttyTheme.warning)
+                            .help(explanation)
+                    } else {
+                        Text(status(account)).foregroundStyle(.secondary)
+                        Button("Sign In…") { open(.signIn(account)) }
+                            .disabled(!canSignIn(account))
+                    }
                 }
             }
             Divider()
@@ -288,8 +294,18 @@ private struct HolySettingsHarnessesView: View {
         HStack {
             Text(title)
             Spacer()
-            Text(installed.map { $0 ? "Installed" : "Not installed" } ?? "Not checked").foregroundStyle(.secondary)
+            if title == "agent-do", installed == true, prerequisites?.agentDoV2 == false {
+                Label("Update to v2+ required", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(HolyGhosttyTheme.warning)
+                Button("Open Update Command in Terminal") { open(.updateAgentDo) }
+            } else {
+                Text(installed.map { $0 ? "Installed" : "Not installed" } ?? "Not checked").foregroundStyle(.secondary)
+            }
         }
+    }
+
+    private func harnessStatus(_ account: HolySetupAccount) -> HolyWelcomeHarnessStatus {
+        HolyWelcomeHarnessStatus.of(readiness?.runtimes.first { $0.runtime == account.rawValue })
     }
 
     private func status(_ account: HolySetupAccount) -> String {
@@ -297,19 +313,21 @@ private struct HolySettingsHarnessesView: View {
             guard let prerequisites else { return "Not checked" }
             return !prerequisites.gh ? "Not installed" : prerequisites.ghSignedIn ? "Signed in" : "Sign in required"
         }
-        switch HolyWelcomeHarnessStatus.of(readiness?.runtimes.first { $0.runtime == account.rawValue }) {
+        switch harnessStatus(account) {
         case .notChecked: return "Not checked"
         case .notInstalled: return "Not installed"
         case .signInRequired: return "Sign in required"
         case .signedIn: return "Signed in"
         case .unverified: return "Sign-in unverified"
+        case .unsupportedVersion: return "Requires v2+"
         }
     }
 
     private func canSignIn(_ account: HolySetupAccount) -> Bool {
         if account == .gh { return prerequisites?.gh == true }
         guard let row = readiness?.runtimes.first(where: { $0.runtime == account.rawValue }) else { return false }
-        return row.binary.code != "executable_missing"
+        return row.binary.code != "executable_missing" && row.binary.code != "version_unsupported"
+            && row.binary.state != .unsupported
     }
 
     private var bridgeStatus: String {
@@ -372,16 +390,11 @@ private struct HolySettingsHarnessesView: View {
         }
     }
 
-    private func signIn(_ account: HolySetupAccount) {
-        let command = HolySetupCommand.signIn(account)
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        guard store.createSession(with: command.launchSpec(homeDirectory: home), origin: .directLaunch) != nil else {
-            message = "Holy could not open a sign-in pane for \(account.title)."
+    private func open(_ command: HolySetupCommand) {
+        guard store.openOrFocusSetupSession(for: command, board: board, archive: archive) != nil else {
+            message = "Holy could not open a terminal pane for \(command.title)."
             return
         }
-        board.dismissWarPlan()
-        board.dismiss()
-        archive.dismiss()
         presenter.yieldToWorkspace()
     }
 

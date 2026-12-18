@@ -18,6 +18,103 @@ struct HolyArchiveRestoreRefreshTests {
     /// The work order asks for a "multi-megabyte" transcript: at least two.
     private static let multiMegabyteFloorBytes = 2 * 1_048_576
 
+    @Test(arguments: [48, 50, 96])
+    func oldProjectHistoryIsManualOnlyBeyondTheWindow(hours: Int) async throws {
+        let root = try Self.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let databaseURL = root.appendingPathComponent("archive.sqlite3")
+        let repository = try HolyArchiveRepository(databaseURL: databaseURL)
+        let near: TimeInterval = 1_790_000_000
+        let session = Self.fixtureSession(
+            id: "old-thread", projectPath: "/project", rawPath: "/fixture/old.jsonl",
+            fileMTime: .distantPast, activity: near - Double(hours * 3_600)
+        )
+        try repository.replace(session: session, messages: [], chunks: [])
+        let resolver = HolyArchiveRestoreResolver(databaseURL: databaseURL, registry: .init(providers: []))
+        let single = await resolver.resolve(.init(
+            workingDirectory: "/project", harness: "codex", nearUnixSeconds: Int(near)
+        ))
+        guard case let .resolved(resolution) = single else {
+            Issue.record("Expected a local history result")
+            return
+        }
+        let outside = hours > 48
+        #expect(resolution.confidence == (outside ? .ambiguous : .exact))
+        #expect(resolution.matched == !outside)
+        #expect(resolution.providerSessionID == (outside ? nil : session.id))
+        #expect(resolution.resumeCommand == (outside ? nil : session.resumeCommand))
+        #expect(resolution.candidates.map(\.id) == [session.id])
+        #expect(resolution.candidates.first?.isFallbackOutsideWindow == outside)
+        guard case let .resolved(results) = await resolver.resolveBatch([
+            .init(cwd: "/project", harness: "codex", near: Int(near)),
+        ]) else {
+            Issue.record("Expected batch history results")
+            return
+        }
+        #expect(results.first?.candidates == resolution.candidates)
+    }
+
+    @Test func fallbackIsRecentBoundedAndExcludesChildrenRetainedAndOtherScopes() throws {
+        let root = try Self.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try HolyArchiveRepository(databaseURL: root.appendingPathComponent("archive.sqlite3"))
+        let near: TimeInterval = 1_790_000_000
+        for index in 0..<9 {
+            var session = Self.fixtureSession(
+                id: "thread-\(index)", projectPath: index == 8 ? "/elsewhere" : "/project",
+                rawPath: "/fixture/\(index).jsonl", fileMTime: .distantPast,
+                activity: near - Double((50 + index) * 3_600)
+            )
+            if index == 0 { session.isChild = true }
+            if index == 1 { session.extra[HolyArchiveOrigin.key] = HolyArchiveOrigin.agentSessionsIndex }
+            try repository.replace(session: session, messages: [], chunks: [])
+        }
+        let recent = try repository.resolveCandidates(
+            projectPath: "/project", harness: .codex, near: Date(timeIntervalSince1970: near), limit: 10
+        )
+        #expect(recent.map(\.id) == (2...6).map { "thread-\($0)" })
+        #expect(try repository.resolveCandidates(
+            projectPath: "/project", harness: .codex, near: Date(timeIntervalSince1970: near), limit: 1
+        ).map(\.id) == ["thread-2"])
+        for limit in [0, -1] {
+            #expect(try repository.resolveCandidates(
+                projectPath: "/project", harness: .codex, near: Date(timeIntervalSince1970: near), limit: limit
+            ).isEmpty)
+        }
+        #expect(try repository.resolveCandidates(
+            projectPath: "/project", harness: .claudeCode, near: Date(timeIntervalSince1970: near)
+        ).isEmpty)
+        #expect(try repository.resolveCandidates(
+            projectPath: "/missing", harness: .codex, near: Date(timeIntervalSince1970: near)
+        ).isEmpty)
+    }
+
+    @Test(arguments: [120, 121])
+    func nearbyConfidenceLawAndWindowExclusionRemainUnchanged(gap: Int) async throws {
+        let root = try Self.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let databaseURL = root.appendingPathComponent("archive.sqlite3")
+        let repository = try HolyArchiveRepository(databaseURL: databaseURL)
+        let near: TimeInterval = 1_790_000_000
+        for (id, age) in [("nearest", 0), ("runner-up", gap), ("old", 50 * 3_600)] {
+            try repository.replace(session: Self.fixtureSession(
+                id: id, projectPath: "/project", rawPath: "/fixture/\(id).jsonl",
+                fileMTime: .distantPast, activity: near - Double(age)
+            ), messages: [], chunks: [])
+        }
+        let resolver = HolyArchiveRestoreResolver(databaseURL: databaseURL, registry: .init(providers: []))
+        guard case let .resolved(result) = await resolver.resolve(.init(
+            workingDirectory: "/project", harness: "codex", nearUnixSeconds: Int(near)
+        )) else {
+            Issue.record("Expected nearby history")
+            return
+        }
+        #expect(result.candidates.map(\.id) == ["nearest", "runner-up"])
+        #expect(result.candidates.allSatisfy { !$0.isFallbackOutsideWindow })
+        #expect(result.confidence == (gap > 120 ? .exact : .ambiguous))
+        #expect(result.providerSessionID == (gap > 120 ? "nearest" : nil))
+    }
+
     // MARK: - Main actor stays responsive
 
     @Test @MainActor

@@ -46,7 +46,8 @@ enum HolyAgentStateBridge {
     /// Generation 17 replaces the OpenCode v1 plugin with a v2 one and admits OpenCode process ownership.
     /// Generation 18 isolates OpenCode root sessions and routes shared-service callbacks to foreground clients.
     /// Generation 19 skips dead OpenCode routing sockets, admits proven shell wrappers, and renews tool progress.
-    static let generationVersion = 19
+    /// Generation 20 makes admission observational and preserves arbitrary Codex notifiers.
+    static let generationVersion = 20
     /// Release-scoped capability input for readiness diagnostics.
     /// These describe evidence paths, not installation/trust or field health.
     static var nativeCapabilities: [[String: Any]] { [
@@ -174,15 +175,16 @@ enum HolyAgentStateBridge {
 
     /// Codex's top-level `notify` callback is the committed-turn producer.
     /// The generated adapter parses the one documented JSON argument and
-    /// forwards only type/thread/turn identifiers. Prompt and response fields
-    /// are never passed to the shared helper, logged, or written to disk.
+    /// forwards only type/thread/turn identifiers to Holy's helper. An explicitly
+    /// chained user notifier retains the original payload; Holy never logs it.
     static func codexNotifyAdapter(helperURL: URL) -> String {
         let helperLiteral = pythonStringLiteral(helperURL.path)
         return #"""
         #!/usr/bin/env python3
         \#(codexNotifyAdapterOwnershipMarker)
-        # Consumes only Codex's structured completion identity; never forwards text.
+        # Holy consumes only structured identity; the user notifier retains its payload.
 
+        import atexit
         import json
         import subprocess
         import sys
@@ -197,11 +199,30 @@ enum HolyAgentStateBridge {
                 and all(character in ALLOWED for character in value)
             )
 
-        if len(sys.argv) != 2:
+        arguments = sys.argv[1:]
+        if len(arguments) == 3 and arguments[0] == "--previous-notify":
+            try:
+                previous = json.loads(arguments[1])
+                if not isinstance(previous, list) or not previous or not all(isinstance(v, str) for v in previous) or not previous[0]:
+                    raise ValueError()
+            except (ValueError, TypeError):
+                raise SystemExit(64)
+            notification = arguments[2]
+            def notify_previous():
+                try:
+                    subprocess.run(previous + [notification], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=5, check=False, close_fds=True)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+            # Holy publishes first. A failing notifier cannot block its update.
+            atexit.register(notify_previous)
+            arguments = [notification]
+        if len(arguments) != 1:
             raise SystemExit(64)
 
         try:
-            payload = json.loads(sys.argv[1])
+            payload = json.loads(arguments[0])
         except Exception:
             raise SystemExit(64)
 
@@ -934,7 +955,10 @@ enum HolyAgentStateBridge {
     fi
     case "$source" in
       claude|codex|gemini|opencode|shoggoth)
-        admission=$(python3 -c \#(HolyHostStateMirror.quote(admissionScript)) "$source" "$identity" "$reason" "$lifecycle") || exit 1
+        observer=--observer
+        [ "${HOLY_HOOK_STRICT_EXIT:-}" != "1" ] || observer=""
+        admission=$(python3 -c \#(HolyHostStateMirror.quote(admissionScript)) "$source" "$identity" "$reason" "$lifecycle" $observer) || exit 1
+        case "$admission" in REFUSED\|*) exit 0 ;; esac
         ownership=$(printf '%s\n' "$admission" | head -n 1)
         new_incarnation=$(printf '%s\n' "$admission" | sed -n '2p')
         identity=$(printf '%s\n' "$admission" | sed -n '3p')

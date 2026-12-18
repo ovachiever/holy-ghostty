@@ -45,11 +45,19 @@ struct HolyRestoreResolveCandidate: Equatable, Sendable, Identifiable {
     /// resolver. Older external payloads may omit it.
     let resumeCommand: String?
 
-    init(id: String, timestampEnd: Int, preview: String, resumeCommand: String? = nil) {
+    /// Recent project history offered only after the nearby query found nothing.
+    /// Even a sole candidate requires explicit selection.
+    let isFallbackOutsideWindow: Bool
+
+    init(
+        id: String, timestampEnd: Int, preview: String, resumeCommand: String? = nil,
+        isFallbackOutsideWindow: Bool = false
+    ) {
         self.id = id
         self.timestampEnd = timestampEnd
         self.preview = preview
         self.resumeCommand = resumeCommand
+        self.isFallbackOutsideWindow = isFallbackOutsideWindow
     }
 }
 
@@ -84,6 +92,10 @@ struct HolyRestoreResolution: Equatable, Sendable {
         if payload.matched, payload.id?.isEmpty != false {
             return nil
         }
+        if payload.candidates?.contains(where: { $0.isFallbackOutsideWindow == true }) == true,
+           confidence != .ambiguous || payload.matched || payload.id != nil || payload.resumeCommand != nil {
+            return nil
+        }
 
         return .init(
             matched: payload.matched,
@@ -98,7 +110,8 @@ struct HolyRestoreResolution: Equatable, Sendable {
                     id: $0.id,
                     timestampEnd: $0.timestampEnd,
                     preview: $0.preview ?? "",
-                    resumeCommand: $0.resumeCommand
+                    resumeCommand: $0.resumeCommand,
+                    isFallbackOutsideWindow: $0.isFallbackOutsideWindow ?? false
                 )
             }
         )
@@ -131,12 +144,14 @@ struct HolyRestoreResolution: Equatable, Sendable {
         let timestampEnd: Int
         let preview: String?
         let resumeCommand: String?
+        let isFallbackOutsideWindow: Bool?
 
         enum CodingKeys: String, CodingKey {
             case id
             case timestampEnd = "timestamp_end"
             case preview
             case resumeCommand = "resume_command"
+            case isFallbackOutsideWindow = "is_fallback_outside_window"
         }
     }
 }
@@ -224,7 +239,8 @@ struct HolyRestoreBatchResolution: Equatable, Sendable {
                         id: $0.id,
                         timestampEnd: $0.timestampEnd,
                         preview: $0.preview ?? "",
-                        resumeCommand: $0.resumeCommand
+                        resumeCommand: $0.resumeCommand,
+                        isFallbackOutsideWindow: $0.isFallbackOutsideWindow ?? false
                     )
                 },
                 error: result.error
@@ -249,12 +265,14 @@ struct HolyRestoreBatchResolution: Equatable, Sendable {
         let timestampEnd: Int
         let preview: String?
         let resumeCommand: String?
+        let isFallbackOutsideWindow: Bool?
 
         enum CodingKeys: String, CodingKey {
             case id
             case timestampEnd = "timestamp_end"
             case preview
             case resumeCommand = "resume_command"
+            case isFallbackOutsideWindow = "is_fallback_outside_window"
         }
     }
 }

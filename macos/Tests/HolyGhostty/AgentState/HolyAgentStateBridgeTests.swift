@@ -538,11 +538,10 @@ struct HolyAgentStateBridgeTests {
             )
         }
 
-        #expect(throws: HolyCodexNotifyConfigurationError.foreignNotify) {
-            _ = try HolyAgentStateBridge.mergingCodexConfiguration(
-                "notify = [\"terminal-notifier\"]\n",
-                adapterURL: adapterURL
-            )
+        do {
+            let original = "notify = [\"terminal-notifier\"]\n"
+            let wrapped = try HolyAgentStateBridge.mergingCodexConfiguration(original, adapterURL: adapterURL)
+            #expect(try HolyAgentStateBridge.removingCodexConfiguration(wrapped, adapterURL: adapterURL) == original)
         }
 
         // A foreign notifier that chains Holy's adapter (Codex Computer Use
@@ -561,11 +560,10 @@ struct HolyAgentStateBridgeTests {
             delegated,
             adapterURL: adapterURL
         ) == delegated)
-        #expect(throws: HolyCodexNotifyConfigurationError.foreignNotify) {
-            _ = try HolyAgentStateBridge.mergingCodexConfiguration(
-                "\"notify\" = [\"terminal-notifier\"]\n",
-                adapterURL: adapterURL
-            )
+        do {
+            let original = "\"notify\" = [\"terminal-notifier\"]\n"
+            let wrapped = try HolyAgentStateBridge.mergingCodexConfiguration(original, adapterURL: adapterURL)
+            #expect(try HolyAgentStateBridge.removingCodexConfiguration(wrapped, adapterURL: adapterURL) == original)
         }
         #expect(throws: HolyCodexNotifyConfigurationError.ambiguousNotify) {
             _ = try HolyAgentStateBridge.mergingCodexConfiguration(
@@ -626,23 +624,45 @@ struct HolyAgentStateBridgeTests {
     }
 
     @Test(arguments: [
-        #"notify = ["/x/OtherClient", "turn-ended"]"#,
-        #"notify = ["/x/SkyComputerUseClient-extra", "turn-ended"]"#,
-        #"notify = ["/x/SkyComputerUseClient", "other-event"]"#,
-        #"notify = ["/x/SkyComputerUseClient", "turn-ended", "--previous-notify", "[\"mine\"]"]"#,
-        #"notify = ["/x/SkyComputerUseClient", "turn-ended", "--unknown"]"#,
         #"notify = ["/x/SkyComputerUseClient", "turn-ended", 42]"#,
         #"notify = ["/x/SkyComputerUseClient" "turn-ended"]"#,
         #"notify = ["/x/SkyComputerUseClient", "turn-ended"] junk"#,
         #"notify = ["/x/\q/SkyComputerUseClient", "turn-ended"]"#,
         #"notify.command = ["/x/SkyComputerUseClient", "turn-ended"]"#,
-        #"notify = ["mine"] # holy-codex-turn-complete.py"#,
         #"notify = ["/x/OtherClient", "holy-codex-turn-complete.py"]"#,
     ])
     func computerUseRecognitionRejectsForeignAndMalformedCommands(line: String) {
         let adapter = URL(fileURLWithPath: "/x/holy-codex-turn-complete.py")
         #expect(throws: HolyCodexNotifyConfigurationError.foreignNotify) {
             try HolyAgentStateBridge.mergingCodexConfiguration(line, adapterURL: adapter)
+        }
+    }
+
+    @Test(arguments: [
+        #"notify = ["/x/OtherClient", "turn-ended"]"#,
+        #"notify = ["/x/SkyComputerUseClient-extra", "turn-ended"]"#,
+        #"notify = ["/x/SkyComputerUseClient", "other-event"]"#,
+        #"notify = ["/x/SkyComputerUseClient", "turn-ended", "--previous-notify", "[\"mine\"]"]"#,
+        #"notify = ["/x/SkyComputerUseClient", "turn-ended", "--unknown"]"#,
+        #"notify = ["mine"] # holy-codex-turn-complete.py"#,
+        #"  'notify' = [ 'custom notifier', '', 'arg', ] # exact spacing"#,
+        #"notify = ["/x/\u0041\U0001F31F/notifier", "a\\b\"c"] # preserve"#,
+    ])
+    func genericNotifyWrapsAndRestoresExactBytes(line: String) throws {
+        let adapter = URL(fileURLWithPath: "/x/holy-codex-turn-complete.py")
+        for suffix in ["", "\n", "\r\n[tui]\r\nnotify = ['table-only']\r\n", "\n[tui]\nnotify = ['table-only']\n"] {
+            let original = "# before\r\n" + line + suffix
+            let installed = try HolyAgentStateBridge.mergingCodexConfiguration(original, adapterURL: adapter)
+            #expect(installed.contains("com.holyghostty.codex-notify-wrap.v1"))
+            #expect(try HolyAgentStateBridge.mergingCodexConfiguration(installed, adapterURL: adapter) == installed)
+            #expect(try HolyAgentStateBridge.removingCodexConfiguration(installed, adapterURL: adapter) == original)
+            for changed in [installed.replacingOccurrences(of: "--previous-notify", with: "--other"),
+                            installed.replacingOccurrences(of: "/x/holy-codex", with: "/other/holy-codex"),
+                            installed.replacingOccurrences(of: "wrap.v1 (", with: "wrap.v1 (!")] {
+                #expect(throws: HolyCodexNotifyConfigurationError.foreignNotify) {
+                    try HolyAgentStateBridge.removingCodexConfiguration(changed, adapterURL: adapter)
+                }
+            }
         }
     }
 
@@ -1129,11 +1149,11 @@ struct HolyAgentStateBridgeTests {
     // over a different body is, by design, somebody else's file. That is
     // also why the body corrected after review is 9 and not a second 8.
     @Test func theInstalledGenerationSevenHelperIsOwnedAndTheCurrentOneIsNewer() {
-        #expect(HolyAgentStateBridge.generationVersion == 19)
+        #expect(HolyAgentStateBridge.generationVersion == 20)
         #expect(HolyAgentStateBridge.helperScript.hasPrefix(
-            "#!/bin/sh\n# Generated by Holy Ghostty. Owner: com.holyghostty.agent-state.v19\n"
+            "#!/bin/sh\n# Generated by Holy Ghostty. Owner: com.holyghostty.agent-state.v20\n"
         ))
-        for generation in [7, 10, 11, 13, 16, 17, 18] {
+        for generation in [7, 10, 11, 13, 16, 17, 18, 19] {
             let installed = HolyAgentStateBridge.helperScript.replacingOccurrences(
                 of: HolyAgentStateBridge.helperOwnershipMarker,
                 with: "\(HolyAgentStateBridge.helperOwnershipMarkerPrefix)\(generation)"
@@ -1635,6 +1655,40 @@ struct HolyAgentStateBridgeTests {
 
         #expect(process.terminationStatus == 64)
         #expect(try Data(contentsOf: ttyURL).isEmpty)
+    }
+
+    @Test func helperObserverRefusalIsSilentWhileStrictModeStillFails() throws {
+        let fixture = try HolyAgentStateHelperFixture(runtime: "claude")
+        defer { fixture.remove() }
+        let helper = fixture.root.appendingPathComponent("observer-hook.sh")
+        try HolyAgentStateBridge.helperScript.write(to: helper, atomically: true, encoding: .utf8)
+        var environment = cleanTmuxEnvironment()
+        environment["HOME"] = fixture.root.path
+        environment["TMUX"] = "/fixture/socket,999,0"
+        environment["TMUX_PANE"] = "%3"
+        let bin = fixture.root.appendingPathComponent("bin")
+        try writeFakeTmux(in: bin, holyRuntime: "claude", holyOwner: "holy")
+        environment["PATH"] = bin.path + ":/usr/bin:/bin"
+        let arguments = [helper.path, "claude", "finished", "turn-finished", "--native"]
+        for strict in [false, true] {
+            environment["HOLY_HOOK_STRICT_EXIT"] = strict ? "1" : nil
+            let process = Process()
+            let output = Pipe(), error = Pipe(), input = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = arguments
+            process.environment = environment
+            process.standardOutput = output
+            process.standardError = error
+            process.standardInput = input
+            try process.run()
+            input.fileHandleForWriting.write(Data(#"{"session_id":"child","agent_id":"subagent","prompt":"private"}"#.utf8))
+            try input.fileHandleForWriting.close()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == (strict ? 1 : 0))
+            #expect(output.fileHandleForReading.readDataToEndOfFile().isEmpty)
+            let errorData = error.fileHandleForReading.readDataToEndOfFile()
+            #expect(errorData.isEmpty == !strict)
+        }
     }
 
     private func hookCommands(in root: [String: Any]) -> [String] {

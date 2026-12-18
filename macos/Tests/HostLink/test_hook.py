@@ -2,6 +2,10 @@
 import importlib.util
 import base64
 import json
+import io
+import os
+import subprocess
+from contextlib import redirect_stdout, redirect_stderr
 import shlex
 import socket
 import tempfile
@@ -262,17 +266,36 @@ class HookOwnershipTests(unittest.TestCase):
         with self.assertRaises(hook.HookRefused):
             self.bind(conversation="next", reason="session-start")
 
-    def test_ended_handover_requires_matching_owner_and_literal_true(self):
-        previous = self.end_root()
-        for value in ({"owner": previous, "ended": False}, {"owner": previous, "ended": 1},
-                      {"owner": previous, "ended": "true"}, {"owner": "foreign", "ended": True}, [], None):
-            self.facts[hook.HOOK_METADATA] = base64.b64encode(json.dumps(value).encode()).decode()
-            with self.subTest(value=value), self.assertRaises(hook.HookRefused):
-                self.bind(conversation="next", reason="session-start")
-        for wire in ("", "malformed", "a" * 12289):
-            self.facts[hook.HOOK_METADATA] = wire
-            with self.subTest(wire=wire[:20]), self.assertRaises(hook.HookRefused):
-                self.bind(conversation="next", reason="session-start")
+    def test_live_root_rebinds_authoritative_events_without_session_end(self):
+        for source in ("claude", "codex"):
+            self.facts["@holy_runtime"] = source
+            self.rows[300]["name"] = source
+            self.facts[hook.HOOK_OWNER] = ""
+            previous = self.facts[hook.HOOK_OWNER] = self.bind(source)
+            for reason, event in (("session-start", "SessionStart"), ("user-prompt", "UserPromptSubmit"),
+                                  ("turn-finished", "Stop"), ("turn-complete", "Stop")):
+                for wire in ("", hook.hook_metadata_wire(previous, source, 200,
+                        {"conversation": "root-conversation", "hook_event_name": "UserPromptSubmit"})):
+                    self.facts[hook.HOOK_METADATA] = wire
+                    metadata = {"conversation": "next", "hook_event_name": event}
+                    with self.subTest(source=source, reason=reason, wire=bool(wire)):
+                        self.assertTrue(self.admit(source, "next", reason, metadata)[1])
+                        options = self.published_options()
+                        self.assertTrue(options[hook.HOOK_OWNER].endswith("|next"))
+                        self.assertEqual(hook.hook_decode_metadata(options[hook.HOOK_METADATA])["conversation"], "next")
+            for event in ("PreToolUse", "PostToolUse", "SubagentStop"):
+                with self.subTest(source=source, event=event), self.assertRaises(hook.HookRefused):
+                    self.admit(source, "foreign", "turn-finished", {"hook_event_name": event})
+                self.assertEqual(self.transactions, [])
+            for field in ("agent_id", "parent_session_id", "subagent"):
+                with self.subTest(source=source, field=field), self.assertRaises(hook.HookRefused):
+                    self.admit(source, "child", "user-prompt", {"hook_event_name": "UserPromptSubmit", field: "child"})
+                self.assertEqual(self.transactions, [])
+
+    def test_mid_session_enablement_can_bind_root_completion_over_legacy_identity(self):
+        self.facts["@holy_harness_identity_v1"] = "v1|claude|idle|100|100-identity|old|identity"
+        self.assertTrue(self.admit(conversation="next", reason="turn-finished",
+            metadata={"conversation": "next", "hook_event_name": "Stop"})[1])
 
     def test_ended_handover_rejects_nonroot_and_nonstart_callbacks(self):
         self.end_root()
@@ -971,6 +994,88 @@ class OpenCodeServiceRoutingTests(unittest.TestCase):
              patch.object(hook.os, "stat", return_value=SimpleNamespace(st_mode=hook.stat.S_IFSOCK)):
             with self.assertRaisesRegex(hook.HookRefused, "bound"):
                 hook.hook_opencode_sockets({})
+
+
+
+
+class HookObserverTests(unittest.TestCase):
+    def invoke(self, error, observer=True, payload=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        argv = ["hook", "claude", "--native" if payload is not None else "root", "turn-finished", "finished"]
+        if observer:
+            argv.append("--observer")
+        with patch.object(hook.sys, "argv", argv), patch.object(hook.sys, "stdin", io.TextIOWrapper(io.BytesIO(
+                json.dumps(payload).encode() if payload is not None else b""))), \
+                patch.object(hook, "hook_admit", side_effect=error) as admit, \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            status = hook.hook_main()
+        return status, stdout.getvalue(), stderr.getvalue(), admit
+
+    def test_observer_refusal_transient_and_subagent_are_silent_and_bounded(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            path = Path(home, ".local/share/holy-ghostty/hook-diagnostics.log")
+            for error in (hook.HookRefused("root ownership refused"), hook.HookAmbiguous("multiple clients"),
+                          OSError("PRIVATE_ERROR"), subprocess.TimeoutExpired("PRIVATE_COMMAND", 1)):
+                status, out, err, _ = self.invoke(error)
+                self.assertEqual((status, err), (0, ""))
+                self.assertTrue(out.startswith("REFUSED|"))
+                self.assertEqual(len(out.splitlines()), 1)
+                self.assertNotIn("PRIVATE", out + path.read_text())
+            status, out, err, admit = self.invoke(None, payload={"session_id": "child", "hook_event_name": "SubagentStop", "prompt": "PRIVATE_PROMPT"})
+            self.assertEqual((status, err), (0, ""))
+            admit.assert_not_called()
+            self.assertNotIn("PRIVATE", out + path.read_text())
+            path.write_bytes(b"x" * 65530)
+            self.invoke(hook.HookRefused("bounded"))
+            self.assertLessEqual(path.stat().st_size, 65536)
+            self.assertRegex(path.read_text(), r"^\d{4}-\d{2}-\d{2}T.*Z REFUSED\|bounded\n$")
+
+    def test_default_strict_contract_and_unwritable_diagnostics(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            status, out, err, _ = self.invoke(hook.HookRefused("refused"), observer=False)
+            self.assertEqual((status, out), (1, ""))
+            self.assertIn("refused", err)
+            with patch.object(hook.os, "makedirs", side_effect=OSError("unwritable")):
+                status, out, err, _ = self.invoke(hook.HookRefused("refused"))
+            self.assertEqual((status, out, err), (0, "REFUSED|refused\n", ""))
+
+    def test_generated_shell_observer_stops_before_tmux_writes_and_strict_mode_fails(self):
+        import textwrap
+        swift = SOURCE.parents[2] / "AgentState/HolyAgentStateBridge.swift"
+        template = swift.read_text().split('static let helperScript = #"""\n', 1)[1].split('\n    """#', 1)[0]
+        script = textwrap.dedent(template).replace(r'\#(helperOwnershipMarker)', '# fixture')
+        script = script.replace(r'\#(HolyHostStateMirror.quote(admissionScript))',
+            shlex.quote(SOURCE.read_text() + '\nraise SystemExit(hook_main())\n'))
+        # The mirror is never reached on refusal. Keep its interpolation syntactically valid.
+        script = script.replace(r'\#(HolyHostStateMirror.quote(HolyHostStateMirror.script))', "'raise SystemExit(99)'")
+        script = script.replace(r'\#(HolyHostStateMirror.quote(HolyHostStateMirror.busyTimeoutSecondsArgument))', "'1'")
+        self.assertNotIn(r'\#(', script)
+        with tempfile.TemporaryDirectory() as home:
+            folder = Path(home)
+            helper = folder / 'hook.sh'
+            helper.write_text(script)
+            tmux = folder / 'tmux'
+            log = folder / 'calls'
+            tmux.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nprintf "holy\\n"\n')
+            tmux.chmod(0o700)
+            payload = json.dumps({"session_id": "child", "agent_id": "child", "prompt": "PRIVATE"})
+            for strict in (False, True):
+                env = dict(os.environ, HOME=home, TMUX='/fixture/socket,100,0', TMUX_PANE='%3',
+                           PATH=home + ':' + os.environ['PATH'], HOLY_HOOK_STRICT_EXIT='1' if strict else '0')
+                result = subprocess.run(['/bin/sh', str(helper), 'claude', 'finished', 'turn-finished', '--native'],
+                    input=payload, text=True, capture_output=True, env=env, timeout=10)
+                self.assertEqual(result.returncode, 1 if strict else 0)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(bool(result.stderr), strict)
+            self.assertNotIn('set-option', log.read_text())
+            self.assertNotIn('PRIVATE', (folder / '.local/share/holy-ghostty/hook-diagnostics.log').read_text())
+
+    def test_macos_existing_application_support_diagnostic_destination(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}), patch.object(hook.sys, "platform", "darwin"):
+            folder = Path(home, "Library/Application Support/Holy Ghostty")
+            folder.mkdir(parents=True)
+            self.invoke(hook.HookRefused("refused"))
+            self.assertTrue((folder / "hook-diagnostics.log").exists())
 
 
 if __name__ == "__main__":
