@@ -18,7 +18,7 @@
     <a href="https://erikfritsch.substack.com/p/the-terminal-became-the-holy-ghost">The Essay</a>
   </p>
   <p>
-    <kbd><strong>Required Runtime:</strong> <a href="#required-runtime-agent-do"><strong>agent-do (v2+)</strong></a> &nbsp;·&nbsp; 104 tools, Manna work boards, and kernel-verified coordination across 7 agent runtimes</kbd>
+    <kbd><strong>Required Runtime:</strong> <a href="#required-runtime-agent-do"><strong>agent-do (v2+)</strong></a> &nbsp;·&nbsp; 105 tools, Manna work boards, and kernel-verified coordination across 7 agent runtimes</kbd>
   </p>
   <img src="./docs/holy-ghostty/assets/holy-ghostty-app.jpg" alt="Holy Ghostty workspace with an AI session roster and live terminal panes" width="920">
 </div>
@@ -183,7 +183,7 @@ Enable **Claude Usage Guard** in **Settings (`Command-,`) > Harnesses & Indicato
       <ol>
         <li><strong>Manna work-order boards &amp; dependency waves:</strong> Git-backed tracks and tickets (<code>.manna/</code>), cryptographically sealed handoffs, authenticated claims, isolated Git worktree worker dispatch, and verified completion receipts that drive Holy's <strong>Board</strong> (<code>Command-B</code>) and <strong>War Plan</strong> (<code>Command-W</code>).</li>
         <li><strong>Kernel-verified Coord presence &amp; automatic wakes:</strong> Live process-verified file ownership, instant overlapping-writer contention alerts, durable Lead/Worker ruling drops, and host-pushed idle wakeups so orchestrators never burn tokens polling.</li>
-        <li><strong>104 machine-contracted tools &amp; Keychain secret injection:</strong> Uniform, schema-validated commands for headless browsers, databases, GitHub PR reviews, cloud providers, and design verification, with credentials injected directly from macOS Keychain instead of plaintext <code>.env</code> files.</li>
+        <li><strong>105 machine-contracted tools &amp; Keychain secret injection:</strong> Uniform, schema-validated commands for headless browsers, databases, GitHub PR reviews, cloud providers, and design verification, with credentials injected directly from macOS Keychain instead of plaintext <code>.env</code> files.</li>
         <li><strong>Seven-runtime quality &amp; hygiene gates:</strong> Session-isolated anti-slop prose linting (<code>deai</code>), public/private repository leakage and sprawl checks (<code>hygiene</code>), and code-anchored sensor tripwires (<code>zpc</code>) enforced automatically before commits and pushes.</li>
       </ol>
       <p>Bare terminal panes and offline <strong>Library</strong> search open even before host setup finishes so you can bootstrap a fresh Mac cleanly.</p>
