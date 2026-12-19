@@ -271,11 +271,12 @@ if mode == "assets" {
     drawTrackedWordmark(centerX: rect.midX, y: rect.maxY - 48.0, size: 13.5, tracking: 2.6)
     drawGoldArrow(ctx: ctx, fromX: leftX + 76.0, toX: rightX - 72.0, y: iconCenterY)
 
-    // Measured Finder label pill center sits S/2 + 13.5pt below Iloc.y (216 - 73.5 = 142.5),
-    // leaving 4.5pt of clean obsidian space below the 116x116 landing ring.
-    let labelCenterY = iconCenterY - 73.5
-    drawLabelCapsule(centerX: leftX, centerY: labelCenterY, width: 122.0, height: 22.0)
-    drawLabelCapsule(centerX: rightX, centerY: labelCenterY, width: 116.0, height: 22.0)
+    // Measured directly against live @2x macOS Finder icon-view rendering (iconSize=120, textSize=13):
+    // Finder places the text optical center (cap-top + baseline midpoint, weighted 25% for y/g/p descenders)
+    // 78.75pt below Iloc.y (216 - 78.75 = 137.25), leaving 8.5pt of clean obsidian space below the 116x116 ring.
+    let labelCenterY = iconCenterY - 78.75
+    drawLabelCapsule(centerX: leftX, centerY: labelCenterY, width: 126.0, height: 24.5)
+    drawLabelCapsule(centerX: rightX, centerY: labelCenterY, width: 120.0, height: 24.5)
 
     drawFooterRequirement(centerX: rect.midX, y: 27.0)
     NSGraphicsContext.restoreGraphicsState()
