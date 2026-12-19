@@ -38,9 +38,11 @@ else
 fi
 
 CORE_TOOL="$ROOT_DIR/scripts/build-holy-ghostty-core.sh"
+DMG_STYLER="$ROOT_DIR/scripts/build-holy-ghostty-dmg-style.py"
 XCODEBUILD=/usr/bin/xcodebuild
 CODESIGN=/usr/bin/codesign
 HDIUTIL=/usr/bin/hdiutil
+SETFILE=/usr/bin/SetFile
 SPCTL=/usr/sbin/spctl
 NOTARYTOOL=()
 STAPLER=()
@@ -50,6 +52,7 @@ if [[ "${HOLY_GHOSTTY_TESTING:-0}" = 1 ]]; then
   XCODEBUILD=${HOLY_GHOSTTY_XCODEBUILD:?}
   CODESIGN=${HOLY_GHOSTTY_CODESIGN:?}
   HDIUTIL=${HOLY_GHOSTTY_HDIUTIL:?}
+  SETFILE=${HOLY_GHOSTTY_SETFILE:?}
   SPCTL=${HOLY_GHOSTTY_SPCTL:?}
   NOTARYTOOL=("${HOLY_GHOSTTY_NOTARYTOOL:?}")
   STAPLER=("${HOLY_GHOSTTY_STAPLER:?}")
@@ -73,9 +76,13 @@ GIT_DIRTY=false
 LOCK="$ROOT_DIR/.dev/holy-ghostty-package.lock"
 /bin/mkdir "$LOCK" 2>/dev/null || fail "another packaging run owns $LOCK; inspect before removing a stale lock"
 WORK_DIR=''
+MOUNTED_DMG_DIR=''
 cleanup() {
   status=$?
   trap - EXIT
+  if [[ -n "$MOUNTED_DMG_DIR" && -d "$MOUNTED_DMG_DIR" ]]; then
+    "$HDIUTIL" detach -force -quiet "$MOUNTED_DMG_DIR" >/dev/null 2>&1 || true
+  fi
   /bin/rmdir "$LOCK"
   [[ -z "$WORK_DIR" ]] || printf 'Packaging evidence retained: %s\n' "$WORK_DIR"
   exit "$status"
@@ -187,9 +194,37 @@ if [[ "$LOCAL_UNSIGNED" = 0 ]]; then
   "$SPCTL" -a -vvv -t execute "$APP"
 fi
 /bin/ln -s /Applications "$LAYOUT/Applications"
+/usr/bin/python3 "$DMG_STYLER" prepare-layout "$LAYOUT" \
+  --crest "$ROOT_DIR/macos/Assets.xcassets/HolyGhosttyLogo.imageset/holy-ghostty-crest.png" \
+  --app-icon "$ROOT_DIR/macos/Assets.xcassets/AppIconImage.imageset/macOS-AppIcon-1024px.png" \
+  || fail 'failed to generate Retina DMG background and volume icon assets'
 DMG_NAME="Holy-Ghostty-$VERSION.dmg"
 DMG="$OUTPUT/$DMG_NAME"
-"$HDIUTIL" create -volname 'Holy Ghostty' -srcfolder "$LAYOUT" -ov -format UDZO "$DMG"
+RW_DMG="$WORK_DIR/Holy-Ghostty-$VERSION-rw.dmg"
+MOUNT_DIR="$WORK_DIR/dmg-mount"
+/bin/mkdir -p "$MOUNT_DIR"
+"$HDIUTIL" create -volname 'Holy Ghostty' -fs HFS+ -srcfolder "$LAYOUT" -ov -format UDRW "$RW_DMG"
+[[ -s "$RW_DMG" ]] || fail 'hdiutil did not produce a writable staging disk image'
+"$HDIUTIL" attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$MOUNT_DIR" "$RW_DMG"
+MOUNTED_DMG_DIR="$MOUNT_DIR"
+/usr/bin/python3 "$DMG_STYLER" finalize-mount "$MOUNT_DIR" --volname 'Holy Ghostty' \
+  || fail 'failed to write DMG Finder layout (.DS_Store)'
+"$SETFILE" -a V "$MOUNT_DIR/.background" "$MOUNT_DIR/.VolumeIcon.icns" \
+  || fail 'failed to mark DMG support files hidden'
+"$SETFILE" -a C "$MOUNT_DIR" || fail 'failed to enable custom DMG volume icon'
+/bin/sync
+detach_ok=0
+for _ in 1 2 3; do
+  if "$HDIUTIL" detach -quiet "$MOUNT_DIR"; then
+    detach_ok=1
+    break
+  fi
+  /bin/sleep 1
+done
+[[ "$detach_ok" = 1 ]] || fail 'failed to detach writable staging disk image'
+MOUNTED_DMG_DIR=''
+"$HDIUTIL" convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=9 -o "$DMG"
+/bin/rm -f "$RW_DMG"
 [[ -s "$DMG" ]] || fail 'hdiutil did not produce a disk image'
 if [[ "$LOCAL_UNSIGNED" = 0 ]]; then
   "$CODESIGN" --force --sign "$IDENTITY" --timestamp "$DMG"

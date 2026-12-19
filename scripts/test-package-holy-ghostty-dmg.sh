@@ -89,13 +89,50 @@ elif name == 'stapler':
     elif target.is_dir(): assert (target / 'Contents/fixture-ticket').exists()
     else: assert target.read_bytes().endswith(b'DMG-TICKET')
 elif name == 'hdiutil':
-    assert args[0] == 'create' and args[args.index('-format')+1] == 'UDZO'
-    layout = pathlib.Path(args[args.index('-srcfolder')+1])
-    assert sorted(p.name for p in layout.iterdir()) == ['Applications','Holy Ghostty.app']
-    assert os.readlink(layout / 'Applications') == '/Applications'
-    if not config.get('local'):
-        assert (layout / 'Holy Ghostty.app/Contents/fixture-ticket').is_file(), 'app ticket absent from DMG'
-    if failure != 'empty-image': pathlib.Path(args[-1]).write_bytes(b'DMG-FIXTURE')
+    sub = args[0]
+    if sub == 'create':
+        assert args[args.index('-format')+1] == 'UDRW'
+        assert args[args.index('-fs')+1] == 'HFS+'
+        layout = pathlib.Path(args[args.index('-srcfolder')+1])
+        assert sorted(p.name for p in layout.iterdir()) == [
+            '.VolumeIcon.icns', '.background', 'Applications', 'Holy Ghostty.app'
+        ]
+        assert (layout / '.background/dmg-background-144dpi.png').is_file()
+        assert (layout / '.VolumeIcon.icns').is_file()
+        assert os.readlink(layout / 'Applications') == '/Applications'
+        if not config.get('local'):
+            assert (layout / 'Holy Ghostty.app/Contents/fixture-ticket').is_file(), 'app ticket absent from DMG'
+        (base / 'staged_layout.txt').write_text(str(layout))
+        pathlib.Path(args[-1]).write_bytes(b'RW-DMG-FIXTURE')
+    elif sub == 'attach':
+        assert '-nobrowse' in args and '-noautoopen' in args and '-readwrite' in args
+        mnt = pathlib.Path(args[args.index('-mountpoint')+1])
+        src_layout = pathlib.Path((base / 'staged_layout.txt').read_text())
+        for item in src_layout.iterdir():
+            dst = mnt / item.name
+            if item.is_symlink():
+                dst.symlink_to(os.readlink(item))
+            elif item.is_dir():
+                import shutil as _sh
+                _sh.copytree(item, dst, symlinks=True)
+            else:
+                dst.write_bytes(item.read_bytes())
+    elif sub == 'detach':
+        mnt = pathlib.Path(args[-1])
+        ds = (mnt / '.DS_Store').read_bytes()
+        assert len(ds) == 10244 and ds[:8] == b'\x00\x00\x00\x01Bud1'
+        assert (base / 'setfile_c.txt').is_file(), 'SetFile -a C must run before detach'
+    elif sub == 'convert':
+        assert args[args.index('-format')+1] == 'UDZO'
+        out_dmg = pathlib.Path(args[args.index('-o')+1])
+        if failure != 'empty-image':
+            out_dmg.write_bytes(b'DMG-FIXTURE')
+    else:
+        raise AssertionError(('hdiutil', args))
+elif name == 'setfile':
+    assert args[0] == '-a' and args[1] in ('V', 'C')
+    if args[1] == 'C':
+        (base / 'setfile_c.txt').write_text(args[2])
 elif name == 'spctl':
     assert '-a' in args and '-vvv' in args
     if args[-1].endswith('.dmg'):
@@ -116,8 +153,9 @@ def run_case(name, failure=None, overrides=None, flags=(), ok=False, local=False
     scripts.mkdir(parents=True)
     tools.mkdir()
     shutil.copy2(root / 'scripts/package-holy-ghostty-dmg.sh', scripts)
+    shutil.copy2(root / 'scripts/build-holy-ghostty-dmg-style.py', scripts)
     (tools / 'config.json').write_text(json.dumps({'failure':failure,'local':local,'cached':cache == 'valid'}))
-    for tool in ('core','xcodebuild','codesign','notarytool','stapler','hdiutil','spctl'):
+    for tool in ('core','xcodebuild','codesign','notarytool','stapler','hdiutil','setfile','spctl'):
         path = tools / tool
         path.write_text(mock)
         path.chmod(0o755)
@@ -142,7 +180,7 @@ def run_case(name, failure=None, overrides=None, flags=(), ok=False, local=False
         if key.startswith('HOLY_'): del env[key]
     env.update(HOLY_GHOSTTY_TESTING='1', HOLY_DEVELOPER_ID_APPLICATION='Developer ID Application: Fixture (TEST123)',
                HOLY_NOTARY_PROFILE='fixture-profile', HOLY_AGENT_DO_MIN_REF='v1.2.3')
-    for tool in ('xcodebuild','codesign','notarytool','stapler','hdiutil','spctl'):
+    for tool in ('xcodebuild','codesign','notarytool','stapler','hdiutil','setfile','spctl'):
         env['HOLY_GHOSTTY_'+tool.upper()] = str(tools/tool)
     env.update(overrides or {})
     if cache:
@@ -259,6 +297,76 @@ run_case('cache-symlink-trailing-slash',cache='symlink',cache_suffix='//',
 run_case('local-layout-success',ok=True,local=True,flags=('--skip-notarize','--local-unsigned'),
          overrides={'HOLY_DEVELOPER_ID_APPLICATION':'-','HOLY_NOTARY_PROFILE':''})
 run_case('cached-local-layout-success',ok=True,local=True,cache='valid',flags=('--skip-notarize','--local-unsigned'))
+
+# Real macOS HFS+ headless DMG layout, Retina 144-DPI background, custom volume icon bit,
+# Foundation pBBk bookmark resolution, and left-to-right Iloc coordinate verification.
+e2e = workspace / 'real-hfs-style'
+e2e_layout = e2e / 'layout'
+(e2e_layout / 'Holy Ghostty.app/Contents').mkdir(parents=True)
+(e2e_layout / 'Holy Ghostty.app/Contents/PkgInfo').write_text('APPL????')
+(e2e_layout / 'Applications').symlink_to('/Applications')
+styler = root / 'scripts/build-holy-ghostty-dmg-style.py'
+crest = root / 'macos/Assets.xcassets/HolyGhosttyLogo.imageset/holy-ghostty-crest.png'
+app_icon = root / 'macos/Assets.xcassets/AppIconImage.imageset/macOS-AppIcon-1024px.png'
+clean_env = {k: v for k, v in os.environ.items() if not k.startswith('HOLY_')}
+subprocess.run(['python3', str(styler), 'prepare-layout', str(e2e_layout),
+                '--crest', str(crest), '--app-icon', str(app_icon)], env=clean_env, check=True)
+sips_meta = subprocess.check_output(['/usr/bin/sips', '-g', 'pixelWidth', '-g', 'pixelHeight', '-g', 'dpiWidth',
+                                     str(e2e_layout / '.background/dmg-background-144dpi.png')], text=True)
+assert 'pixelWidth: 1320' in sips_meta and 'pixelHeight: 800' in sips_meta and 'dpiWidth: 144.000' in sips_meta, sips_meta
+rw_dmg, final_dmg, mnt, ro_mnt = e2e / 'rw.dmg', e2e / 'final.dmg', e2e / 'mnt', e2e / 'ro_mnt'
+mnt.mkdir(); ro_mnt.mkdir()
+subprocess.run(['/usr/bin/hdiutil', 'create', '-volname', 'Holy Ghostty', '-fs', 'HFS+',
+                '-srcfolder', str(e2e_layout), '-ov', '-format', 'UDRW', str(rw_dmg)],
+               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+subprocess.run(['/usr/bin/hdiutil', 'attach', '-readwrite', '-noverify', '-noautoopen', '-nobrowse',
+                '-mountpoint', str(mnt), str(rw_dmg)],
+               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    subprocess.run(['python3', str(styler), 'finalize-mount', str(mnt), '--volname', 'Holy Ghostty'],
+                   env=clean_env, check=True)
+    subprocess.run(['/usr/bin/SetFile', '-a', 'V', str(mnt / '.background'), str(mnt / '.VolumeIcon.icns')], check=True)
+    subprocess.run(['/usr/bin/SetFile', '-a', 'C', str(mnt)], check=True)
+finally:
+    subprocess.run(['/usr/bin/hdiutil', 'detach', '-quiet', str(mnt)], check=True)
+subprocess.run(['/usr/bin/hdiutil', 'convert', str(rw_dmg), '-ov', '-format', 'UDZO',
+                '-imagekey', 'zlib-level=9', '-o', str(final_dmg)],
+               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+subprocess.run(['/usr/bin/hdiutil', 'attach', '-readonly', '-noverify', '-noautoopen', '-nobrowse',
+                '-mountpoint', str(ro_mnt), str(final_dmg)],
+               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    assert subprocess.check_output(['/usr/bin/GetFileInfo', '-aC', str(ro_mnt)], text=True).strip() == '1'
+    assert subprocess.check_output(['/usr/bin/GetFileInfo', '-aV', str(ro_mnt / '.background')], text=True).strip() == '1'
+    ds = (ro_mnt / '.DS_Store').read_bytes()
+    pbbk_idx = ds.find(b'pBBkblob')
+    assert pbbk_idx > 0
+    bmk_len = struct.unpack('>I', ds[pbbk_idx+8:pbbk_idx+12])[0]
+    bmk_file = e2e / 'pbbk.bin'
+    bmk_file.write_bytes(ds[pbbk_idx+12:pbbk_idx+12+bmk_len])
+    verify_swift = e2e / 'verify.swift'
+    verify_swift.write_text(
+        'import Foundation\n'
+        'let d = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))\n'
+        'var stale = false\n'
+        'let u = try URL(resolvingBookmarkData: d, options: [.withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale)\n'
+        'print(u.path)\n'
+    )
+    resolved = subprocess.check_output(['/usr/bin/xcrun', 'swift', str(verify_swift), str(bmk_file)], text=True).strip()
+    assert resolved == str(ro_mnt.resolve() / '.background/dmg-background-144dpi.png'), resolved
+    # Verify Holy Ghostty.app sits on the left (x=185) and Applications on the right (x=475).
+    app_key = 'Holy Ghostty.app'.encode('utf-16-be') + b'Ilocblob'
+    apps_key = 'Applications'.encode('utf-16-be') + b'Ilocblob'
+    app_pos = ds.find(app_key) + len(app_key)
+    apps_pos = ds.find(apps_key) + len(apps_key)
+    _, app_x, app_y = struct.unpack('>III', ds[app_pos:app_pos+12])
+    _, apps_x, apps_y = struct.unpack('>III', ds[apps_pos:apps_pos+12])
+    assert (app_x, app_y) == (185, 184) and (apps_x, apps_y) == (475, 184), (app_x, app_y, apps_x, apps_y)
+finally:
+    subprocess.run(['/usr/bin/hdiutil', 'detach', '-quiet', str(ro_mnt)], check=True)
+passed += 1
+print('PASS real-hfs-dmg-visual-layout-and-bookmark', flush=True)
+
 print(f'{passed} packaging contract tests passed; mocks executed, no Apple submissions or desktop launches.')
 print(f'Evidence: {workspace}')
 PY
