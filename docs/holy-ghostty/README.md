@@ -6,7 +6,8 @@ in a native macOS workspace. Sessions run locally or through SSH and tmux.
 ## Start a Session
 
 Install tmux and the runtime you want to use on the session host. Holy supports
-Shell, Claude Code, Codex, Antigravity, and OpenCode v2 launches.
+Shell, Claude Code, Codex, Antigravity, Factory Droid, Cursor CLI, Sourcegraph
+Amp, and OpenCode v2 launches.
 Holy Shoggoth (experimental) adds optional local and remote continuation workspaces; use
 profiles such as `Local continuation` and `Remote continuation`.
 
@@ -31,7 +32,8 @@ force-quit. It does not keep processes alive through a host reboot; use Restore
 to recreate interrupted sessions.
 
 `Help > Welcome & Setup…` opens the guided tour and CLI Readiness checks for
-Claude Code, Codex, Antigravity, and OpenCode v2. Readiness reports executable,
+Claude Code, Codex, Antigravity, Factory Droid, Cursor CLI, Sourcegraph Amp,
+and OpenCode v2. Readiness reports executable,
 authentication, and lifecycle integration facts on the selected host.
 
 ## Navigate the Workspace
@@ -67,7 +69,7 @@ label in the roster. Drag the roster divider to change its width.
 
 The Sort selector offers four arrangements:
 
-- Classic groups sessions by runtime, including the four coding harnesses,
+- Classic groups sessions by runtime, including the seven coding harnesses,
   Holy Shoggoth (experimental), and Shell.
 - Triage groups sessions by attention state.
 - Focus puts sessions pinned to Today first.
@@ -120,7 +122,7 @@ The answer includes clickable item citations and the model used. The question
 uses board data including completed items. A changed board invalidates its
 cached answer. Requests that exceed the input bound stop with an explanation.
 
-Choose Claude, Codex, or Antigravity and a worker model in the item detail,
+Choose a coding runtime and a worker model in the item detail,
 then click `[claim & build]`. Confirm the repository, runtime, and handoff.
 Holy opens a worker session with instructions to claim first and verify the
 sealed handoff. Only ready, open items with an available sealed handoff can
@@ -169,7 +171,7 @@ wraps to as many lines as its words need. Nothing is cut to one line.
 |---|---|
 | Wave | The wave and when its rows can start, such as `Launch all 3 now`, `4 parallel after Wave 1`, or `Final Gate`. The wave's first row adds its done count and `[Launch Wave N · count]`. |
 | Manna Item | The id, the title's tags, the whole title, and a badge: done, in progress, ready, blocked, lead review, or your check. A ready builder row has `[Claim & build]`; a claimed row has `[Open]`, which focuses the session holding the claim. |
-| Lab | Codex, Claude, or Antigravity with the tier or explicit model and level from the ticket's dispatch block; Human for your own check; Lead for a review. A ticket with no dispatch block shows the worker pickers' saved lab as `picker default`. |
+| Lab | The assigned coding runtime (Claude, Codex, Antigravity, Droid, Cursor, Amp, or OpenCode) with the tier or explicit model and level from the ticket's dispatch block; Human for your own check; Lead for a review. A ticket with no dispatch block shows the worker pickers' saved lab as `picker default`. |
 | Parallelism & Isolation | The unfinished rows sharing the wave, by id, and the ticket's checkout isolation. The row's own track is named first; past five ids the rest are counted. A lone row is `Single lane`; the plan's last row is `Final release gate`. |
 | Blocked By (Waits On) | Blockers that still stand, or `None`. |
 | Unlocks | Items waiting on this one, `None`, or `Final Gate`. |
@@ -220,8 +222,9 @@ Library indexes these provider histories:
 | Claude Code | Yes | Yes |
 | Codex | Yes | Yes |
 | Antigravity | Yes | Yes |
-| Droid | Yes | No |
-| Cursor | Yes | No |
+| Factory Droid | Yes | Yes |
+| Cursor | Yes | Yes (CLI chats; IDE history is browse-only) |
+| Sourcegraph Amp | Yes | Yes |
 | OpenCode | Yes | Yes |
 | Shoggoth (experimental) | Yes | No |
 
@@ -254,7 +257,7 @@ harness:codex before:2026-01-01 #tag:release
 ```
 
 Provider filter names are `claude-code`, `codex`, `antigravity`, `droid`,
-`cursor`, `opencode`, and `shoggoth` (experimental). Date filters accept calendar dates and relative hours, days, weeks,
+`cursor`, `amp`, `opencode`, and `shoggoth` (experimental). Date filters accept calendar dates and relative hours, days, weeks,
 or months. Search combines full-text matches and available semantic vectors.
 Matching child sessions lead back to their parent conversation.
 
@@ -320,6 +323,7 @@ Missing history offers an explicit shell-only recreate. Resolution failures
 remain retryable.
 
 Resume commands are `claude --resume`, `codex resume`, `agy --conversation`,
+`droid --resume`, `cursor-agent --resume`, `amp threads continue`,
 and `opencode --standalone --session` with the selected conversation ID. Executable discovery
 checks the target environment and supported fallback directories. Session notes
 remain visible in restore rows.
@@ -336,11 +340,12 @@ readopting the same session keeps its seen, unread, and last-used state.
 
 ## Agent Indicators
 
-Run `Enable Authoritative Agent Indicators` from the app menu. Holy installs
-owned lifecycle hooks for Claude Code, Codex, and Antigravity, a Codex turn
-notifier, and an OpenCode plugin. Other handlers remain intact. Codex requires
+Enable **Authoritative Agent Indicators** in `Settings (Command-,) > Harnesses & Indicators`. Holy installs
+owned lifecycle hooks for Claude Code, Codex, Antigravity, Factory Droid, and Cursor CLI, a Codex turn
+notifier, and OpenCode and Sourcegraph Amp plugins. Other handlers remain intact. Codex requires
 `/hooks` approval. Holy installs the OpenCode v2 state plugin at
-`~/.config/opencode/plugins/holy-agent-state.ts`. It reports standalone events
+`~/.config/opencode/plugins/holy-agent-state.ts` and the Amp state plugin at
+`~/.config/amp/plugins/holy-agent-state.ts`. OpenCode's plugin reports standalone events
 and routes shared-service events, including `opencode attach` clients, to one
 foreground pane using conversation identity or a unique working-directory
 match. Ambiguous or changed routing is refused. Running sessions need to load
