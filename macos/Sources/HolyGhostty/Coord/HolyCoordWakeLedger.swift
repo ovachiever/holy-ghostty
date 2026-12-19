@@ -134,7 +134,7 @@ final class HolyCoordWakeCLILedger: HolyCoordWakeLedger, @unchecked Sendable {
         "OPENCODE_SESSION_ID", "OPENCODE", "OPENCODE_CLIENT", "TMUX", "TMUX_PANE",
         "AGENT_DO_COORD_SESSION", "AGENT_DO_COORD_PID", "AGENT_DO_COORD_PID_START", "AGENT_DO_COORD_RUNTIME",
         "AGENT_DO_COORD_MODEL", "AGENT_DO_COORD_WAKE_RUNTIMES",
-    ]
+    ] + HolyRuntimeRegistry.sessionIdentityEnvironmentKeys
     /// Coord's runtime label for a participant that is no agent harness (`RUNTIMES`).
     static let consumerRuntime = "other"
     static let deliverableRuntimesHeader = "claude,antigravity,codex,opencode"

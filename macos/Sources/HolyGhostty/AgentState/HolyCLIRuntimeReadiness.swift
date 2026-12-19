@@ -59,13 +59,7 @@ struct HolyCLIRuntimeReadiness: Decodable, Equatable, Identifiable, Sendable {
     var id: String { runtime }
 
     var title: String {
-        switch runtime {
-        case "claude": "Claude Code"
-        case "codex": "Codex"
-        case "opencode": "OpenCode"
-        case "shoggoth": "Holy Shoggoth"
-        default: "Antigravity"
-        }
+        HolySessionRuntime(rawValue: runtime).map { HolyRuntimeRegistry.spec(for: $0).fullDisplayName } ?? runtime
     }
 
     var facts: [(String, HolyCLIReadinessFact)] {
@@ -86,6 +80,8 @@ struct HolyCLIRuntimeReadiness: Decodable, Equatable, Identifiable, Sendable {
             case "native-session-end": "Session exit is not reported."
             case "shared-service-sessions": "Sessions opened through OpenCode's shared background service are not reported. Start OpenCode with --standalone."
             case "cwd-forwarding-to-Holy-helper": "The current project folder is not supplied for confirmed Restore."
+            case "prompt-submission": "Work starts reporting when the first tool runs."
+            case "server-tool-progress": "Tools running on Amp's servers do not publish local progress."
             default: "Additional native event evidence is unavailable."
             }
         }
@@ -123,8 +119,10 @@ struct HolyCLIReadinessSnapshot: Sendable {
         }
         guard data.count <= 65_536 else { throw HolyRemoteAgentStateBridgeServiceError.outputTooLarge }
         let wire = try JSONDecoder().decode(Wire.self, from: data)
-        guard wire.protocolVersion == 1, wire.runtimes.count == 5,
-              Set(wire.runtimes.map(\.runtime)) == ["claude", "codex", "antigravity", "opencode", "shoggoth"],
+        let keys = Set(wire.runtimes.map(\.runtime))
+        let known: Set<String> = ["claude", "codex", "antigravity", "droid", "cursor", "amp", "opencode", "shoggoth"]
+        guard wire.protocolVersion == 1, (1...16).contains(wire.runtimes.count),
+              keys.count == wire.runtimes.count, keys.isSubset(of: known),
               wire.runtimes.allSatisfy({ $0.unavailableEvents.count <= 32 && $0.executable.utf8.count <= 4096 }) else {
             throw HolyRemoteAgentStateBridgeServiceError.malformedResponse
         }
@@ -274,6 +272,9 @@ actor HolyCLIReadinessService {
             // OPENCODE_CONFIG_DIR names the folder itself and wins over XDG_CONFIG_HOME.
             configured = folder("OPENCODE_CONFIG_DIR") ?? folder("XDG_CONFIG_HOME")?.appendingPathComponent("opencode")
             standard = ".config/opencode"
+        case "amp":
+            configured = folder("XDG_CONFIG_HOME")?.appendingPathComponent("amp")
+            standard = ".config/amp"
         default: return false
         }
         guard let configured else { return false }
@@ -316,7 +317,7 @@ actor HolyCLIReadinessService {
         let paths = HolyAgentStateBridgeInstaller.currentUserPaths()
         let manifest = try localReadinessManifest(helperURL: paths.helperURL)
         var executables: [String: String] = [:]
-        for runtime in [HolySessionRuntime.claude, .codex, .antigravity, .opencode, .shoggoth] {
+        for runtime in [HolySessionRuntime.claude, .codex, .antigravity, .droid, .cursor, .amp, .opencode, .shoggoth] {
             let invocation = try HolyMannaWorkerExecutableResolver.probeInvocation(runtime: runtime, remoteHost: nil)
             let output = try await HolyMannaProcessRunner.run(invocation, 4)
             let prefix = "HOLY_WORKER_EXECUTABLE="

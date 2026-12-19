@@ -82,6 +82,41 @@ struct HolyHarnessLauncherTests {
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
     }
 
+    @Test func newHarnessesKeepTypedRuntimeAndQuotedOptionsAcrossHosts() {
+        let drafts: [(HolyHarnessLaunchDraft, HolySessionRuntime, String)] = [
+            (.init(mode: .harness(.droid), workingDirectory: "/fixture/repo",
+                   enabledToggleIDs: ["use_spec", "no_telemetry", "no_cloud_sync"], selectedChoices: ["auto": "medium"],
+                   textValues: ["settings": "/fixture/my settings.json"]), .droid,
+             "droid --use-spec --no-telemetry --no-cloud-sync --auto medium --settings '/fixture/my settings.json'"),
+            (.init(mode: .harness(.cursor), workingDirectory: "/fixture/repo",
+                   enabledToggleIDs: ["continue", "force", "plan", "trust", "approve_mcps"], selectedChoices: ["mode": "ask", "sandbox": "enabled"],
+                   textValues: ["model": "claude-opus-4-8[effort=high]"]), .cursor,
+             "cursor-agent --continue --force --plan --trust --approve-mcps --mode ask --sandbox enabled --model 'claude-opus-4-8[effort=high]'"),
+            (.init(mode: .harness(.amp), workingDirectory: "/fixture/repo",
+                   enabledToggleIDs: ["no_ide", "fast", "no_notifications", "no_remote_terminal"],
+                   selectedChoices: ["mode": "ultra", "effort": "xhigh", "visibility": "private"], textValues: ["model": "openai/gpt-6-astra"]), .amp,
+             "amp --no-ide --fast --no-notifications --no-remote-control-terminal --mode ultra --effort xhigh --visibility private --model openai/gpt-6-astra"),
+        ]
+        for (draft, runtime, command) in drafts {
+            #expect(draft.commandLine() == command)
+            for remote in [false, true] {
+                var profile = HolyLaunchProfile.localDefault()
+                if remote { profile.launchSpec.transport = .init(kind: .ssh, hostLabel: "Studio", sshDestination: "studio") }
+                let spec = draft.launchSpec(profile: profile, directory: "/fixture/repo", title: runtime.displayName)
+                #expect(spec.runtime == runtime)
+                let prefixes: [HolySessionRuntime: String] = [
+                    .droid: "PATH=\"$HOME/.factory/bin:$HOME/.local/bin:$PATH\" ",
+                    .cursor: "PATH=\"$HOME/.local/share/cursor-agent:$HOME/.local/bin:$PATH\" ",
+                    .amp: "PATH=\"$HOME/.amp/bin:$HOME/.local/bin:$PATH\" ",
+                ]
+                #expect(spec.command == (prefixes[runtime] ?? "") + command)
+                #expect(spec.initialInput == nil)
+                #expect(spec.transport.isRemote == remote)
+            }
+        }
+        #expect(HolyHarnessCatalog.droid.toggles.allSatisfy { !$0.flag.contains(" ") })
+    }
+
     @Test func shoggothRemoteProbeRequiresExplicitConfiguration() {
         #expect(HolyShoggothGuide.remoteProbeURL(environment: [:]) == "http://127.0.0.1:5003/api/extra/version")
         #expect(HolyShoggothGuide.remoteProbeURL(environment: ["HOLY_SHOGGOTH_REMOTE_URL": "  "]) == "http://127.0.0.1:5003/api/extra/version")
@@ -126,7 +161,7 @@ struct HolyHarnessLauncherTests {
         })
         #expect(HolyShoggothGuide.backends.first { $0.id == "local-70b-base" }?.probeURL == "http://127.0.0.1:5001/v1/models")
         #expect(HolyShoggothGuide.backends.first { $0.id == "local-31b-instruct" }?.probeURL == "http://127.0.0.1:5004/api/extra/version")
-        #expect(HolySessionRuntime.rosterOrder == [.antigravity, .claude, .codex, .shoggoth, .opencode, .shell])
+        #expect(HolySessionRuntime.rosterOrder == [.antigravity, .claude, .codex, .droid, .cursor, .amp, .shoggoth, .opencode, .shell])
         for remote in [false, true] {
             var profile = HolyLaunchProfile.localDefault()
             if remote { profile.launchSpec.transport = .init(kind: .ssh, hostLabel: "Studio", sshDestination: "studio") }
@@ -139,7 +174,7 @@ struct HolyHarnessLauncherTests {
     }
 
     @Test func catalogBuildsVerifiedCommandsForAllFourHarnessesAndRejectsMultilineFlags() {
-        #expect(HolyHarnessCatalog.all.map(\.executable) == ["claude", "codex", "agy", "holy-shoggoth", "opencode"])
+        #expect(HolyHarnessCatalog.all.map(\.executable) == ["claude", "codex", "agy", "droid", "cursor-agent", "amp", "holy-shoggoth", "opencode"])
 
         var claudeDraft = HolyHarnessLaunchDraft(
             mode: .harness(.claude),

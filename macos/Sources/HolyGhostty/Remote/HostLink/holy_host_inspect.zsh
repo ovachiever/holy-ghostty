@@ -98,27 +98,32 @@ generated_holy_title() {
   [[ "$lowered" == "shell" ]] && return 0
   [[ "$lowered" =~ '^shell[[:space:]]+[0-9]+$' ]] && return 0
   [[ "$lowered" == "claude" || "$lowered" == "codex" || "$lowered" == "opencode" || "$lowered" == "shoggoth" || "$lowered" == "holy-shoggoth" || "$lowered" == "holy shoggoth" ]] && return 0
+  [[ "$lowered" == "antigravity" || "$lowered" == "agy" || "$lowered" == "droid" || "$lowered" == "factory droid" || "$lowered" == "cursor" || "$lowered" == "cursor agent" || "$lowered" == "cursor-agent" || "$lowered" == "amp" ]] && return 0
   [[ "$lowered" == "local" || "$lowered" == "mac" || "$lowered" == "local mac" || "$lowered" == "this mac" || "$lowered" == "localhost" ]] && return 0
   return 1
 }
 
 runtime_from_executable() {
-  local candidate="$1" executable
+  local candidate="$1" executable executable_path
   local -a words
   words=(${(z)candidate})
   (( ${#words} )) || return 1
-  executable=${(Q)words[1]}
-  executable=${executable:t}
+  [[ "${(Q)words[1]}" == "exec" ]] && words=("${words[@]:1}")
+  (( ${#words} )) || return 1
+  executable_path=${(Q)words[1]}
+  executable=${executable_path:t}
   # Native executables or the explicit node script, never arbitrary arguments.
   if [[ "$executable" == "node" || "$executable" == "bun" ]]; then
     (( ${#words} >= 2 )) || return 1
-    executable=${(Q)words[2]}
-    executable=${executable:t:r}
+    executable_path=${(Q)words[2]}
+    executable=${executable_path:t:r}
   fi
   case "$executable" in
     agy) printf antigravity ;;
     holy-shoggoth|holy-shoggoth.py|shoggoth) printf shoggoth ;;
-    claude|codex|opencode) printf '%s' "$executable" ;;
+    cursor-agent) printf cursor ;;
+    agent) [[ "$executable_path" == */.local/share/cursor-agent/*/agent ]] && printf cursor || return 1 ;;
+    claude|codex|opencode|droid|amp) printf '%s' "$executable" ;;
     *) return 1 ;;
   esac
 }

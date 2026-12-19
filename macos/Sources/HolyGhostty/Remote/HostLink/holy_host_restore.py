@@ -57,7 +57,8 @@ def restore_live_identity(facts, rows):
     if not metadata or metadata.get("ended") is True or facts.get("pane_dead") != "0":
         raise ValueError("No current native conversation identity is available for this pane.")
     source, conversation, owner = (metadata.get(key, "") for key in ("source", "conversation", "owner"))
-    runtime = {"claude": "claude", "codex": "codex", "gemini": "antigravity", "opencode": "opencode", "shoggoth": "shoggoth"}.get(source)
+    runtime = {"claude": "claude", "codex": "codex", "gemini": "antigravity", "opencode": "opencode",
+               "shoggoth": "shoggoth", "droid": "droid", "cursor": "cursor", "amp": "amp"}.get(source)
     if not runtime or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", conversation):
         raise ValueError("The live conversation identity is unsupported or malformed.")
     fields = owner.split("|")
@@ -131,7 +132,7 @@ def restore_rekey(prefix, target, token, attempt, runtime, conversation, directo
 
 def restore_request(attempt, runtime, conversation, directory):
     uuid.UUID(attempt)
-    if runtime not in ("claude", "codex", "antigravity", "opencode", "shoggoth", "shell"):
+    if runtime not in ("claude", "codex", "antigravity", "opencode", "shoggoth", "droid", "cursor", "amp", "shell"):
         raise ValueError("unsupported recovery runtime")
     if runtime != "shell" and not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", conversation):
         raise ValueError("invalid recovery conversation")
@@ -162,7 +163,8 @@ def restore_verdict(facts, rows, attempt, runtime, conversation, directory):
         if facts.get("pane_current_path") != directory:
             return result("unconfirmed", "The intentional shell has not confirmed the requested directory.")
         return result("confirmed", "The intentional shell was created for this attempt.")
-    source = {"claude": "claude", "codex": "codex", "antigravity": "gemini", "opencode": "opencode", "shoggoth": "shoggoth"}[runtime]
+    source = {"claude": "claude", "codex": "codex", "antigravity": "gemini", "opencode": "opencode",
+              "shoggoth": "shoggoth", "droid": "droid", "cursor": "cursor", "amp": "amp"}[runtime]
     try:
         metadata = hook_decode_metadata(facts.get(HOOK_METADATA, ""))
         if not metadata:

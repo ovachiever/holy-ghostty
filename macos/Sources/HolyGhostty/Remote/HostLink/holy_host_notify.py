@@ -128,6 +128,8 @@ def notify_shares_identity(expected, observed):
 
     def hex_key(value):
         lowered = value.lower()
+        if lowered.startswith("t-") and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", lowered[2:]):
+            return lowered[2:].replace("-", "")
         if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", lowered):
             return lowered.replace("-", "")
         tail = lowered.split("-")[-1]

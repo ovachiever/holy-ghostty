@@ -1515,6 +1515,11 @@ class Operation:
         "CLAUDE_AGENT_ID",
         "CLAUDECODE",
         "CODEX_THREAD_ID",
+        "DROID_SESSION_ID",
+        "FACTORY_SESSION_ID",
+        "CURSOR_SESSION_ID",
+        "AMP_THREAD_ID",
+        "AMP_CURRENT_THREAD_ID",
         "OPENCODE_SESSION_ID",
         "OPENCODE",
         "OPENCODE_CLIENT",
@@ -1913,7 +1918,7 @@ class Operation:
             or ("directory" in args and not os.path.isabs(args["directory"]))
             or (
                 "executable" in args
-                and args["executable"] not in ("claude", "codex", "agy", "holy-shoggoth", "shoggoth")
+                and args["executable"] not in ("claude", "codex", "agy", "holy-shoggoth", "shoggoth", "opencode", "droid", "cursor-agent", "agent", "amp")
             )
         ):
             raise LinkError("invalid_preflight", "admission")
@@ -2485,7 +2490,7 @@ class Operation:
         if request.get("readiness") is True:
             # Use this execution host's launcher resolution, never a client path.
             request["readinessExecutables"] = {
-                name: self.executable(name) for name in ("claude", "codex", "agy", "opencode", "holy-shoggoth")
+                name: self.executable(name) for name in ("claude", "codex", "agy", "droid", "cursor-agent", "amp", "opencode", "holy-shoggoth")
             }
         result = self.bounded_process(
             [sys.executable, "-c", BRIDGE_PROGRAM],
@@ -2512,6 +2517,8 @@ class Operation:
             and os.path.isabs(cached)
             and os.path.isfile(cached)
             and os.access(cached, os.X_OK)
+            and (name not in ("agent", "cursor-agent") or os.path.basename(cached) != "agent"
+                 or "/.local/share/cursor-agent/" in os.path.realpath(cached))
         ):
             return cached
         # The helper already runs under the SSH account's login-shell PATH.
@@ -2526,12 +2533,17 @@ class Operation:
         candidates = [shutil.which(name)] + [
             os.path.join(path, "bin", name) for path in versions
         ]
+        if name in ("cursor-agent", "agent"):
+            candidates += sorted(glob.glob(os.path.join(home, ".local/share/cursor-agent/versions/*/", name)), reverse=True)
+            candidates += [os.path.join(home, ".local/share/cursor-agent", name)]
         candidates += [
             os.path.join(home, folder, name)
             for folder in (
                 ".volta/bin",
                 ".bun/bin",
                 ".opencode/bin",
+                ".factory/bin",
+                ".amp/bin",
                 ".pyenv/shims",
                 ".local/bin",
             )
@@ -2552,10 +2564,15 @@ class Operation:
                 and os.path.isabs(path)
                 and os.path.isfile(path)
                 and os.access(path, os.X_OK)
+                and (name != "agent" or "/.local/share/cursor-agent/" in os.path.realpath(path))
                 and not any(ord(char) < 32 or ord(char) == 127 for char in path)
             ),
             "",
         )
+        # Cursor ships both names. Resolve the native alias here so readiness,
+        # worker preflight and restore share one executable identity.
+        if not resolved and name == "cursor-agent":
+            resolved = Operation.executable("agent")
         if resolved:
             with Operation._CACHE_LOCK:
                 Operation._EXECUTABLE_CACHE[cache_key] = resolved

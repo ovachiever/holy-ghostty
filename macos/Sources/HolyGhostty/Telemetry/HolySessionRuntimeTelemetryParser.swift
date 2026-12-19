@@ -313,6 +313,7 @@ enum HolySessionRuntimeTelemetryParser {
         }
 
         let patterns = [
+            #"^\s*((?:(?:~|/)[A-Za-z0-9._/-]*/)?(?:droid|cursor-agent|amp)(?:\s+(?:--?[A-Za-z]|exec\b|resume\b|threads\b))[^\n]*)"#,
             #"(xcodebuild[^\n]*)"#,
             #"(zig build[^\n]*)"#,
             #"(swiftlint[^\n]*)"#,
@@ -338,7 +339,7 @@ enum HolySessionRuntimeTelemetryParser {
 
     private static func isAgentStatusFooterLine(_ text: String) -> Bool {
         text.range(
-            of: #"\b(opencode|claude|codex)\s+v?\d+\.\d+"#,
+            of: #"\b(opencode|claude|codex|droid|cursor-agent|cursor|amp)\s+v?\d+\.\d+"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
     }

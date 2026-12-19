@@ -18,6 +18,61 @@ exec(compile(SOURCE.read_text().split("\ntry:\n    raw =", 1)[0], str(SOURCE), "
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_new_native_auth_commands_are_bounded_and_discard_account_details(self):
+        cases = [
+            ("droid", (0, b'{"results":[{"id":"auth.verify","status":"pass","email":"PRIVATE"}]}'), "healthy", ["doctor", "--checks", "auth", "--json"]),
+            ("droid", (0, b'{"results":[{"id":"auth.verify","status":"warn"}]}'), "missing", ["doctor", "--checks", "auth", "--json"]),
+            ("droid", (1, b'{"results":[{"id":"auth.verify","status":"fail"}]}'), "missing", ["doctor", "--checks", "auth", "--json"]),
+            ("droid", (0, b'{}'), "unavailable", ["doctor", "--checks", "auth", "--json"]),
+            ("cursor", (0, b'Logged in as PRIVATE@example.com'), "healthy", ["status"]),
+            ("cursor", (1, b'Not logged in'), "missing", ["status"]),
+            ("cursor", (0, b'PRIVATE unexpected response'), "unavailable", ["status"]),
+            ("amp", (0, b'* PRIVATE@example.com (U-private)\n'), "healthy", ["account", "list"]),
+            ("amp", (0, b'No accounts found'), "missing", ["account", "list"]),
+            ("amp", (1, b'network failure PRIVATE'), "unavailable", ["account", "list"]),
+        ]
+        for runtime, response, expected, arguments in cases:
+            with self.subTest(runtime=runtime, response=response):
+                start = time.monotonic()
+                with patch.object(bridge, "readiness_run", return_value=response) as run:
+                    fact = bridge.readiness_native_auth(runtime, "/fixture/cli", str(self.home), start + 60)
+                self.assertEqual(fact["state"], expected)
+                self.assertEqual(run.call_args.args[0], ["/fixture/cli", *arguments])
+                self.assertLessEqual(run.call_args.args[2] - start, 5.1)
+                self.assertNotIn("PRIVATE", json.dumps(fact))
+        with patch.object(bridge, "readiness_run", return_value=None):
+            self.assertEqual(bridge.readiness_native_auth("amp", "/fixture/amp", str(self.home), time.monotonic() + 1)["state"], "unavailable")
+        with patch.dict(os.environ, {"AMP_API_KEY": "fixture-private"}), patch.object(bridge, "readiness_run") as run:
+            self.assertEqual(bridge.readiness_native_auth("amp", "/fixture/amp", str(self.home), time.monotonic() + 1)["state"], "healthy")
+            run.assert_not_called()
+
+    def test_cursor_merge_preserves_user_entries_and_version_and_is_reversible(self):
+        helper = "/fixture/home with ' quote/helper"
+        command = bridge.shell_quote(helper) + " cursor working user-prompt --native --observer"
+        original = {"version": 1, "private": "preserve", "hooks": {"beforeSubmitPrompt": [
+            {"command": "agent-do cursor hook", "timeout": 9}, {"command": "user-hook"}]}}
+        desired = {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": command}]}}
+        install = lambda root: bridge.merge_hook_document(root, desired, helper, "cursor", {"working"}, False)
+        merged = install(original)
+        self.assertEqual(merged["hooks"]["beforeSubmitPrompt"][:2], original["hooks"]["beforeSubmitPrompt"])
+        self.assertEqual(install(merged), merged)
+        self.assertEqual(bridge.merge_hook_document(merged, desired, helper, "cursor", {"working"}, True), original)
+        for invalid in ({"version": 2}, {"version": True}, {"hooks": []}, {"hooks": {"stop": ["bad"]}}):
+            with self.assertRaises(bridge.Blocked):
+                install(invalid)
+        self.assertFalse(bridge.owned_hook(command + " ; echo foreign", helper, "cursor", {"working"}))
+
+    def test_droid_merge_preserves_settings_and_other_hooks(self):
+        helper = "/fixture/helper"
+        desired = {"hooks": {"SessionStart": [{"hooks": [{"type": "command",
+            "command": bridge.shell_quote(helper) + " droid idle session-start --native --observer"}]}]}}
+        original = {"model": "preserved", "hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "agent-do factory hook"}]}]}}
+        merged = bridge.merge_hook_document(original, desired, helper, "droid", {"idle"}, False)
+        self.assertEqual(merged["model"], "preserved")
+        self.assertEqual(bridge.merge_hook_document(merged, desired, helper, "droid", {"idle"}, False), merged)
+        self.assertEqual(bridge.merge_hook_document(merged, desired, helper, "droid", {"idle"}, True), original)
+
     def setUp(self):
         self.fixture = tempfile.TemporaryDirectory(prefix="holy-readiness-")
         self.addCleanup(self.fixture.cleanup)

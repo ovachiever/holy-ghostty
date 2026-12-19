@@ -2,6 +2,12 @@
 
 All notable Holy Ghostty changes are recorded in this file.
 
+## 1.1.0 (2026-12-19)
+
+- **First-class Factory Droid, Cursor CLI & Sourcegraph Amp harness parity:** `HolyRuntimeRegistry`, `New` session menus, Board `Claim & build`, War Plan wave pre-flight, and `Fresh Lead` dispatch now support **Factory Droid** (`droid`), **Cursor CLI** (`cursor-agent`), and **Sourcegraph Amp** (`amp`) alongside Claude Code, Codex, Antigravity CLI, and OpenCode 2.x, including spawn-boundary environment scrubbing (`DROID_SESSION_ID`, `FACTORY_SESSION_ID`, `CURSOR_SESSION_ID`, `AMP_THREAD_ID`, and `AMP_CURRENT_THREAD_ID`) and runtime-aware model, context-window, and activity telemetry.
+- **Eight-provider Library & confirmed Reboot Restore:** Added `HolyAmpArchiveProvider` indexing `~/.local/share/amp/threads/T-*.json` (with `parentThreadID` lineage and tool-call history) and extended `HolyCursorArchiveProvider` to index Cursor CLI `~/.cursor/chats/<md5>/<id>/store.db` transcripts (verifying MD5 project paths against `meta.json` while keeping IDE-only `state.vscdb` history browsable and non-resumable), unlocking exact Library resume and confirmed Reboot Restore via `droid --resume <id>`, `cursor-agent --resume <id>`, and `amp threads continue <T-id>`.
+- **Generation-21 observational indicators & capability-driven CLI Readiness:** `HolyAgentStateBridge` and `holy_host_bridge.py` now install non-interfering `--observer` lifecycle hooks and plugins for Factory Droid (`~/.factory/settings.json`, preserving Claude-importer metadata and foreign handlers), Cursor CLI (`~/.cursor/hooks.json`), and Sourcegraph Amp (`~/.config/amp/plugins/holy-agent-state.ts`), paired with Welcome & Setup and Settings readiness checks and host-aware interactive Sign-In pane routing (`droid`, `cursor-agent login`, `amp login`).
+
 ## 1.0.4 (2026-12-18)
 
 - **Unified `HolyHostToolchain` & `agent-do` / OpenCode v2 contract checks:** Setup, Settings, Board, and Worker Dispatch now share one canonical executable discovery chain (login-shell `PATH`, `~/.agent-do/install-path` breadcrumb, and version-manager/user directories including `~/.local/bin`, `~/.opencode/bin`, and `~/.nvm`), distinguishing `Not installed`, `Update to v2+ required`, `Sign-in required`, and `Ready` instead of missing `~/.local/bin/agent-do` or offering `Sign In…` on OpenCode 1.x.

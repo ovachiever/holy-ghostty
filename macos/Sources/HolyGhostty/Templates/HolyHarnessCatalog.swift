@@ -4,6 +4,9 @@ enum HolyHarnessKind: String, CaseIterable, Identifiable, Codable, Equatable, Se
     case claude
     case codex
     case antigravity
+    case droid
+    case cursor
+    case amp
     case opencode
     case shoggoth
 
@@ -57,6 +60,9 @@ enum HolyHarnessCatalog {
         claude,
         codex,
         antigravity,
+        droid,
+        cursor,
+        amp,
         shoggoth,
         opencode,
     ]
@@ -66,15 +72,76 @@ enum HolyHarnessCatalog {
         case .claude: claude
         case .codex: codex
         case .antigravity: antigravity
+        case .droid: droid
+        case .cursor: cursor
+        case .amp: amp
         case .opencode: opencode
         case .shoggoth: shoggoth
         }
     }
 
+    // Verified against droid 1.38.0. A toggle is exactly one argv token;
+    // --resume --last is deliberately not represented as a combined flag.
+    static let droid = HolyHarnessDescriptor(
+        kind: .droid, displayName: HolyRuntimeRegistry.spec(for: .droid).fullDisplayName, executable: HolyRuntimeRegistry.spec(for: .droid).primaryExecutable,
+        toggles: [
+            .init(id: "use_spec", flag: "--use-spec", label: "Start in spec mode", summary: "Plan before implementation"),
+            .init(id: "no_telemetry", flag: "--no-telemetry", label: "Disable telemetry", summary: "Disable Factory telemetry for this run"),
+            .init(id: "no_cloud_sync", flag: "--no-cloud-sync", label: "Disable cloud sync", summary: "Keep session contents out of Factory cloud sync"),
+        ],
+        choices: [
+            .init(id: "auto", flag: "--auto", label: "Autonomy", summary: "Autonomy level for tool and command execution",
+                  choices: ["low", "medium", "high"]),
+        ],
+        textOptions: [
+            .init(id: "settings", flag: "--settings", label: "Settings", placeholder: "~/.factory/settings.json",
+                  summary: "Optional runtime settings file merged for this process"),
+        ]
+    )
+
+    // Verified against cursor-agent 2026.12.15-99da7c2.
+    static let cursor = HolyHarnessDescriptor(
+        kind: .cursor, displayName: HolyRuntimeRegistry.spec(for: .cursor).fullDisplayName, executable: HolyRuntimeRegistry.spec(for: .cursor).primaryExecutable,
+        toggles: [
+            .init(id: "continue", flag: "--continue", label: "Continue", summary: "Continue previous conversation"),
+            .init(id: "force", flag: "--force", label: "Force allow commands", summary: "Force allow commands unless explicitly denied"),
+            .init(id: "plan", flag: "--plan", label: "Plan", summary: "Start in read-only planning mode"),
+            .init(id: "trust", flag: "--trust", label: "Trust workspace", summary: "Trust workspace without prompting"),
+            .init(id: "approve_mcps", flag: "--approve-mcps", label: "Approve MCP servers", summary: "Automatically approve MCP servers"),
+        ],
+        choices: [
+            .init(id: "mode", flag: "--mode", label: "Mode", summary: "Execution mode", choices: ["plan", "ask"]),
+            .init(id: "sandbox", flag: "--sandbox", label: "Sandbox", summary: "Sandbox policy", choices: ["enabled", "disabled"]),
+        ],
+        textOptions: [
+            .init(id: "model", flag: "--model", label: "Model", placeholder: "gpt-5, sonnet-4-thinking, or claude-opus-4-8[effort=high]",
+                  summary: "Optional model override"),
+        ]
+    )
+
+    // Verified against Amp 0.0.1797681644-gfa46c7 (2026-12-19).
+    static let amp = HolyHarnessDescriptor(
+        kind: .amp, displayName: HolyRuntimeRegistry.spec(for: .amp).fullDisplayName, executable: HolyRuntimeRegistry.spec(for: .amp).primaryExecutable,
+        toggles: [
+            .init(id: "no_ide", flag: "--no-ide", label: "Disable IDE connection", summary: "Disable open IDE selection injection"),
+            .init(id: "fast", flag: "--fast", label: "Fast", summary: "Faster serving on supported models"),
+            .init(id: "no_notifications", flag: "--no-notifications", label: "Disable notifications", summary: "Disable audio and terminal bell notifications"),
+            .init(id: "no_remote_terminal", flag: "--no-remote-control-terminal", label: "Disable remote terminal", summary: "Disable remote web terminal control"),
+        ],
+        choices: [
+            .init(id: "mode", flag: "--mode", label: "Mode", summary: "Agent mode", choices: ["high", "ultra", "medium", "low", "claude-code"]),
+            .init(id: "effort", flag: "--effort", label: "Effort", summary: "Reasoning effort", choices: ["low", "medium", "high", "xhigh", "max"]),
+            .init(id: "visibility", flag: "--visibility", label: "Visibility", summary: "Thread visibility", choices: ["private", "unlisted", "workspace", "group"]),
+        ],
+        textOptions: [
+            .init(id: "model", flag: "--model", label: "Model", placeholder: "openai/gpt-6-astra or provider/model", summary: "Optional model override"),
+        ]
+    )
+
     static let shoggoth = HolyHarnessDescriptor(
         kind: .shoggoth,
-        displayName: "Holy Shoggoth",
-        executable: "holy-shoggoth",
+        displayName: HolyRuntimeRegistry.spec(for: .shoggoth).fullDisplayName,
+        executable: HolyRuntimeRegistry.spec(for: .shoggoth).primaryExecutable,
         toggles: [
             .init(id: "continue", flag: "--continue", label: "Continue last session in folder",
                   summary: "Resume the most recent session in this directory"),
@@ -105,8 +172,8 @@ enum HolyHarnessCatalog {
     // Verified against installed claude 2.1.328 (`claude --help`).
     static let claude = HolyHarnessDescriptor(
         kind: .claude,
-        displayName: "Claude Code",
-        executable: "claude",
+        displayName: HolyRuntimeRegistry.spec(for: .claude).fullDisplayName,
+        executable: HolyRuntimeRegistry.spec(for: .claude).primaryExecutable,
         toggles: [
             .init(
                 id: "continue",
@@ -142,8 +209,8 @@ enum HolyHarnessCatalog {
     // Verified against installed codex-cli 0.157.1 (`codex --help`).
     static let codex = HolyHarnessDescriptor(
         kind: .codex,
-        displayName: "Codex",
-        executable: "codex",
+        displayName: HolyRuntimeRegistry.spec(for: .codex).fullDisplayName,
+        executable: HolyRuntimeRegistry.spec(for: .codex).primaryExecutable,
         toggles: [
             .init(
                 id: "approve_for_me",
@@ -187,8 +254,8 @@ enum HolyHarnessCatalog {
     // Verified against installed agy 1.5.12 (`agy --help`).
     static let antigravity = HolyHarnessDescriptor(
         kind: .antigravity,
-        displayName: "Antigravity",
-        executable: "agy",
+        displayName: HolyRuntimeRegistry.spec(for: .antigravity).fullDisplayName,
+        executable: HolyRuntimeRegistry.spec(for: .antigravity).primaryExecutable,
         toggles: [
             .init(
                 id: "skip_permissions",
@@ -228,8 +295,8 @@ enum HolyHarnessCatalog {
     // The root TUI has no model flag; the model travels in OPENCODE_CONFIG_CONTENT.
     static let opencode = HolyHarnessDescriptor(
         kind: .opencode,
-        displayName: "OpenCode",
-        executable: "opencode",
+        displayName: HolyRuntimeRegistry.spec(for: .opencode).fullDisplayName,
+        executable: HolyRuntimeRegistry.spec(for: .opencode).primaryExecutable,
         toggles: [
             .init(
                 id: "continue",
@@ -299,13 +366,17 @@ struct HolyHarnessLaunchDraft: Equatable, Sendable {
     func launchSpec(profile: HolyLaunchProfile, directory: String, title: String) -> HolySessionLaunchSpec {
         var spec = profile.launchSpecForNewSession(fallbackTitle: title)
         spec.title = title
-        spec.runtime = mode == .harness(.antigravity) ? .antigravity : (mode == .harness(.shoggoth) ? .shoggoth : .shell)
+        let runtime = mode.harnessDescriptor.flatMap { HolySessionRuntime(rawValue: $0.kind.rawValue) } ?? .shell
+        spec.runtime = HolyRuntimeRegistry.spec(for: runtime).launchesDirectly ? runtime : .shell
         spec.command = nil
         spec.workingDirectory = directory
         spec.workspace = nil
-        if spec.runtime == .antigravity || spec.runtime == .shoggoth {
+        if HolyRuntimeRegistry.spec(for: spec.runtime).launchesDirectly {
             spec.tmux = spec.tmux ?? .holyManagedDefault
-            spec.command = commandLine().map { spec.runtime == .shoggoth ? "PATH=\"$HOME/.local/bin:$PATH\" " + $0 : $0 }
+            let searchPaths = HolyRuntimeRegistry.spec(for: spec.runtime).extraSearchPaths.map { "$HOME/\($0)" }
+            spec.command = commandLine().map {
+                searchPaths.isEmpty ? $0 : "PATH=\"\(searchPaths.joined(separator: ":")):$PATH\" " + $0
+            }
             spec.initialInput = nil
         } else if let command = commandLine() {
             spec.initialInput = "cd \(Self.shellArgument(directory)) && \(command)\n"

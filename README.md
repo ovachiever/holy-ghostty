@@ -18,12 +18,12 @@
     <a href="https://erikfritsch.substack.com/p/the-terminal-became-the-holy-ghost">The Essay</a>
   </p>
   <p>
-    <kbd><strong>Required Runtime:</strong> <a href="#required-runtime-agent-do"><strong>agent-do (v2+)</strong></a> &nbsp;·&nbsp; 104 tools, Manna work boards, and kernel-verified coordination across 5 agent runtimes</kbd>
+    <kbd><strong>Required Runtime:</strong> <a href="#required-runtime-agent-do"><strong>agent-do (v2+)</strong></a> &nbsp;·&nbsp; 104 tools, Manna work boards, and kernel-verified coordination across 7 agent runtimes</kbd>
   </p>
   <img src="./docs/holy-ghostty/assets/holy-ghostty-app.jpg" alt="Holy Ghostty workspace with an AI session roster and live terminal panes" width="920">
 </div>
 
-Single-vendor wrappers lock you into one lab and let the same model grade its own homework. **Holy Ghostty** (built on **Ghostty 1.4.0**) is the unified macOS command center for every major coding harness: **Claude Code**, **Codex**, **Antigravity**, and **OpenCode**. A Lead agent from one frontier lab scopes work, dispatches parallel workers onto rival labs, and verifies their diffs independently so no model ever checks its own work. Scale to **50+ live sessions** across repositories and Macs from an embedded work-order board (**Manna**) and multi-track wave launcher (**War Plan**), with workers nested directly under the Lead that spawned them. Detached `tmux` persistence, live status orbs synced across machines, searchable seven-provider history with **Reboot Restore**, and real-time quota gauges keep the entire fleet running without babysitting tabs.
+Single-vendor wrappers lock you into one lab and let the same model grade its own homework. **Holy Ghostty** (built on **Ghostty 1.4.0**) is the unified macOS command center for every major coding harness: **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Factory Droid**, **Cursor CLI**, and **Sourcegraph Amp**. A Lead agent from one frontier lab scopes work, dispatches parallel workers onto rival labs, and verifies their diffs independently so no model ever checks its own work. Scale to **50+ live sessions** across repositories and Macs from an embedded work-order board (**Manna**) and multi-track wave launcher (**War Plan**), with workers nested directly under the Lead that spawned them. Detached `tmux` persistence, live status orbs synced across machines, searchable eight-provider history with **Reboot Restore**, and real-time quota gauges keep the entire fleet running without babysitting tabs.
 
 ---
 
@@ -70,13 +70,13 @@ Reopen the wizard from **Help > Welcome & Setup…** or configure every Holy pre
 
 | Raw terminals & single-lab apps | What Holy Ghostty replaces it with |
 | :--- | :--- |
-| **Tab explosion and single-vendor lock-in:** Every lab and worker needs another window to track. | **One fleet roster:** Claude Code, Codex, Antigravity CLI, OpenCode 2.x, and shells share a workspace, with workers grouped under their Leads. |
+| **Tab explosion and single-vendor lock-in:** Every lab and worker needs another window to track. | **One fleet roster:** Claude Code, Codex, Antigravity CLI, OpenCode 2.x, Factory Droid, Cursor CLI, Sourcegraph Amp, and shells share a workspace, with workers grouped under their Leads. |
 | **Closing a window kills running agents:** The viewer owns the process lifetime. | **Detached tmux persistence:** The default local server runs in its own launchd job; closing or updating Holy leaves its sessions running. |
 | **Blind status checks across dozens of panes:** You open each terminal to find the agent waiting for you. | **Host-owned lifecycle orbs:** Working, needs-you, unread, recency, and sleeping states travel with the session across attached Macs. |
 | **Manual copy-paste between orchestrators and workers:** Task instructions and parentage get lost. | **Board dispatch and Lead drawers:** Claim & build delivers a sealed work order; War Plan launches ready workers in dependency waves. |
 | **Losing 50 sessions on a macOS reboot:** Process recovery becomes a conversation hunt. | **Reboot Restore:** Shutdown groups retain session context and provider conversation identities for explicit recovery. |
 | **Surprise quota lockouts mid-wave:** Limits become visible only when requests fail. | **Provider headroom and Claude Usage Guard:** Live gauges show account windows; percentage thresholds warn, restrain new Claude workers, and request checkpoints. |
-| **Conversation transcripts scattered across Macs:** Decisions are buried in separate provider histories. | **Seven-provider Library:** Search local and remote host indexes, inspect parent and child sessions, and resume supported conversations on their source host. |
+| **Conversation transcripts scattered across Macs:** Decisions are buried in separate provider histories. | **Eight-provider Library:** Search local and remote host indexes, inspect parent and child sessions, and resume supported conversations on their source host. |
 
 ---
 
@@ -84,7 +84,7 @@ Reopen the wizard from **Help > Welcome & Setup…** or configure every Holy pre
 
 ### 1. Cross-Lab Fleet Orchestration, Lead Drawers & Detached tmux Persistence
 
-Run **Claude Code**, **Codex**, **Antigravity CLI**, **OpenCode 2.x**, and plain shells locally or over SSH. Optional **Holy Shoggoth (experimental)** provides continuation workspaces.
+Run **Claude Code**, **Codex**, **Antigravity CLI**, **OpenCode 2.x**, **Factory Droid**, **Cursor CLI**, **Sourcegraph Amp**, and plain shells locally or over SSH. Optional **Holy Shoggoth (experimental)** provides continuation workspaces.
 
 - **Lead/Worker drawers:** Cross-lab and cross-repository workers retain explicit spawn parentage beneath their Lead. A new worker stays visible for **3m33s** unless you collapse its drawer; the selected worker and workers needing attention remain visible. Unmatched workers appear under **Unassigned Workers**.
 - **Detach or terminate:** **Clear** detaches the roster without stopping tmux. Attach reconnects existing sessions. **Command-click an orb** terminates the selected session after its identity is verified.
@@ -92,7 +92,7 @@ Run **Claude Code**, **Codex**, **Antigravity CLI**, **OpenCode 2.x**, and plain
 
 ### 2. Authoritative Host-Owned Orbs & Shared Session State
 
-Enable **Authoritative Agent Indicators** in **Settings (`Command-,`) > Harnesses & Indicators** (or during Welcome & Setup). Hooks publish bounded lifecycle metadata without prompt or response text for Claude Code, Codex, Antigravity CLI, and OpenCode 2.x. Codex handlers require approval through `/hooks`. OpenCode's plugin supports standalone sessions and shared-service clients, including `opencode attach`; ambiguous pane routing is refused.
+Enable **Authoritative Agent Indicators** in **Settings (`Command-,`) > Harnesses & Indicators** (or during Welcome & Setup). Hooks and plugins publish bounded lifecycle metadata without prompt or response text for Claude Code, Codex, Antigravity CLI, OpenCode 2.x, Factory Droid, Cursor CLI, and Sourcegraph Amp. Codex handlers require approval through `/hooks`. OpenCode's plugin supports standalone sessions and shared-service clients, including `opencode attach`; ambiguous pane routing is refused.
 
 | Orb state | Meaning |
 | :--- | :--- |
@@ -128,17 +128,17 @@ Board reads the canonical `agent-do manna state --json` and `agent-do manna esta
 
 <a id="multi-mac--restore"></a>
 
-### 4. Multi-Mac SSH Fleet, Seven-Provider Library & Reboot Restore
+### 4. Multi-Mac SSH Fleet, Eight-Provider Library & Reboot Restore
 
 **SSH fleet:** An OpenSSH multiplexed pane pool gives foreground typing an isolated lane, keeping background scrollback bursts off its connection. Import hosts from **SSH config** or **Tailscale**, then use **Attach All** to reconnect the discovered sessions on a connection, including rows hidden by search. Attach reconnects existing tmux sessions; it does not start agents or resume conversations. The [50-session attach test](macos/Tests/HolyGhostty/HolyAttachAllPerformanceTests.swift) completed in **about 3 seconds over loopback SSH**, with 32 MiB of workspace history, six multiplexed SSH masters, and one workspace save. Remote-host and network conditions affect timing.
 
-**Seven-provider Library:** Holy indexes **Claude Code, Codex, Antigravity, Droid, Cursor, OpenCode, and Shoggoth (experimental)** into `holy-archive.sqlite3`. Offline keyword search needs no model credentials. Optional semantic search uses configured embeddings. Remote libraries read the existing index on each host, retain source identity, and show freshness; annotations are edited on the owning host.
+**Eight-provider Library:** Holy indexes **Claude Code, Codex, Antigravity, Factory Droid, Cursor, Sourcegraph Amp, OpenCode, and Shoggoth (experimental)** into `holy-archive.sqlite3`. Offline keyword search needs no model credentials. Optional semantic search uses configured embeddings. Remote libraries read the existing index on each host, retain source identity, and show freshness; annotations are edited on the owning host.
 
 <div align="center">
-  <img src="./docs/holy-ghostty/assets/holy-ghostty-library.jpg" alt="Holy Ghostty seven-provider Library indexing local and remote SSH sessions with subagent trees and one-key resume" width="920">
+  <img src="./docs/holy-ghostty/assets/holy-ghostty-library.jpg" alt="Holy Ghostty eight-provider Library indexing local and remote SSH sessions with subagent trees and one-key resume" width="920">
 </div>
 
-**Reboot Restore:** Sessions are grouped by shutdown. Captured provider IDs resume exact conversations; when identity is missing, Library resolves candidates and presents a picker for ambiguity. Missing history offers an explicit shell-only fallback. Claude Code, Codex, Antigravity, and OpenCode support roster resume. Droid, Cursor, and Shoggoth history is browsable. Unknown host state and resolver failures remain visible instead of being treated as missing sessions.
+**Reboot Restore:** Sessions are grouped by shutdown. Captured provider IDs resume exact conversations; when identity is missing, Library resolves candidates and presents a picker for ambiguity. Missing history offers an explicit shell-only fallback. Claude Code, Codex, Antigravity, OpenCode, Factory Droid, Cursor CLI, and Sourcegraph Amp support roster resume. Cursor IDE-only workspace history and Shoggoth history remain browsable. Unknown host state and resolver failures remain visible instead of being treated as missing sessions.
 
 Library owns its index and Restore resolver. It can import retained history from an existing `agent-sessions` index without modifying that database; it does not require the standalone executable. See the [interoperability contract](docs/holy-ghostty/agent-sessions-interoperability.md).
 
@@ -179,12 +179,12 @@ Enable **Claude Usage Guard** in **Settings (`Command-,`) > Harnesses & Indicato
       </a>
     </td>
     <td valign="top">
-      <p><strong>Holy Ghostty is the native macOS workspace built on top of <a href="https://github.com/ovachiever/agent-do">agent-do</a>.</strong> While <code>agent-do</code> runs standalone in any terminal, Holy Ghostty depends on <code>agent-do</code> v2+ on each local or SSH session host to turn raw terminal sessions across Claude Code, Codex, Cursor, Antigravity CLI, and OpenCode 2.x into one deterministic engineering system:</p>
+      <p><strong>Holy Ghostty is the native macOS workspace built on top of <a href="https://github.com/ovachiever/agent-do">agent-do</a>.</strong> While <code>agent-do</code> runs standalone in any terminal, Holy Ghostty depends on <code>agent-do</code> v2+ on each local or SSH session host to turn raw terminal sessions across Claude Code, Codex, Antigravity CLI, OpenCode 2.x, Factory Droid, Cursor CLI, and Sourcegraph Amp into one deterministic engineering system:</p>
       <ol>
         <li><strong>Manna work-order boards &amp; dependency waves:</strong> Git-backed tracks and tickets (<code>.manna/</code>), cryptographically sealed handoffs, authenticated claims, isolated Git worktree worker dispatch, and verified completion receipts that drive Holy's <strong>Board</strong> (<code>Command-B</code>) and <strong>War Plan</strong> (<code>Command-W</code>).</li>
         <li><strong>Kernel-verified Coord presence &amp; automatic wakes:</strong> Live process-verified file ownership, instant overlapping-writer contention alerts, durable Lead/Worker ruling drops, and host-pushed idle wakeups so orchestrators never burn tokens polling.</li>
         <li><strong>104 machine-contracted tools &amp; Keychain secret injection:</strong> Uniform, schema-validated commands for headless browsers, databases, GitHub PR reviews, cloud providers, and design verification, with credentials injected directly from macOS Keychain instead of plaintext <code>.env</code> files.</li>
-        <li><strong>Five-runtime quality &amp; hygiene gates:</strong> Session-isolated anti-slop prose linting (<code>deai</code>), public/private repository leakage and sprawl checks (<code>hygiene</code>), and code-anchored sensor tripwires (<code>zpc</code>) enforced automatically before commits and pushes.</li>
+        <li><strong>Seven-runtime quality &amp; hygiene gates:</strong> Session-isolated anti-slop prose linting (<code>deai</code>), public/private repository leakage and sprawl checks (<code>hygiene</code>), and code-anchored sensor tripwires (<code>zpc</code>) enforced automatically before commits and pushes.</li>
       </ol>
       <p>Bare terminal panes and offline <strong>Library</strong> search open even before host setup finishes so you can bootstrap a fresh Mac cleanly.</p>
       <p><strong><a href="https://github.com/ovachiever/agent-do">Install &amp; explore agent-do on GitHub &rarr;</a></strong></p>

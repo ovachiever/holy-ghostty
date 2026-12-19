@@ -220,7 +220,7 @@ enum HolyTmuxSessionTitle {
     static func isGenerated(_ title: String) -> Bool {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty
-            || ["shell", "claude", "codex", "opencode", "shoggoth", "holy shoggoth", "holy-shoggoth"].contains(title.lowercased())
+            || HolyRuntimeRegistry.isGeneratedTitle(title)
             || title.range(of: #"^Shell\s+\d+$"#, options: [.regularExpression, .caseInsensitive]) != nil
             || title.components(separatedBy: CharacterSet(charactersIn: "/: ")).contains {
                 $0.range(of: #"^holy-[a-z0-9-]+-[0-9A-Fa-f]{8}$"#, options: .regularExpression) != nil

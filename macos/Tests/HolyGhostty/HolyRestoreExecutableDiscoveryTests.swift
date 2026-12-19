@@ -12,6 +12,27 @@ import Testing
 // codex invisible, so every Codex row blocked while Claude (homebrew, on the
 // server's PATH) restored fine.
 struct HolyRestoreExecutableDiscoveryTests {
+
+    @Test func newRuntimesSearchNativeInstallLocationsAndCursorVersions() {
+        let droid = HolyRestoreExecutableSearch.wellKnownCandidates(name: "droid", home: "/fixture", nvmVersionDirectoryNames: [])
+        #expect(droid.contains("/fixture/.factory/bin/droid") && droid.contains("/fixture/.local/bin/droid"))
+        let amp = HolyRestoreExecutableSearch.wellKnownCandidates(name: "amp", home: "/fixture", nvmVersionDirectoryNames: [])
+        #expect(amp.contains("/fixture/.amp/bin/amp") && amp.contains("/fixture/.local/bin/amp"))
+        let cursor = HolyRestoreExecutableSearch.wellKnownCandidates(name: "cursor-agent", home: "/fixture",
+            nvmVersionDirectoryNames: [], cursorVersionDirectoryNames: ["2026.9.1-old", "../escape", "2026.12.15-new"])
+        #expect(cursor.first == "/fixture/.local/share/cursor-agent/versions/2026.12.15-new/cursor-agent")
+        #expect(cursor.contains("/fixture/.local/share/cursor-agent/versions/2026.12.15-new/agent"))
+        #expect(cursor.contains("/fixture/.local/bin/cursor-agent"))
+        #expect(!cursor.contains { $0.contains("../escape") })
+    }
+
+    @Test func genericAgentRequiresCursorInstallerProvenance() {
+        #expect(HolyRestoreExecutableSearch.isCursorAlias(
+            resolvedPath: "/fixture/.local/share/cursor-agent/versions/2026.12.15/agent", home: "/fixture"))
+        #expect(!HolyRestoreExecutableSearch.isCursorAlias(resolvedPath: "/usr/local/bin/agent", home: "/fixture"))
+        #expect(!HolyRestoreExecutableSearch.isCursorAlias(resolvedPath: "/fixture/.local/share/cursor-agent-evil/agent", home: "/fixture"))
+    }
+
     @Test func shoggothSearchIncludesUserWrapperAndBundledCLI() {
         let paths = HolyRestoreExecutableSearch.wellKnownCandidates(name: "holy-shoggoth", home: "/fixture", nvmVersionDirectoryNames: [])
         #expect(paths.contains("/fixture/.local/bin/holy-shoggoth"))

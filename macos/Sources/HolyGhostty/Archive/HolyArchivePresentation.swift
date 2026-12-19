@@ -79,6 +79,7 @@ enum HolyArchivePresentation {
         case .opencode: "dream"
         case .shoggoth: "dream"
         case .cursor: "muted"
+        case .amp: "active"
         }
     }
 
@@ -89,6 +90,7 @@ enum HolyArchivePresentation {
         case .antigravity: "agy"
         case .droid: "droid"
         case .cursor: "cursor"
+        case .amp: "amp"
         case .opencode: "opencode"
         case .shoggoth: "shoggoth"
         }

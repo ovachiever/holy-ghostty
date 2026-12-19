@@ -44,30 +44,20 @@ enum HolySessionRuntime: String, Codable, CaseIterable, Identifiable {
     case claude
     case codex
     case antigravity
+    case droid
+    case cursor
+    case amp
     case opencode
     case shoggoth
 
-    static let rosterOrder: [HolySessionRuntime] = [
-        .antigravity, .claude, .codex, .shoggoth, .opencode, .shell,
-    ]
+    static let rosterOrder: [HolySessionRuntime] = HolyRuntimeRegistry.all.map(\.runtime)
 
     static let optionalRosterOrder: [HolySessionRuntime?] =
         rosterOrder.map(Optional.some) + [nil]
 
     var id: String { rawValue }
-
-    var executableName: String { self == .antigravity ? "agy" : (self == .shoggoth ? "holy-shoggoth" : rawValue) }
-
-    var displayName: String {
-        switch self {
-        case .shell: "Shell"
-        case .claude: "Claude"
-        case .codex: "Codex"
-        case .antigravity: "Antigravity"
-        case .opencode: "OpenCode"
-        case .shoggoth: "Holy Shoggoth"
-        }
-    }
+    var executableName: String { HolyRuntimeRegistry.spec(for: self).primaryExecutable }
+    var displayName: String { HolyRuntimeRegistry.spec(for: self).displayName }
 }
 
 enum HolySessionPhase: String, Codable, CaseIterable {
@@ -1999,6 +1989,9 @@ struct HolySessionRecord: Codable, Identifiable, Equatable {
         case "gemini": nativeRuntime = .antigravity
         case "shoggoth": nativeRuntime = .shoggoth
         case HolyAgentStateSource.openCode: nativeRuntime = .opencode
+        case HolyAgentStateSource.droid: nativeRuntime = .droid
+        case HolyAgentStateSource.cursor: nativeRuntime = .cursor
+        case HolyAgentStateSource.amp: nativeRuntime = .amp
         default: nativeRuntime = nil
         }
         // The legacy notify adapter puts a per-turn token in sessionID.

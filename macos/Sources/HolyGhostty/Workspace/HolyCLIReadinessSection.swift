@@ -3,6 +3,7 @@ import SwiftUI
 /// Shared setup surface. Changing the selected runtime only selects an existing
 /// row; it never performs I/O. Remote checks are explicit host maintenance.
 struct HolyCLIReadinessSection: View {
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: HolyWorkspaceStore
     let host: HolyRemoteHostRecord?
     @State private var runtime = "codex"
@@ -35,9 +36,12 @@ struct HolyCLIReadinessSection: View {
                 Text("Claude Code").tag("claude")
                 Text("Codex").tag("codex")
                 Text("Antigravity").tag("antigravity")
+                Text("Factory Droid").tag("droid")
+                Text("Cursor Agent").tag("cursor")
+                Text("Amp").tag("amp")
                 Text("OpenCode").tag("opencode")
                 Text("Holy Shoggoth").tag("shoggoth")
-            }.pickerStyle(.segmented)
+            }.pickerStyle(.menu)
             Text("Execution host: \(host?.displayTitle ?? store.localMachineDisplayName)")
                 .font(.caption).foregroundStyle(.secondary)
             if let error {
@@ -62,9 +66,23 @@ struct HolyCLIReadinessSection: View {
                 }
                 Text("Checked \(snapshot.checkedAt.formatted(date: .omitted, time: .standard)) for \(snapshot.directory). Check again after changing CLI settings or versions.")
                     .font(.caption).foregroundStyle(.secondary)
-                if ["claude", "codex", "opencode", "shoggoth"].contains(runtime) {
+                if let account = HolySetupAccount(rawValue: runtime), row.authentication.state != .healthy {
+                    Button("Sign In…") {
+                        guard store.openOrFocusSetupSession(for: .signIn(account), host: host,
+                                                           executablePath: row.executable.isEmpty ? nil : row.executable) != nil else {
+                            error = "Holy could not open a sign-in terminal on this host."
+                            return
+                        }
+                        dismiss()
+                    }.disabled(busy || row.binary.code == "executable_missing")
+                }
+                if ["claude", "codex", "opencode", "shoggoth", "droid", "cursor", "amp"].contains(runtime) {
                     HStack {
-                        Button("Repair \(row.title)…") { confirm(runtime: runtime, remove: false) }
+                        Button("Repair \(row.title)") {
+                            repairRuntime = runtime
+                            removing = false
+                            repair()
+                        }
                         Button("Remove indicators…") { confirm(runtime: runtime, remove: true) }
                     }.disabled(busy || row.integration.code == "config_override")
                 } else {
@@ -92,7 +110,7 @@ struct HolyCLIReadinessSection: View {
         .onChange(of: route) { _ in invalidate() }
         .onChange(of: directory) { _ in invalidate() }
         .onAppear {
-            if let chosen = selectedSession?.displayRuntime.rawValue, ["claude", "codex", "antigravity", "opencode"].contains(chosen) {
+            if let chosen = selectedSession?.displayRuntime.rawValue, HolySetupAccount.agents.contains(where: { $0.rawValue == chosen }) {
                 runtime = chosen
             }
         }

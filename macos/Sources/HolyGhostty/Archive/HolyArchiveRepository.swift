@@ -535,6 +535,8 @@ struct HolyArchiveRepository: Sendable {
             WHERE s.harness = ?
               AND s.project_path = ?
               AND s.is_child = 0
+              AND (s.harness != 'cursor' OR (s.resume_command IS NOT NULL
+                   AND json_extract(s.extra_json, '$.cursor_store') = 'cli'))
               AND s.extra_json NOT LIKE ?
               AND ABS(COALESCE(s.timestamp_end, s.timestamp) - ?) <= ?
             ORDER BY
@@ -564,6 +566,8 @@ struct HolyArchiveRepository: Sendable {
             WHERE s.harness = ?
               AND s.project_path = ?
               AND s.is_child = 0
+              AND (s.harness != 'cursor' OR (s.resume_command IS NOT NULL
+                   AND json_extract(s.extra_json, '$.cursor_store') = 'cli'))
               AND s.extra_json NOT LIKE ?
               AND ABS(COALESCE(s.timestamp_end, s.timestamp) - ?) > ?
             ORDER BY COALESCE(s.timestamp_end, s.timestamp) DESC, s.id ASC

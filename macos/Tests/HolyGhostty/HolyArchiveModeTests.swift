@@ -1,9 +1,182 @@
+import CryptoKit
 import Foundation
 import SQLite3
 import Testing
 @testable import Ghostty
 
 struct HolyArchiveModeTests {
+
+    @Test func eightProvidersHaveNativeLaunchRuntimes() {
+        let registry = HolyArchiveProviderRegistry(homeDirectory: URL(fileURLWithPath: "/nonexistent"))
+        #expect(Set(registry.providers.map(\.harness)) == Set(HolyArchiveHarness.allCases))
+        #expect(registry.providers.count == 8)
+        #expect(HolyArchiveHarness.droid.runtime == .droid)
+        #expect(HolyArchiveHarness.cursor.runtime == .cursor)
+        #expect(HolyArchiveHarness.amp.runtime == .amp)
+    }
+
+    @Test func ampThreadsPreserveNativeIdentityWorkspaceMessagesAndLedger() async throws {
+        try await withRepositoryAsync { repository, databaseURL, root in
+            let provider = HolyAmpArchiveProvider(homeDirectory: root)
+            try FileManager.default.createDirectory(at: provider.sessionsDirectory, withIntermediateDirectories: true)
+            let id = "T-11111111-1111-4111-8111-111111111111"
+            let child = "T-22222222-2222-4222-8222-222222222222"
+            let project = root.resolvingSymlinksInPath().appendingPathComponent("Amp Project", isDirectory: true)
+            let object: [String: Any] = [
+                "id": id, "mainThreadID": id, "title": "Amp native title", "created": 1_700_000_000_000,
+                "agentMode": "smart", "env": ["initial": ["trees": [["uri": project.absoluteString]]]],
+                "messages": [
+                    ["role": "user", "meta": ["sentAt": 1_700_000_000_000],
+                     "content": [["type": "text", "text": "Find the violet lantern"]]],
+                    ["role": "assistant", "meta": ["sentAt": 1_700_000_060_000], "usage": ["model": "fixture-model"],
+                     "content": [["type": "text", "text": "The violet lantern is here"],
+                                 ["type": "tool_use", "name": "Read", "input": ["path": "/fixture"]]]],
+                ],
+                "usageLedger": ["events": [["tokens": ["input": 12, "output": 8]],
+                                             ["tokens": ["input": 3, "output": 2]],
+                                             ["tokens": ["input": "unknown", "output": true]]]],
+            ]
+            let url = provider.sessionsDirectory.appendingPathComponent(id + ".json")
+            try jsonData(object).write(to: url)
+            var subthread = object
+            subthread["id"] = child
+            let childURL = provider.sessionsDirectory.appendingPathComponent(child + ".json")
+            try jsonData(subthread).write(to: childURL)
+            let parsed = try #require(try provider.parseSession(at: url))
+            #expect(parsed.0.id == id && !parsed.0.isChild && parsed.0.parentID == nil)
+            #expect(parsed.0.projectPath == project.path && parsed.0.projectName == "Amp Project")
+            #expect(parsed.0.title == "Amp native title" && parsed.0.model == "fixture-model")
+            #expect(parsed.0.extra["agent_mode"] == "smart")
+            #expect(parsed.0.tokensUsed == 25 && parsed.0.toolCalls == ["Read"])
+            #expect(parsed.0.createdAt.timeIntervalSince1970 == 1_700_000_000)
+            #expect(parsed.0.modifiedAt! >= parsed.0.fileMTime)
+            #expect(parsed.1.map(\.role) == [.user, .assistant])
+            #expect(parsed.1[1].timestamp?.timeIntervalSince1970 == 1_700_000_060)
+            #expect(parsed.0.resumeCommand == "amp --no-ide threads continue \(id)")
+            let parsedChild = try #require(try provider.parseSession(at: childURL))
+            #expect(parsedChild.0.parentID == id && parsedChild.0.isChild)
+            #expect(try provider.discoverSessionFiles(forProjectPath: project.path)?.count == 2)
+            #expect(try provider.discoverSessionFiles(forProjectPath: "/other") == [])
+            let launch = try #require(HolyArchiveResumeLaunchSpec.make(for: parsed.0))
+            #expect(launch.runtime == .amp && launch.providerSessionID == id)
+            #expect(launch.command == HolyRestoreCommandBuilder.renderedResumeCommand(runtime: .amp, providerSessionID: id))
+            let indexer = HolyArchiveIndexer(repository: repository, registry: .init(providers: [provider]))
+            let receipt = await indexer.fullReindex()
+            #expect(receipt.failures.isEmpty && receipt.sessionsIndexed == 2)
+            let search = HolyArchiveHybridSearch(repository: repository, embedder: nil)
+            let results = try await search.search("harness:amp violet lantern", limit: 10)
+            #expect(!results.results.isEmpty)
+            let resolver = HolyArchiveRestoreResolver(databaseURL: databaseURL, registry: .init(providers: [provider]))
+            let outcome = await resolver.resolve(.init(workingDirectory: project.path, harness: "amp",
+                nearUnixSeconds: Int(parsed.0.activityAt.timeIntervalSince1970) + 49 * 3600))
+            guard case let .resolved(resolution) = outcome else { Issue.record("Amp resolver failed"); return }
+            #expect(resolution.confidence == .ambiguous && !resolution.matched)
+            #expect(resolution.candidates.allSatisfy { $0.isFallbackOutsideWindow })
+            #expect(!resolution.candidates.isEmpty)
+        }
+    }
+
+    @Test func ampRejectsSymlinksMismatchedIDsAndHarnessStorageProjects() throws {
+        try withRepository { _, _, root in
+            let provider = HolyAmpArchiveProvider(homeDirectory: root)
+            try FileManager.default.createDirectory(at: provider.sessionsDirectory, withIntermediateDirectories: true)
+            let id = "T-11111111-1111-4111-8111-111111111111"
+            let url = provider.sessionsDirectory.appendingPathComponent(id + ".json")
+            for location in [".amp", ".config/amp", ".local/share/amp"] {
+                try jsonData(["id": id, "env": ["initial": ["cwd": root.appendingPathComponent(location).path]]]).write(to: url)
+                let session = try #require(try provider.parseSession(at: url)?.0)
+                #expect(session.projectPath == nil && session.projectName == "(no project)")
+                #expect(session.tokensUsed == nil)
+            }
+            try jsonData(["id": "T-22222222-2222-4222-8222-222222222222"]).write(to: url)
+            #expect(try provider.parseSession(at: url)?.0 == nil)
+            let link = provider.sessionsDirectory.appendingPathComponent("T-33333333-3333-4333-8333-333333333333.json")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
+            #expect(try provider.discoverSessionFiles().map(HolyArchiveFilePath.canonical) == [HolyArchiveFilePath.canonical(url)])
+            #expect(try provider.parseSession(at: link)?.0 == nil)
+        }
+    }
+
+
+
+    @Test func cursorIDERowsNeverBecomeRebootRestoreCandidates() throws {
+        try withRepository { repository, _, _ in
+            var ide = ArchiveFixtures.session(id: "ide-only", harness: .cursor)
+            ide.resumeCommand = nil
+            try repository.replace(session: ide, messages: [], chunks: [])
+            for offset in [0.0, 49.0 * 3600] {
+                #expect(try repository.resolveCandidates(projectPath: "/project/holy-ghostty", harness: .cursor,
+                    near: ide.activityAt.addingTimeInterval(offset)).isEmpty)
+            }
+            var cli = ArchiveFixtures.session(id: "11111111-1111-4111-8111-111111111111", harness: .cursor)
+            cli.extra["cursor_store"] = "cli"
+            cli.resumeCommand = "cursor-agent --resume \(cli.id)"
+            try repository.replace(session: cli, messages: [], chunks: [])
+            #expect(try repository.resolveCandidates(projectPath: "/project/holy-ghostty", harness: .cursor,
+                near: cli.activityAt).map(\.id) == [cli.id])
+        }
+    }
+
+    @Test func cursorCLIMetadataGrantsResumeWithoutInventingProjectOrTranscript() throws {
+        try withRepository { repository, _, root in
+            let provider = HolyCursorArchiveProvider(homeDirectory: root)
+            let id = "11111111-1111-4111-8111-111111111111"
+            let project = root.resolvingSymlinksInPath().appendingPathComponent("Cursor Project").path
+            let workspaceDigest = Insecure.MD5.hash(data: Data(project.utf8)).map { String(format: "%02x", $0) }.joined()
+            let folder = provider.cliSessionsDirectory.appendingPathComponent("\(workspaceDigest)/\(id)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent("store.db")
+            let metadata = try jsonData(["agentId": id, "name": "Cursor CLI fixture", "createdAt": 1_700_000_000_000,
+                                         "lastUsedModel": "fixture-model"])
+            let database = try HolyDatabase.open(at: url)
+            try database.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);")
+            try database.execute("INSERT INTO meta VALUES ('0', ?);",
+                bindings: [.text(metadata.map { String(format: "%02x", $0) }.joined())])
+            #expect(provider.isAvailable)
+            #expect(try provider.discoverSessionFiles().map(HolyArchiveFilePath.canonical) == [HolyArchiveFilePath.canonical(url)])
+            let (session, messages) = try #require(try provider.parseSession(at: url))
+            #expect(session.id == id && session.title == "Cursor CLI fixture")
+            #expect(session.projectPath == nil && session.projectName == "(no project)")
+            #expect(session.extra["transcript_status"] == "metadata-only" && messages.isEmpty)
+            #expect(session.model == "fixture-model" && session.createdAt.timeIntervalSince1970 == 1_700_000_000)
+            #expect(session.resumeCommand == "cursor-agent --resume \(id)")
+            let launch = try #require(HolyArchiveResumeLaunchSpec.make(for: session))
+            #expect(launch.runtime == .cursor && launch.providerSessionID == id)
+            let sidecar = folder.appendingPathComponent("meta.json")
+            try jsonData(["cwd": project, "schemaVersion": 1, "hasConversation": true]).write(to: sidecar)
+            let scoped = try #require(try provider.parseSession(at: url)?.0)
+            #expect(scoped.projectPath == project && scoped.projectName == "Cursor Project")
+            try repository.replace(session: scoped, messages: [], chunks: [])
+            #expect(try repository.resolveCandidates(projectPath: project, harness: .cursor, near: scoped.activityAt).map(\.id) == [id])
+            try jsonData(["cwd": "/wrong/project"]).write(to: sidecar)
+            #expect(try provider.parseSession(at: url)?.0.projectPath == nil)
+            // Malformed metadata and a foreign native identity never grant resume.
+            try database.execute("UPDATE meta SET value = 'zz' WHERE key = '0';")
+            #expect(try provider.parseSession(at: url)?.0 == nil)
+            let wrong = try jsonData(["agentId": "22222222-2222-4222-8222-222222222222"])
+            try database.execute("UPDATE meta SET value = ? WHERE key = '0';",
+                bindings: [.text(wrong.map { String(format: "%02x", $0) }.joined())])
+            #expect(try provider.parseSession(at: url)?.0 == nil)
+            _ = repository
+        }
+    }
+
+    @Test func droidDiscoversFlatAndProjectScopedSessions() throws {
+        try withRepository { _, _, root in
+            let provider = HolyDroidArchiveProvider(homeDirectory: root)
+            let nested = provider.sessionsDirectory.appendingPathComponent("project")
+            try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+            let flat = provider.sessionsDirectory.appendingPathComponent("flat.jsonl")
+            let child = nested.appendingPathComponent("nested.jsonl")
+            for file in [flat, child] {
+                try writeJSONLines([["type": "message", "message": ["role": "user", "content": "Droid fixture"]]], to: file)
+            }
+            #expect(Set(try provider.discoverSessionFiles().map(HolyArchiveFilePath.canonical)) == Set([flat, child].map(HolyArchiveFilePath.canonical)))
+            let session = try #require(try provider.parseSession(at: flat)?.0)
+            let launch = try #require(HolyArchiveResumeLaunchSpec.make(for: session))
+            #expect(launch.runtime == .droid && launch.providerSessionID == "flat")
+        }
+    }
     @Test func migrationCreatesNativeArchiveSchema() throws {
         try withRepository { repository, databaseURL, _ in
             _ = repository
@@ -1234,6 +1407,7 @@ struct HolyArchiveModeTests {
             #expect(parsed.0.lastResponse == "Cursor support built")
             #expect(parsed.0.model == "cursor-model")
             #expect(parsed.0.resumeCommand == nil)
+            #expect(HolyArchiveResumeLaunchSpec.make(for: parsed.0) == nil)
         }
     }
 
@@ -1337,7 +1511,7 @@ struct HolyArchiveModeTests {
             func expectNothing() throws {
                 #expect(try provider.discoverSessionFiles().isEmpty)
                 #expect(try provider.discoverSessionFiles(forProjectPath: "/repo/old") == [])
-                #expect(try provider.parseSession(at: url) == nil)
+                #expect(try provider.parseSession(at: url)?.0 == nil)
                 #expect(throws: CocoaError.self) { try provider.modificationDate(for: url) }
             }
             try expectNothing()

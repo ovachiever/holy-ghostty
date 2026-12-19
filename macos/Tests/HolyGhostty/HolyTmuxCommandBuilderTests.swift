@@ -22,6 +22,20 @@ private let holyTmuxAvailableForExactTargetTests: Bool = {
 /// existing `lane-2` (receipt: lane mn-e6e3d0, tmux 3.7c). Every target the
 /// builder emits for a session name must be the exact form.
 struct HolyTmuxCommandBuilderTests {
+    @MainActor
+    @Test func newPaneClearsRuntimeIdentityAtBothEnvironmentAndBootstrapBoundaries() throws {
+        var spec = Self.spec(socketName: "holy-test-runtime-registry", createIfMissing: true, ssh: false)
+        for key in HolyRuntimeRegistry.sessionIdentityEnvironmentKeys { spec.environment[key] = "parent-id" }
+        for key in ["FACTORY_API_KEY", "CURSOR_API_KEY", "AMP_API_KEY"] { spec.environment[key] = "fixture-api-value" }
+        let config = HolyTmuxCommandBuilder.surfaceConfiguration(for: spec, isTesting: true)
+        for key in HolyRuntimeRegistry.sessionIdentityEnvironmentKeys { #expect(config.environmentVariables[key] == "") }
+        for key in ["FACTORY_API_KEY", "CURSOR_API_KEY", "AMP_API_KEY"] { #expect(config.environmentVariables[key] == "fixture-api-value") }
+        let commands = Self.allCommands(in: try #require(config.command))
+        let creation = try #require(commands.first { $0.contains("new-session") })
+        for key in HolyRuntimeRegistry.sessionIdentityEnvironmentKeys { #expect(creation.contains("\(key)=")) }
+        #expect(commands.contains(["unset"] + HolyRuntimeRegistry.sessionIdentityEnvironmentKeys))
+    }
+
     @Test func managedServerFollowsTheLatestFocusedClient() {
         let commands = HolyTmuxCommandBuilder.managedServerConfigurationCommands(tmuxPrefix: ["tmux", "-L", "fixture"])
         let arguments = commands.flatMap(Self.allCommands(in:))

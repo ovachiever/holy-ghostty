@@ -139,7 +139,7 @@ struct HolySessionInlineModelTests {
     @Test func unknownShellAndSyntheticResolveNilInlineModelLabel() throws {
         let fixture = try HolyHostsStoreFixture()
         defer { fixture.close() }
-        for runtime in [HolySessionRuntime.shell, .claude, .codex, .antigravity, .opencode] {
+        for runtime in [HolySessionRuntime.shell, .claude, .codex, .antigravity, .opencode, .droid, .cursor, .amp] {
             let session = try session(runtime, fixture: fixture)
             #expect(HolySessionPresentation.inlineModelLabel(for: session) == nil)
             session.applyArchivedModelSeed(seed(runtime, "<synthetic>"))

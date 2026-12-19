@@ -80,6 +80,9 @@ struct HolyArchiveRestoreResolver: HolyRestoreBatchResolving, HolyRestoreResolvi
         let mapping: (HolyArchiveHarness, String)? = switch request.harness.lowercased() {
         case "claude", "claude-code": (.claudeCode, "claude")
         case "codex": (.codex, "codex")
+        case "droid": (.droid, "droid")
+        case "cursor", "cursor-agent": (.cursor, "cursor-agent")
+        case "amp": (.amp, "amp")
         case "opencode": (.opencode, "opencode")
         case "antigravity": (.antigravity, "antigravity")
         case "shoggoth", "holy-shoggoth": (.shoggoth, "holy-shoggoth")

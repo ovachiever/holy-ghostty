@@ -157,7 +157,8 @@ extension HolyHostLinkHostsAdapter {
             let foreground = pane["pane_current_command"]
             let runtime = optional("@holy_runtime")
                 ?? (foreground == "holy-shoggoth" ? "shoggoth" : nil)
-                ?? (["claude", "codex", "opencode", "shoggoth"].contains(foreground) ? foreground : nil)
+                ?? (foreground == "cursor-agent" ? "cursor" : nil)
+                ?? (["claude", "codex", "opencode", "shoggoth", "droid", "amp"].contains(foreground) ? foreground : nil)
             var metadata = HolyTmuxSessionMetadataCodec.decodeSnapshot(
                 encodedNote: pane["@holy_note_v1"], noteUpdatedAt: pane["@holy_note_updated_at_v1"],
                 todayPin: pane["@holy_today_pin_v1"], todayPinUpdatedAt: pane["@holy_today_pin_updated_at_v1"],

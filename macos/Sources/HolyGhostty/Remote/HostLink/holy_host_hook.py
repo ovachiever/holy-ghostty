@@ -21,7 +21,7 @@ import sys
 import time
 
 HOOK_RUNTIMES = {"claude": "claude", "codex": "codex", "gemini": "agy", "opencode": "opencode",
-                 "shoggoth": "holy-shoggoth"}
+                 "shoggoth": "holy-shoggoth", "droid": "droid", "cursor": "cursor-agent", "amp": "amp"}
 HOOK_OWNER = "@holy_hook_owner_v1"
 HOOK_METADATA = "@holy_harness_metadata_v1"
 HOOK_FACTS = ("pid", "start_time", "pane_pid", "pane_tty", "@holy_runtime",
@@ -112,6 +112,7 @@ def hook_processes(command=None, pid=None, previous_owner=""):
                     continue
                 rows[process_id] = {"pid": process_id, "parent": int(values[1]),
                                    "tty": values[2], "start": " ".join(values[3:8]),
+                                   "command": values[8],
                                    "name": os.path.basename(values[8]).lstrip("-").removesuffix(".exe")}
         if current not in rows:
             break
@@ -428,10 +429,12 @@ def hook_binding(source, conversation, environment, facts, rows, pid, reason="",
     # The admission interpreter is not the producer. Restore starts at the
     # already-recorded native PID, while hook admission starts at this helper.
     def matches(row):
-        return row["name"] in HOOK_RUNTIMES.values() or (source == "shoggoth" and hook_shoggoth_process(row["name"]))
+        return row["name"] in (*HOOK_RUNTIMES.values(), "agent") or (source == "shoggoth" and hook_shoggoth_process(row["name"]))
     position = next((i for i, row in enumerate(chain) if (native or source != "shoggoth" or i > 0) and matches(row)), None)
     if position is None or not (hook_shoggoth_process(chain[position]["name"]) if source == "shoggoth"
-                               else chain[position]["name"] == runtime):
+                               else chain[position]["name"] == runtime or (source == "cursor"
+                                   and chain[position]["name"] == "agent"
+                                   and "/.local/share/cursor-agent/" in chain[position].get("command", ""))):
         raise HookRefused("native runtime ancestry does not match the event source")
     provider = chain[position]
     if "/dev/" + provider["tty"] != tty:
@@ -482,7 +485,7 @@ def hook_quote(value):
 
 
 def hook_model(value):
-    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9 ._+/@:()~-]{1,128}", value) is not None
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9 ._+/@:()~\[\]=,-]{1,128}", value) is not None
 
 
 def hook_decode_metadata(wire):
@@ -503,16 +506,24 @@ def hook_native_metadata(payload, source=None):
     """A deliberately small allowlist. Text, tool arguments and paths to
     transcripts never leave the input parser, and no transcript is opened.
     """
-    if not isinstance(payload, dict) or not hook_identifier(payload.get("session_id")):
+    if not isinstance(payload, dict):
+        raise HookRefused("native conversation identity is missing or malformed")
+    conversation = payload.get("session_id")
+    if source == "cursor":
+        conversation = payload.get("conversation_id") or conversation or os.environ.get("CURSOR_SESSION_ID")
+    if not hook_identifier(conversation):
         raise HookRefused("native conversation identity is missing or malformed")
     if payload.get("hook_event_name") == "SubagentStop" or any(payload.get(key) for key in ("agent_id", "parent_session_id", "subagent")):
         raise HookRefused("subagent metadata cannot bind the root pane")
-    metadata = {"conversation": payload["session_id"]}
+    metadata = {"conversation": conversation}
     for field in ("hook_event_name", "turn_id", "tool_use_id", "status"):
         if field in payload:
             if not hook_identifier(payload[field], 128):
                 raise HookRefused("native event metadata is malformed")
             metadata[field] = payload[field]
+    if source == "cursor" and "hook_event_name" in metadata:
+        metadata["hook_event_name"] = {"sessionStart": "SessionStart", "beforeSubmitPrompt": "UserPromptSubmit"}.get(
+            metadata["hook_event_name"], metadata["hook_event_name"])
     workspace = payload.get("workspace")
     cwd = payload.get("cwd", workspace.get("current_dir") if isinstance(workspace, dict) else None)
     if cwd is not None:
@@ -522,7 +533,7 @@ def hook_native_metadata(payload, source=None):
     # Tool callbacks carry the model used by that tool's turn. A slow old
     # tool is not authority to replace a newer CLI selection. Session/prompt
     # metadata and Claude's status-line callback are the selection evidence.
-    if "model" in payload and payload.get("hook_event_name") in (None, "SessionStart", "UserPromptSubmit"):
+    if "model" in payload and payload.get("hook_event_name") in (None, "SessionStart", "UserPromptSubmit", "sessionStart", "beforeSubmitPrompt"):
         value = payload["model"]
         if isinstance(value, dict):
             value = value.get("id") or value.get("display_name")

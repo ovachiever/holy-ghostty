@@ -66,8 +66,8 @@ enum HolyCoordWakeReadinessPolicy {
     static let runtimeIdleReasonSource = "code.claude.com/docs/en/hooks#notification idle_prompt ≈60 s"
 
     /// Runtimes with a documented inbox channel Holy can deliver through.
-    static let inboxRuntimes: Set<HolySessionRuntime> = [.claude]
-    static let reloadRuntimes: Set<HolySessionRuntime> = [.antigravity, .codex, .opencode]
+    static let inboxRuntimes = Set(HolyRuntimeRegistry.all.filter { $0.wakeChannel == .inbox }.map(\.runtime))
+    static let reloadRuntimes = Set(HolyRuntimeRegistry.all.filter { $0.wakeChannel == .reload }.map(\.runtime))
     static let reloadIdleInterval: TimeInterval = 5
 
     static func evaluate(

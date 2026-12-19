@@ -1,6 +1,9 @@
 import Foundation
 
 enum HolySessionBudgetParser {
+    // CLI counters abbreviate decimal thousands/millions. A boundary prevents
+    // malformed values (1,2 or 1.2.3) from being accepted as smaller integers.
+    private static let tokenCount = #"(?<![0-9.,A-Za-z+-])((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?[kKmM]?)(?![0-9.,A-Za-z])"#
     static func updatedTelemetry(
         from preview: String,
         current: HolySessionBudgetTelemetry
@@ -23,8 +26,8 @@ enum HolySessionBudgetParser {
                 parsedInputTokens = firstIntMatch(
                     in: line,
                     patterns: [
-                        #"(?:input|prompt)\s+tokens?\D+([0-9][0-9,]*)"#,
-                        #"([0-9][0-9,]*)\s+(?:input|prompt)\s+tokens?"#,
+                        #"\b(?:input|prompt)\s+tokens?[ \t:=]+"# + tokenCount,
+                        tokenCount + #"\s+(?:input|prompt)\s+tokens?\b"#,
                     ]
                 )
             }
@@ -33,8 +36,8 @@ enum HolySessionBudgetParser {
                 parsedOutputTokens = firstIntMatch(
                     in: line,
                     patterns: [
-                        #"(?:output|completion)\s+tokens?\D+([0-9][0-9,]*)"#,
-                        #"([0-9][0-9,]*)\s+(?:output|completion)\s+tokens?"#,
+                        #"\b(?:output|completion)\s+tokens?[ \t:=]+"# + tokenCount,
+                        tokenCount + #"\s+(?:output|completion)\s+tokens?\b"#,
                     ]
                 )
             }
@@ -43,9 +46,9 @@ enum HolySessionBudgetParser {
                 parsedTotalTokens = firstIntMatch(
                     in: line,
                     patterns: [
-                        #"total\s+tokens?\D+([0-9][0-9,]*)"#,
-                        #"([0-9][0-9,]*)\s+total\s+tokens?"#,
-                        #"tokens?\D+([0-9][0-9,]*)"#,
+                        #"\btotal\s+tokens?[ \t:=]+"# + tokenCount,
+                        tokenCount + #"\s+total\s+tokens?\b"#,
+                        #"(?:^|[·|])\s*tokens?[ \t:=]+"# + tokenCount,
                     ]
                 )
             }
@@ -69,6 +72,9 @@ enum HolySessionBudgetParser {
         guard parsedInputTokens != nil || parsedOutputTokens != nil || parsedTotalTokens != nil || parsedCostUSD != nil else {
             return nil
         }
+        let combined = (parsedInputTokens ?? current.inputTokens ?? 0)
+            .addingReportingOverflow(parsedOutputTokens ?? current.outputTokens ?? 0)
+        guard !combined.overflow else { return nil }
 
         var next = current
         next.inputTokens = parsedInputTokens ?? current.inputTokens
@@ -76,7 +82,7 @@ enum HolySessionBudgetParser {
         next.totalTokens = parsedTotalTokens
             ?? {
                 if parsedInputTokens != nil || parsedOutputTokens != nil {
-                    return (parsedInputTokens ?? 0) + (parsedOutputTokens ?? 0)
+                    return combined.partialValue
                 }
                 return current.totalTokens
             }()
@@ -94,7 +100,13 @@ enum HolySessionBudgetParser {
     private static func firstIntMatch(in text: String, patterns: [String]) -> Int? {
         for pattern in patterns {
             if let value = firstMatch(in: text, pattern: pattern) {
-                return Int(value.replacingOccurrences(of: ",", with: ""))
+                var number = value.replacingOccurrences(of: ",", with: "").lowercased()
+                let multiplier: Double
+                if number.hasSuffix("k") { multiplier = 1_000; number.removeLast() }
+                else if number.hasSuffix("m") { multiplier = 1_000_000; number.removeLast() }
+                else { return Int(number) }
+                guard let count = Double(number), count.isFinite else { return nil }
+                return Int(exactly: count * multiplier)
             }
         }
         return nil

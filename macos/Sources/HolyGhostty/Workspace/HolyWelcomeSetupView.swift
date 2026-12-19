@@ -147,10 +147,13 @@ enum HolySetupAccount: String, CaseIterable, Sendable {
     case codex
     case antigravity
     case opencode
+    case droid
+    case cursor
+    case amp
     case gh
 
     /// The agents Welcome & Setup signs in and reports on, in display order.
-    static let agents: [HolySetupAccount] = [.claude, .codex, .antigravity, .opencode]
+    static let agents: [HolySetupAccount] = [.claude, .codex, .antigravity, .droid, .cursor, .amp, .opencode]
 
     var title: String {
         switch self {
@@ -158,6 +161,9 @@ enum HolySetupAccount: String, CaseIterable, Sendable {
         case .codex: "Codex"
         case .antigravity: "Antigravity"
         case .opencode: "OpenCode"
+        case .droid: "Factory Droid"
+        case .cursor: "Cursor Agent"
+        case .amp: "Amp"
         case .gh: "GitHub CLI"
         }
     }
@@ -169,6 +175,9 @@ enum HolySetupAccount: String, CaseIterable, Sendable {
         case .codex: "codex login"
         case .antigravity: "agy"
         case .opencode: "opencode auth login"
+        case .droid: "droid"
+        case .cursor: "cursor-agent login"
+        case .amp: "amp login"
         case .gh: "gh auth login"
         }
     }
@@ -225,10 +234,20 @@ enum HolySetupCommand: Equatable, Sendable {
     }
 
     /// A plain shell, not tmux: it must work before tmux is installed.
-    func launchSpec(homeDirectory: String) -> HolySessionLaunchSpec {
+    func launchSpec(homeDirectory: String, host: HolyRemoteHostRecord? = nil, executablePath: String? = nil) -> HolySessionLaunchSpec {
         var spec = HolySessionLaunchSpec.interactiveShell(title: title)
-        spec.workingDirectory = homeDirectory
-        spec.initialInput = Self.typeable(commandLine) + (runsImmediately ? "\n" : "")
+        if let host = host?.normalized() {
+            spec.title = title + " · " + host.sshDestination
+            spec.transport = .init(kind: .ssh, hostLabel: host.displayTitle, sshDestination: host.sshDestination)
+        } else {
+            spec.workingDirectory = homeDirectory
+        }
+        var command = commandLine
+        if case .signIn = self, let executablePath {
+            let arguments = commandLine.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init)
+            command = HolyHostStateMirror.quote(executablePath) + (arguments.map { " " + $0 } ?? "")
+        }
+        spec.initialInput = Self.typeable(command) + (runsImmediately ? "\n" : "")
         return spec
     }
 
@@ -657,6 +676,19 @@ struct HolyWelcomeSetupView: View {
             case let .unverified(explanation):
                 Button("Sign In…") { open(.signIn(account)) }.help(explanation)
             }
+            if let row, ["droid", "cursor", "amp"].contains(account.rawValue),
+               row.integration.state != .healthy || row.helper.state != .healthy {
+                Button("Repair") {
+                    Task {
+                        do {
+                            try await HolyCLIReadinessService.shared.repair(runtime: account.rawValue, host: nil, remove: false)
+                            check()
+                        } catch {
+                            checkFailure = "Repair was refused. Check for a foreign adapter file or custom configuration."
+                        }
+                    }
+                }.disabled(checking)
+            }
         }
     }
 
@@ -794,7 +826,14 @@ struct HolyWelcomeSetupView: View {
     }
 
     private func open(_ command: HolySetupCommand) {
-        guard let session = store.openOrFocusSetupSession(for: command, board: board, archive: archive) else {
+        let executable: String?
+        if case let .signIn(account) = command {
+            executable = readiness?.runtimes.first { $0.runtime == account.rawValue && !$0.executable.isEmpty }?.executable
+        } else {
+            executable = nil
+        }
+        guard let session = store.openOrFocusSetupSession(for: command, board: board, archive: archive,
+                                                        executablePath: executable) else {
             checkFailure = "Holy could not open a terminal pane for \(command.title)."
             return
         }

@@ -399,6 +399,13 @@ sys.exit(1)
             ("shell", "python3 report.py claude", "shell"),
             ("shell", "/host/bin/codex --model claude", "codex"),
             ("shell", "gemini", "shell"),
+            ("claude", "droid --model claude", "droid"),
+            ("codex", "amp --model openai/codex", "amp"),
+            ("shell", "exec '/host tools/cursor-agent' --resume abc", "cursor"),
+            ("shell", "/Users/fixture/.local/share/cursor-agent/versions/build/agent", "cursor"),
+            ("shell", "/usr/bin/agent --model anything", "shell"),
+            ("shell", "agent", "shell"),
+            ("shell", "echo droid cursor-agent amp", "shell"),
         ]:
             program = functions + '\ninferred_runtime "$@"\n'
             result = subprocess.run(

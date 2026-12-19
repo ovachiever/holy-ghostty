@@ -181,6 +181,9 @@ enum HolyTmuxCommandBuilder {
             if let workingDirectory = launchSpec.workingDirectory?.holyTrimmed.nilIfEmpty {
                 createArguments += ["-c", workingDirectory]
             }
+            for key in HolyRuntimeRegistry.sessionIdentityEnvironmentKeys {
+                createArguments += ["-e", "\(key)="]
+            }
             createArguments.append(bootstrapCommand)
 
             let hasSessionArguments = tmuxPrefix + ["has-session", "-t", sessionTarget]
@@ -275,6 +278,7 @@ enum HolyTmuxCommandBuilder {
         // starting the provider, so its SessionStart hook cannot miss ownership.
         let databasePath = launchSpec.transport.isRemote ? "" : HolyDatabasePaths.databaseURL.path
         var preamble = [
+            "unset " + HolyRuntimeRegistry.sessionIdentityEnvironmentKeys.joined(separator: " "),
             "tmux set-option -pq -t \"$TMUX_PANE\" @holy_agent_state_owner_v1 holy || exit 1",
             "tmux set-option -pq -t \"$TMUX_PANE\" @holy_runtime \(posixQuote(launchSpec.runtime.rawValue)) || exit 1",
         ]
@@ -305,7 +309,7 @@ enum HolyTmuxCommandBuilder {
 
     private static func sanitizedEnvironment(_ environment: [String: String]) -> [String: String] {
         var sanitized = environment
-        for key in inheritedDirenvStateKeys {
+        for key in inheritedDirenvStateKeys + HolyRuntimeRegistry.sessionIdentityEnvironmentKeys {
             sanitized[key] = ""
         }
         return sanitized

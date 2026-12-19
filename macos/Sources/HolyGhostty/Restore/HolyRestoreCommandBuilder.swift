@@ -62,28 +62,9 @@ enum HolyRestoreCommandBuilder {
         providerSessionID: String,
         executablePath: String? = nil
     ) -> [String]? {
-        guard isSafeProviderSessionID(providerSessionID) else { return nil }
-
-        switch runtime {
-        case .shell:
-            return nil
-        case .claude:
-            return [executablePath ?? "claude", "--resume", providerSessionID]
-        case .codex:
-            return [executablePath ?? "codex"] + codexUnattendedLaunchOverrides + ["resume", providerSessionID]
-        case .antigravity:
-            guard UUID(uuidString: providerSessionID) != nil else { return nil }
-            return [executablePath ?? "agy", "--conversation", providerSessionID]
-        case .shoggoth:
-            return [executablePath ?? "holy-shoggoth", "--session", providerSessionID]
-        case .opencode:
-            // "Run with a private server instead of the background service"
-            // (2.5.1 `--help`). Bare `--session` attaches to the shared
-            // `opencode service`, which holds neither this pane's TMUX_PANE
-            // nor its process: the Codex daemon hazard described above, and
-            // native recovery could never be confirmed for the pane.
-            return [executablePath ?? "opencode", "--standalone", "--session", providerSessionID]
-        }
+        HolyRuntimeRegistry.spec(for: runtime).resumeArguments(
+            providerSessionID: providerSessionID, executablePath: executablePath
+        )
     }
 
     /// Renders an argv into shell source for the tmux bootstrap, quoting each

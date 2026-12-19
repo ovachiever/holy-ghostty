@@ -4,6 +4,12 @@ import errno
 import socket
 
 
+# Session identities are pane-local; provider API keys remain inherited.
+CREATION_SESSION_IDENTITY_KEYS = (
+    "DROID_SESSION_ID", "FACTORY_SESSION_ID", "CURSOR_SESSION_ID", "AMP_THREAD_ID", "AMP_CURRENT_THREAD_ID",
+)
+
+
 def creation_environment(environment):
     if not isinstance(environment, dict) or any(not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
             or not isinstance(item, str) or "\x00" in item or key in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR", "HOLY_VIEWER_ID", "HOLY_HOST_STATE_DATABASE")
@@ -29,7 +35,7 @@ def creation_payload(raw):
             uuid.UUID(value["restore_attempt"])
         except (ValueError, TypeError, AttributeError):
             raise LinkError("invalid_recovery_attempt", "admission")
-    if value["runtime"] not in ("shell", "claude", "codex", "opencode", "antigravity", "shoggoth") or \
+    if value["runtime"] not in ("shell", "claude", "codex", "opencode", "antigravity", "shoggoth", "droid", "cursor", "amp") or \
             not value["journal_timeout_ms"].isdecimal() or not 0 < int(value["journal_timeout_ms"]) <= (1 << 31) - 1:
         raise LinkError("invalid_creation_payload", "admission")
     if value["directory"] and not os.path.isabs(value["directory"]):
@@ -64,7 +70,7 @@ def creation_script(operation, payload, operation_id, digest):
     """Runs inside the hosted pane. Transient cleanup cannot own this group."""
     args = operation.request["args"]
     tmux = shlex.quote(operation.collector.tmux)
-    lines = ["set -e", tmux + ' set-option -pq -t "$TMUX_PANE" @holy_agent_state_owner_v1 holy']
+    lines = ["set -e", "unset " + " ".join(CREATION_SESSION_IDENTITY_KEYS), tmux + ' set-option -pq -t "$TMUX_PANE" @holy_agent_state_owner_v1 holy']
     if payload.get("restore_attempt"):
         lines.append(tmux + ' set-option -pq -t "$TMUX_PANE" @holy_restore_attempt_v1 ' + shlex.quote(payload["restore_attempt"]))
     if args["socket"] == "holy":
@@ -247,7 +253,7 @@ def creation_dispatch(operation, prefix, payload, operation_id, digest, director
     environment = dict(payload["environment"])
     environment.update(HOLY_CREATE_OPERATION_ID=operation_id, HOLY_CREATE_DIGEST=digest,
                        HOLY_CREATE_ID=args["creation_id"], HOLY_SESSION_RECORD_ID=args["holy_session_id"])
-    for key in ("DIRENV_DIR", "DIRENV_DIFF", "DIRENV_FILE", "DIRENV_LAYOUT", "DIRENV_WATCHES"):
+    for key in CREATION_SESSION_IDENTITY_KEYS + ("DIRENV_DIR", "DIRENV_DIFF", "DIRENV_FILE", "DIRENV_LAYOUT", "DIRENV_WATCHES"):
         environment[key] = ""
     for key, value in sorted(environment.items()):
         argv += ["-e", key + "=" + value]

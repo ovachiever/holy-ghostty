@@ -7,7 +7,7 @@ import Testing
 struct HolyRosterRuntimeVisibilityTests {
     @Test func rosterOrderCoversEverySessionRuntimeCaseWithoutDuplicates() {
         let order = HolySessionRuntime.rosterOrder
-        #expect(order == [.antigravity, .claude, .codex, .shoggoth, .opencode, .shell])
+        #expect(order == [.antigravity, .claude, .codex, .droid, .cursor, .amp, .shoggoth, .opencode, .shell])
         #expect(order.count == HolySessionRuntime.allCases.count)
         #expect(Set(order) == Set(HolySessionRuntime.allCases))
         let agentNames = order.filter { $0 != .shell }.map(\.displayName)
@@ -109,24 +109,27 @@ struct HolyRosterRuntimeVisibilityTests {
             makeDiscovered("agy-a", "antigravity"),
             makeDiscovered("opencode-1", "opencode"),
             makeDiscovered("claude-1", "claude"),
+            makeDiscovered("droid-1", "droid"),
+            makeDiscovered("cursor-1", "cursor"),
+            makeDiscovered("amp-1", "amp"),
         ]
 
         let groupedList = HolyHostsSessionList(discovered)
-        #expect(groupedList.count == 7)
-        #expect(groupedList.groups.map(\.runtime) == [.antigravity, .claude, .codex, .opencode, .shell, nil])
+        #expect(groupedList.count == 10)
+        #expect(groupedList.groups.map(\.runtime) == [.antigravity, .claude, .codex, .droid, .cursor, .amp, .opencode, .shell, nil])
         #expect(groupedList.sessions.map(\.sessionName) == [
-            "agy-a", "agy-b", "claude-1", "codex-1", "opencode-1", "shell-1", "unknown-1",
+            "agy-a", "agy-b", "claude-1", "codex-1", "droid-1", "cursor-1", "amp-1", "opencode-1", "shell-1", "unknown-1",
         ])
 
         let hosts = HolyHostsPresentation()
         hosts.setSessions(discovered, for: .local)
         let rows = hosts.rows(for: .local)
         #expect(HolyRemoteHostsSheet.runtimeTally(of: rows) ==
-            "Antigravity 2 · Claude 1 · Codex 1 · OpenCode 1 · Shell 1 · Unclassified 1")
+            "Antigravity 2 · Claude 1 · Codex 1 · Droid 1 · Cursor 1 · Amp 1 · OpenCode 1 · Shell 1 · Unclassified 1")
 
         hosts.sortRows(for: .local)
         #expect(hosts.rows(for: .local).map(\.session.sessionName) == [
-            "agy-a", "agy-b", "claude-1", "codex-1", "opencode-1", "shell-1", "unknown-1",
+            "agy-a", "agy-b", "claude-1", "codex-1", "droid-1", "cursor-1", "amp-1", "opencode-1", "shell-1", "unknown-1",
         ])
     }
 }

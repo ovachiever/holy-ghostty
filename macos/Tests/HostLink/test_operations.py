@@ -607,6 +607,49 @@ class OperationTests(unittest.TestCase):
                 os.environ.clear()
                 os.environ.update(previous)
 
+    def test_new_harness_discovery_and_preflight_use_owned_install_paths(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(prefix="holy-harness-paths-") as folder:
+            home = Path(folder)
+            targets = {"droid": ".factory/bin/droid", "amp": ".amp/bin/amp",
+                       "cursor-agent": ".local/share/cursor-agent/versions/2026.12.15/cursor-agent",
+                       "agent": ".local/share/cursor-agent/versions/2026.12.15/agent"}
+            for relative in targets.values():
+                tool = home / relative
+                tool.parent.mkdir(parents=True, exist_ok=True)
+                tool.write_text("#!/bin/sh\nexit 0\n")
+                tool.chmod(0o700)
+            with patch.dict(os.environ, {"HOME": folder, "PATH": "/usr/bin:/bin"}), patch.object(agent.shutil, "which", return_value=None):
+                for name, relative in targets.items():
+                    self.assertEqual(agent.Operation.executable(name), str(home / relative))
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder, PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"))
+            try:
+                for number, name in enumerate(targets, 1):
+                    result = operation_result(helper, number, "worker.preflight", {"executable": name})
+                    self.assertEqual(result["path"], str(home / targets[name]))
+                (home / targets["cursor-agent"]).unlink()
+                result = operation_result(helper, 5, "worker.preflight", {"executable": "cursor-agent"})
+                self.assertEqual(result["path"], str(home / targets["agent"]))
+            finally:
+                helper.close()
+
+    def test_generic_agent_on_path_is_not_cursor_evidence(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(prefix="holy-generic-agent-") as folder:
+            path = Path(folder) / "bin/agent"
+            path.parent.mkdir()
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o700)
+            with patch.dict(os.environ, {"HOME": folder, "PATH": str(path.parent)}):
+                self.assertEqual(agent.Operation.executable("agent"), "")
+                self.assertEqual(agent.Operation.executable("cursor-agent"), "")
+
+    def test_amp_notify_identity_uses_uuid_prefix_not_suffix(self):
+        thread = "T-019b1234-5678-7abc-9def-0123456789ab"
+        self.assertTrue(agent.notify_shares_identity("amp-019b123456787abc", thread))
+        self.assertTrue(agent.notify_shares_identity("session-019b12345678", thread.lower()))
+        self.assertFalse(agent.notify_shares_identity("session-0123456789ab", thread))
+
     def test_rejects_untyped_commands_and_option_injection(self):
         helper = AgentProcess()
         try:

@@ -948,6 +948,8 @@ class CoordWakeOperationTests(unittest.TestCase):
         # its manna pins, its coord identity. None of it may reach the consumer's coord call.
         leaked = {"TMUX_PANE": "%185", "TMUX": "/tmp/tmux-501/default,1,0", "CLAUDE_SESSION_ID": "leaked-session",
                   "CLAUDE_CODE_SESSION_ID": "leaked-session", "CLAUDE_THREAD_ID": "leaked-thread", "CLAUDE_AGENT_ID": "leaked-agent",
+                  "DROID_SESSION_ID": "leaked-droid", "FACTORY_SESSION_ID": "leaked-factory", "CURSOR_SESSION_ID": "leaked-cursor",
+                  "AMP_THREAD_ID": "leaked-amp", "AMP_CURRENT_THREAD_ID": "leaked-current-amp",
                   "CLAUDECODE": "1", "CODEX_THREAD_ID": "leaked-codex", "OPENCODE_SESSION_ID": "leaked-opencode", "OPENCODE": "1", "OPENCODE_CLIENT": "leaked", "MANNA_SESSION_ID": "claude-leaked", "MANNA_SESSION_TOKEN": "secret",
                   "MANNA_OPERATOR": "1", "AGENT_DO_COORD_SESSION": "leaked-session", "AGENT_DO_COORD_PID": "1", "AGENT_DO_COORD_PID_START": "never",
                   "AGENT_DO_COORD_RUNTIME": "claude", "AGENT_DO_COORD_MODEL": "leaked-model", "AGENT_DO_COORD_WAKE_RUNTIMES": "leaked"}

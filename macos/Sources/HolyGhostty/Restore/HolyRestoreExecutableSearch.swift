@@ -50,6 +50,12 @@ enum HolyRestoreExecutableDiscovery: Equatable, Sendable {
 /// splitting, and nvm version ordering, all free of the filesystem so the
 /// layering law can be tested exactly.
 enum HolyRestoreExecutableSearch {
+    /// A generic `agent` on PATH is not enough to identify Cursor. Its resolved
+    /// installer path must belong to Cursor before Restore may pin the alias.
+    static func isCursorAlias(resolvedPath: String, home: String) -> Bool {
+        resolvedPath.hasPrefix("\(home)/.local/share/cursor-agent/")
+            && ["agent", "cursor-agent"].contains((resolvedPath as NSString).lastPathComponent)
+    }
     /// Names come from `HolySessionRuntime` raw values, but this string lands
     /// inside a login-shell command line, so stay defensive.
     static func isSafeExecutableName(_ name: String) -> Bool {
@@ -86,7 +92,8 @@ enum HolyRestoreExecutableSearch {
     static func wellKnownCandidates(
         name: String,
         home: String,
-        nvmVersionDirectoryNames: [String]
+        nvmVersionDirectoryNames: [String],
+        cursorVersionDirectoryNames: [String] = []
     ) -> [String] {
         var candidates = nvmVersionDirectoriesNewestFirst(nvmVersionDirectoryNames).map {
             "\(home)/.nvm/versions/node/\($0)/bin/\(name)"  // nvm, newest version first
@@ -102,6 +109,18 @@ enum HolyRestoreExecutableSearch {
             "\(home)/.npm-global/bin/\(name)",  // npm custom prefix
             "\(home)/.npm/bin/\(name)",         // npm user prefix
         ]
+        if let spec = HolyRuntimeRegistry.all.first(where: { $0.primaryExecutable == name }) {
+            candidates.insert(contentsOf: spec.extraSearchPaths.map { "\(home)/\($0)/\(name)" }, at: 0)
+        }
+        if name == "cursor-agent" {
+            let versions = cursorVersionDirectoryNames.filter {
+                $0.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*$"#, options: .regularExpression) != nil
+            }.sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+            candidates.insert(contentsOf: versions.flatMap {
+                ["\(home)/.local/share/cursor-agent/versions/\($0)/cursor-agent",
+                 "\(home)/.local/share/cursor-agent/versions/\($0)/agent"]
+            }, at: 0)
+        }
         if name == "holy-shoggoth" {
             if let resources = Bundle.main.resourceURL {
                 candidates.append(resources.appendingPathComponent("holy-shoggoth.py").path)
@@ -154,6 +173,21 @@ enum HolyHostToolchain {
             fi
           fi
         """# : ""
+        let cursorCandidates = name == "cursor-agent"
+            ? #""$HOME"/.local/share/cursor-agent/versions/*/cursor-agent(NnOn) "$HOME"/.local/share/cursor-agent/versions/*/agent(NnOn)"#
+            : ""
+        let cursorAlias = name == "cursor-agent" ? #"""
+          holy_tool_path=$(command -v agent 2>/dev/null)
+          if [[ "$holy_tool_path" == /* && -f "$holy_tool_path" && -x "$holy_tool_path" && "${holy_tool_path:A}" == "$HOME"/.local/share/cursor-agent/* ]]; then
+            printf '%s\n' "$holy_tool_path"
+            return 0
+          fi
+          holy_tool_path="$HOME/.local/bin/agent"
+          if [[ -f "$holy_tool_path" && -x "$holy_tool_path" && "${holy_tool_path:A}" == "$HOME"/.local/share/cursor-agent/* ]]; then
+            printf '%s\n' "$holy_tool_path"
+            return 0
+          fi
+        """# : ""
         return """
         holy_resolve_tool() {
           local holy_tool_path holy_tool_dir
@@ -163,7 +197,8 @@ enum HolyHostToolchain {
             return 0
           fi
         \(breadcrumb)
-          for holy_tool_path in "$HOME"/.nvm/versions/node/v*/bin/\(name)(NnOn) \(candidates); do
+        \(cursorAlias)
+          for holy_tool_path in "$HOME"/.nvm/versions/node/v*/bin/\(name)(NnOn) \(cursorCandidates) \(candidates); do
             if [[ -f "$holy_tool_path" && -x "$holy_tool_path" ]]; then
               printf '%s\\n' "$holy_tool_path"
               return 0

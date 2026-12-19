@@ -9,7 +9,7 @@ import Testing
 struct HolyRestoreCommandBuilderTests {
     private let claudeID = "ae3d63af-e0b6-40b2-8dfa-cbc64d2e456c"
 
-    @Test(arguments: [HolySessionRuntime.claude, .codex, .opencode, .antigravity, .shoggoth])
+    @Test(arguments: [HolySessionRuntime.claude, .codex, .opencode, .antigravity, .shoggoth, .droid, .cursor, .amp])
     func siblingKeepsExecutionContextWithoutInheritingArchiveIdentity(runtime: HolySessionRuntime) throws {
         var primary = HolySessionLaunchSpec.interactiveTmuxShell(title: "Human title")
         primary.runtime = runtime
@@ -43,6 +43,32 @@ struct HolyRestoreCommandBuilderTests {
                 == ["holy-shoggoth", "--session", claudeID])
         #expect(HolyRestoreCommandBuilder.resumeArguments(runtime: .shoggoth, providerSessionID: claudeID,
             executablePath: "/app/holy-shoggoth.py") == ["/app/holy-shoggoth.py", "--session", claudeID])
+    }
+
+
+    @Test func newRuntimesKeepExactNativeIDsAndQuotedExecutables() throws {
+        let id = "T-11111111-1111-4111-8111-111111111111"
+        for (runtime, executable, prefix) in [
+            (HolySessionRuntime.droid, "droid", ["--resume"]),
+            (.cursor, "cursor-agent", ["--resume"]),
+            (.amp, "amp", ["--no-ide", "threads", "continue"]),
+        ] {
+            #expect(HolyRestoreCommandBuilder.resumeArguments(runtime: runtime, providerSessionID: id) == [executable] + prefix + [id])
+            let path = "/fixture/Tools with 'quotes'/" + executable
+            let rendered = try #require(HolyRestoreCommandBuilder.renderedResumeCommand(
+                runtime: runtime, providerSessionID: id, executablePath: path))
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", "printf '%s\\n' \(rendered)"]
+            let stdout = Pipe()
+            process.standardOutput = stdout
+            try process.run()
+            process.waitUntilExit()
+            let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            #expect(output == ([path] + prefix + [id]).joined(separator: "\n") + "\n")
+            #expect(process.terminationStatus == 0)
+            #expect(HolyRestoreCommandBuilder.resumeArguments(runtime: runtime, providerSessionID: "bad;id") == nil)
+        }
     }
 
     // MARK: - Per-runtime argument arrays

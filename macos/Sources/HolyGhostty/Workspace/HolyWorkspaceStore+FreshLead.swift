@@ -467,7 +467,7 @@ extension HolyWorkspaceStore {
 
     /// Whether the header offers Fresh Lead for this row.
     func canOfferFreshLead(_ session: HolySession) -> Bool {
-        (HolyMannaWorkerProfile.runtimes.contains(session.displayRuntime) || session.isLeadSession)
+        (HolyFreshLeadLaunchPlan.sourceRuntimes.contains(session.displayRuntime) || session.isLeadSession)
             && session.record.launchSpec.tmux != nil
     }
 

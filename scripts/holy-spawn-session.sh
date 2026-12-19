@@ -9,7 +9,7 @@ Usage:
 
 Options:
   --title TEXT               Operator-facing session title
-  --runtime NAME             shell|claude|codex|opencode
+  --runtime NAME             shell|claude|codex|antigravity|droid|cursor|amp|shoggoth|opencode
   --transport NAME           local|ssh
   --host DEST                SSH destination, e.g. studio or user@studio
   --tmux-session NAME        Tmux session name

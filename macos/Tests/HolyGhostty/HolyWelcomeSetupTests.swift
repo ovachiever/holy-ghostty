@@ -306,7 +306,10 @@ struct HolySetupCommandTests {
         #expect(HolySetupAccount.codex.loginCommand == "codex login")
         #expect(HolySetupAccount.antigravity.loginCommand == "agy")
         #expect(HolySetupAccount.opencode.loginCommand == "opencode auth login")
-        #expect(HolySetupAccount.agents == [.claude, .codex, .antigravity, .opencode])
+        #expect(HolySetupAccount.droid.loginCommand == "droid")
+        #expect(HolySetupAccount.cursor.loginCommand == "cursor-agent login")
+        #expect(HolySetupAccount.amp.loginCommand == "amp login")
+        #expect(HolySetupAccount.agents == [.claude, .codex, .antigravity, .droid, .cursor, .amp, .opencode])
         #expect(HolySetupAccount.gh.loginCommand == "gh auth login")
     }
 
@@ -321,6 +324,20 @@ struct HolySetupCommandTests {
         #expect(spec.command == nil)
         #expect(!spec.transport.isRemote)
         #expect(spec.workingDirectory == home)
+    }
+
+    @Test func remoteSetupUsesTheSelectedSSHHost() {
+        let host = HolyRemoteHostRecord(label: "Remote fixture", sshDestination: "fixture-host")
+        let spec = HolySetupCommand.signIn(.cursor).launchSpec(homeDirectory: home, host: host)
+        #expect(spec.transport.isRemote)
+        #expect(spec.transport.sshDestination == "fixture-host")
+        #expect(spec.workingDirectory == nil)
+        #expect(spec.initialInput == "cursor-agent login\n")
+        #expect(spec.title.contains("fixture-host"))
+        let executable = "/remote/a 'quoted' home/.local/share/cursor-agent/agent"
+        let discovered = HolySetupCommand.signIn(.cursor).launchSpec(homeDirectory: home, host: host, executablePath: executable)
+        #expect(discovered.initialInput == HolyHostStateMirror.quote(executable) + " login\n")
+        #expect(discovered.transport == spec.transport)
     }
 
     @Test(arguments: HolySetupTool.allCases)
@@ -352,8 +369,9 @@ struct HolySetupCommandTests {
 // MARK: - Readiness rows
 
 struct HolyWelcomeSetupReadinessTests {
-    private func snapshot(binary: String = "executable_current", auth: String) throws -> HolyCLIReadinessSnapshot {
-        let rows = ["claude", "codex", "antigravity", "shoggoth", "opencode"].map { runtime -> [String: Any] in
+    private func snapshot(binary: String = "executable_current", auth: String,
+                          runtimes: [String] = ["claude", "codex", "antigravity", "shoggoth", "opencode"]) throws -> HolyCLIReadinessSnapshot {
+        let rows = runtimes.map { runtime -> [String: Any] in
             let fact = { (code: String) -> [String: String] in ["state": "healthy", "code": code] }
             return ["runtime": runtime, "executable": "/owned/fixture/\(runtime)", "version": "1.0.0",
                     "expectedVersion": "1.0.0", "helperGeneration": 11, "binary": fact(binary),
@@ -363,6 +381,16 @@ struct HolyWelcomeSetupReadinessTests {
         }
         let payload: [String: Any] = ["protocolVersion": 1, "directory": "/owned/fixture", "runtimes": rows]
         return try HolyCLIReadinessSnapshot.decode(JSONSerialization.data(withJSONObject: payload))
+    }
+
+    @Test func readinessAllowsOlderAndNewerKnownCapabilitySets() throws {
+        for runtimes in [["claude"], ["claude", "codex", "antigravity"],
+                         ["claude", "codex", "antigravity", "shoggoth", "opencode", "droid", "cursor", "amp"]] {
+            #expect(try snapshot(auth: "auth_present", runtimes: runtimes).runtimes.map(\.runtime) == runtimes)
+        }
+        for runtimes in [[String](), ["cursor", "cursor"], ["unrecognized"], Array(repeating: "amp", count: 17)] {
+            #expect(throws: (any Error).self) { try snapshot(auth: "auth_present", runtimes: runtimes) }
+        }
     }
 
     @Test func statusFollowsTheReadinessService() throws {

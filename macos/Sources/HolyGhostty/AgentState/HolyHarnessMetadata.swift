@@ -35,7 +35,7 @@ struct HolyHarnessMetadata: Equatable, Sendable {
         guard !wire.isEmpty, wire.utf8.count <= 12_288,
               let data = Data(base64Encoded: wire),
               let object = try? JSONDecoder().decode(Wire.self, from: data),
-              object.version == 1, ["claude", "codex", "gemini", "shoggoth"].contains(object.source),
+              object.version == 1, ["claude", "codex", "gemini", "shoggoth", "opencode", "droid", "cursor", "amp"].contains(object.source),
               object.owner == pane["@holy_hook_owner_v1"], object.observed_ms > 0 else { return nil }
         let source = object.source, conversation = object.conversation, owner = object.owner
         let observed = object.observed_ms
@@ -56,7 +56,7 @@ struct HolyHarnessMetadata: Equatable, Sendable {
         let currentModel = object.model
         if let currentModel {
             guard !currentModel.isEmpty, currentModel.utf8.count <= 128,
-                  currentModel.range(of: #"\A[A-Za-z0-9 ._+/@:()-]+\z"#, options: .regularExpression) != nil else { return nil }
+                  currentModel.range(of: #"\A[A-Za-z0-9 ._+/@:()~\[\]=,-]+\z"#, options: .regularExpression) != nil else { return nil }
         }
         let modelObserved = object.model_observed_ms
         if currentModel != nil {

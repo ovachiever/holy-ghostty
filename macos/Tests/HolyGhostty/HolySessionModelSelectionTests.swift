@@ -3,6 +3,26 @@ import Testing
 @testable import Ghostty
 
 struct HolySessionModelSelectionTests {
+    @Test func nativeModelsNormalizeProviderAndParameterizedEffort() {
+        let cursor = HolySessionModelSelectionParser.nativeSelection(runtime: .cursor,
+            model: "claude-opus-4-8[context=1m,effort=high,fast=false]", effort: nil)
+        #expect(cursor?.shorthand == "Opus 4.8 · high")
+        #expect(cursor?.source == .nativeHook)
+        #expect(HolySessionModelSelectionParser.nativeSelection(runtime: .cursor,
+            model: "gpt-6-astra[effort=high]", effort: "medium")?.qualifier == "medium")
+        let amp = HolySessionModelSelectionParser.nativeSelection(runtime: .amp,
+            model: "openai/gpt-6-astra", effort: "high")
+        #expect(amp?.provider == "openai")
+        #expect(amp?.shorthand == "GPT-6 Astra · high")
+        #expect(HolySessionModelSelectionParser.nativeSelection(runtime: .droid,
+            model: "custom:factory-model", effort: "high")?.shorthand == "custom:factory-model · high")
+        for model in ["gpt-6-astra[effort=high,effort=low]", "gpt-6-astra[effort=]", "gpt-6-astra[effort=invalid]", "gpt-6-astra[effort=high"] {
+            #expect(HolySessionModelSelectionParser.nativeSelection(runtime: .cursor, model: model, effort: nil) == nil)
+        }
+        for runtime in [HolySessionRuntime.droid, .cursor, .amp] {
+            #expect(HolySessionModelSelectionParser.selection(from: "--model gpt-6-astra --effort high", expectedRuntime: runtime) == nil)
+        }
+    }
     @Test func failedTmuxDeliveryRetriesThenDeduplicatesSuccess() throws {
         var state = HolyTmuxModelLabelDeliveryState()
         let start = Date(timeIntervalSince1970: 1_000)

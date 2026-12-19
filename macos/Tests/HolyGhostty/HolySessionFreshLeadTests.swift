@@ -192,10 +192,12 @@ struct HolySessionFreshLeadTests {
         // Round 1 is one quoted startup argument.
         #expect(command.hasSuffix("'" + round1.replacingOccurrences(of: "'", with: "'\\''") + "'"))
 
-        // Codex and Antigravity rows also launch pinned Antigravity gemini-4-carbon medium Leads.
-        for sourceRuntime in [HolySessionRuntime.codex, .antigravity] {
+        // Every admitted source retains the pinned destination, not its old model or conversation.
+        for sourceRuntime in HolyFreshLeadLaunchPlan.sourceRuntimes {
             var sourceSpec = HolySessionLaunchSpec.interactiveTmuxShell(title: "repo")
             sourceSpec.runtime = sourceRuntime
+            sourceSpec.command = "old-runtime --model old-model --effort high"
+            sourceSpec.providerSessionID = "old-conversation"
             let pinnedPlan = try HolyFreshLeadLaunchPlan.make(
                 runtime: sourceRuntime, launchSpec: sourceSpec, selection: nil, workingDirectory: "/tmp/repo"
             )
@@ -208,6 +210,7 @@ struct HolySessionFreshLeadTests {
     }
 
     @Test func antigravityModelParserAndBoundaryRefusalsStayIntact() {
+        #expect(HolyFreshLeadLaunchPlan.sourceRuntimes == [.claude, .codex, .antigravity, .opencode, .droid, .cursor, .amp])
         #expect(HolyFreshLeadLaunchPlan.parseAntigravityModelAndEffort("gemini-4-carbon-medium").model == "gemini-4-carbon")
         #expect(HolyFreshLeadLaunchPlan.parseAntigravityModelAndEffort("gemini-4-carbon-medium").effort == "medium")
         #expect(HolyFreshLeadLaunchPlan.parseAntigravityModelAndEffort("Gemini 4 Carbon").model == "gemini-4-carbon")
@@ -538,6 +541,21 @@ struct HolySessionFreshLeadTests {
     }
 
     // MARK: - Non-destructive launch, focus, and Lead note
+
+    @MainActor
+    @Test func freshLeadIsOfferedForEveryNewRuntimeWithoutBoardStaffingMembership() throws {
+        let fixture = try FreshLeadFixture()
+        defer { fixture.close() }
+        for runtime in [HolySessionRuntime.droid, .cursor, .amp] {
+            var spec = HolySessionLaunchSpec.localTmuxClientShell(title: runtime.displayName, workingDirectory: "/repo")
+            spec.runtime = runtime
+            spec.command = "/bin/sleep 60"
+            spec.tmux?.createIfMissing = false
+            let session = try #require(fixture.store.createSession(with: spec))
+            #expect(session.displayRuntime == runtime)
+            #expect(fixture.store.canOfferFreshLead(session))
+        }
+    }
 
     @MainActor
     @Test func freshLeadKeepsOutgoingSessionOpenFocusesNewLeadAndSetsLeadNote() async throws {

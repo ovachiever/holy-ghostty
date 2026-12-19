@@ -338,6 +338,57 @@ class BoardArchiveTests(unittest.TestCase):
             finally:
                 helper.close()
 
+    def test_amp_archive_search_transcript_and_resume_survive_host_link(self):
+        with tempfile.TemporaryDirectory(prefix="holy-amp-archive-") as folder:
+            database = Path(folder) / "Library/Application Support/org.holyghostty.app/HolyGhostty/holy-archive.sqlite3"
+            database.parent.mkdir(parents=True)
+            session_id = "T-87b13f67-37e1-4f6c-a332-aabdc68806b3"
+            content = ("chosen moon garden\n\nReality Frame: oracle · Backend: studio-base · Model: base-model"
+                       "\n\nLoom branches — selected 2 of 2"
+                       "\n\nAlternate Loom branch 1 (unchosen):\nobsidian dragon")
+            values = dict(id=session_id, harness="amp", raw_path="/home/operator/.local/share/amp/threads/" + session_id + ".json",
+                          project_path="/workspace", project_name="workspace", title="seed question",
+                          first_prompt_preview="seed question", last_prompt_preview="seed question", last_response_preview="chosen moon garden",
+                          timestamp=1700000000, timestamp_end=1700000001, is_child=0, child_type=None, parent_id=None, model="base-model",
+                          tool_calls_json="[]", tokens_used=None, summary=None, content_hash="fixture",
+                          extra_json=json.dumps(dict(agent_mode="smart")),
+                          resume_command="amp --no-ide threads continue " + session_id, message_count=1, turn_count=1,
+                          file_mtime=1700000001, indexed_at=1700000001, auto_tags_json="[]")
+            with sqlite3.connect(database) as connection:
+                connection.execute("PRAGMA user_version=1")
+                connection.execute("CREATE TABLE archive_sessions (" + ",".join(values) + ")")
+                connection.execute("INSERT INTO archive_sessions VALUES (" + ",".join("?" for _ in values) + ")", list(values.values()))
+                connection.execute("CREATE TABLE archive_messages(id TEXT,session_id TEXT,role TEXT,content TEXT,timestamp REAL,sequence INTEGER)")
+                connection.execute("INSERT INTO archive_messages VALUES (?,?,?,?,?,?)", ("turn", session_id, "assistant", content, None, 0))
+                connection.execute("CREATE VIRTUAL TABLE archive_messages_fts USING fts5(content)")
+                connection.execute("INSERT INTO archive_messages_fts(rowid,content) VALUES(1,?)", (content,))
+                connection.execute("CREATE VIRTUAL TABLE archive_sessions_fts USING fts5(title)")
+                connection.execute("INSERT INTO archive_sessions_fts(rowid,title) VALUES(1,'seed question')")
+            original = hashlib.sha256(database.read_bytes()).hexdigest()
+            helper = AgentProcess(environment=dict(os.environ, HOME=folder))
+            request = dict(operation="search", text="obsidian dragon", fts_query='"obsidian" AND "dragon"',
+                           filter=dict(harness="amp"), limit=10, offset=0, supported_schema_version=1,
+                           bundle_identifiers=["org.holyghostty.app"])
+            try:
+                for number, operation in enumerate(("search", "messages"), 1):
+                    query = dict(request, operation=operation, session_id=session_id)
+                    payload = {"request": base64.b64encode(json.dumps(query).encode()).decode()}
+                    result = operation_result(helper, number, "archive.query", payload)
+                    self.assertEqual(result["exit_code"], "0", result)
+                    page = json.loads(result["stdout"])
+                    self.assertEqual(page["total"], 1)
+                    if operation == "search":
+                        row = page["sessions"][0]
+                        self.assertEqual(row["harness"], "amp")
+                        self.assertEqual(row["resume_command"], "amp --no-ide threads continue " + session_id)
+                        self.assertEqual(row["project_path"], "/workspace")
+                        self.assertEqual(row["extra"]["agent_mode"], "smart")
+                    else:
+                        self.assertEqual(page["messages"][0]["content"], content)
+                self.assertEqual(hashlib.sha256(database.read_bytes()).hexdigest(), original)
+            finally:
+                helper.close()
+
     def test_archive_readonly_paging_schema_failure_and_large_page_bound(self):
         with tempfile.TemporaryDirectory(prefix="holy-p4-archive-") as folder:
             database = Path(folder) / "Library/Application Support/org.holyghostty.app/HolyGhostty/holy-archive.sqlite3"

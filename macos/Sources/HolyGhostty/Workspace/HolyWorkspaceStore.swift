@@ -2456,20 +2456,25 @@ final class HolyWorkspaceStore: ObservableObject {
     @discardableResult
     func openOrFocusSetupSession(
         for command: HolySetupCommand,
-        board: HolyMannaBoardModeStore,
-        archive: HolyArchiveModeStore,
+        board: HolyMannaBoardModeStore? = nil,
+        archive: HolyArchiveModeStore? = nil,
+        host: HolyRemoteHostRecord? = nil,
+        executablePath: String? = nil,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> HolySession? {
-        board.dismissWarPlan()
-        board.dismiss()
-        archive.dismiss()
+        if let host, host.normalized().sshDestination.isEmpty { return nil }
+        if let executablePath, !HolyMannaWorkerExecutableResolver.isAbsoluteExecutablePath(executablePath) { return nil }
+        board?.dismissWarPlan()
+        board?.dismiss()
+        archive?.dismiss()
+        let spec = command.launchSpec(homeDirectory: homeDirectory, host: host, executablePath: executablePath)
         if let existing = sessions.first(where: {
-            $0.title == command.title && !$0.surfaceView.processProvablyExited
+            $0.title == spec.title && $0.record.launchSpec.transport == spec.transport && !$0.surfaceView.processProvablyExited
         }) {
             revealAndFocusNewSession(existing)
             return existing
         }
-        guard let session = createSession(with: command.launchSpec(homeDirectory: homeDirectory), origin: .directLaunch) else {
+        guard let session = createSession(with: spec, origin: .directLaunch) else {
             return nil
         }
         revealAndFocusNewSession(session)

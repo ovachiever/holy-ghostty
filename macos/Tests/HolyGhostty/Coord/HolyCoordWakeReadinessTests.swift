@@ -6,6 +6,21 @@ import Testing
 /// coord's harness facts. There is no terminal text anywhere in its inputs, so
 /// a draft in the composer can neither be read nor disturbed.
 struct HolyCoordWakeReadinessTests {
+    @Test func unverifiedComposerRuntimesRemainUndeliverableEvenWhenPinnedIdle() {
+        for runtime in [HolySessionRuntime.droid, .cursor, .amp] {
+            #expect(HolyRuntimeRegistry.spec(for: runtime).wakeChannel == .none)
+            for id in [runtime.rawValue + "-fb3764c333084e1c", "session-fb3764c33308"] {
+                #expect(HolyHarnessSessionIdentity.matches("fb3764c3-3308-4e1c-ae86-b69bb5d41cc6", id))
+                #expect(evaluate(evidence(lifecycle: .idle, age: 120, runtime: runtime), harness(session: id))
+                    == .undeliverable(reason: "\(runtime.displayName) has no supported wake delivery channel"))
+            }
+            for recipient in [harness(pane: nil), harness(pid: nil), harness(start: nil), harness(session: "different-session"), harness(pane: "%99")] {
+                guard case .undeliverable = evaluate(evidence(lifecycle: .idle, runtime: runtime), recipient) else {
+                    Issue.record("unverified recipient must never become ready"); continue
+                }
+            }
+        }
+    }
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let hosts = ["Alpha-Mac-Studio.local", "Alpha-Mac-Studio"]
 

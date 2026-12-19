@@ -98,25 +98,17 @@ final class HolyCoordWakeHostTransport: HolyCoordWakeTransport, @unchecked Senda
     }
 
     func deliver(_ target: HolyCoordWakeDeliveryTarget) async -> HolyCoordWakeDeliveryResult {
+        guard HolyCoordWakeReadinessPolicy.inboxRuntimes.contains(target.runtime)
+            || HolyCoordWakeReadinessPolicy.reloadRuntimes.contains(target.runtime) else {
+            return .notSent(reason: "\(target.runtime.displayName) has no supported wake delivery channel")
+        }
         var deliveryFields = Self.deliveryFields(target)
         if HolyCoordWakeReadinessPolicy.reloadRuntimes.contains(target.runtime) {
             guard let directory = target.launchSpec.workingDirectory, directory.hasPrefix("/"),
                   !directory.contains("\0") else {
                 return .notSent(reason: "conversation reload requires an absolute working directory")
             }
-            let reloadSpec: HolySessionLaunchSpec? = switch target.runtime {
-            case .antigravity:
-                HolyFreshLeadFollowUp.antigravityReloadSpec(from: target.launchSpec,
-                    conversationID: target.expectedSession, prompt: target.instruction)
-            case .codex:
-                HolyFreshLeadFollowUp.codexReloadSpec(from: target.launchSpec,
-                    sessionID: target.expectedSession, prompt: target.instruction)
-            case .opencode:
-                HolyFreshLeadFollowUp.opencodeReloadSpec(from: target.launchSpec,
-                    sessionID: target.expectedSession, prompt: target.instruction)
-            case .claude, .shoggoth, .shell:
-                nil
-            }
+            let reloadSpec = Self.reloadSpec(for: target)
             guard var localEquivalent = reloadSpec else {
                 return .notSent(reason: "could not construct conversation reload command")
             }
@@ -166,6 +158,27 @@ final class HolyCoordWakeHostTransport: HolyCoordWakeTransport, @unchecked Senda
             return Self.interpret(values, delivering: true)
         } catch {
             return .unknown(evidence: "local delivery: \(error)")
+        }
+    }
+
+    /// Command composition does not admit delivery. The runtime registry stays
+    /// closed until the host can verify that runtime's empty composer.
+    static func reloadSpec(for target: HolyCoordWakeDeliveryTarget) -> HolySessionLaunchSpec? {
+        switch target.runtime {
+        case .antigravity:
+            HolyFreshLeadFollowUp.antigravityReloadSpec(from: target.launchSpec,
+                conversationID: target.expectedSession, prompt: target.instruction)
+        case .codex:
+            HolyFreshLeadFollowUp.codexReloadSpec(from: target.launchSpec,
+                sessionID: target.expectedSession, prompt: target.instruction)
+        case .opencode:
+            HolyFreshLeadFollowUp.opencodeReloadSpec(from: target.launchSpec,
+                sessionID: target.expectedSession, prompt: target.instruction)
+        case .droid, .cursor:
+            HolyFreshLeadFollowUp.cliReloadSpec(from: target.launchSpec, runtime: target.runtime,
+                sessionID: target.expectedSession, prompt: target.instruction)
+        case .claude, .shoggoth, .amp, .shell:
+            nil
         }
     }
 

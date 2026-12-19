@@ -21,6 +21,9 @@ enum HolyAgentStateSource {
     static let claude = "claude"
     static let codex = "codex"
     static let openCode = "opencode"
+    static let droid = "droid"
+    static let cursor = "cursor"
+    static let amp = "amp"
 }
 
 enum HolyAgentStateEnvelopeError: Error, Equatable, LocalizedError {
@@ -622,7 +625,8 @@ enum HolyHarnessSessionIdentity {
     }
 
     private static func sharedHexToken(for value: String) -> String? {
-        if let uuid = UUID(uuidString: value) {
+        let uuidValue = value.lowercased().hasPrefix("t-") ? String(value.dropFirst(2)) : value
+        if let uuid = UUID(uuidString: uuidValue) {
             return uuid.uuidString
                 .replacingOccurrences(of: "-", with: "")
                 .lowercased()

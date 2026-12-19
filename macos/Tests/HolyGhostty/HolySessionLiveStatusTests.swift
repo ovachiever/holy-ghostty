@@ -4,6 +4,31 @@ import Testing
 
 @MainActor
 struct HolySessionLiveStatusTests {
+    @Test func abbreviatedUsageKeepsInputOutputAndTotalDistinct() {
+        let usage = HolySessionBudgetParser.updatedTelemetry(
+            from: "Input tokens: 1.2k · Output tokens: 250 · Cost: $0.03", current: .empty)
+        #expect(usage?.inputTokens == 1_200)
+        #expect(usage?.outputTokens == 250)
+        #expect(usage?.totalTokens == 1_450)
+        #expect(usage?.estimatedCostUSD == 0.03)
+        #expect(HolySessionBudgetParser.updatedTelemetry(from: "Total tokens: 1.5M", current: .empty)?.totalTokens == 1_500_000)
+        #expect(HolySessionBudgetParser.updatedTelemetry(from: "tokens: 12,345", current: .empty)?.totalTokens == 12_345)
+        #expect(HolySessionBudgetParser.updatedTelemetry(from: "input tokens: \(Int.max) · output tokens: 1", current: .empty) == nil)
+        var previous = HolySessionBudgetTelemetry.empty
+        previous.inputTokens = 1_000
+        #expect(HolySessionBudgetParser.updatedTelemetry(from: "output tokens: 250", current: previous)?.totalTokens == 1_250)
+        for line in ["input tokens: -20", "input tokens: 1,2", "total tokens: 1.2.3", "total tokens: 99999999999999999999999999999999999M"] {
+            #expect(HolySessionBudgetParser.updatedTelemetry(from: line, current: .empty) == nil)
+        }
+    }
+    @Test func newRuntimeCommandsAreTelemetryButVersionChromeIsNot() {
+        for command in ["droid exec -m custom:factory-model --auto high", "cursor-agent --model 'gpt-6-astra[effort=high]' --mode plan", "cursor-agent --model claude-opus-5-5 --mode ask", "/home/operator/.factory/bin/droid exec -m claude-opus-5-5", "amp --model openai/gpt-6-astra --effort high", "amp -m low"] {
+            #expect(HolySessionRuntimeTelemetryParser.extractCommandForTesting(from: command) == command)
+        }
+        for line in ["Droid v0.88.0", "Cursor Agent 2026.12.15", "cursor-agent 2026.12.15", "Amp 1.2.3", "a campground", "move the cursor", "amplify this"] {
+            #expect(HolySessionRuntimeTelemetryParser.extractCommandForTesting(from: line) == nil)
+        }
+    }
     @Test(arguments: ["claude", "codex", "opencode", "future-harness.v1"])
     func capturedWireDrivesTheOrbForEveryLifecycle(source: String) throws {
         let expected: [HolyAgentLifecycleState: HolySessionAttentionKind] = [

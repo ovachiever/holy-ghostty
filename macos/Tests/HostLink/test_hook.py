@@ -21,6 +21,41 @@ SPEC.loader.exec_module(hook)
 
 
 class HookOwnershipTests(unittest.TestCase):
+    def test_new_runtime_sources_require_their_own_native_process(self):
+        for source, name in (("droid", "droid"), ("cursor", "cursor-agent"), ("amp", "amp")):
+            with self.subTest(source=source):
+                self.facts["@holy_runtime"] = source
+                self.rows[300]["name"] = name
+                identity = "T-019b1234-5678-7abc-9def-0123456789ab" if source == "amp" else "native-session"
+                owner = self.bind(source, identity)
+                self.assertTrue(owner.startswith("v1|" + source + "|"))
+                self.assertTrue(owner.endswith("|" + identity))
+                self.rows[300]["name"] = "claude"
+                with self.assertRaises(hook.HookRefused):
+                    self.bind(source, identity)
+
+    def test_cursor_generic_agent_requires_cursor_installation_path(self):
+        self.facts["@holy_runtime"] = "cursor"
+        self.rows[300]["name"] = "agent"
+        for command in ("agent", "/usr/local/bin/agent", "/unrelated/agent"):
+            self.rows[300]["command"] = command
+            with self.assertRaises(hook.HookRefused):
+                self.bind("cursor")
+        self.rows[300]["command"] = "/Users/fixture/.local/share/cursor-agent/versions/2026.12.15/agent"
+        self.assertTrue(self.bind("cursor").startswith("v1|cursor|"))
+
+    def test_cursor_identity_precedence_and_bounded_metadata(self):
+        with patch.dict(os.environ, {"CURSOR_SESSION_ID": "environment-session"}):
+            self.assertEqual(hook.hook_native_metadata({}, "cursor")["conversation"], "environment-session")
+            self.assertEqual(hook.hook_native_metadata({"session_id": "session"}, "cursor")["conversation"], "session")
+            result = hook.hook_native_metadata({"session_id": "session", "conversation_id": "conversation",
+                "prompt": "PRIVATE", "tool_input": {"secret": "PRIVATE"}}, "cursor")
+            self.assertEqual(result, {"conversation": "conversation"})
+            with self.assertRaises(hook.HookRefused):
+                hook.hook_native_metadata({"conversation_id": "bad identity"}, "cursor")
+            with self.assertRaises(hook.HookRefused):
+                hook.hook_native_metadata({"conversation_id": "child", "parent_session_id": "root"}, "cursor")
+
     def test_manna_workers_admit_without_options_and_stamp_after_native_ownership(self):
         for source, runtime in (("codex", "codex"), ("gemini", "agy"), ("claude", "claude")):
             for name, path in (("manna-worker-mn-a1b2c3-12345678", "/repo"),

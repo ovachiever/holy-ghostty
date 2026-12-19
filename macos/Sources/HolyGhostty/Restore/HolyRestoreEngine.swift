@@ -1676,10 +1676,24 @@ struct HolyRestoreEnvironmentProbe: HolyRestoreEnvironmentProbing {
         let candidates = HolyRestoreExecutableSearch.wellKnownCandidates(
             name: name,
             home: home,
-            nvmVersionDirectoryNames: Self.nvmVersionDirectoryNames(home: home)
+            nvmVersionDirectoryNames: Self.nvmVersionDirectoryNames(home: home),
+            cursorVersionDirectoryNames: (try? FileManager.default.contentsOfDirectory(
+                atPath: "\(home)/.local/share/cursor-agent/versions"
+            )) ?? []
         )
         if let path = candidates.first(where: isExecutable) {
             return .wellKnownDirectory(path)
+        }
+
+        if name == "cursor-agent" {
+            let aliases = ["\(home)/.local/bin/agent"] + (tmuxServerPath ?? "").split(separator: ":").compactMap {
+                $0.hasPrefix("/") ? "\($0)/agent" : nil
+            }
+            if let alias = aliases.first(where: {
+                isExecutable($0) && HolyRestoreExecutableSearch.isCursorAlias(
+                    resolvedPath: URL(fileURLWithPath: $0).resolvingSymlinksInPath().path, home: home
+                )
+            }) { return .wellKnownDirectory(alias) }
         }
 
         let result = await HolyRestoreProcessRunner.run(

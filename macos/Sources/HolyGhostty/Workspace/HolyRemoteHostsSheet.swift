@@ -1038,33 +1038,14 @@ private struct HolyDiscoveredKillRequest: Identifiable {
 }
 
 private extension HolySessionRuntime {
-    var connectionSymbolName: String {
-        switch self {
-        case .claude:
-            return "sparkles"
-        case .codex:
-            return "arrow.triangle.2.circlepath"
-        case .opencode:
-            return "curlybraces"
-        case .antigravity, .shoggoth:
-            return "sparkle"
-        case .shell:
-            return "terminal"
-        }
-    }
+    var connectionSymbolName: String { HolyRuntimeRegistry.spec(for: self).symbolName }
 
     var connectionTint: Color {
-        switch self {
-        case .claude:
-            return HolyGhosttyTheme.halo
-        case .codex:
-            return HolyGhosttyTheme.accent
-        case .opencode:
-            return HolyGhosttyTheme.success
-        case .antigravity, .shoggoth:
-            return HolyGhosttyTheme.accent
-        case .shell:
-            return HolyGhosttyTheme.textTertiary
+        switch HolyRuntimeRegistry.spec(for: self).tint {
+        case .halo: HolyGhosttyTheme.halo
+        case .accent: HolyGhosttyTheme.accent
+        case .success: HolyGhosttyTheme.success
+        case .muted: HolyGhosttyTheme.textTertiary
         }
     }
 }

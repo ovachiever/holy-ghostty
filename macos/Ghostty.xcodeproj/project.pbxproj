@@ -600,7 +600,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-					MARKETING_VERSION = 1.0.4;
+					MARKETING_VERSION = 1.1.0;
 				"OTHER_LDFLAGS[arch=*]" = "-lstdc++";
 				PRODUCT_BUNDLE_IDENTIFIER = "org.holyghostty.app";
 				PRODUCT_MODULE_NAME = Ghostty;
@@ -998,7 +998,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-					MARKETING_VERSION = 1.0.4;
+					MARKETING_VERSION = 1.1.0;
 				"OTHER_LDFLAGS[arch=*]" = "-lstdc++";
 				PRODUCT_BUNDLE_IDENTIFIER = "org.holyghostty.app.debug";
 				PRODUCT_MODULE_NAME = Ghostty;
@@ -1054,7 +1054,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-					MARKETING_VERSION = 1.0.4;
+					MARKETING_VERSION = 1.1.0;
 				"OTHER_LDFLAGS[arch=*]" = "-lstdc++";
 				PRODUCT_BUNDLE_IDENTIFIER = "org.holyghostty.app";
 				PRODUCT_MODULE_NAME = Ghostty;

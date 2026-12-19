@@ -3,6 +3,62 @@ import Testing
 @testable import Ghostty
 
 struct HolyCoordWakeTransportTests {
+    @Test func newRuntimeWakeRefusalsNeverTouchLocalOrRemoteTransport() async {
+        let transport = HolyCoordWakeHostTransport(localRunner: { _, _ in
+            Issue.record("closed runtime reached local runner"); throw HolyMannaBoardClientError.localBinaryMissing
+        }, remoteTarget: { _ in
+            Issue.record("closed runtime reached Host Link"); throw HolyHostLinkFailure(code: "unexpected", stage: "test")
+        })
+        for runtime in [HolySessionRuntime.droid, .cursor, .amp] {
+            for remote in [false, true] {
+                var spec = HolySessionLaunchSpec.localTmuxClientShell(title: "worker", workingDirectory: "/repo")
+                spec.runtime = runtime
+                if remote { spec.transport = .init(kind: .ssh, sshDestination: "studio") }
+                let target = HolyCoordWakeDeliveryTarget(sessionID: UUID(), launchSpec: spec, pane: "%5", runtime: runtime,
+                    expectedPID: 42, expectedPIDStart: "start", expectedSession: "fb3764c3-3308-4e1c-ae86-b69bb5d41cc6",
+                    instruction: "read ledger", requestID: "wrq-1")
+                #expect(await transport.deliver(target) == .notSent(reason: "\(runtime.displayName) has no supported wake delivery channel"))
+                if runtime == .amp { #expect(HolyCoordWakeHostTransport.reloadSpec(for: target) == nil) }
+            }
+        }
+    }
+
+    @Test func futureCLICompositionPreservesFlagsAndRequiresAnExactProviderConversation() throws {
+        let nativeID = "fb3764c3-3308-4e1c-ae86-b69bb5d41cc6"
+        let prompt = "read 'the ledger'; $(never-run)\nnext line"
+        for (runtime, command, flags) in [
+            (HolySessionRuntime.droid, "/opt/bin/droid --auto high --use-spec", ["--auto", "high", "--use-spec"]),
+            (.cursor, "/opt/bin/cursor-agent --model 'gpt-6-astra[effort=high]' --mode plan", ["--model", "gpt-6-astra[effort=high]", "--mode", "plan"]),
+        ] {
+            var spec = HolySessionLaunchSpec.localTmuxClientShell(title: "worker", workingDirectory: "/repo")
+            spec.runtime = runtime
+            spec.command = command
+            spec.initialInput = "old prompt"
+            let reload = try #require(HolyFreshLeadFollowUp.cliReloadSpec(from: spec, runtime: runtime, sessionID: nativeID, prompt: prompt))
+            let reloadCommand = try #require(reload.command)
+            let argv = try #require(HolyFreshLeadLaunchPlan.shellSplit(reloadCommand))
+            #expect(Array(argv.dropFirst()) == flags + ["--resume", nativeID, "--", prompt])
+            #expect(reload.initialInput == nil)
+            #expect(reload.transport == spec.transport && reload.tmux == spec.tmux)
+            #expect(HolyFreshLeadFollowUp.cliReloadSpec(from: spec, runtime: runtime, sessionID: "session-fb3764c33308", prompt: prompt) == nil)
+            spec.providerSessionID = nativeID
+            #expect(HolyFreshLeadFollowUp.cliReloadSpec(from: spec, runtime: runtime, sessionID: "session-fb3764c33308", prompt: prompt) != nil)
+            #expect(HolyFreshLeadFollowUp.cliReloadSpec(from: spec, runtime: runtime, sessionID: "session-000000000000", prompt: prompt) == nil)
+            spec.command = command + " --unknown-setting value"
+            #expect(HolyFreshLeadFollowUp.cliReloadSpec(from: spec, runtime: runtime, sessionID: nativeID, prompt: prompt) == nil)
+            spec.command = command
+            #expect(HolyFreshLeadFollowUp.cliReloadSpec(from: spec, runtime: runtime, sessionID: nativeID, prompt: " ") == nil)
+        }
+    }
+    @Test func consumerDoesNotInheritNewHarnessIdentities() {
+        for key in ["DROID_SESSION_ID", "FACTORY_SESSION_ID", "CURSOR_SESSION_ID", "AMP_THREAD_ID", "AMP_CURRENT_THREAD_ID"] {
+            #expect(HolyCoordWakeCLILedger.strippedEnvironment.contains(key))
+            let invocation = HolyCoordWakeCLILedger.localInvocation(binary: "/bin/agent-do", verb: .list,
+                root: "/repo", consumer: "holy-test", processID: 42, processStart: "start")
+            let index = invocation.arguments.firstIndex(of: key)
+            #expect(index != nil && invocation.arguments[index! - 1] == "-u")
+        }
+    }
     @Test func verbVocabularyMatchesTheContractAndTheHelperValidator() {
         #expect(HolyCoordWakeVerb.list.arguments == ["coord", "drops", "--wake", "--json"])
         #expect(HolyCoordWakeVerb.role.arguments == ["coord", "role", "set", "overseer", "--territory", "."])

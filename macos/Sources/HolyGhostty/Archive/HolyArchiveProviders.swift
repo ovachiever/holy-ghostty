@@ -12,6 +12,7 @@ struct HolyArchiveProviderRegistry: Sendable {
             HolyAntigravityArchiveProvider(homeDirectory: homeDirectory),
             HolyDroidArchiveProvider(homeDirectory: homeDirectory),
             HolyCursorArchiveProvider(homeDirectory: homeDirectory),
+            HolyAmpArchiveProvider(homeDirectory: homeDirectory),
             HolyOpenCodeArchiveProvider(homeDirectory: homeDirectory),
             HolyShoggothArchiveProvider(homeDirectory: homeDirectory),
         ]
@@ -69,10 +70,12 @@ struct HolyArchiveProjectIdentity: Equatable, Sendable {
         let components = relative.split(separator: "/").map(String.init)
         guard let first = components.first else { return true }
         if first == ".codex" || first == ".claude" || first.hasPrefix(".claude-")
-            || first == ".factory" || first == ".gemini" {
+            || first == ".factory" || first == ".gemini" || first == ".amp" || first == ".cursor" {
             return true
         }
         if components.starts(with: [".cache", "opensession"])
+            || components.starts(with: [".config", "amp"])
+            || components.starts(with: [".local", "share", "amp"])
             || components.starts(with: [".local", "share", "opencode"])
             || components.starts(with: [".local", "share", "holy-shoggoth"])
             || components.starts(with: ["Library", "Application Support", "Cursor"])
@@ -80,6 +83,135 @@ struct HolyArchiveProjectIdentity: Equatable, Sendable {
             return true
         }
         return false
+    }
+}
+
+// MARK: - Amp
+
+struct HolyAmpArchiveProvider: HolyArchiveProviding {
+    let harness = HolyArchiveHarness.amp
+    let homeDirectory: URL
+
+    var sessionsDirectory: URL {
+        homeDirectory.appendingPathComponent(".local/share/amp/threads", isDirectory: true)
+    }
+
+    func discoverSessionFiles() throws -> [URL] {
+        try HolyArchiveFiles.files(in: sessionsDirectory, extension: "json").filter {
+            let values = try $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            return values.isRegularFile == true && values.isSymbolicLink != true
+                && Self.validID($0.deletingPathExtension().lastPathComponent)
+        }.sorted { $0.path < $1.path }
+    }
+
+    func discoverSessionFiles(forProjectPath projectPath: String) throws -> [URL]? {
+        let target = HolyArchiveFilePath.canonical(URL(fileURLWithPath: projectPath))
+        return try discoverSessionFiles().filter { url in
+            let object = try HolyArchiveJSON.object(at: url)
+            guard let path = projectIdentity(object).path else { return false }
+            return HolyArchiveFilePath.canonical(URL(fileURLWithPath: path)) == target
+        }
+    }
+
+    func parseSession(at url: URL) throws -> (HolyArchiveSession, [HolyArchiveMessage])? {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+        let object = try HolyArchiveJSON.object(at: url)
+        guard let id = object.string("id"), Self.validID(id),
+              id == url.deletingPathExtension().lastPathComponent else { return nil }
+        let fileMTime = try modificationDate(for: url)
+        var messages: [HolyArchiveMessage] = []
+        var tools: [String] = []
+        var model = object.string("model")
+        var timestamps: [Date] = []
+        for row in object["messages"] as? [[String: Any]] ?? [] {
+            let timestamp = HolyArchiveDate.parse(row.dictionary("meta")?["sentAt"] ?? row["timestamp"])
+            if let timestamp { timestamps.append(timestamp) }
+            model = row.dictionary("usage")?.string("model") ?? model
+            let role = HolyArchiveJSON.role(row.string("role"))
+            guard role == .user || role == .assistant else { continue }
+            let blocks = row["content"] as? [[String: Any]] ?? []
+            for block in blocks where block.string("type") == "tool_use" {
+                if let name = block.string("name"), !tools.contains(name) { tools.append(name) }
+            }
+            for call in row["toolCalls"] as? [[String: Any]] ?? [] {
+                if let name = call.string("name"), !tools.contains(name) { tools.append(name) }
+            }
+            let content = HolyArchiveJSON.messageContent(row["content"], includeToolResults: false)
+            guard !content.isEmpty else { continue }
+            messages.append(.init(id: "\(id)_\(messages.count)", sessionID: id, role: role,
+                                  content: content, timestamp: timestamp, sequence: messages.count))
+        }
+        let project = projectIdentity(object)
+        let firstPrompt = HolyArchiveText.firstRealPrompt(in: messages)
+        let lastResponse = HolyArchiveText.lastRealResponse(in: messages)
+        let parent = object.string("mainThreadID").flatMap { $0 != id && Self.validID($0) ? $0 : nil }
+        let agentMode = object.string("agentMode")
+        var session = HolyArchiveSession(
+            id: id, harness: harness, rawPath: url.path, projectPath: project.path, projectName: project.name,
+            title: object.string("title")?.holyArchiveNilIfBlank ?? HolyArchiveText.preview(firstPrompt, limit: 80),
+            firstPrompt: firstPrompt, lastPrompt: HolyArchiveText.lastRealPrompt(in: messages), lastResponse: lastResponse,
+            createdAt: HolyArchiveDate.parse(object["created"]) ?? timestamps.min() ?? fileMTime,
+            modifiedAt: max(fileMTime, timestamps.max() ?? fileMTime),
+            isChild: parent != nil, childType: parent == nil ? nil : "subthread", parentID: parent,
+            model: model ?? agentMode, toolCalls: tools, tokensUsed: Self.tokens(object.dictionary("usageLedger")),
+            summary: nil, contentHash: HolyArchiveContentHash.make(firstPrompt: firstPrompt, lastResponse: lastResponse),
+            extra: agentMode.map { ["agent_mode": $0] } ?? [:], resumeCommand: nil,
+            messageCount: messages.count, turnCount: messages.filter { $0.role == .user }.count,
+            fileMTime: fileMTime, indexedAt: .now, autoTags: []
+        )
+        session.resumeCommand = resumeCommand(for: session)
+        return (session, messages)
+    }
+
+    func resumeCommand(for session: HolyArchiveSession) -> String? {
+        guard Self.validID(session.id) else { return nil }
+        return "amp --no-ide threads continue \(session.id)"
+    }
+
+    private static func validID(_ id: String) -> Bool {
+        id.hasPrefix("T-") && UUID(uuidString: String(id.dropFirst(2))) != nil
+    }
+
+    private func projectIdentity(_ object: [String: Any]) -> HolyArchiveProjectIdentity {
+        let initial = object.dictionary("env")?.dictionary("initial") ?? [:]
+        var candidates = [initial.string("cwd"), initial.string("workspaceUri")].compactMap { $0 }
+        for key in ["trees", "workspaceFolders"] {
+            for entry in initial[key] as? [Any] ?? [] {
+                if let value = entry as? String { candidates.append(value) }
+                if let value = entry as? [String: Any], let uri = value.string("uri") { candidates.append(uri) }
+            }
+        }
+        for raw in candidates {
+            let path: String
+            if raw.hasPrefix("/") { path = raw }
+            else if let url = URL(string: raw), url.isFileURL,
+                    url.host == nil || url.host == "" || url.host == "localhost" { path = url.path }
+            else { continue }
+            let identity = HolyArchiveProjectIdentity(candidatePath: path, homeDirectory: homeDirectory)
+            if identity.path != nil { return identity }
+        }
+        return .init(candidatePath: nil, homeDirectory: homeDirectory)
+    }
+
+    private static func tokens(_ ledger: [String: Any]?) -> Int? {
+        guard let events = ledger?["events"] as? [[String: Any]] else { return nil }
+        var total = 0
+        var found = false
+        for event in events {
+            guard let tokens = event.dictionary("tokens") else { continue }
+            for key in ["input", "output"] {
+                guard let value = tokens[key] as? NSNumber,
+                      CFGetTypeID(value) != CFBooleanGetTypeID(), value.doubleValue.isFinite,
+                      value.doubleValue >= 0, value.doubleValue < Double(Int.max),
+                      value.doubleValue.rounded(.towardZero) == value.doubleValue else { continue }
+                let sum = total.addingReportingOverflow(value.intValue)
+                guard !sum.overflow else { return nil }
+                total = sum.partialValue
+                found = true
+            }
+        }
+        return found ? total : nil
     }
 }
 
@@ -1067,9 +1199,12 @@ struct HolyDroidArchiveProvider: HolyArchiveProviding {
     }
 
     func discoverSessionFiles() throws -> [URL] {
-        try HolyArchiveFiles.childDirectories(of: sessionsDirectory).flatMap {
+        try ([sessionsDirectory] + HolyArchiveFiles.childDirectories(of: sessionsDirectory)).flatMap {
             try HolyArchiveFiles.files(in: $0, extension: "jsonl")
-        }
+        }.filter {
+            let values = try $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            return values.isRegularFile == true && values.isSymbolicLink != true
+        }.sorted { $0.path < $1.path }
     }
 
     func parseSession(at url: URL) throws -> (HolyArchiveSession, [HolyArchiveMessage])? {
@@ -1177,7 +1312,8 @@ struct HolyDroidArchiveProvider: HolyArchiveProviding {
     }
 
     func resumeCommand(for session: HolyArchiveSession) -> String? {
-        "droid --resume \(session.id)"
+        guard HolyRestoreCommandBuilder.isSafeProviderSessionID(session.id) else { return nil }
+        return "droid --resume \(session.id)"
     }
 }
 
@@ -1191,12 +1327,35 @@ struct HolyCursorArchiveProvider: HolyArchiveProviding {
         homeDirectory.appendingPathComponent("Library/Application Support/Cursor", isDirectory: true)
     }
 
+    var cliSessionsDirectory: URL {
+        homeDirectory.appendingPathComponent(".cursor/chats", isDirectory: true)
+    }
+
+    var isAvailable: Bool {
+        FileManager.default.fileExists(atPath: databaseURL.path)
+            || FileManager.default.fileExists(atPath: cliSessionsDirectory.path)
+    }
+
     private var databaseURL: URL {
         sessionsDirectory.appendingPathComponent("User/globalStorage/state.vscdb")
     }
 
     func discoverSessionFiles() throws -> [URL] {
-        try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: databaseURL, allowsCopyFallback: true) { database in
+        // CLI and IDE histories are different native stores. An IDE composer id
+        // alone is not proof that cursor-agent can resume that conversation.
+        var files: [URL] = []
+        for workspace in try HolyArchiveFiles.childDirectories(of: cliSessionsDirectory) {
+            guard try workspace.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { continue }
+            for thread in try HolyArchiveFiles.childDirectories(of: workspace) {
+                guard UUID(uuidString: thread.lastPathComponent) != nil,
+                      try thread.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { continue }
+                let store = thread.appendingPathComponent("store.db")
+                let values = try? store.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                if values?.isRegularFile == true, values?.isSymbolicLink != true { files.append(store) }
+            }
+        }
+        guard FileManager.default.fileExists(atPath: databaseURL.path) else { return files.sorted { $0.path < $1.path } }
+        let ideFiles = try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: databaseURL, allowsCopyFallback: true) { database in
             let sql = "SELECT key FROM cursorDiskKV WHERE key LIKE 'backgroundComposerModalInputData:%';"
             return try HolyArchiveForeignSQLite.strings(database, sql: sql).compactMap { key in
                 key.split(separator: ":", maxSplits: 1).last.map { id in
@@ -1206,14 +1365,22 @@ struct HolyCursorArchiveProvider: HolyArchiveProviding {
                 }
             }
         }
+        let cliIDs = Set(try files.compactMap { try parseCLIStore(at: $0)?.0.id })
+        return (files + ideFiles.filter { !cliIDs.contains($0.deletingPathExtension().lastPathComponent) })
+            .sorted { $0.path < $1.path }
     }
 
     func modificationDate(for url: URL) throws -> Date {
-        let writeAheadLog = URL(fileURLWithPath: databaseURL.path + "-wal")
-        return try HolyArchiveFiles.newestModificationDate(for: [databaseURL, writeAheadLog])
+        let database = url.lastPathComponent == "store.db" ? url : databaseURL
+        let writeAheadLog = URL(fileURLWithPath: database.path + "-wal")
+        let sidecar = url.deletingLastPathComponent().appendingPathComponent("meta.json")
+        return try HolyArchiveFiles.newestModificationDate(
+            for: [database, writeAheadLog] + (url.lastPathComponent == "store.db" ? [sidecar] : [])
+        )
     }
 
     func parseSession(at url: URL) throws -> (HolyArchiveSession, [HolyArchiveMessage])? {
+        if url.lastPathComponent == "store.db" { return try parseCLIStore(at: url) }
         let id = url.deletingPathExtension().lastPathComponent
         let stamp = try modificationDate(for: url)
         return try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: databaseURL, allowsCopyFallback: true) { database in
@@ -1283,8 +1450,7 @@ struct HolyCursorArchiveProvider: HolyArchiveProviding {
                 summary: nil,
                 contentHash: HolyArchiveContentHash.make(firstPrompt: firstPrompt, lastResponse: lastResponse),
                 extra: [:],
-                // Cursor does not expose a safe executable resume command.
-                // Nil fixes the legacy pseudo-command being exec'd as "#".
+                // An IDE composer id does not prove native CLI resume capability.
                 resumeCommand: nil,
                 messageCount: messages.count,
                 turnCount: 1,
@@ -1296,7 +1462,62 @@ struct HolyCursorArchiveProvider: HolyArchiveProviding {
         }
     }
 
-    func resumeCommand(for session: HolyArchiveSession) -> String? { nil }
+    func resumeCommand(for session: HolyArchiveSession) -> String? {
+        guard session.extra["cursor_store"] == "cli", UUID(uuidString: session.id) != nil else { return nil }
+        return "cursor-agent --resume \(session.id)"
+    }
+
+    private func parseCLIStore(at url: URL) throws -> (HolyArchiveSession, [HolyArchiveMessage])? {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+        return try HolyArchiveForeignSQLite.withReadOnlyDatabase(at: url) { database in
+            // Cursor 2026.12.15 stores its native metadata as hex-encoded UTF-8
+            // JSON in meta[0]. The transcript blobs are not a JSON transcript.
+            guard let raw = try HolyArchiveForeignSQLite.value(database,
+                sql: "SELECT value FROM meta WHERE key = ? LIMIT 1;", text: "0"),
+                  let hex = String(data: raw, encoding: .utf8), hex.count <= 2_000_000,
+                  hex.count.isMultiple(of: 2) else { return nil }
+            let chars = Array(hex.utf8)
+            var data = Data()
+            for index in stride(from: 0, to: chars.count, by: 2) {
+                guard let byte = UInt8(String(decoding: chars[index..<(index + 2)], as: UTF8.self), radix: 16) else { return nil }
+                data.append(byte)
+            }
+            guard let metadata = HolyArchiveJSON.object(from: data),
+                  let id = metadata.string("agentId"), UUID(uuidString: id) != nil,
+                  id == url.deletingLastPathComponent().lastPathComponent else { return nil }
+            let stamp = try modificationDate(for: url)
+            let title = metadata.string("name") ?? "Cursor CLI conversation"
+            // Cursor's own sidecar declares cwd. Check it against the native
+            // workspace directory digest; never turn the digest into a path.
+            let sidecarURL = url.deletingLastPathComponent().appendingPathComponent("meta.json")
+            let sidecarIsLink = (try? sidecarURL.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true
+            let sidecar = sidecarIsLink ? nil : (try? HolyArchiveJSON.object(at: sidecarURL))
+            var project = HolyArchiveProjectIdentity(candidatePath: nil, homeDirectory: homeDirectory)
+            if let cwd = sidecar?.string("cwd"), cwd.hasPrefix("/") {
+                let path = URL(fileURLWithPath: cwd).standardizedFileURL.path
+                let digest = Insecure.MD5.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+                if digest == url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent {
+                    project = .init(candidatePath: path, homeDirectory: homeDirectory)
+                }
+            }
+            var session = HolyArchiveSession(
+                id: id, harness: harness, rawPath: url.path, projectPath: project.path,
+                projectName: project.name, title: title,
+                firstPrompt: "", lastPrompt: "", lastResponse: "",
+                createdAt: HolyArchiveDate.parse(metadata["createdAt"]) ?? stamp, modifiedAt: stamp,
+                isChild: metadata.dictionary("subagentInfo") != nil,
+                childType: metadata.dictionary("subagentInfo")?.string("typeName"),
+                parentID: metadata.dictionary("subagentInfo")?.string("parentAgentId"),
+                model: metadata.string("lastUsedModel"), toolCalls: [], tokensUsed: nil, summary: nil,
+                contentHash: HolyArchiveContentHash.make(firstPrompt: title, lastResponse: ""),
+                extra: ["cursor_store": "cli", "transcript_status": "metadata-only"], resumeCommand: nil,
+                messageCount: 0, turnCount: 0, fileMTime: stamp, indexedAt: .now, autoTags: []
+            )
+            session.resumeCommand = resumeCommand(for: session)
+            return (session, [])
+        }
+    }
 
     private static func projectRoot(for referencedPath: String) -> String {
         let file = URL(fileURLWithPath: referencedPath).standardizedFileURL

@@ -116,7 +116,7 @@ enum HolyFreshLeadError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case let .unsupportedRuntime(runtime):
-            return "Fresh Lead replaces a Claude Code, Codex or Antigravity lead; this row runs \(runtime.displayName)."
+            return "Fresh Lead supports Claude Code, Codex, Antigravity, OpenCode, Droid, Cursor and Amp sessions; this row runs \(runtime.displayName)."
         case .notTmux:
             return "Fresh Lead needs a tmux-backed lead so the outgoing session can be closed exactly."
         case .noWorkingDirectory:
@@ -140,6 +140,10 @@ enum HolyFreshLeadError: LocalizedError, Equatable {
 /// slot's title, repository directory, host, and tmux server, while pinning
 /// the new Lead to Antigravity (`gemini-4-carbon`, `medium` effort).
 struct HolyFreshLeadLaunchPlan: Equatable {
+    /// Fresh Lead admission is independent of the Board's worker staffing catalog.
+    static let sourceRuntimes: Set<HolySessionRuntime> = [
+        .claude, .codex, .antigravity, .opencode, .droid, .cursor, .amp,
+    ]
     static let pinnedLeadRuntime: HolySessionRuntime = .antigravity
     static let pinnedLeadModel = "gemini-4-carbon"
     static let pinnedLeadEffort: HolyMannaWorkerLevel = .med
@@ -176,7 +180,7 @@ struct HolyFreshLeadLaunchPlan: Equatable {
         workingDirectory: String?,
         isLead: Bool = false
     ) throws -> HolyFreshLeadLaunchPlan {
-        guard HolyMannaWorkerProfile.runtimes.contains(runtime) || isLead else {
+        guard sourceRuntimes.contains(runtime) || isLead else {
             throw HolyFreshLeadError.unsupportedRuntime(runtime)
         }
         guard launchSpec.tmux != nil else { throw HolyFreshLeadError.notTmux }
@@ -894,6 +898,93 @@ struct HolyFreshLeadFollowUp: Sendable {
 
     static func isSafeOpenCodeSessionID(_ value: String) -> Bool {
         value.range(of: #"\Ases_[A-Za-z0-9._-]{1,124}\z"#, options: .regularExpression) != nil
+    }
+
+    /// Verified interactive CLI contracts only. Admission remains disabled until
+    /// Host Link has runtime-specific composer evidence. Coord's shortened ID is
+    /// never passed to a provider as a conversation selector.
+    static func cliReloadSpec(from launchSpec: HolySessionLaunchSpec, runtime: HolySessionRuntime,
+                              sessionID: String, prompt: String) -> HolySessionLaunchSpec? {
+        guard runtime == .droid || runtime == .cursor,
+              !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !prompt.contains("\0") else { return nil }
+        let nativeID: String
+        if isCanonicalUUID(sessionID) {
+            nativeID = sessionID
+        } else if let candidate = launchSpec.providerSessionID, isCanonicalUUID(candidate),
+                  HolyHarnessSessionIdentity.matches(candidate, sessionID) {
+            nativeID = candidate
+        } else { return nil }
+        let runtimeSpec = HolyRuntimeRegistry.spec(for: runtime)
+        var command = launchSpec.command?.nilIfBlankFreshLead ?? runtimeSpec.primaryExecutable
+        var prefix = ""
+        if command.hasPrefix("export PATH="), let range = command.range(of: "; exec ") {
+            let assignment = String(command[..<range.lowerBound])
+            guard assignment.range(of: #"\Aexport PATH='[^'\n]*':"\$PATH"\z"#,
+                                   options: .regularExpression) != nil else { return nil }
+            prefix = String(command[..<range.upperBound])
+            command = String(command[range.upperBound...])
+        }
+        guard var tokens = HolyFreshLeadLaunchPlan.shellSplit(command) else { return nil }
+        if tokens.first == "exec" { tokens.removeFirst() }
+        guard let executable = tokens.first,
+              HolyRuntimeRegistry.runtime(invokedCommand: quoteReload(executable)) == runtime else { return nil }
+        let values: Set<String> = runtime == .droid
+            ? ["--settings", "--auto", "--append-system-prompt", "--append-system-prompt-file"]
+            : ["--model", "--mode", "--sandbox", "--add-dir", "--plugin-dir"]
+        let switches: Set<String> = runtime == .droid
+            ? ["--no-telemetry", "--no-cloud-sync", "--use-spec", "--disable-builtin-skills"]
+            : ["--plan", "--force", "-f", "--yolo", "--auto-review", "--approve-mcps", "--trust"]
+        var kept = [executable]
+        var index = 1
+        while index < tokens.count {
+            let flag = tokens[index]
+            if flag == "--" { break }
+            if runtime == .droid, flag == "resume" { break }
+            if !flag.hasPrefix("-") {
+                // Unknown subcommands and unrecorded positional prompts cannot
+                // be distinguished safely, so do not rebuild either.
+                return nil
+            }
+            let parts = flag.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = String(parts[0])
+            if ["--continue", "--last"].contains(key), parts.count == 1 {
+                index += 1
+                continue
+            }
+            let resume = key == "--resume" || (runtime == .droid && key == "-r")
+            if switches.contains(key), parts.count == 1 {
+                kept.append(key)
+                index += 1
+                continue
+            }
+            guard values.contains(key) || resume else { return nil }
+            let value: String
+            if parts.count == 2 {
+                value = String(parts[1])
+                index += 1
+            } else {
+                guard index + 1 < tokens.count else { return nil }
+                value = tokens[index + 1]
+                index += 2
+            }
+            guard !value.isEmpty, !value.hasPrefix("-"), !value.contains("\0") else { return nil }
+            if !resume { kept += [key, value] }
+        }
+        kept += ["--resume", nativeID, "--", prompt]
+        if !executable.hasPrefix("/"), prefix.isEmpty {
+            let paths = runtimeSpec.extraSearchPaths.map { "$HOME/\($0)" }.joined(separator: ":")
+            prefix = "export PATH=\"\(paths):$PATH\"; exec "
+        }
+        var result = launchSpec
+        result.runtime = runtime
+        result.command = prefix + kept.map(quoteReload).joined(separator: " ")
+        result.initialInput = nil
+        return result
+    }
+
+    private static func quoteReload(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// Rebuilds an OpenCode v2 launch as an exact resume that submits `prompt`

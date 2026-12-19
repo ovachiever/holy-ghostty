@@ -4,6 +4,19 @@ import Testing
 
 @MainActor
 struct HolySessionRuntimeInferenceTests {
+    @Test func newHarnessCommandsWinOverModelNamesButProseDoesNotIdentifyRuntime() {
+        for (command, runtime) in [("droid --model claude", HolySessionRuntime.droid),
+                                   ("cursor-agent --model codex", .cursor),
+                                   ("amp --model anthropic/claude", .amp),
+                                   ("/Users/fixture/.local/share/cursor-agent/versions/build/agent", .cursor)] {
+            #expect(Self.inferredRuntime(command: command) == runtime)
+        }
+        for command in ["agent", "/usr/bin/agent", "echo droid", "cat amp", "printf cursor-agent"] {
+            #expect(Self.inferredRuntime(command: command) == nil)
+        }
+        #expect(Self.inferredRuntime(preview: "Use droid, cursor-agent or amp for this task") == nil)
+    }
+
     @Test func shoggothUsesExecutableAndStructuralBannerEvidenceOnly() {
         for command in ["holy-shoggoth --frame salon", "/app/holy-shoggoth.py --session abc", "python3 /repo/scripts/holy-shoggoth.py"] {
             #expect(Self.inferredRuntime(command: command) == .shoggoth)

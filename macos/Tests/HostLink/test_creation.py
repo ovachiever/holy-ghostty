@@ -40,6 +40,38 @@ def creation(helper, fixture, home, number=1):
 
 
 class CreationTests(unittest.TestCase):
+    def test_new_runtime_creation_scrubs_parent_identity_but_preserves_api_configuration(self):
+        identity_keys = ("DROID_SESSION_ID", "FACTORY_SESSION_ID", "CURSOR_SESSION_ID", "AMP_THREAD_ID", "AMP_CURRENT_THREAD_ID")
+        api_keys = ("FACTORY_API_KEY", "CURSOR_API_KEY", "AMP_API_KEY")
+        for runtime in ("droid", "cursor", "amp"):
+            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory(prefix="holy-runtime-create-") as folder:
+                fixture = TmuxFixture()
+                helper = AgentProcess(environment=dict(os.environ, HOME=folder, HOLY_HOST_STATE_DATABASE=str(Path(folder) / "journal.sqlite")))
+                try:
+                    for key in identity_keys:
+                        fixture.run("set-environment", "-g", key, "inherited-parent")
+                    args, body = creation(helper, fixture, folder)
+                    payload = json.loads(body)
+                    payload["runtime"] = runtime
+                    payload["environment"].update({key: "explicit-parent" for key in identity_keys})
+                    payload["environment"].update({key: "fixture-api-value" for key in api_keys})
+                    program = "import os,json,pathlib,time; pathlib.Path('environment.json').write_text(json.dumps({k:os.environ.get(k) for k in " + repr(identity_keys + api_keys) + "})); time.sleep(60)"
+                    payload["command"] = shlex.join([sys.executable, "-c", program])
+                    result = operation_result(helper, 2, "session.create", args, operation_id=str(uuid.uuid4()), order=1,
+                                              body=json.dumps(payload).encode())
+                    self.assertEqual(result["status"], "applied")
+                    observed = Path(folder) / "environment.json"
+                    deadline = time.monotonic() + 5
+                    while not observed.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    values = json.loads(observed.read_text())
+                    self.assertEqual({key: values[key] for key in identity_keys}, dict.fromkeys(identity_keys))
+                    self.assertEqual({key: values[key] for key in api_keys}, dict.fromkeys(api_keys, "fixture-api-value"))
+                    self.assertEqual(fixture.run("show-option", "-qv", "-t", "=created:", "@holy_runtime").decode().strip(), runtime)
+                finally:
+                    helper.close()
+                    fixture.close()
+
     def test_parent_lead_payload_is_optional_validated_and_never_unstamped(self):
         body = creation_fields()
         self.assertNotIn("parent_lead", agent.creation_payload(json.dumps(body).encode()))

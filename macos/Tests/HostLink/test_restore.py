@@ -53,6 +53,36 @@ class RecoveryEvidenceTests(unittest.TestCase):
     def verdict(self, runtime="codex"):
         return agent.restore_verdict(self.facts, self.rows, self.attempt, runtime, self.conversation, "/project")
 
+    def test_new_runtime_requests_remain_unconfirmed_without_native_evidence(self):
+        for runtime in ("droid", "cursor", "amp"):
+            with self.subTest(runtime=runtime):
+                self.setUp()
+                self.conversation = "T-" + str(uuid.uuid4()) if runtime == "amp" else str(uuid.uuid4())
+                agent.restore_request(self.attempt, runtime, self.conversation, "/project")
+                self.assertEqual(self.verdict(runtime)["outcome"], "unconfirmed")
+                with self.assertRaises(ValueError):
+                    agent.restore_request(self.attempt, runtime, "id;injection", "/project")
+                self.facts["@holy_restore_exit_v1"] = self.attempt + "|1"
+                self.assertEqual(self.verdict(runtime)["outcome"], "rejected")
+
+    def test_new_runtime_native_facts_reject_wrong_conversations_and_dead_producers(self):
+        for runtime in ("droid", "cursor", "amp"):
+            with self.subTest(runtime=runtime):
+                self.setUp()
+                self.conversation = "T-" + str(uuid.uuid4()) if runtime == "amp" else str(uuid.uuid4())
+                # Recorded facts exercise the restore consumer directly. Native
+                # hook admission remains the lifecycle adapter's responsibility.
+                owner = "v1|fixture|100|server|%3|300|" + agent.hook_start_token(self.rows[300]) + "|fixture"
+                self.facts[agent.HOOK_OWNER] = owner
+                metadata = dict(owner=owner, source=runtime, conversation="wrong-conversation",
+                                cwd="/project", observed_ms=1000)
+                self.facts[agent.HOOK_METADATA] = base64.b64encode(json.dumps(metadata).encode()).decode()
+                self.assertEqual(self.verdict(runtime)["outcome"], "rejected")
+                metadata["conversation"] = self.conversation
+                self.facts[agent.HOOK_METADATA] = base64.b64encode(json.dumps(metadata).encode()).decode()
+                self.rows.pop(300)
+                self.assertEqual(self.verdict(runtime)["outcome"], "rejected")
+
     def test_each_runtime_requires_its_exact_native_conversation_and_directory(self):
         for runtime in ("claude", "codex", "antigravity", "opencode"):
             with self.subTest(runtime=runtime):

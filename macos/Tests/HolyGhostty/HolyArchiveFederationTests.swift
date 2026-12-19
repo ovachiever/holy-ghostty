@@ -172,6 +172,29 @@ struct HolyArchiveFederationTests {
         #expect(childRows.first?.archiveSource.hostLabel == "Studio")
     }
 
+
+    @Test func cursorResumeRequiresNativeCLIProvenanceLocallyAndRemotely() throws {
+        let id = "11111111-1111-4111-8111-111111111111"
+        var session = ArchiveFixtures.session(id: id, harness: .cursor)
+        session.resumeCommand = nil
+        #expect(HolyArchiveResumeLaunchSpec.make(for: session) == nil)
+        session.resumeCommand = "cursor-agent --resume \(id)"
+        #expect(HolyArchiveResumeLaunchSpec.make(for: session) == nil)
+        session.extra["cursor_store"] = "cli"
+        let local = try #require(HolyArchiveResumeLaunchSpec.make(for: session))
+        #expect(local.runtime == .cursor && local.providerSessionID == id)
+        session.extra[HolyArchiveSourceMetadata.hostID] = UUID().uuidString
+        session.extra[HolyArchiveSourceMetadata.rawSessionID] = id
+        session.extra[HolyArchiveSourceMetadata.sshDestination] = "fixture-host"
+        // Stored shell text is capability evidence only, never executed.
+        session.resumeCommand = "cursor-agent --resume hostile; false"
+        let remote = try #require(HolyArchiveResumeLaunchSpec.make(for: session))
+        #expect(remote.transport.kind == .ssh && remote.providerSessionID == id)
+        #expect(remote.command == "'cursor-agent' '--resume' '\(id)'")
+        session.extra.removeValue(forKey: "cursor_store")
+        #expect(HolyArchiveResumeLaunchSpec.make(for: session) == nil)
+    }
+
     @Test func archiveResumeNeverExecutesTheStoredResumeCommand() throws {
         // mn-7681f4: the stored resume string comes from provider metadata, a
         // `.resume-cmd` file inside a Claude profile directory, or another

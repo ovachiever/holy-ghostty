@@ -24,6 +24,43 @@ struct HolySessionModelSelection: Equatable, Sendable {
 }
 
 enum HolySessionModelSelectionParser {
+    /// Normalize producer-reported model evidence. Launch preferences and text
+    /// containing CLI flags are not observations of the live selected model.
+    static func nativeSelection(runtime: HolySessionRuntime, model: String, effort: String?) -> HolySessionModelSelection? {
+        var name = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        var qualifier = effort
+        var provider: String?
+        if runtime == .cursor, name.contains("[") || name.contains("]") {
+            guard name.hasSuffix("]"), let start = name.firstIndex(of: "["),
+                  name[..<start].range(of: #"\A[A-Za-z0-9][A-Za-z0-9._:/-]*\z"#, options: .regularExpression) != nil else { return nil }
+            let options = name[name.index(after: start)..<name.index(before: name.endIndex)]
+            var seen: Set<String> = []
+            for option in options.split(separator: ",", omittingEmptySubsequences: false) {
+                let pair = option.split(separator: "=", omittingEmptySubsequences: false)
+                guard pair.count == 2 else { return nil }
+                let key = pair[0].trimmingCharacters(in: .whitespaces)
+                let value = pair[1].trimmingCharacters(in: .whitespaces)
+                guard seen.insert(key).inserted,
+                      key.range(of: #"\A[a-z][a-z_]*\z"#, options: .regularExpression) != nil,
+                      value.range(of: #"\A[A-Za-z0-9._-]+\z"#, options: .regularExpression) != nil else { return nil }
+                if key == "effort" {
+                    guard ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(value) else { return nil }
+                    qualifier = effort ?? value
+                }
+            }
+            name = String(name[..<start])
+        }
+        if runtime == .amp, let slash = name.firstIndex(of: "/") {
+            provider = String(name[..<slash])
+            name = String(name[name.index(after: slash)...])
+            guard let provider, !provider.isEmpty,
+                  provider.range(of: #"\A[A-Za-z0-9._-]+\z"#, options: .regularExpression) != nil else { return nil }
+        }
+        guard HolyModelShorthand.label(name, qualifier: qualifier) != nil,
+              qualifier?.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) != true else { return nil }
+        return .init(runtime: runtime, modelName: name, provider: provider, qualifier: qualifier, source: .nativeHook)
+    }
+
     private static let codexFooterPattern = try? NSRegularExpression(
         pattern: #"(?i)^\s*((?:gpt-[a-z0-9][a-z0-9._-]*|o[1-9](?:-[a-z0-9._-]+)?|codex-[a-z0-9][a-z0-9._-]*))\s+(?:fast\s+)?(none|minimal|low|medium|high|xhigh|max|ultra)(?:\s+fast)?(?:\s+·\s+.+)?\s*$"#
     )
@@ -1736,9 +1773,8 @@ final class HolySession: ObservableObject, Identifiable {
             observedWorkingDirectory = directory
             changed = true
         }
-        let selection = metadata.model.map {
-            HolySessionModelSelection(runtime: nativeRuntime, modelName: $0,
-                provider: nil, qualifier: metadata.effort, source: .nativeHook)
+        let selection = metadata.model.flatMap {
+            HolySessionModelSelectionParser.nativeSelection(runtime: nativeRuntime, model: $0, effort: metadata.effort)
         }
         if selection != modelSelection {
             modelSelection = selection
@@ -1965,7 +2001,7 @@ final class HolySession: ObservableObject, Identifiable {
             pattern = codexBackgroundTerminalCensusPattern
             window = 8
             requiredMarker = codexLiveChromeMarkerPattern
-        case .opencode, .antigravity, .shoggoth, .shell:
+        case .opencode, .antigravity, .shoggoth, .droid, .cursor, .amp, .shell:
             pattern = nil
             window = 0
             requiredMarker = nil
@@ -2326,12 +2362,7 @@ final class HolySession: ObservableObject, Identifiable {
     }
 
     private static func isAgentRuntime(_ runtime: HolySessionRuntime) -> Bool {
-        switch runtime {
-        case .claude, .codex, .opencode, .antigravity, .shoggoth:
-            return true
-        case .shell:
-            return false
-        }
+        HolyRuntimeRegistry.spec(for: runtime).isAgent
     }
 
     private static func agentWorkingEvidence(
@@ -2827,12 +2858,7 @@ final class HolySession: ObservableObject, Identifiable {
         surfaceTitle: String,
         preview: String
     ) -> String? {
-        switch runtime {
-        case .claude, .codex, .opencode, .antigravity, .shoggoth:
-            break
-        case .shell:
-            return nil
-        }
+        guard HolyRuntimeRegistry.spec(for: runtime).isAgent else { return nil }
 
         let evidence = [surfaceTitle, preview]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -3036,10 +3062,9 @@ final class HolySession: ObservableObject, Identifiable {
         let strippedInitialInput = Self.strippingLeadingCdPrefix(from: initialInput)
         // A native executable is stronger than model names, titles or prose
         // in a Board work order. Gemini text alone proves nothing.
-        if [command, strippedInitialInput].compactMap({ $0 }).contains(where: {
-            $0.range(of: #"^\s*(?:exec\s+)?(?:agy|[^\s'\"]*/agy|'[^']*/agy'|\"[^\"]*/agy\")(?:\s|$)"#,
-                     options: .regularExpression) != nil
-        }) { return .antigravity }
+        for invocation in [command, strippedInitialInput].compactMap({ $0 }) {
+            if let runtime = HolyRuntimeRegistry.runtime(invokedCommand: invocation) { return runtime }
+        }
         let commandText = [command, strippedInitialInput]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .joined(separator: "\n")

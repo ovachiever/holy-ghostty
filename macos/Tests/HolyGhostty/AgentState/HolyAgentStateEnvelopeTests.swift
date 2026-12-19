@@ -8,6 +8,9 @@ struct HolyAgentStateEnvelopeTests {
             (.claude, HolyAgentStateSource.claude, "3c15edbd-4860-45ef-a705-8d6f4916f911"),
             (.codex, HolyAgentStateSource.codex, "019f6280-5fc7-7093-a705-8d6f4916f911"),
             (.opencode, HolyAgentStateSource.openCode, "ses_4f2c67d0"),
+            (.droid, HolyAgentStateSource.droid, "019b1234-5678-7abc-9def-0123456789ab"),
+            (.cursor, HolyAgentStateSource.cursor, "019b1234-5678-7abc-9def-0123456789ab"),
+            (.amp, HolyAgentStateSource.amp, "T-019b1234-5678-7abc-9def-0123456789ab"),
         ]
 
         for (runtime, source, harnessSessionID) in cases {
@@ -30,6 +33,14 @@ struct HolyAgentStateEnvelopeTests {
             let recaptured = record.captureHarnessSessionIdentity(from: envelope)
             #expect(!recaptured)
         }
+    }
+
+    @Test func ampThreadIdentityJoinsFromTheUUIDPrefixOnly() {
+        let thread = "T-019b1234-5678-7abc-9def-0123456789ab"
+        #expect(HolyHarnessSessionIdentity.matches(thread, "amp-019b123456787abc"))
+        #expect(HolyHarnessSessionIdentity.matches(thread.lowercased(), "session-019b12345678"))
+        #expect(!HolyHarnessSessionIdentity.matches(thread, "session-0123456789ab"))
+        #expect(!HolyHarnessSessionIdentity.matches(thread, "amp-119b123456787abc"))
     }
 
     @Test func syntheticCodexTurnTokenCannotReplaceTheHookSessionIdentity() throws {

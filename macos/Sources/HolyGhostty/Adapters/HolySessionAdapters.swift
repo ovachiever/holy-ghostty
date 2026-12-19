@@ -123,6 +123,18 @@ enum HolySessionAdapterRegistry {
                 ]
             )
 
+        case .droid, .cursor, .amp:
+            let spec = HolyRuntimeRegistry.spec(for: runtime)
+            return .init(
+                runtime: runtime,
+                runtimeDescription: "Native \(spec.fullDisplayName) CLI session on the execution host.",
+                recommendedCommand: spec.primaryExecutable,
+                idleHeadline: "\(spec.displayName) session ready",
+                idleDetail: "Waiting for the next task or permission decision.",
+                approvalMarkers: [], readingMarkers: [], editingMarkers: [], commandMarkers: [],
+                failureHeadlines: [], completionMarkers: []
+            )
+
         case .antigravity:
             return .init(
                 runtime: .antigravity,

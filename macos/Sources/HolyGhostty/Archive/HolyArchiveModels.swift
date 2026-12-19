@@ -6,6 +6,7 @@ enum HolyArchiveHarness: String, Codable, CaseIterable, Identifiable, Sendable {
     case antigravity
     case droid
     case cursor
+    case amp
     case opencode
     case shoggoth
 
@@ -18,6 +19,7 @@ enum HolyArchiveHarness: String, Codable, CaseIterable, Identifiable, Sendable {
         case .antigravity: "Antigravity"
         case .droid: "Droid"
         case .cursor: "Cursor"
+        case .amp: "Amp"
         case .opencode: "OpenCode"
         case .shoggoth: "Holy Shoggoth"
         }
@@ -30,6 +32,7 @@ enum HolyArchiveHarness: String, Codable, CaseIterable, Identifiable, Sendable {
         case .antigravity: "sparkle"
         case .droid: "cpu"
         case .cursor: "cursorarrow"
+        case .amp: "bolt"
         case .opencode: "terminal"
         case .shoggoth: "eye"
         }
@@ -51,7 +54,9 @@ enum HolyArchiveHarness: String, Codable, CaseIterable, Identifiable, Sendable {
         case .antigravity: .antigravity
         case .opencode: .opencode
         case .shoggoth: .shoggoth
-        case .droid, .cursor: nil
+        case .droid: .droid
+        case .cursor: .cursor
+        case .amp: .amp
         }
     }
 }

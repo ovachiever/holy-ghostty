@@ -460,6 +460,11 @@ enum HolyArchiveResumeLaunchSpec {
         // Malformed host provenance must not turn a remote history row into a
         // local launch merely because the host UUID failed to decode.
         guard session.extra[HolyArchiveSourceMetadata.hostID] == nil || source.isRemote else { return nil }
+        // IDE composer history is searchable but has no proven CLI resume id.
+        // Only the native CLI store provider grants this capability.
+        if session.harness == .cursor {
+            guard session.extra["cursor_store"] == "cli", session.resumeCommand != nil else { return nil }
+        }
         // A conversation retained from agent-sessions has no provider
         // transcript behind it, so no launch is built for its id.
         guard !session.isRetainedFromAgentSessions,
