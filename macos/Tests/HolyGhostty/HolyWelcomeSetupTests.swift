@@ -289,6 +289,93 @@ struct HolyWelcomeStepOneCopyAndMenuTests {
         #expect(welcomeIndex == updatesIndex + 1)
         #expect(preferencesIndex == welcomeIndex + 2)
         #expect(appleItems[welcomeIndex + 1].attribute(forName: "isSeparatorItem")?.stringValue == "YES")
+
+        let replayItems = try document
+            .nodes(forXPath: "//menuItem")
+            .compactMap { $0 as? XMLElement }
+            .filter { $0.attribute(forName: "title")?.stringValue == "Replay Intro" }
+        #expect(replayItems.count == 1)
+        let replayItem = try #require(replayItems.first)
+        #expect((replayItem.attribute(forName: "keyEquivalent")?.stringValue ?? "").isEmpty)
+        let replayActions = try replayItem
+            .nodes(forXPath: "connections/action")
+            .compactMap { $0 as? XMLElement }
+            .filter { $0.attribute(forName: "selector")?.stringValue == "replayTerminalIntro:" }
+        #expect(replayActions.count == 1)
+        let replayParent = try #require(replayItem.parent?.parent as? XMLElement)
+        #expect(replayParent.attribute(forName: "title")?.stringValue == "Help")
+    }
+}
+
+@MainActor
+struct HolyTerminalIntroTests {
+    @Test func presenterChainsFirstRunToSetupAndCancelsStandaloneReplay() {
+        let presenter = HolyTerminalIntroPresenter()
+        let owner = NSObject()
+        let other = NSObject()
+        var chained = 0
+
+        presenter.present(for: owner, mode: .firstRunThenSetup) {
+            chained += 1
+        }
+        #expect(presenter.isPresented(for: owner))
+        #expect(!presenter.isPresented(for: other))
+        presenter.advance(for: other)
+        #expect(presenter.isPresented(for: owner))
+        #expect(chained == 0)
+
+        // Escape on first-run still hands off to Welcome & Setup so setup is not skipped silently.
+        presenter.cancel(for: owner)
+        #expect(!presenter.isPresented(for: owner))
+        #expect(chained == 1)
+
+        // Standalone replay cancels cleanly without invoking any follow-up.
+        presenter.present(for: owner, mode: .standaloneReplay) {
+            chained += 1
+        }
+        presenter.cancel(for: owner)
+        #expect(!presenter.isPresented(for: owner))
+        #expect(chained == 1)
+    }
+
+    @Test func crestSamplerExtractsHaloAndWingCellsFromASCIILogo() throws {
+        let macosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let logoURL = macosRoot.appendingPathComponent("Assets.xcassets/HolyGhosttyLogoASCII.dataset/holy-ghostty-logo-ascii.png")
+        let image = try #require(NSImage(contentsOf: logoURL))
+        let field = try #require(HolyASCIICrestField.parse(image: image))
+        #expect(field.samples.count > 900)
+        let hasHalo = field.samples.contains { $0.isHalo }
+        let hasWing = field.samples.contains { $0.isWing }
+        #expect(hasHalo)
+        #expect(hasWing)
+
+        // Verify copy contains zero em-dashes and formats indexed vs actively indexing lines cleanly.
+        #expect(
+            HolyTerminalIntroContent.summaryLine(readyLabCount: 5, librarySessionCount: 2846, isIndexedCount: false) ==
+            "5 AI labs ready on this Mac · 2,846 past sessions found, indexing into Library."
+        )
+        #expect(
+            HolyTerminalIntroContent.summaryLine(readyLabCount: 5, librarySessionCount: 2846, isIndexedCount: true) ==
+            "5 AI labs ready on this Mac · 2,846 past sessions indexed in Library."
+        )
+        #expect(
+            HolyTerminalIntroContent.summaryLine(readyLabCount: 1, librarySessionCount: 1, isIndexedCount: false) ==
+            "1 AI lab ready on this Mac · 1 past session found, indexing into Library."
+        )
+        let copy = [
+            HolyTerminalIntroContent.headline,
+            HolyTerminalIntroContent.subheadline,
+            HolyTerminalIntroContent.firstRunFooterHint,
+            HolyTerminalIntroContent.replayFooterHint,
+            HolyTerminalIntroContent.summaryLine(readyLabCount: 7, librarySessionCount: 1420, isIndexedCount: true),
+            HolyTerminalIntroContent.summaryLine(readyLabCount: 3, librarySessionCount: 2846, isIndexedCount: false),
+        ]
+        for line in copy {
+            #expect(!line.contains("\u{2014}"))
+        }
     }
 }
 

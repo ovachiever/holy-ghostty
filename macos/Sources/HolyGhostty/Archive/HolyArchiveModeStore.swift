@@ -298,6 +298,14 @@ final class HolyArchiveModeStore: ObservableObject {
         }
     }
 
+    /// Starts background Library indexing without presenting the Library face,
+    /// so first-launch intro playback warms the SQLite index before the user presses ⌘L.
+    func warmInBackgroundIfNeeded() {
+        guard !didPrepare else { return }
+        didPrepare = true
+        prepare()
+    }
+
     func dismiss() {
         isPresented = false
         chatIsFullscreen = false

@@ -544,9 +544,21 @@ class AppDelegate: NSObject,
                     HolyWorkspaceWindowController.preferred?.showAndActivate()
                 }
                 undoManager.enableUndoRegistration()
-                // Once per Mac: finishing or dismissing it ends it for good.
-                if let workspace = HolyWorkspaceWindowController.preferred {
-                    HolyWelcomeSetupPresenter.shared.presentIfFirstRun(for: workspace.workspaceStore)
+                // Once per Mac: play the terminal pixel-shader intro in the main
+                // viewport, then slide cleanly into Welcome & Setup.
+                if let workspace = HolyWorkspaceWindowController.preferred,
+                   HolyWelcomeSetupGate.shouldPresentAutomatically(
+                       defaults: .standard,
+                       environment: ProcessInfo.processInfo.environment
+                   ) {
+                    let store = workspace.workspaceStore
+                    HolyTerminalIntroPresenter.shared.present(
+                        for: store,
+                        mode: .firstRunThenSetup
+                    ) { [weak store] in
+                        guard let store else { return }
+                        HolyWelcomeSetupPresenter.shared.presentIfFirstRun(for: store)
+                    }
                 }
                 return
             }
@@ -1469,7 +1481,20 @@ class AppDelegate: NSObject,
     @IBAction func presentWelcomeSetup(_ sender: Any?) {
         guard let workspace = preferredWorkspace(createIfNeeded: true) else { return }
         workspace.showAndActivate()
+        HolyTerminalIntroPresenter.shared.cancel(for: workspace.workspaceStore)
         HolyWelcomeSetupPresenter.shared.present(for: workspace.workspaceStore)
+    }
+
+    @IBAction func replayTerminalIntro(_ sender: Any?) {
+        guard let workspace = preferredWorkspace(createIfNeeded: true) else { return }
+        workspace.showAndActivate()
+        workspace.archiveModeStore.dismiss()
+        workspace.boardModeStore.dismissWarPlan()
+        workspace.boardModeStore.dismiss()
+        HolyTerminalIntroPresenter.shared.present(
+            for: workspace.workspaceStore,
+            mode: .standaloneReplay
+        )
     }
 
     @IBAction func showHelp(_ sender: Any) {

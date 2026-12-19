@@ -543,6 +543,12 @@
                                     <action selector="presentWelcomeSetup:" target="bbz-4X-AYv" id="wSu-4d-Ac1"/>
                                 </connections>
                             </menuItem>
+                            <menuItem title="Replay Intro" id="rIn-4d-Hm1">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="replayTerminalIntro:" target="bbz-4X-AYv" id="rIn-4d-Ac1"/>
+                                </connections>
+                            </menuItem>
                             <menuItem title="Holy Ghostty Documentation" keyEquivalent="?" id="FKE-Sm-Kum">
                                 <connections>
                                     <action selector="showHelp:" target="bbz-4X-AYv" id="tiy-ow-xSw"/>

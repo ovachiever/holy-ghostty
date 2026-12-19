@@ -153,6 +153,7 @@ struct HolyWorkspaceRootView: View {
     @ObservedObject var boardModeStore: HolyMannaBoardModeStore
     @ObservedObject var archiveModeStore: HolyArchiveModeStore
     @ObservedObject private var welcomeSetup = HolyWelcomeSetupPresenter.shared
+    @ObservedObject private var terminalIntro = HolyTerminalIntroPresenter.shared
     @State private var diffCompareSessionIDRaw: String?
     @State private var lastFocusedSurface: Weak<Ghostty.SurfaceView>?
     @FocusState private var workspaceFocused: Bool
@@ -424,6 +425,14 @@ struct HolyWorkspaceRootView: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if terminalIntro.isPresented(for: store) {
+            HolyTerminalIntroView(
+                presenter: terminalIntro,
+                owner: store,
+                archiveStore: archiveModeStore
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .transition(.opacity)
         } else {
             terminalPaneContent
         }
