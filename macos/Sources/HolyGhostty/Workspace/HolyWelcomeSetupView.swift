@@ -94,9 +94,9 @@ enum HolyStartupReadinessDrift {
     }
 
     /// Compares current findings against the persisted baseline:
-    /// - First run after upgrading to this feature seeds the baseline silently
-    ///   unless a required foundation (`tmux` / `agent-do v2+`) or bridge repair is broken.
-    /// - Subsequent launches return a summary banner ONLY when at least one new
+    /// - On upgrade before a baseline exists, seeds the baseline silently and
+    ///   triggers ONLY if a required foundation (`tmux` or `agent-do v2+`) is missing.
+    /// - On subsequent launches, returns a summary banner ONLY when at least one new
     ///   finding key appears that was not already present at the previous launch.
     static func evaluateAndRecord(
         current: [Finding],
@@ -111,9 +111,7 @@ enum HolyStartupReadinessDrift {
         if hadBaseline {
             triggered = current.filter { !previousKeys.contains($0.key) }
         } else {
-            triggered = current.filter {
-                $0.key.hasPrefix("foundation:") || $0.key == "bridge:needs-repair"
-            }
+            triggered = current.filter { $0.key.hasPrefix("foundation:") }
         }
         guard !triggered.isEmpty else { return nil }
         let details = triggered.prefix(2).map(\.summary).joined(separator: " ")

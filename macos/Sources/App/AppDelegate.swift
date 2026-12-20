@@ -252,6 +252,9 @@ class AppDelegate: NSObject,
         // stale helper running. A fresh install still goes through the menu.
         if Self.isHolyGhosttyBundle, !HolyCoordWakeConsumer.isHostedByTests {
             HolyAgentStateBridgeInstaller.ensureAutoInstalledRuntimes()
+            if case .needsRepair = HolyAgentStateBridgeInstaller.currentUserInstallationState() {
+                _ = HolyAgentStateBridgeInstaller.installForCurrentUser()
+            }
         }
         if HolyClaudeModelBridge.currentUserInstallationState() == .installed {
             _ = HolyClaudeModelBridge.installForCurrentUser()

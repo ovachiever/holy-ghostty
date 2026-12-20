@@ -64,11 +64,11 @@ final class HolyTerminalIntroPresenter: ObservableObject {
 }
 
 enum HolyTerminalIntroContent {
-    static let durationSeconds: Double = 6.2
-    static let autoAdvanceSeconds: Double = 7.4
-    static let warmBootAutoAdvanceSeconds: Double = 1.65
+    static let durationSeconds: Double = 6.4
+    static let autoAdvanceSeconds: Double = 7.6
+    static let warmBootAutoAdvanceSeconds: Double = 3.9
     static let headline = "Every AI lab. Every repo. One command deck."
-    static let warmBootHeadline = "Command deck ready."
+    static let warmBootHeadline = "Every AI lab. Every repo. One command deck."
     static let subheadline = "Native Metal terminal speed, persistent tmux fleets, cross-lab Lead & Worker teams."
     static let firstRunFooterHint = "Enter or Space to continue to Setup   ·   Esc to skip"
     static let warmBootFooterHint = "Any key or click to jump straight in"
@@ -589,22 +589,19 @@ struct HolyTerminalIntroView: View {
 
     @ViewBuilder
     private func sceneBody(elapsed: Double) -> some View {
-        let shaderElapsed = presenter.mode.isFastBoot ? (elapsed * 2.55 + 0.25) : elapsed
+        let shaderElapsed = presenter.mode.isFastBoot ? (elapsed * 1.35 + 0.12) : elapsed
         GeometryReader { geo in
             ZStack(alignment: .bottom) {
                 Canvas { context, size in
                     context.withCGContext { cgContext in
-                        // Flip CoreGraphics Y so ny=0 renders at the top edge matching SwiftUI.
-                        cgContext.saveGState()
-                        cgContext.translateBy(x: 0, y: size.height)
-                        cgContext.scaleBy(x: 1, y: -1)
+                        // SwiftUI Canvas's CGContext already uses top-left (0, 0) coordinates,
+                        // so ny = 0 draws directly at the top edge with zero flip needed.
                         HolyTerminalIntroRenderer.drawFrame(
                             in: cgContext,
                             size: size,
                             elapsed: shaderElapsed,
                             reduceMotion: reduceMotion
                         )
-                        cgContext.restoreGState()
                     }
                 }
                 .allowsHitTesting(false)
@@ -632,8 +629,8 @@ struct HolyTerminalIntroView: View {
             : HolyTerminalIntroContent.typedPrefix(
                 targetHeadline,
                 elapsed: elapsed,
-                start: fast ? 0.08 : 0.75,
-                charsPerSecond: fast ? 72.0 : 34.0
+                start: fast ? 0.25 : 0.75,
+                charsPerSecond: fast ? 46.0 : 34.0
             )
         let line2: String = {
             if fast { return "" }
@@ -646,12 +643,12 @@ struct HolyTerminalIntroView: View {
                     charsPerSecond: 46.0
                 )
         }()
-        let c1End = fast ? 0.48 : 2.25
-        let showCursor1 = !reduceMotion && elapsed >= (fast ? 0.08 : 0.75) && elapsed < c1End
+        let c1End = fast ? 1.25 : 2.25
+        let showCursor1 = !reduceMotion && elapsed >= (fast ? 0.25 : 0.75) && elapsed < c1End
         let showCursor2 = !fast && !reduceMotion && elapsed >= 2.25 && elapsed < 4.25
         let blinkOn = Int(elapsed * 2.6).isMultiple(of: 2)
-        let orbTrigger = fast ? 0.32 : 3.35
-        let summaryTrigger = fast ? 0.62 : 4.35
+        let orbTrigger = fast ? 1.30 : 3.35
+        let summaryTrigger = fast ? 2.00 : 4.35
 
         VStack(alignment: .leading, spacing: fast ? 15 : 18) {
             Text("HOLY GHOSTTY")
@@ -835,8 +832,8 @@ private struct FlowingHarnessOrbsView: View {
 
     @ViewBuilder
     private func orbChip(_ orb: HolyTerminalIntroContent.HarnessOrb, index: Int) -> some View {
-        let revealStart = (fast ? 0.32 : 3.35) + Double(index) * (fast ? 0.04 : 0.11)
-        let reveal = reduceMotion ? 1.0 : min(1.0, max(0.0, (elapsed - revealStart) / (fast ? 0.14 : 0.25)))
+        let revealStart = (fast ? 1.30 : 3.35) + Double(index) * (fast ? 0.08 : 0.11)
+        let reveal = reduceMotion ? 1.0 : min(1.0, max(0.0, (elapsed - revealStart) / (fast ? 0.20 : 0.25)))
         // If readiness has resolved, light installed labs brightly with a soft pulse and
         // render uninstalled labs subtly dimmed so the user sees their own Mac's fleet light up.
         let isInstalled = installedRuntimeIDs?.contains(orb.id) ?? true

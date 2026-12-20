@@ -347,10 +347,46 @@ struct HolyTerminalIntroTests {
         let image = try #require(NSImage(contentsOf: logoURL))
         let field = try #require(HolyASCIICrestField.parse(image: image))
         #expect(field.samples.count > 900)
-        let hasHalo = field.samples.contains { $0.isHalo }
-        let hasWing = field.samples.contains { $0.isWing }
-        #expect(hasHalo)
-        #expect(hasWing)
+        let haloSamples = field.samples.filter { $0.isHalo }
+        let wingSamples = field.samples.filter { $0.isWing }
+        #expect(!haloSamples.isEmpty)
+        #expect(!wingSamples.isEmpty)
+        // Guard against upside-down Y-inversion: halo cells must live in the upper
+        // third of the crest (ny < 0.30) and render into the top half of a live SwiftUI Canvas!
+        let meanHaloNY = haloSamples.map(\.ny).reduce(0, +) / Double(haloSamples.count)
+        #expect(meanHaloNY < 0.28)
+
+        let canvasView = Canvas { context, size in
+            context.withCGContext { cgContext in
+                HolyTerminalIntroRenderer.drawFrame(
+                    in: cgContext,
+                    size: size,
+                    elapsed: HolyTerminalIntroContent.durationSeconds,
+                    reduceMotion: true,
+                    crest: field
+                )
+            }
+        }.frame(width: 600, height: 400)
+        let rendered = try #require(ImageRenderer(content: canvasView).nsImage)
+        let bitmap = try #require(rendered.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
+        // In NSBitmapImageRep (y=0 at top), warm gold halo pixels around x=71.5% (x≈429) must appear
+        // in the upper band (y in 40..135) rather than inverted near the bottom (y in 265..360).
+        var upperGoldEnergy = 0.0
+        var lowerGoldEnergy = 0.0
+        for y in 40..<135 {
+            if let c = bitmap.colorAt(x: 429, y: y)?.usingColorSpace(.genericRGB),
+               c.redComponent > 0.45, c.greenComponent > 0.35, c.blueComponent < 0.35 {
+                upperGoldEnergy += Double(c.redComponent)
+            }
+        }
+        for y in 265..<360 {
+            if let c = bitmap.colorAt(x: 429, y: y)?.usingColorSpace(.genericRGB),
+               c.redComponent > 0.45, c.greenComponent > 0.35, c.blueComponent < 0.35 {
+                lowerGoldEnergy += Double(c.redComponent)
+            }
+        }
+        #expect(upperGoldEnergy > lowerGoldEnergy + 5.0)
+        #expect(HolyTerminalIntroContent.warmBootAutoAdvanceSeconds >= 3.5)
 
         // Verify copy contains zero em-dashes and formats indexed vs actively indexing lines cleanly.
         #expect(
