@@ -587,6 +587,7 @@ struct HolySetupCommandTests {
         #expect(spec.initialInput == command.commandLine)
         #expect(command.commandLine.contains("~/.agent-do/install-path"))
         #expect(command.commandLine.contains("git pull --ff-only && ./install.sh"))
+        #expect(command.commandLine.contains("bootstrap.sh"))
         #expect(!hasControlBytes(try #require(spec.initialInput)))
         #expect(spec.tmux == nil)
     }

@@ -29,19 +29,22 @@ Single-vendor wrappers lock you into one lab and let the same model grade its ow
 
 ## Quickstart
 
-### 1. Install the required runtime (`agent-do` v2+) on each session host
-
-Follow the [agent-do installation requirements](https://github.com/ovachiever/agent-do#installation--verification), then install and register lifecycle hooks:
+### Option A: One Command via Homebrew (macOS App + `tmux` + `agent-do` v2+)
 
 ```bash
-git clone https://github.com/ovachiever/agent-do.git
-cd agent-do
-./install.sh --yes --register-hooks
+brew install --cask ovachiever/tap/holy-ghostty
+"$(brew --prefix agent-do)/libexec/install.sh" --lazy-browsers --register-hooks
 ```
 
-### 2. Install Holy Ghostty on your Mac
+### Option B: Signed Disk Image (`.dmg`) + Prebuilt `agent-do` Bootstrap
 
-Download the latest **Holy-Ghostty-*.dmg** from [GitHub Releases](https://github.com/ovachiever/holy-ghostty/releases), open the notarized, Developer ID-signed disk image, and drag **Holy Ghostty** into **Applications**. Open `/Applications/Holy Ghostty.app`.
+1. **Install `agent-do` v2+ on each session host** (macOS or Linux, SHA-256 verified, no Rust compiler required):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ovachiever/agent-do/main/bootstrap.sh | bash
+```
+
+2. **Install Holy Ghostty on your Mac:** Download the latest **Holy-Ghostty-*.dmg** from [GitHub Releases](https://github.com/ovachiever/holy-ghostty/releases), open the notarized, Developer ID-signed disk image, drag **Holy Ghostty** into **Applications**, and open `/Applications/Holy Ghostty.app`. (If `agent-do` is not installed yet, Welcome & Setup Step 2 offers the same 1-click bootstrap command directly in-app.)
 
 The first-run **Welcome & Setup** wizard has four steps:
 

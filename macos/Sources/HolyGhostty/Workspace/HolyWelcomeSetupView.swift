@@ -316,7 +316,7 @@ enum HolySetupTool: String, CaseIterable, Sendable {
     var installCommand: String {
         switch self {
         case .tmux: "brew install tmux"
-        case .agentDo: "git clone https://github.com/ovachiever/agent-do.git ~/agent-do && cd ~/agent-do && ./install.sh"
+        case .agentDo: "curl -fsSL https://raw.githubusercontent.com/ovachiever/agent-do/main/bootstrap.sh | bash"
         }
     }
 }
@@ -335,7 +335,7 @@ enum HolySetupCommand: Equatable, Sendable {
         case let .signIn(account): account.loginCommand
         case let .install(tool): tool.installCommand
         case .updateAgentDo:
-            #"cd "$(cat ~/.agent-do/install-path 2>/dev/null || echo ~/agent-do)" && git pull --ff-only && ./install.sh"#
+            #"if [ -d "$(cat ~/.agent-do/install-path 2>/dev/null)/.git" ]; then cd "$(cat ~/.agent-do/install-path)" && git pull --ff-only && ./install.sh --lazy-browsers; else curl -fsSL https://raw.githubusercontent.com/ovachiever/agent-do/main/bootstrap.sh | bash; fi"#
         }
     }
 
