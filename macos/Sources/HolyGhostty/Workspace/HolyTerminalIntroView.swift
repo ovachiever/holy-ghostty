@@ -64,12 +64,12 @@ final class HolyTerminalIntroPresenter: ObservableObject {
 }
 
 enum HolyTerminalIntroContent {
-    static let durationSeconds: Double = 6.4
-    static let autoAdvanceSeconds: Double = 7.4
-    static let warmBootAutoAdvanceSeconds: Double = 7.2
-    static let headline = "Every AI lab. Every repo. One command deck."
-    static let warmBootHeadline = "Every AI lab. Every repo. One command deck."
-    static let subheadline = "Native Metal terminal speed, persistent tmux fleets, cross-lab Lead & Worker teams."
+    static let durationSeconds: Double = 9.6
+    static let autoAdvanceSeconds: Double = 11.0
+    static let warmBootAutoAdvanceSeconds: Double = 10.6
+    static let headline = "Every AI lab. Every repo.\nOne command deck."
+    static let warmBootHeadline = "Every AI lab. Every repo.\nOne command deck."
+    static let subheadline = "Native Metal terminal speed, persistent tmux fleets,\ncross-lab Lead & Worker teams."
     static let firstRunFooterHint = "Enter or Space to continue to Setup   ·   Esc to skip"
     static let warmBootFooterHint = "Any key or click to jump straight in"
     static let replayFooterHint = "Enter, Space, or Esc to return to workspace"
@@ -106,15 +106,15 @@ enum HolyTerminalIntroContent {
         case let (labs?, sessions?) where labs > 0 && sessions > 0:
             let labWord = labs == 1 ? "AI lab" : "AI labs"
             let sessionWord = sessions == 1 ? "past session" : "past sessions"
-            return "\(labs) \(labWord) ready on this Mac · \(sessions.formatted()) \(sessionWord) \(sessionTail)"
+            return "\(labs) \(labWord) ready on this Mac.\n\(sessions.formatted()) \(sessionWord) \(sessionTail)"
         case let (labs?, _) where labs > 0:
             let labWord = labs == 1 ? "AI lab" : "AI labs"
-            return "\(labs) \(labWord) detected on this Mac. Ready for multi-lab orchestration."
+            return "\(labs) \(labWord) detected on this Mac.\nReady for multi-lab orchestration."
         case let (_, sessions?) where sessions > 0:
             let sessionWord = sessions == 1 ? "past session" : "past sessions"
             return "\(sessions.formatted()) \(sessionWord) \(sessionTail)"
         default:
-            return "Ready to connect your AI harnesses and persistent tmux workspace."
+            return "Ready to connect your AI harnesses\nand persistent tmux workspace."
         }
     }
 
@@ -337,7 +337,7 @@ enum HolyTerminalIntroRenderer {
         for idx in 0..<46 {
             let s1 = Double((idx * 73 + 19) % 97) / 97.0
             let s2 = Double((idx * 41 + 53) % 89) / 89.0
-            let speed = 0.045 + Double((idx * 29) % 37) / 520.0
+            let speed = 0.020 + Double((idx * 29) % 37) / 1150.0
             let intensity = 0.28 + Double((idx * 17) % 31) / 60.0
             result.append(Particle(
                 seedX: s1,
@@ -371,9 +371,9 @@ enum HolyTerminalIntroRenderer {
         let gridRows = max(18, Int(ceil(height / cell)))
 
         // Volumetric ceiling source positioned above the right-hand crest cathedral bay.
-        let apexX = 0.67 + 0.025 * sin(t * 0.55)
+        let apexX = 0.67 + 0.022 * sin(t * 0.24)
         let apexY = -0.10
-        let envFade = min(1.0, t / 0.85)
+        let envFade = min(1.0, t / 1.45)
 
         // 1. Volumetric perspective ceiling grid & cathedral light shafts (quantized to terminal cells).
         let bgStep = 2 // 2x2 cell macro-blocks for authentic chunky Codex-style light rays
@@ -384,7 +384,7 @@ enum HolyTerminalIntroRenderer {
             let invY = max(0.045, ny + 0.06)
             // Perspective horizontal ceiling lines foreshortened toward the top.
             let depth = 1.0 / invY
-            let horizBand = abs(sin(depth * 1.65 - t * 0.60))
+            let horizBand = abs(sin(depth * 1.65 - t * 0.25))
             let horizGrid = horizBand > 0.90 ? (horizBand - 0.90) / 0.10 : 0.0
 
             var gx = 0
@@ -396,8 +396,8 @@ enum HolyTerminalIntroRenderer {
                 let angle = atan2(dx, max(0.04, dy))
 
                 // Radial volumetric light shafts fanning down from apex across the deck.
-                let ray1 = pow(max(0.0, cos(angle * 5.8 - t * 0.34)), 5.0)
-                let ray2 = pow(max(0.0, cos(angle * 11.5 + t * 0.22 + 0.8)), 8.0)
+                let ray1 = pow(max(0.0, cos(angle * 5.8 - t * 0.15)), 5.0)
+                let ray2 = pow(max(0.0, cos(angle * 11.5 + t * 0.10 + 0.8)), 8.0)
                 let radialAtten = exp(-dist * 1.05) * (1.0 - 0.25 * ny)
                 let rayEnergy = (ray1 * 0.60 + ray2 * 0.40) * radialAtten
 
@@ -439,16 +439,16 @@ enum HolyTerminalIntroRenderer {
         }
 
         // 2. Rising terminal pixel motes (warm gold embers + celestial blue sparks).
-        let moteFade = min(1.0, max(0.0, (t - 0.25) / 0.9))
+        let moteFade = min(1.0, max(0.0, (t - 0.45) / 1.4))
         if moteFade > 0.01 {
             for p in particles {
                 let rawY = (p.seedY - t * p.speed).truncatingRemainder(dividingBy: 1.0)
                 let ny = rawY < 0 ? rawY + 1.0 : rawY
-                let nx = p.seedX + 0.018 * sin(t * 1.1 + p.seedY * 12.0)
+                let nx = p.seedX + 0.016 * sin(t * 0.55 + p.seedY * 12.0)
                 guard nx > 0.03, nx < 0.97, ny > 0.05, ny < 0.93 else { continue }
                 let gx = Int(nx * Double(gridCols))
                 let gy = Int(ny * Double(gridRows))
-                let twinkle = 0.55 + 0.45 * sin(t * 3.1 + p.seedX * 29.0)
+                let twinkle = 0.58 + 0.42 * sin(t * 1.45 + p.seedX * 29.0)
                 let alpha = p.intensity * twinkle * moteFade
                 if p.warm {
                     ctx.setFillColor(CGColor(srgbRed: 0.93, green: 0.78, blue: 0.38, alpha: alpha))
@@ -467,11 +467,11 @@ enum HolyTerminalIntroRenderer {
         }
 
         // 3. Animated HolyGhosttyLogoASCII Crest on the right-hand stage.
-        // Materializes via a top-to-bottom golden scanwave between t = 0.35s and t = 2.05s,
-        // then breathes with a golden halo pulse, cobalt wing shimmer, and subtle hover.
+        // Materializes via a smooth top-to-bottom golden scanwave over ~2.85s,
+        // then breathes with a slow golden halo pulse, cobalt wing shimmer, and calm hover.
         let crestMaxH = min(height * 0.74, width * 0.46)
         let crestW = crestMaxH * CGFloat(crest.aspectRatio)
-        let hoverY = reduceMotion ? 0.0 : CGFloat(sin(t * 1.35)) * 3.5
+        let hoverY = reduceMotion ? 0.0 : CGFloat(sin(t * 0.68)) * 3.2
         let crestCenterX = width * 0.715
         let crestCenterY = height * 0.485 + hoverY
         let crestOriginX = crestCenterX - crestW / 2.0
@@ -479,17 +479,17 @@ enum HolyTerminalIntroRenderer {
 
         let cellW = max(2.2, crestW / CGFloat(crest.columns))
         let cellH = max(2.2, crestMaxH / CGFloat(crest.rows))
-        let revealFront = reduceMotion ? 1.5 : ((t - 0.30) / 1.55) // sweeps ny 0 -> 1.15
+        let revealFront = reduceMotion ? 1.5 : ((t - 0.45) / 2.85) // calm 2.85s sweep ny 0 -> 1.15
 
         if revealFront > -0.05 {
             for s in crest.samples {
                 let delta = revealFront - s.ny
-                guard delta > -0.07 else { continue }
+                guard delta > -0.08 else { continue }
 
                 // Crisp scanline ignition front: cells flash warm gold right as the beam crosses them!
-                let settled = min(1.0, max(0.0, (delta + 0.07) / 0.16))
-                let scanFlash = (!reduceMotion && abs(delta) < 0.065)
-                    ? (1.0 - abs(delta) / 0.065)
+                let settled = min(1.0, max(0.0, (delta + 0.08) / 0.22))
+                let scanFlash = (!reduceMotion && abs(delta) < 0.075)
+                    ? (1.0 - abs(delta) / 0.075)
                     : 0.0
 
                 var r = s.r
@@ -498,11 +498,11 @@ enum HolyTerminalIntroRenderer {
                 var alpha = min(1.0, (0.28 + s.energy * 0.82) * settled)
 
                 if s.isHalo && !reduceMotion {
-                    let pulse = 0.84 + 0.22 * sin(t * 2.6 - (s.nx - 0.5) * 6.0)
+                    let pulse = 0.86 + 0.18 * sin(t * 1.25 - (s.nx - 0.5) * 5.0)
                     r = min(1.0, r * pulse + 0.08)
                     g = min(1.0, g * pulse + 0.05)
                 } else if s.isWing && !reduceMotion {
-                    let wave = 0.88 + 0.18 * sin(t * 2.2 + abs(s.nx - 0.5) * 11.0 - s.ny * 4.0)
+                    let wave = 0.89 + 0.16 * sin(t * 1.05 + abs(s.nx - 0.5) * 10.0 - s.ny * 3.5)
                     b = min(1.0, b * wave + 0.06)
                     g = min(1.0, g * wave)
                 }
@@ -629,8 +629,8 @@ struct HolyTerminalIntroView: View {
             : HolyTerminalIntroContent.typedPrefix(
                 targetHeadline,
                 elapsed: elapsed,
-                start: fast ? 0.25 : 0.75,
-                charsPerSecond: fast ? 46.0 : 34.0
+                start: 1.05,
+                charsPerSecond: 17.5
             )
         let line2: String = {
             if fast { return "" }
@@ -639,26 +639,27 @@ struct HolyTerminalIntroView: View {
                 : HolyTerminalIntroContent.typedPrefix(
                     HolyTerminalIntroContent.subheadline,
                     elapsed: elapsed,
-                    start: 2.25,
-                    charsPerSecond: 46.0
+                    start: 3.85,
+                    charsPerSecond: 24.5
                 )
         }()
-        let c1End = fast ? 1.25 : 2.25
-        let showCursor1 = !reduceMotion && elapsed >= (fast ? 0.25 : 0.75) && elapsed < c1End
-        let showCursor2 = !fast && !reduceMotion && elapsed >= 2.25 && elapsed < 4.25
-        let blinkOn = Int(elapsed * 2.6).isMultiple(of: 2)
-        let orbTrigger = fast ? 1.30 : 3.35
-        let summaryTrigger = fast ? 2.00 : 4.35
+        let c1End = 3.85
+        let showCursor1 = !reduceMotion && elapsed >= 1.05 && elapsed < c1End
+        let showCursor2 = !fast && !reduceMotion && elapsed >= 3.85 && elapsed < 7.45
+        let blinkOn = Int(elapsed * 2.0).isMultiple(of: 2)
+        let orbTrigger = 7.45
+        let summaryTrigger = 9.00
 
-        VStack(alignment: .leading, spacing: fast ? 15 : 18) {
+        VStack(alignment: .leading, spacing: 18) {
             Text("HOLY GHOSTTY")
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .kerning(2.6)
-                .foregroundStyle(Color(red: 0.88, green: 0.75, blue: 0.35).opacity(min(1.0, elapsed / (fast ? 0.25 : 0.6))))
+                .foregroundStyle(Color(red: 0.88, green: 0.75, blue: 0.35).opacity(min(1.0, elapsed / 1.05)))
 
             Text(line1 + (showCursor1 && blinkOn ? "▋" : ""))
                 .font(.system(size: min(19, max(15, viewportWidth * 0.017)), weight: .semibold, design: .monospaced))
                 .foregroundStyle(Color(red: 0.94, green: 0.78, blue: 0.42))
+                .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
 
             if !line2.isEmpty {
@@ -682,8 +683,9 @@ struct HolyTerminalIntroView: View {
                 ))
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .foregroundStyle(Color(red: 0.56, green: 0.80, blue: 0.96).opacity(
-                    reduceMotion ? 0.92 : min(0.92, (elapsed - summaryTrigger) / (fast ? 0.35 : 0.65))
+                    reduceMotion ? 0.92 : min(0.92, (elapsed - summaryTrigger) / 0.85)
                 ))
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -781,10 +783,9 @@ struct HolyTerminalIntroView: View {
                 librarySessionCount = discovered.count
                 libraryCountIsIndexed = discovered.isIndexed && (archiveStore?.isIndexing != true)
             }
-            // Re-check right before t = 4.35s (and once more at t = 5.6s) so if
-            // background Library indexing finishes during the intro, the copy
-            // switches live from "found, indexing into Library." to "indexed in Library.".
-            for delay in [3.9, 1.7] {
+            // Re-check before t = 9.0s so if background Library indexing finishes
+            // during the intro, the copy switches cleanly to "indexed in Library.".
+            for delay in [4.5, 4.0] {
                 try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled else { return }
                 let stillIndexing = archiveStore?.isIndexing == true
@@ -832,13 +833,13 @@ private struct FlowingHarnessOrbsView: View {
 
     @ViewBuilder
     private func orbChip(_ orb: HolyTerminalIntroContent.HarnessOrb, index: Int) -> some View {
-        let revealStart = (fast ? 1.30 : 3.35) + Double(index) * (fast ? 0.08 : 0.11)
-        let reveal = reduceMotion ? 1.0 : min(1.0, max(0.0, (elapsed - revealStart) / (fast ? 0.20 : 0.25)))
+        let revealStart = 7.45 + Double(index) * 0.20
+        let reveal = reduceMotion ? 1.0 : min(1.0, max(0.0, (elapsed - revealStart) / 0.42))
         // If readiness has resolved, light installed labs brightly with a soft pulse and
         // render uninstalled labs subtly dimmed so the user sees their own Mac's fleet light up.
         let isInstalled = installedRuntimeIDs?.contains(orb.id) ?? true
         let pulse = (!reduceMotion && isInstalled)
-            ? (0.90 + 0.10 * sin(elapsed * 3.0 + Double(index) * 0.8))
+            ? (0.91 + 0.09 * sin(elapsed * 1.45 + Double(index) * 0.8))
             : 1.0
         let color = Color(red: orb.red, green: orb.green, blue: orb.blue)
         HStack(spacing: 5) {

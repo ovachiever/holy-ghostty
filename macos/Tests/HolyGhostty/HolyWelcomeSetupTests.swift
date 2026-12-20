@@ -391,15 +391,15 @@ struct HolyTerminalIntroTests {
         // Verify copy contains zero em-dashes and formats indexed vs actively indexing lines cleanly.
         #expect(
             HolyTerminalIntroContent.summaryLine(readyLabCount: 5, librarySessionCount: 2846, isIndexedCount: false) ==
-            "5 AI labs ready on this Mac · 2,846 past sessions found, indexing into Library."
+            "5 AI labs ready on this Mac.\n2,846 past sessions found, indexing into Library."
         )
         #expect(
             HolyTerminalIntroContent.summaryLine(readyLabCount: 5, librarySessionCount: 2846, isIndexedCount: true) ==
-            "5 AI labs ready on this Mac · 2,846 past sessions indexed in Library."
+            "5 AI labs ready on this Mac.\n2,846 past sessions indexed in Library."
         )
         #expect(
             HolyTerminalIntroContent.summaryLine(readyLabCount: 1, librarySessionCount: 1, isIndexedCount: false) ==
-            "1 AI lab ready on this Mac · 1 past session found, indexing into Library."
+            "1 AI lab ready on this Mac.\n1 past session found, indexing into Library."
         )
         let copy = [
             HolyTerminalIntroContent.headline,
