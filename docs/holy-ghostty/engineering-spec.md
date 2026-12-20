@@ -588,7 +588,7 @@ xcodebuild -project macos/Ghostty.xcodeproj -scheme Ghostty -configuration Relea
 
 Source or payload mismatch blocks the build/install path.
 `scripts/test-holy-ghostty-build-contract.sh` is the focused shell contract suite
-used by `.github/workflows/holy-build-contract.yml`; its installer checks use
+used by `.github/workflows/holy-ci.yml`; its installer checks use
 isolated fixtures.
 
 `macos/Ghostty.xcodeproj` contains the Ghostty scheme, GhosttyTests, and

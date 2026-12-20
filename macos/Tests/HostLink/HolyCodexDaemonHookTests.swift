@@ -36,7 +36,13 @@ struct HolyCodexDaemonHookTests {
         let finished = try fixture.option("a", "@holy_agent_state_v1")
         let identity = try fixture.option("a", "@holy_harness_identity_v1")
         _ = try fixture.tmux(["set-option", "-p", "-t", "b", "@holy_harness_identity_v1", identity])
-        try fixture.daemon([fixture.adapter.path, completion], expected: 1)
+        let observerOutput = try fixture.daemon([fixture.adapter.path, completion], expected: 0)
+        #expect(observerOutput.isEmpty)
+        #expect(try fixture.diagnosticsLog().contains("REFUSED|"))
+        #expect(try fixture.option("a", "@holy_agent_state_v1") == finished)
+        #expect(try fixture.option("b", "@holy_agent_state_v1") == secondState)
+
+        _ = try fixture.daemon([fixture.adapter.path, completion], expected: 1, strict: true)
         #expect(try fixture.option("a", "@holy_agent_state_v1") == finished)
         #expect(try fixture.option("b", "@holy_agent_state_v1") == secondState)
     }
@@ -44,8 +50,12 @@ struct HolyCodexDaemonHookTests {
     @Test func twoForegroundClientsAtOneDirectoryRefuseUnboundCallbacks() throws {
         let fixture = try CodexDaemonFixture(sharedDirectory: true)
         defer { fixture.stop() }
-        let first = try fixture.prompt("ambiguous-thread", pane: "a", expected: 1)
-        let repeated = try fixture.prompt("ambiguous-thread", pane: "a", expected: 1)
+        let observerFirst = try fixture.prompt("ambiguous-thread", pane: "a", expected: 0)
+        #expect(observerFirst.isEmpty)
+        #expect(try fixture.diagnosticsLog().contains("more than one foreground client"))
+
+        let first = try fixture.prompt("ambiguous-thread", pane: "a", expected: 1, strict: true)
+        let repeated = try fixture.prompt("ambiguous-thread", pane: "a", expected: 1, strict: true)
         #expect(first.contains("more than one foreground client"))
         #expect(repeated.isEmpty)
         for pane in ["a", "b"] {
@@ -143,15 +153,27 @@ private final class CodexDaemonFixture {
     }
 
     @discardableResult
-    func prompt(_ conversation: String, pane: String, expected: Int32 = 0) throws -> String {
+    func prompt(_ conversation: String, pane: String, expected: Int32 = 0, strict: Bool = false) throws -> String {
         let payload = try JSONSerialization.data(withJSONObject: ["session_id": conversation,
             "hook_event_name": "UserPromptSubmit", "cwd": try #require(directories[pane]).path])
-        return try daemon([helper.path, "codex", "working", "user-prompt", "--native"], input: payload, expected: expected)
+        return try daemon([helper.path, "codex", "working", "user-prompt", "--native"], input: payload, expected: expected, strict: strict)
     }
 
     @discardableResult
-    func daemon(_ arguments: [String], input: Data = Data(), expected: Int32 = 0) throws -> String {
-        try run(native.path, ["app-server"] + arguments, input: input, expected: expected)
+    func daemon(_ arguments: [String], input: Data = Data(), expected: Int32 = 0, strict: Bool = false) throws -> String {
+        try run(native.path, ["app-server"] + arguments, input: input, expected: expected,
+                extraEnvironment: strict ? ["HOLY_HOOK_STRICT_EXIT": "1"] : [:])
+    }
+
+    func diagnosticsLog() throws -> String {
+        let candidates = [
+            root.appendingPathComponent("Library/Application Support/Holy Ghostty/hook-diagnostics.log"),
+            root.appendingPathComponent(".local/share/holy-ghostty/hook-diagnostics.log"),
+        ]
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            return try String(contentsOf: url, encoding: .utf8)
+        }
+        return ""
     }
 
     func option(_ pane: String, _ key: String) throws -> String {
@@ -180,7 +202,8 @@ private final class CodexDaemonFixture {
         #expect(try String(contentsOf: finished, encoding: .utf8) == "0\n")
     }
 
-    private func run(_ executable: String, _ arguments: [String], input: Data = Data(), expected: Int32 = 0) throws -> String {
+    private func run(_ executable: String, _ arguments: [String], input: Data = Data(), expected: Int32 = 0,
+                     extraEnvironment: [String: String] = [:]) throws -> String {
         let outputURL = root.appendingPathComponent("output-" + UUID().uuidString)
         let inputURL = root.appendingPathComponent("input-" + UUID().uuidString)
         try Data().write(to: outputURL)
@@ -191,7 +214,11 @@ private final class CodexDaemonFixture {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        process.environment = environment
+        var mergedEnvironment = environment
+        for (key, value) in extraEnvironment {
+            mergedEnvironment[key] = value
+        }
+        process.environment = mergedEnvironment
         process.standardInput = stdin
         process.standardOutput = output
         process.standardError = output

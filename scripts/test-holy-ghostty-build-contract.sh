@@ -408,7 +408,7 @@ fi
 /usr/bin/grep -q 'zig-out/share' "$ROOT_DIR/.github/workflows/build-holy-macos.yml" || fail "macOS CI artifact omits generated resources"
 if /usr/bin/grep -Eq 'actions/(checkout|upload-artifact)@v[0-9]' \
   "$ROOT_DIR/.github/workflows/build-holy-macos.yml" \
-  "$ROOT_DIR/.github/workflows/holy-build-contract.yml"
+  "$ROOT_DIR/.github/workflows/holy-ci.yml"
 then
   fail "Holy provenance workflows use mutable action tags"
 fi
