@@ -9,6 +9,7 @@ import UserNotifications
 /// answer comes from HolyCLIReadinessService and the bridge installer.
 enum HolyWelcomeSetupGate {
     static let finishedKey = "holy.welcomeSetup.finished.v1"
+    static let startupAnimationEnabledKey = "holy.startup.animation.enabled.v1"
 
     /// Test hosts, the HolyQuiet plan included, never present it.
     static func isSuppressed(environment: [String: String]) -> Bool {
@@ -17,6 +18,106 @@ enum HolyWelcomeSetupGate {
 
     static func shouldPresentAutomatically(defaults: UserDefaults, environment: [String: String]) -> Bool {
         !isSuppressed(environment: environment) && !defaults.bool(forKey: finishedKey)
+    }
+
+    static func isStartupAnimationEnabled(defaults: UserDefaults) -> Bool {
+        if defaults.object(forKey: startupAnimationEnabledKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: startupAnimationEnabledKey)
+    }
+
+    static func shouldRunWarmBootSequence(defaults: UserDefaults, environment: [String: String]) -> Bool {
+        !isSuppressed(environment: environment) && defaults.bool(forKey: finishedKey)
+    }
+}
+
+/// Detects meaningful local readiness regressions or newly installed unwired AI
+/// harnesses after initial setup has completed, while remembering acknowledged
+/// issues so Holy never nags on subsequent launches unless something new changes.
+enum HolyStartupReadinessDrift {
+    static let baselineKey = "holy.startup.readinessDriftBaseline.v1"
+
+    struct Finding: Equatable, Sendable {
+        let key: String
+        let summary: String
+    }
+
+    static func findings(
+        prerequisites: HolySetupPrerequisites,
+        readiness: HolyCLIReadinessSnapshot,
+        bridgeState: HolyAgentStateBridgeInstallationState
+    ) -> [Finding] {
+        var list: [Finding] = []
+
+        if !prerequisites.tmux {
+            list.append(Finding(key: "foundation:tmux-missing", summary: "tmux is missing on this Mac."))
+        }
+        if !prerequisites.agentDo {
+            list.append(Finding(key: "foundation:agent-do-missing", summary: "agent-do is missing on this Mac."))
+        } else if !prerequisites.agentDoV2 {
+            list.append(Finding(key: "foundation:agent-do-v1", summary: "agent-do needs an upgrade to v2+."))
+        }
+
+        switch bridgeState {
+        case .needsRepair:
+            list.append(Finding(
+                key: "bridge:needs-repair",
+                summary: "Holy's agent-indicator helper or wrapper needs a one-click update."
+            ))
+        case .blocked:
+            list.append(Finding(
+                key: "bridge:blocked",
+                summary: "A custom file is blocking Holy's agent-indicator hooks."
+            ))
+        case .notInstalled, .installed:
+            break
+        }
+
+        let agentNames = Dictionary(uniqueKeysWithValues: HolySetupAccount.agents.map { ($0.rawValue, $0.title) })
+        for row in readiness.runtimes {
+            guard let title = agentNames[row.runtime], row.binary.code != "executable_missing" else { continue }
+            if row.binary.code == "version_unsupported" {
+                list.append(Finding(
+                    key: "runtime:\(row.runtime):version",
+                    summary: "\(title) needs a CLI upgrade."
+                ))
+            } else if bridgeState == .installed,
+                      row.hooks.state != .healthy || row.integration.state != .healthy || row.helper.state != .healthy {
+                list.append(Finding(
+                    key: "runtime:\(row.runtime):hooks",
+                    summary: "\(title) was installed or updated and needs its Holy indicator hooks enabled."
+                ))
+            }
+        }
+        return list
+    }
+
+    /// Compares current findings against the persisted baseline:
+    /// - First run after upgrading to this feature seeds the baseline silently
+    ///   unless a required foundation (`tmux` / `agent-do v2+`) or bridge repair is broken.
+    /// - Subsequent launches return a summary banner ONLY when at least one new
+    ///   finding key appears that was not already present at the previous launch.
+    static func evaluateAndRecord(
+        current: [Finding],
+        defaults: UserDefaults
+    ) -> String? {
+        let currentKeys = current.map(\.key)
+        let hadBaseline = defaults.object(forKey: baselineKey) != nil
+        let previousKeys = Set(defaults.stringArray(forKey: baselineKey) ?? [])
+        defaults.set(currentKeys, forKey: baselineKey)
+
+        let triggered: [Finding]
+        if hadBaseline {
+            triggered = current.filter { !previousKeys.contains($0.key) }
+        } else {
+            triggered = current.filter {
+                $0.key.hasPrefix("foundation:") || $0.key == "bridge:needs-repair"
+            }
+        }
+        guard !triggered.isEmpty else { return nil }
+        let details = triggered.prefix(2).map(\.summary).joined(separator: " ")
+        return "Setup changed since your last launch: \(details)"
     }
 }
 
@@ -48,6 +149,7 @@ final class HolyWelcomeSetupPresenter: ObservableObject {
     @Published private(set) var suspendedCommand: HolySetupCommand?
     @Published private(set) var suspendedSessionID: UUID?
     @Published private(set) var resumeRevision = 0
+    @Published var driftNotice: String?
     var shouldAutoResumeOnActivation: (UUID) -> Bool = { _ in false }
     @Published var step: HolyWelcomeSetupStep = .howHolyWorks
     let defaults: UserDefaults
@@ -84,6 +186,17 @@ final class HolyWelcomeSetupPresenter: ObservableObject {
 
     func present(for owner: AnyObject) {
         step = .howHolyWorks
+        driftNotice = nil
+        clearSuspendedTask()
+        presentedOwner = ObjectIdentifier(owner)
+    }
+
+    /// Opens Setup directly to Step 2 (`Tools, sign-in and indicators`) when a
+    /// cold-launch readiness check detects a new environment change or regression.
+    func presentForDrift(for owner: AnyObject, notice: String) {
+        guard presentedOwner == nil, suspendedOwner == nil else { return }
+        step = .foundations
+        driftNotice = notice
         clearSuspendedTask()
         presentedOwner = ObjectIdentifier(owner)
     }
@@ -119,6 +232,7 @@ final class HolyWelcomeSetupPresenter: ObservableObject {
     /// Finish, Skip and Escape all end setup for good: it never nags again.
     func finish() {
         presentedOwner = nil
+        driftNotice = nil
         clearSuspendedTask()
         step = .howHolyWorks
         defaults.set(true, forKey: HolyWelcomeSetupGate.finishedKey)
@@ -574,6 +688,16 @@ struct HolyWelcomeSetupView: View {
 
     private var foundations: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if let driftNotice = presenter.driftNotice {
+                Label(driftNotice, systemImage: "sparkles")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(HolyGhosttyTheme.accent)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(HolyGhosttyTheme.accent.opacity(0.10)))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(HolyGhosttyTheme.accent.opacity(0.30)))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Text("Holy checks this Mac without starting any conversation.")
                     .foregroundStyle(.secondary)
@@ -793,6 +917,14 @@ struct HolyWelcomeSetupView: View {
             readiness = snapshot
             bridgeState = bridge
             checking = false
+            if let found, let snapshot {
+                let current = HolyStartupReadinessDrift.findings(
+                    prerequisites: found,
+                    readiness: snapshot,
+                    bridgeState: bridge
+                )
+                presenter.defaults.set(current.map(\.key), forKey: HolyStartupReadinessDrift.baselineKey)
+            }
             if snapshot == nil || found == nil {
                 checkFailure = "Part of this Mac's setup could not be read. Check Again after installing missing tools."
             }
@@ -811,6 +943,14 @@ struct HolyWelcomeSetupView: View {
             bridgeState = await Task.detached(priority: .userInitiated) {
                 HolyAgentStateBridgeInstaller.currentUserInstallationState()
             }.value
+            if let prerequisites, let readiness, let bridgeState {
+                let current = HolyStartupReadinessDrift.findings(
+                    prerequisites: prerequisites,
+                    readiness: readiness,
+                    bridgeState: bridgeState
+                )
+                presenter.defaults.set(current.map(\.key), forKey: HolyStartupReadinessDrift.baselineKey)
+            }
             enabling = false
             var lines: [String] = []
             if outcome == nil {

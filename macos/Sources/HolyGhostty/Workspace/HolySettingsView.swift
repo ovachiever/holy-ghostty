@@ -78,6 +78,7 @@ struct HolySettingsView: View {
     @ObservedObject var app: AppDelegate
     @ObservedObject var presenter: HolySettingsPresenter
     @AppStorage("SecureInput", store: .ghostty) private var secureInput = false
+    @AppStorage(HolyWelcomeSetupGate.startupAnimationEnabledKey) private var startupAnimationEnabled = true
     @AppStorage(HolyAutomationURLGate.Policy.DefaultsKey.allowSpawnURL) private var allowSpawn = false
     @AppStorage(HolyAutomationURLGate.Policy.DefaultsKey.allowSpawnURLCommands) private var allowCommands = false
 
@@ -123,6 +124,12 @@ struct HolySettingsView: View {
                 get: { store.keepAwakeWhileRemoteAttached },
                 set: { _ in app.toggleKeepAwakeWhileRemoteAttached(nil) }
             ))
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Show Command Deck Startup Animation on Launch", isOn: $startupAnimationEnabled)
+                Text("Plays a brief 1.6-second status sweep while tmux and remote hosts reconnect, and automatically checks whether required tools or agent hooks changed.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             GroupBox("Ghostty Terminal Configuration") {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Configure fonts, colors, terminal behavior, and key bindings in the Ghostty config file.")

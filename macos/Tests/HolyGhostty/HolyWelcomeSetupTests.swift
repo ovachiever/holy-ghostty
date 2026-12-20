@@ -367,8 +367,10 @@ struct HolyTerminalIntroTests {
         )
         let copy = [
             HolyTerminalIntroContent.headline,
+            HolyTerminalIntroContent.warmBootHeadline,
             HolyTerminalIntroContent.subheadline,
             HolyTerminalIntroContent.firstRunFooterHint,
+            HolyTerminalIntroContent.warmBootFooterHint,
             HolyTerminalIntroContent.replayFooterHint,
             HolyTerminalIntroContent.summaryLine(readyLabCount: 7, librarySessionCount: 1420, isIndexedCount: true),
             HolyTerminalIntroContent.summaryLine(readyLabCount: 3, librarySessionCount: 2846, isIndexedCount: false),
@@ -376,6 +378,78 @@ struct HolyTerminalIntroTests {
         for line in copy {
             #expect(!line.contains("\u{2014}"))
         }
+    }
+
+    @Test func startupAnimationDefaultsOnAndWarmBootRespectsFinishedSetupAndTestHost() throws {
+        let defaults = WelcomeDefaults()
+        #expect(HolyWelcomeSetupGate.isStartupAnimationEnabled(defaults: defaults))
+        defaults.set(false, forKey: HolyWelcomeSetupGate.startupAnimationEnabledKey)
+        #expect(!HolyWelcomeSetupGate.isStartupAnimationEnabled(defaults: defaults))
+
+        #expect(!HolyWelcomeSetupGate.shouldRunWarmBootSequence(defaults: defaults, environment: cleanEnvironment))
+        defaults.set(true, forKey: HolyWelcomeSetupGate.finishedKey)
+        #expect(HolyWelcomeSetupGate.shouldRunWarmBootSequence(defaults: defaults, environment: cleanEnvironment))
+        #expect(!HolyWelcomeSetupGate.shouldRunWarmBootSequence(
+            defaults: defaults,
+            environment: ["XCTestConfigurationFilePath": "/owned/fixture.xctestconfiguration"]
+        ))
+    }
+
+    @Test func driftDetectorOpensStepTwoOnlyWhenNewRegressionOrUnwiredHarnessAppears() throws {
+        func makeSnapshot(hookState: String) throws -> HolyCLIReadinessSnapshot {
+            let fact = { (state: String, code: String) -> [String: String] in ["state": state, "code": code] }
+            let row: [String: Any] = [
+                "runtime": "amp",
+                "executable": "/owned/fixture/amp",
+                "version": "1.0.0",
+                "expectedVersion": "1.0.0",
+                "helperGeneration": 11,
+                "binary": fact("healthy", "executable_current"),
+                "authentication": fact("healthy", "auth_present"),
+                "helper": fact("healthy", "helper_current"),
+                "integration": fact("healthy", "integration_current"),
+                "hooks": fact(hookState, hookState == "healthy" ? "hooks_configured" : "hooks_missing"),
+                "capabilities": fact("healthy", "events_supported"),
+                "unavailableEvents": [String](),
+            ]
+            let payload: [String: Any] = ["protocolVersion": 1, "directory": "/owned/fixture", "runtimes": [row]]
+            return try HolyCLIReadinessSnapshot.decode(JSONSerialization.data(withJSONObject: payload))
+        }
+
+        let defaults = WelcomeDefaults()
+        let healthyPrereqs = HolySetupPrerequisites(tmux: true, agentDo: true, agentDoV2: true, gh: true, ghSignedIn: true)
+
+        // 1. Healthy initial seed produces zero drift popup.
+        let healthyFindings = HolyStartupReadinessDrift.findings(
+            prerequisites: healthyPrereqs,
+            readiness: try makeSnapshot(hookState: "healthy"),
+            bridgeState: .installed
+        )
+        #expect(healthyFindings.isEmpty)
+        #expect(HolyStartupReadinessDrift.evaluateAndRecord(current: healthyFindings, defaults: defaults) == nil)
+
+        // 2. Installing a new CLI harness (`amp`) whose hooks are not wired yet triggers a one-time Step 2 notice!
+        let unwiredFindings = HolyStartupReadinessDrift.findings(
+            prerequisites: healthyPrereqs,
+            readiness: try makeSnapshot(hookState: "missing"),
+            bridgeState: .installed
+        )
+        let notice = try #require(HolyStartupReadinessDrift.evaluateAndRecord(current: unwiredFindings, defaults: defaults))
+        #expect(notice.contains("Amp"))
+        #expect(!notice.contains("\u{2014}"))
+
+        // 3. Subsequent launches with the same acknowledged state do NOT nag again.
+        #expect(HolyStartupReadinessDrift.evaluateAndRecord(current: unwiredFindings, defaults: defaults) == nil)
+
+        // 4. Presenter opens directly to `.foundations` (Step 2) with the drift banner attached.
+        let presenter = HolyWelcomeSetupPresenter(defaults: defaults, notificationCenter: NotificationCenter())
+        let owner = NSObject()
+        presenter.presentForDrift(for: owner, notice: notice)
+        #expect(presenter.isPresented(for: owner).wrappedValue)
+        #expect(presenter.step == .foundations)
+        #expect(presenter.driftNotice == notice)
+        presenter.finish()
+        #expect(presenter.driftNotice == nil)
     }
 }
 

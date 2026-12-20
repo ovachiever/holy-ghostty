@@ -544,20 +544,27 @@ class AppDelegate: NSObject,
                     HolyWorkspaceWindowController.preferred?.showAndActivate()
                 }
                 undoManager.enableUndoRegistration()
-                // Once per Mac: play the terminal pixel-shader intro in the main
-                // viewport, then slide cleanly into Welcome & Setup.
-                if let workspace = HolyWorkspaceWindowController.preferred,
-                   HolyWelcomeSetupGate.shouldPresentAutomatically(
-                       defaults: .standard,
-                       environment: ProcessInfo.processInfo.environment
-                   ) {
+                // First launch plays the full intro into Welcome & Setup; normal cold
+                // launches play the fast ~1.65s Command Deck boot sequence (when enabled)
+                // and silently check whether local foundations or CLI hooks drifted.
+                if let workspace = HolyWorkspaceWindowController.preferred {
                     let store = workspace.workspaceStore
-                    HolyTerminalIntroPresenter.shared.present(
-                        for: store,
-                        mode: .firstRunThenSetup
-                    ) { [weak store] in
-                        guard let store else { return }
-                        HolyWelcomeSetupPresenter.shared.presentIfFirstRun(for: store)
+                    let env = ProcessInfo.processInfo.environment
+                    let defaults = UserDefaults.standard
+                    if HolyWelcomeSetupGate.shouldPresentAutomatically(defaults: defaults, environment: env) {
+                        HolyTerminalIntroPresenter.shared.present(
+                            for: store,
+                            mode: .firstRunThenSetup
+                        ) { [weak store] in
+                            guard let store else { return }
+                            HolyWelcomeSetupPresenter.shared.presentIfFirstRun(for: store)
+                        }
+                    } else if HolyWelcomeSetupGate.shouldRunWarmBootSequence(defaults: defaults, environment: env) {
+                        workspace.archiveModeStore.warmInBackgroundIfNeeded()
+                        if HolyWelcomeSetupGate.isStartupAnimationEnabled(defaults: defaults) {
+                            HolyTerminalIntroPresenter.shared.present(for: store, mode: .warmBoot)
+                        }
+                        checkStartupReadinessDriftInBackground(for: store)
                     }
                 }
                 return
@@ -1495,6 +1502,33 @@ class AppDelegate: NSObject,
             for: workspace.workspaceStore,
             mode: .standaloneReplay
         )
+    }
+
+    @MainActor
+    private func checkStartupReadinessDriftInBackground(for store: HolyWorkspaceStore) {
+        Task { @MainActor [weak store] in
+            async let tools = try? HolyCLIReadinessService.localPrerequisites()
+            let snapshot = try? await HolyCLIReadinessService.shared.check(host: nil, directory: nil)
+            let found = await tools
+            let bridge = await Task.detached(priority: .utility) {
+                HolyAgentStateBridgeInstaller.currentUserInstallationState()
+            }.value
+            guard let store, let found, let snapshot else { return }
+            let current = HolyStartupReadinessDrift.findings(
+                prerequisites: found,
+                readiness: snapshot,
+                bridgeState: bridge
+            )
+            guard let notice = HolyStartupReadinessDrift.evaluateAndRecord(
+                current: current,
+                defaults: .standard
+            ) else { return }
+            // Wait until any fast boot animation finishes before sliding open Step 2.
+            while HolyTerminalIntroPresenter.shared.isPresented(for: store) {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            HolyWelcomeSetupPresenter.shared.presentForDrift(for: store, notice: notice)
+        }
     }
 
     @IBAction func showHelp(_ sender: Any) {
