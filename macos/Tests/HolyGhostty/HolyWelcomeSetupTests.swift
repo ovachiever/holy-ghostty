@@ -386,7 +386,7 @@ struct HolyTerminalIntroTests {
             }
         }
         #expect(upperGoldEnergy > lowerGoldEnergy + 5.0)
-        #expect(HolyTerminalIntroContent.warmBootAutoAdvanceSeconds >= 3.5)
+        #expect(HolyTerminalIntroContent.warmBootAutoAdvanceSeconds >= 7.0)
 
         // Verify copy contains zero em-dashes and formats indexed vs actively indexing lines cleanly.
         #expect(
@@ -454,6 +454,36 @@ struct HolyTerminalIntroTests {
 
         let defaults = WelcomeDefaults()
         let healthyPrereqs = HolySetupPrerequisites(tmux: true, agentDo: true, agentDoV2: true, gh: true, ghSignedIn: true)
+
+        // 0. Claude's permanent `hooks_native_review` (.unavailable) and a user-owned Codex notify (.blocked)
+        // must NEVER trigger a false Step 2 drift popup on existing Macs!
+        let claudeRow: [String: Any] = [
+            "runtime": "claude",
+            "executable": "/owned/fixture/claude",
+            "version": "1.0.0",
+            "expectedVersion": "1.0.0",
+            "helperGeneration": 11,
+            "binary": ["state": "healthy", "code": "executable_current"],
+            "authentication": ["state": "healthy", "code": "auth_present"],
+            "helper": ["state": "healthy", "code": "helper_current"],
+            "integration": ["state": "healthy", "code": "integration_current"],
+            "hooks": ["state": "unavailable", "code": "hooks_native_review"],
+            "capabilities": ["state": "healthy", "code": "events_supported"],
+            "unavailableEvents": [String](),
+        ]
+        let claudeSnapshot = try HolyCLIReadinessSnapshot.decode(
+            JSONSerialization.data(withJSONObject: ["protocolVersion": 1, "directory": "/owned/fixture", "runtimes": [claudeRow]])
+        )
+        #expect(HolyStartupReadinessDrift.findings(
+            prerequisites: healthyPrereqs,
+            readiness: claudeSnapshot,
+            bridgeState: .installed
+        ).isEmpty)
+        #expect(HolyStartupReadinessDrift.findings(
+            prerequisites: healthyPrereqs,
+            readiness: claudeSnapshot,
+            bridgeState: .blocked("Codex already has a user-level notify command")
+        ).isEmpty)
 
         // 1. Healthy initial seed produces zero drift popup.
         let healthyFindings = HolyStartupReadinessDrift.findings(

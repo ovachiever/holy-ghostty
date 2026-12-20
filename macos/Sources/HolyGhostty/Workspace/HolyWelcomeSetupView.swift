@@ -32,11 +32,22 @@ enum HolyWelcomeSetupGate {
     }
 }
 
-/// Detects meaningful local readiness regressions or newly installed unwired AI
-/// harnesses after initial setup has completed, while remembering acknowledged
-/// issues so Holy never nags on subsequent launches unless something new changes.
+/// Detects missing required foundations (`tmux`, `agent-do v2+`) or newly
+/// installed unwired AI harnesses after initial setup has completed, while
+/// remembering acknowledged findings so Holy never nags on subsequent launches.
 enum HolyStartupReadinessDrift {
-    static let baselineKey = "holy.startup.readinessDriftBaseline.v1"
+    static let baselineKey = "holy.startup.readinessDriftBaseline.v2"
+
+    /// Actionable hook/integration/helper failure codes that genuinely indicate a
+    /// missing or broken installation (excluding informational `hooks_native_review`
+    /// on Claude Code and user-owned Codex `notify` conflicts).
+    private static let actionableHookCodes: Set<String> = [
+        "hooks_missing",
+        "agy_hooks_missing",
+        "integration_missing",
+        "helper_missing",
+        "helper_mismatch",
+    ]
 
     struct Finding: Equatable, Sendable {
         let key: String
@@ -59,20 +70,14 @@ enum HolyStartupReadinessDrift {
             list.append(Finding(key: "foundation:agent-do-v1", summary: "agent-do needs an upgrade to v2+."))
         }
 
-        switch bridgeState {
-        case .needsRepair:
-            list.append(Finding(
-                key: "bridge:needs-repair",
-                summary: "Holy's agent-indicator helper or wrapper needs a one-click update."
-            ))
-        case .blocked:
-            list.append(Finding(
-                key: "bridge:blocked",
-                summary: "A custom file is blocking Holy's agent-indicator hooks."
-            ))
-        case .notInstalled, .installed:
-            break
-        }
+        let bridgeHasBeenEnabled: Bool = {
+            switch bridgeState {
+            case .installed, .needsRepair:
+                return true
+            case .notInstalled, .blocked:
+                return false
+            }
+        }()
 
         let agentNames = Dictionary(uniqueKeysWithValues: HolySetupAccount.agents.map { ($0.rawValue, $0.title) })
         for row in readiness.runtimes {
@@ -82,8 +87,10 @@ enum HolyStartupReadinessDrift {
                     key: "runtime:\(row.runtime):version",
                     summary: "\(title) needs a CLI upgrade."
                 ))
-            } else if bridgeState == .installed,
-                      row.hooks.state != .healthy || row.integration.state != .healthy || row.helper.state != .healthy {
+            } else if bridgeHasBeenEnabled,
+                      actionableHookCodes.contains(row.hooks.code)
+                        || actionableHookCodes.contains(row.integration.code)
+                        || actionableHookCodes.contains(row.helper.code) {
                 list.append(Finding(
                     key: "runtime:\(row.runtime):hooks",
                     summary: "\(title) was installed or updated and needs its Holy indicator hooks enabled."

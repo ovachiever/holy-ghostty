@@ -16,7 +16,7 @@ final class HolyTerminalIntroPresenter: ObservableObject {
         case warmBoot
         case standaloneReplay
 
-        var isFastBoot: Bool { self == .warmBoot }
+        var isFastBoot: Bool { false }
     }
 
     @Published private(set) var presentedOwner: ObjectIdentifier?
@@ -65,8 +65,8 @@ final class HolyTerminalIntroPresenter: ObservableObject {
 
 enum HolyTerminalIntroContent {
     static let durationSeconds: Double = 6.4
-    static let autoAdvanceSeconds: Double = 7.6
-    static let warmBootAutoAdvanceSeconds: Double = 3.9
+    static let autoAdvanceSeconds: Double = 7.4
+    static let warmBootAutoAdvanceSeconds: Double = 7.2
     static let headline = "Every AI lab. Every repo. One command deck."
     static let warmBootHeadline = "Every AI lab. Every repo. One command deck."
     static let subheadline = "Native Metal terminal speed, persistent tmux fleets, cross-lab Lead & Worker teams."
