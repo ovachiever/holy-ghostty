@@ -16,7 +16,7 @@ final class HolyTerminalIntroPresenter: ObservableObject {
         case warmBoot
         case standaloneReplay
 
-        var isFastBoot: Bool { false }
+        var showsExtendedDetails: Bool { self != .warmBoot }
     }
 
     @Published private(set) var presentedOwner: ObjectIdentifier?
@@ -66,7 +66,7 @@ final class HolyTerminalIntroPresenter: ObservableObject {
 enum HolyTerminalIntroContent {
     static let durationSeconds: Double = 9.6
     static let autoAdvanceSeconds: Double = 11.0
-    static let warmBootAutoAdvanceSeconds: Double = 10.6
+    static let warmBootAutoAdvanceSeconds: Double = 5.6
     static let headline = "Every AI lab. Every repo.\nOne command deck."
     static let warmBootHeadline = "Every AI lab. Every repo.\nOne command deck."
     static let subheadline = "Native Metal terminal speed, persistent tmux fleets,\ncross-lab Lead & Worker teams."
@@ -589,7 +589,6 @@ struct HolyTerminalIntroView: View {
 
     @ViewBuilder
     private func sceneBody(elapsed: Double) -> some View {
-        let shaderElapsed = presenter.mode.isFastBoot ? (elapsed * 1.35 + 0.12) : elapsed
         GeometryReader { geo in
             ZStack(alignment: .bottom) {
                 Canvas { context, size in
@@ -599,7 +598,7 @@ struct HolyTerminalIntroView: View {
                         HolyTerminalIntroRenderer.drawFrame(
                             in: cgContext,
                             size: size,
-                            elapsed: shaderElapsed,
+                            elapsed: elapsed,
                             reduceMotion: reduceMotion
                         )
                     }
@@ -622,8 +621,8 @@ struct HolyTerminalIntroView: View {
 
     @ViewBuilder
     private func leftTerminalStage(elapsed: Double, viewportWidth: CGFloat) -> some View {
-        let fast = presenter.mode.isFastBoot
-        let targetHeadline = fast ? HolyTerminalIntroContent.warmBootHeadline : HolyTerminalIntroContent.headline
+        let showExtended = presenter.mode.showsExtendedDetails
+        let targetHeadline = showExtended ? HolyTerminalIntroContent.headline : HolyTerminalIntroContent.warmBootHeadline
         let line1 = reduceMotion
             ? targetHeadline
             : HolyTerminalIntroContent.typedPrefix(
@@ -633,7 +632,7 @@ struct HolyTerminalIntroView: View {
                 charsPerSecond: 17.5
             )
         let line2: String = {
-            if fast { return "" }
+            guard showExtended else { return "" }
             return reduceMotion
                 ? HolyTerminalIntroContent.subheadline
                 : HolyTerminalIntroContent.typedPrefix(
@@ -643,9 +642,9 @@ struct HolyTerminalIntroView: View {
                     charsPerSecond: 24.5
                 )
         }()
-        let c1End = 3.85
+        let c1End = showExtended ? 3.85 : 3.65
         let showCursor1 = !reduceMotion && elapsed >= 1.05 && elapsed < c1End
-        let showCursor2 = !fast && !reduceMotion && elapsed >= 3.85 && elapsed < 7.45
+        let showCursor2 = showExtended && !reduceMotion && elapsed >= 3.85 && elapsed < 7.45
         let blinkOn = Int(elapsed * 2.0).isMultiple(of: 2)
         let orbTrigger = 7.45
         let summaryTrigger = 9.00
@@ -662,7 +661,7 @@ struct HolyTerminalIntroView: View {
                 .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if !line2.isEmpty {
+            if showExtended, !line2.isEmpty {
                 Text(line2 + (showCursor2 && blinkOn ? "▋" : ""))
                     .font(.system(size: 13.5, weight: .regular, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.88))
@@ -670,12 +669,12 @@ struct HolyTerminalIntroView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if reduceMotion || elapsed >= orbTrigger {
-                orbRail(elapsed: elapsed, fast: fast)
+            if showExtended, reduceMotion || elapsed >= orbTrigger {
+                orbRail(elapsed: elapsed)
                     .transition(.opacity)
             }
 
-            if reduceMotion || elapsed >= summaryTrigger {
+            if showExtended, reduceMotion || elapsed >= summaryTrigger {
                 Text(HolyTerminalIntroContent.summaryLine(
                     readyLabCount: installedRuntimeIDs?.count,
                     librarySessionCount: librarySessionCount,
@@ -693,13 +692,12 @@ struct HolyTerminalIntroView: View {
     }
 
     @ViewBuilder
-    private func orbRail(elapsed: Double, fast: Bool) -> some View {
+    private func orbRail(elapsed: Double) -> some View {
         let orbs = HolyTerminalIntroContent.harnessOrbs
         FlowingHarnessOrbsView(
             orbs: orbs,
             installedRuntimeIDs: installedRuntimeIDs,
             elapsed: elapsed,
-            fast: fast,
             reduceMotion: reduceMotion
         )
     }
@@ -771,6 +769,7 @@ struct HolyTerminalIntroView: View {
 
     private func probeLocalTelemetry() {
         archiveStore?.warmInBackgroundIfNeeded()
+        guard presenter.mode.showsExtendedDetails else { return }
         let dbURL = HolyDatabasePaths.archiveDatabaseURL
         Task {
             let discovered = await Task.detached(priority: .utility) {
@@ -813,7 +812,6 @@ private struct FlowingHarnessOrbsView: View {
     let orbs: [HolyTerminalIntroContent.HarnessOrb]
     let installedRuntimeIDs: Set<String>?
     let elapsed: Double
-    let fast: Bool
     let reduceMotion: Bool
 
     var body: some View {

@@ -386,7 +386,10 @@ struct HolyTerminalIntroTests {
             }
         }
         #expect(upperGoldEnergy > lowerGoldEnergy + 5.0)
-        #expect(HolyTerminalIntroContent.warmBootAutoAdvanceSeconds >= 7.0)
+        #expect(HolyTerminalIntroContent.warmBootAutoAdvanceSeconds == 5.6)
+        #expect(!HolyTerminalIntroPresenter.Mode.warmBoot.showsExtendedDetails)
+        #expect(HolyTerminalIntroPresenter.Mode.firstRunThenSetup.showsExtendedDetails)
+        #expect(HolyTerminalIntroPresenter.Mode.standaloneReplay.showsExtendedDetails)
 
         // Verify copy contains zero em-dashes and formats indexed vs actively indexing lines cleanly.
         #expect(

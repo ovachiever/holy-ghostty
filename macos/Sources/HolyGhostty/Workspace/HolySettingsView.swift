@@ -126,7 +126,7 @@ struct HolySettingsView: View {
             ))
             VStack(alignment: .leading, spacing: 6) {
                 Toggle("Show Command Deck Startup Animation on Launch", isOn: $startupAnimationEnabled)
-                Text("Plays a relaxed 10-second status sweep while tmux and remote hosts reconnect (skippable anytime with any key or click), and checks whether required tools or agent hooks changed.")
+                Text("Plays a brief startup sweep while tmux and remote hosts reconnect (skippable anytime with any key or click), and checks whether required tools or agent hooks changed.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
