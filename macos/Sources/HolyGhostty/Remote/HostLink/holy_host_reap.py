@@ -378,19 +378,10 @@ def join_rows(
     git_cache = {}
     for key in sorted(groups.keys() | mounted.keys()):
         current, viewers = groups[key], mounted[key]
-        manna_worker = (
-            re.fullmatch(
-                r"manna-worker-mn-[0-9a-f]{6}(?:-[0-9a-f]+)?", key[1], re.IGNORECASE
-            )
-            is not None
-        )
-        if (
-            not viewers
-            and not manna_worker
-            and not any(
-                p.get("@holy_runtime") or p.get("@holy_agent_state_owner_v1") == "holy"
-                for p in current
-            )
+        manna_worker = re.fullmatch(r"manna-worker-mn-[0-9a-f]{6}(?:-[0-9a-f]+)?", key[1], re.IGNORECASE) is not None
+        if not viewers and not manna_worker and not any(
+            p.get("@holy_runtime") or p.get("@holy_agent_state_owner_v1") == "holy"
+            for p in current
         ):
             continue
         first = current[0] if current else {}
@@ -401,11 +392,8 @@ def join_rows(
         if manna_worker:
             for pane in current:
                 if not pane.get("@holy_note_v1"):
-                    match = re.search(
-                        r"/\.dev/worktrees/manna-(mn-[0-9a-f]{6})(?:/.*)?$",
-                        pane.get("@holy_working_directory")
-                        or pane.get("pane_current_path", ""),
-                    )
+                    match = re.search(r"/\.dev/worktrees/manna-(mn-[0-9a-f]{6})(?:/.*)?$",
+                                      pane.get("@holy_working_directory") or pane.get("pane_current_path", ""))
                     if match:
                         notes.append(match.group(1))
         titles = [v["title"] for v in viewers] + [

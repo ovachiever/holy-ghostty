@@ -359,10 +359,7 @@ class CleanupBlocks:
                         record.get("pgid")
                         and record["pgid"] != record["unresolved_child_pid"]
                     )
-                    or (
-                        record.get("socket")
-                        and not host_socket_is_valid(record["socket"])
-                    )
+                    or (record.get("socket") and not host_socket_is_valid(record["socket"]))
                 ):
                     raise ValueError()
             except (LinkError, ValueError):
@@ -862,9 +859,7 @@ class Collector:
         if roots is None:
             roots = [standard]
             if os.environ.get("TMUX_TMPDIR"):
-                roots.append(
-                    os.path.join(os.environ["TMUX_TMPDIR"], "tmux-" + str(os.getuid()))
-                )
+                roots.append(os.path.join(os.environ["TMUX_TMPDIR"], "tmux-" + str(os.getuid())))
         scopes, issues, identities = [], {}, set()
         for scope in sorted(set(known)):
             path = scope if scope.startswith("/") else os.path.join(standard, scope)
@@ -900,11 +895,7 @@ class Collector:
                         continue
                     identities.add(identity)
                     canonical = os.path.realpath(path)
-                    scopes.append(
-                        os.path.basename(canonical)
-                        if os.path.dirname(canonical) == os.path.realpath(standard)
-                        else canonical
-                    )
+                    scopes.append(os.path.basename(canonical) if os.path.dirname(canonical) == os.path.realpath(standard) else canonical)
                 except FileNotFoundError:
                     continue
                 except OSError as error:
@@ -914,11 +905,7 @@ class Collector:
     def rows(self, scope, fields, cancel, budget, consume):
         decoder = TmuxDecoder()
         fmt = "\t".join("#{q:" + field + "}" for field in fields)
-        args = (
-            [self.tmux, "-N"]
-            + host_socket_arguments(scope)
-            + ["list-panes", "-a", "-F", fmt]
-        )
+        args = [self.tmux, "-N"] + host_socket_arguments(scope) + ["list-panes", "-a", "-F", fmt]
 
         def output(block):
             for row in decoder.feed(block):
@@ -1237,9 +1224,7 @@ class JournalWorker:
             try:
                 sig = self.snapshot_signature(rows)
                 if prior_sig is None or sig != prior_sig:
-                    journal_sync(
-                        rows, self.restore, self.timeout, canceled=self.cancel.is_set
-                    )
+                    journal_sync(rows, self.restore, self.timeout, canceled=self.cancel.is_set)
                     sig = self.snapshot_signature(rows)
             except Exception as caught:
                 sig = None
@@ -1605,9 +1590,7 @@ class Operation:
                 raise LinkError("invalid_request", "admission")
             try:
                 known = json.loads(args.get("known", "[]"))
-                if not isinstance(known, list) or not all(
-                    host_socket_is_valid(scope) for scope in known
-                ):
+                if not isinstance(known, list) or not all(host_socket_is_valid(scope) for scope in known):
                     raise ValueError()
             except (ValueError, TypeError):
                 raise LinkError("invalid_source", "admission")
@@ -1779,9 +1762,7 @@ class Operation:
             # The mutation delivers; receipts and the store identity are the read operation's.
             if (
                 set(args) - allowed
-                or not Operation.NOTIFY_KEYS
-                - {"expected_store", "working_directory", "bootstrap_command"}
-                <= set(args)
+                or not Operation.NOTIFY_KEYS - {"expected_store", "working_directory", "bootstrap_command"} <= set(args)
                 or has_body
                 or args["mode"] != "deliver"
             ):
@@ -1873,30 +1854,13 @@ class Operation:
             return
         if original == "session.restoreRekey":
             Operation.validate_target(args)
-            allowed = Operation.TARGET_KEYS | {
-                "token",
-                "attempt",
-                "runtime",
-                "conversation",
-                "directory",
-                "bootstrap",
-            }
+            allowed = Operation.TARGET_KEYS | {"token", "attempt", "runtime", "conversation", "directory", "bootstrap"}
             if request["op"] == "mutation.reconcile":
                 allowed |= {"original_op"}
-            if (
-                set(args) != allowed
-                or has_body
-                or not re.fullmatch(r"[a-f0-9]{64}", args["token"])
-                or not args["bootstrap"].strip()
-            ):
+            if set(args) != allowed or has_body or not re.fullmatch(r"[a-f0-9]{64}", args["token"]) or not args["bootstrap"].strip():
                 raise LinkError("invalid_rekey_arguments", "admission")
             try:
-                restore_request(
-                    args["attempt"],
-                    args["runtime"],
-                    args["conversation"],
-                    args["directory"],
-                )
+                restore_request(args["attempt"], args["runtime"], args["conversation"], args["directory"])
                 if args["runtime"] == "shell":
                     raise ValueError()
             except (ValueError, TypeError, AttributeError):
@@ -1956,50 +1920,23 @@ class Operation:
             or ("directory" in args and not os.path.isabs(args["directory"]))
             or (
                 "executable" in args
-                and args["executable"]
-                not in (
-                    "claude",
-                    "codex",
-                    "agy",
-                    "holy-shoggoth",
-                    "shoggoth",
-                    "opencode",
-                    "droid",
-                    "cursor-agent",
-                    "agent",
-                    "amp",
-                )
+                and args["executable"] not in ("claude", "codex", "agy", "holy-shoggoth", "shoggoth", "opencode", "droid", "cursor-agent", "agent", "amp")
             )
         ):
             raise LinkError("invalid_preflight", "admission")
 
     @staticmethod
     def worker_dispatch_command(args):
-        if (
-            set(args)
-            != {"dispatch_item", "directory", "runtime", "model", "level", "isolation"}
-            or re.fullmatch(r"mn-[0-9a-f]{6}", args["dispatch_item"]) is None
-            or not os.path.isabs(args["directory"])
-            or args["runtime"] not in ("codex", "claude", "antigravity")
-            or args["level"] not in ("low", "med", "high", "xhigh", "max")
-            or args["isolation"] not in ("worktree", "checkout")
-        ):
+        if (set(args) != {"dispatch_item", "directory", "runtime", "model", "level", "isolation"}
+                or re.fullmatch(r"mn-[0-9a-f]{6}", args["dispatch_item"]) is None
+                or not os.path.isabs(args["directory"])
+                or args["runtime"] not in ("codex", "claude", "antigravity")
+                or args["level"] not in ("low", "med", "high", "xhigh", "max")
+                or args["isolation"] not in ("worktree", "checkout")):
             raise LinkError("invalid_preflight", "admission")
-        return [
-            "manna",
-            "dispatch",
-            args["dispatch_item"],
-            "--plan-only",
-            "--json",
-            "--runtime",
-            args["runtime"],
-            "--model",
-            args["model"],
-            "--level",
-            args["level"],
-            "--isolation",
-            args["isolation"],
-        ]
+        return ["manna", "dispatch", args["dispatch_item"], "--plan-only", "--json",
+                "--runtime", args["runtime"], "--model", args["model"],
+                "--level", args["level"], "--isolation", args["isolation"]]
 
     @staticmethod
     def coord_wake_command(args):
@@ -2555,17 +2492,7 @@ class Operation:
         if request.get("readiness") is True:
             # Use this execution host's launcher resolution, never a client path.
             request["readinessExecutables"] = {
-                name: self.executable(name)
-                for name in (
-                    "claude",
-                    "codex",
-                    "agy",
-                    "droid",
-                    "cursor-agent",
-                    "amp",
-                    "opencode",
-                    "holy-shoggoth",
-                )
+                name: self.executable(name) for name in ("claude", "codex", "agy", "droid", "cursor-agent", "amp", "opencode", "holy-shoggoth")
             }
         result = self.bounded_process(
             [sys.executable, "-c", BRIDGE_PROGRAM],
@@ -2592,11 +2519,8 @@ class Operation:
             and os.path.isabs(cached)
             and os.path.isfile(cached)
             and os.access(cached, os.X_OK)
-            and (
-                name not in ("agent", "cursor-agent")
-                or os.path.basename(cached) != "agent"
-                or "/.local/share/cursor-agent/" in os.path.realpath(cached)
-            )
+            and (name not in ("agent", "cursor-agent") or os.path.basename(cached) != "agent"
+                 or "/.local/share/cursor-agent/" in os.path.realpath(cached))
         ):
             return cached
         # The helper already runs under the SSH account's login-shell PATH.
@@ -2612,12 +2536,7 @@ class Operation:
             os.path.join(path, "bin", name) for path in versions
         ]
         if name in ("cursor-agent", "agent"):
-            candidates += sorted(
-                glob.glob(
-                    os.path.join(home, ".local/share/cursor-agent/versions/*/", name)
-                ),
-                reverse=True,
-            )
+            candidates += sorted(glob.glob(os.path.join(home, ".local/share/cursor-agent/versions/*/", name)), reverse=True)
             candidates += [os.path.join(home, ".local/share/cursor-agent", name)]
         candidates += [
             os.path.join(home, folder, name)
@@ -2647,10 +2566,7 @@ class Operation:
                 and os.path.isabs(path)
                 and os.path.isfile(path)
                 and os.access(path, os.X_OK)
-                and (
-                    name != "agent"
-                    or "/.local/share/cursor-agent/" in os.path.realpath(path)
-                )
+                and (name != "agent" or "/.local/share/cursor-agent/" in os.path.realpath(path))
                 and not any(ord(char) < 32 or ord(char) == 127 for char in path)
             ),
             "",
@@ -3103,17 +3019,12 @@ class Operation:
                 or not started.isdecimal()
             ):
                 raise LinkError("invalid_server_identity", "precondition")
-            epoch = host_server_epoch(
-                self.collector.boot, pid, started, path, uid, info
-            )
+            epoch = host_server_epoch(self.collector.boot, pid, started, path, uid, info)
             if epoch != args["server_epoch"]:
                 raise LinkError("identity_changed", "precondition")
             if index == 0:
                 decoder = TmuxDecoder()
-                raw = self.command(
-                    prefix
-                    + ["list-sessions", "-F", "#{q:session_id}\t#{q:session_created}"]
-                )
+                raw = self.command(prefix + ["list-sessions", "-F", "#{q:session_id}\t#{q:session_created}"])
                 members = list(decoder.feed(raw.encode("utf-8")))
                 decoder.finish()
         if any(
@@ -3771,10 +3682,7 @@ class Operation:
         footer = "\n".join(window[bottom + 1 :])
         if re.search(r"(?i)\besc\s+to\s+cancel\b", footer):
             return "turn still running"
-        if (
-            re.search(r"(?i)\b[1-9][0-9]*\s+tasks?(?:\(s\))?\b", footer)
-            or "/tasks" in footer
-        ):
+        if re.search(r"(?i)\b[1-9][0-9]*\s+tasks?(?:\(s\))?\b", footer) or "/tasks" in footer:
             return "background tasks still running"
         return None
 
@@ -3785,41 +3693,23 @@ class Operation:
             if str(uuid.UUID(expected)) != expected:
                 raise ValueError()
         except ValueError:
-            return {
-                "outcome": "not_sent",
-                "reason": "the Antigravity conversation UUID is invalid",
-            }
-        home = (
-            self.collector.environment.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
-        )
+            return {"outcome": "not_sent", "reason": "the Antigravity conversation UUID is invalid"}
+        home = self.collector.environment.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
         send_dir = os.path.join(home, ".agent-do", "holy", "fresh-lead-sends")
         record_path = os.path.join(send_dir, f"{args['request_id']}.json")
         if os.path.exists(record_path):
-            return {
-                "outcome": "unknown",
-                "evidence": f"request {args['request_id']} already recorded",
-            }
+            return {"outcome": "unknown", "evidence": f"request {args['request_id']} already recorded"}
 
-        tmux_prefix = [self.collector.tmux, "-N"] + host_socket_arguments(
-            args["socket"]
-        )
+        tmux_prefix = [self.collector.tmux, "-N"] + host_socket_arguments(args["socket"])
         target = f"={args['session_name']}:"
         fmt = "#{pane_id}\x1f#{pane_pid}\x1f#{pane_dead}\x1f#{pane_in_mode}\x1f#{@holy_agent_state_v1}\x1f#{@holy_harness_identity_v1}\x1f#{cursor_x}"
         try:
-            list_out = self.command(
-                tmux_prefix + ["list-panes", "-s", "-t", target, "-F", fmt]
-            )
+            list_out = self.command(tmux_prefix + ["list-panes", "-s", "-t", target, "-F", fmt])
         except LinkError:
-            return {
-                "outcome": "not_sent",
-                "reason": "the fresh lead's tmux pane could not be inspected",
-            }
+            return {"outcome": "not_sent", "reason": "the fresh lead's tmux pane could not be inspected"}
         rows = [row for row in list_out.splitlines() if row]
         if len(rows) != 1:
-            return {
-                "outcome": "not_sent",
-                "reason": "expected one pane in tmux session",
-            }
+            return {"outcome": "not_sent", "reason": "expected one pane in tmux session"}
         fields = rows[0].split("\x1f")
         if len(fields) not in (6, 7) or not re.fullmatch(r"%[0-9]+", fields[0]):
             return {"outcome": "not_sent", "reason": "pane state could not be read"}
@@ -3838,36 +3728,19 @@ class Operation:
         if len(state_parts) != 7 or state_parts[0] != "v1":
             return {"outcome": "not_sent", "reason": "no lifecycle register on pane"}
         if state_parts[1] not in ("gemini", "antigravity"):
-            return {
-                "outcome": "not_sent",
-                "reason": f"pane lifecycle belongs to {state_parts[1]}",
-            }
+            return {"outcome": "not_sent", "reason": f"pane lifecycle belongs to {state_parts[1]}"}
         if state_parts[2] not in ("finished", "idle"):
             return {"outcome": "not_sent", "reason": f"lifecycle_{state_parts[2]}"}
         if state_parts[5].strip().lower() != expected:
-            return {
-                "outcome": "not_sent",
-                "reason": "conversation identity changed in pane",
-            }
+            return {"outcome": "not_sent", "reason": "conversation identity changed in pane"}
         if fields[5]:
             id_parts = fields[5].split("|")
-            if (
-                len(id_parts) == 7
-                and id_parts[0] == "v1"
-                and id_parts[5]
-                and id_parts[5].strip().lower() != expected
-            ):
-                return {
-                    "outcome": "not_sent",
-                    "reason": "harness identity register changed in pane",
-                }
+            if len(id_parts) == 7 and id_parts[0] == "v1" and id_parts[5] and id_parts[5].strip().lower() != expected:
+                return {"outcome": "not_sent", "reason": "harness identity register changed in pane"}
         try:
             screen = self.command(tmux_prefix + ["capture-pane", "-p", "-t", fields[0]])
         except LinkError:
-            return {
-                "outcome": "not_sent",
-                "reason": "the fresh lead's prompt box could not be inspected",
-            }
+            return {"outcome": "not_sent", "reason": "the fresh lead's prompt box could not be inspected"}
         hold = self._inspect_antigravity_screen(screen, cursor_x)
         if hold:
             return {"outcome": "not_sent", "reason": hold}
@@ -3889,15 +3762,9 @@ class Operation:
                 handle.flush()
                 os.fsync(handle.fileno())
         except FileExistsError:
-            return {
-                "outcome": "unknown",
-                "evidence": f"request {args['request_id']} already recorded",
-            }
+            return {"outcome": "unknown", "evidence": f"request {args['request_id']} already recorded"}
         except OSError:
-            return {
-                "outcome": "not_sent",
-                "reason": "could not persist reload send record",
-            }
+            return {"outcome": "not_sent", "reason": "could not persist reload send record"}
 
         try:
             self.command(
@@ -3921,10 +3788,7 @@ class Operation:
             with open(tmp_path, "w", encoding="utf-8") as handle:
                 json.dump(record, handle)
             os.replace(tmp_path, record_path)
-            return {
-                "outcome": "submitted",
-                "evidence": f"antigravity reload {args['request_id']} on {fields[0]}",
-            }
+            return {"outcome": "submitted", "evidence": f"antigravity reload {args['request_id']} on {fields[0]}"}
         except Exception as err:
             record["state"] = "unknown_interrupted"
             try:
@@ -3966,16 +3830,7 @@ class Operation:
                     text = decoded.decode("utf-8", "strict").strip()
                     generated = (
                         not text
-                        or text.lower()
-                        in (
-                            "shell",
-                            "claude",
-                            "codex",
-                            "opencode",
-                            "shoggoth",
-                            "holy-shoggoth",
-                            "holy shoggoth",
-                        )
+                        or text.lower() in ("shell", "claude", "codex", "opencode", "shoggoth", "holy-shoggoth", "holy shoggoth")
                         or re.fullmatch(r"Shell\s+\d+", text, re.IGNORECASE)
                         or any(
                             re.fullmatch(r"holy-[a-z0-9-]+-[0-9A-Fa-f]{8}", part)
@@ -4288,12 +4143,7 @@ class Operation:
                 raise self.cached
             return self.cached
         if op == "sources.discover":
-            return {
-                "sources": json.dumps(
-                    self.collector.sources(known=json.loads(args.get("known", "[]"))),
-                    sort_keys=True,
-                )
-            }
+            return {"sources": json.dumps(self.collector.sources(known=json.loads(args.get("known", "[]"))), sort_keys=True)}
         if op == "cleanup.status":
             return {
                 "blocks": json.dumps(
@@ -4351,15 +4201,10 @@ class Operation:
                 for line in names.splitlines()
                 if line.split("\t")[-1] == args["name"]
             ]
-            live = (
-                restore_live_target(
-                    [self.collector.tmux, "-N"] + host_socket_arguments(args["socket"]),
-                    "=" + args["name"] + ":",
-                    command=self.command,
-                )
-                if matches
-                else {}
-            )
+            live = restore_live_target(
+                [self.collector.tmux, "-N"] + host_socket_arguments(args["socket"]),
+                "=" + args["name"] + ":", command=self.command,
+            ) if matches else {}
             after, after_members, _ = self.collector.census(
                 args["socket"], self.cancel, self.deadline - time.monotonic()
             )
@@ -4428,24 +4273,13 @@ class Operation:
             return self.viewer_inspect()
         if op in self.WRITES or op == "mutation.reconcile":
             with self.target_lock():
-                if (
-                    op == "session.restoreRekey"
-                    or args.get("original_op") == "session.restoreRekey"
-                ):
+                if op == "session.restoreRekey" or args.get("original_op") == "session.restoreRekey":
                     self.target_row()
                     return restore_rekey(
-                        [self.collector.tmux, "-N"]
-                        + host_socket_arguments(args["socket"]),
-                        args["session_id"] + ":",
-                        args["token"],
-                        args["attempt"],
-                        args["runtime"],
-                        args["conversation"],
-                        args["directory"],
-                        args["bootstrap"],
-                        command=self.command,
-                        mutate=lambda argv: self.command(argv, mutation=True),
-                        reconcile=op == "mutation.reconcile",
+                        [self.collector.tmux, "-N"] + host_socket_arguments(args["socket"]),
+                        args["session_id"] + ":", args["token"], args["attempt"], args["runtime"],
+                        args["conversation"], args["directory"], args["bootstrap"], command=self.command,
+                        mutate=lambda argv: self.command(argv, mutation=True), reconcile=op == "mutation.reconcile",
                     )
                 if (
                     op == "session.create"
@@ -4484,11 +4318,8 @@ class Operation:
                     raise LinkError("dependency_missing", "agent-do")
                 descriptor = os.open(args["directory"], os.O_RDONLY | os.O_DIRECTORY)
                 try:
-                    return self.bounded_process(
-                        [binary] + self.worker_dispatch_command(args),
-                        1024 * 1024,
-                        descriptor=descriptor,
-                    )
+                    return self.bounded_process([binary] + self.worker_dispatch_command(args),
+                                                1024 * 1024, descriptor=descriptor)
                 finally:
                     os.close(descriptor)
             if "runtime" in args:
@@ -5330,7 +5161,6 @@ def main():
         and sys.argv[1] == "cleanup"
     ):
         import argparse
-
         # Direct cleanup CLI loads the same sibling contract that the bundled
         # Host Link program prepends before running this module.
         global host_socket_is_valid
