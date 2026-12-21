@@ -100,13 +100,13 @@ AGENT_BINARIES = (
     "opencode",
     "holy-shoggoth",
 )
-KNOWN_FOREGROUNDS = (
+IDLE_SHELLS = (
     "zsh",
     "bash",
     "sh",
     "fish",
-    "agent",
-) + AGENT_BINARIES
+)
+KNOWN_FOREGROUNDS = IDLE_SHELLS + ("agent",) + AGENT_BINARIES
 WRAPPER_LAUNCHERS = ("node", "python3", "python")
 
 
@@ -400,8 +400,7 @@ def registered_board_roots():
                 if resolved in seen:
                     continue
                 seen.add(resolved)
-                if (Path(resolved) / ".manna").exists():
-                    roots.append(resolved)
+                roots.append(resolved)
             return roots
     estate = json.loads(command(["agent-do", "manna", "estate", "--json"]))
     if not isinstance(estate.get("boards"), list):
@@ -627,7 +626,7 @@ def children_clear(panes, processes):
     return True
 
 
-def lifecycle(panes):
+def lifecycle(panes, processes):
     states, harnesses = [], set()
     complete = True
     for pane in panes:
@@ -639,7 +638,29 @@ def lifecycle(panes):
             complete = False
             continue
         fields = wire.split("|")
-        states.append(fields[2])
+        state = fields[2]
+        if state in ("working", "needs-user") and processes is not None:
+            try:
+                root = int(pane["pane_pid"])
+            except (KeyError, ValueError, TypeError):
+                root = None
+            # Dead tmux panes have left the process census; a surviving PID is
+            # conflicting evidence. Live shells need a root and zero children.
+            if pane.get("pane_dead") == "1":
+                terminated = not pane.get("pane_pid") or (
+                    root is not None and root not in processes
+                )
+            else:
+                terminated = root in processes and (
+                    pane.get("pane_current_command", "") in IDLE_SHELLS
+                    and not any(
+                        pid != root and value[0] == root
+                        for pid, value in processes.items()
+                    )
+                )
+            if terminated:
+                state = "ended"
+        states.append(state)
         if fields[5]:
             harnesses.add(fields[5])
             if ":" in fields[5]:
@@ -721,7 +742,7 @@ def join_rows(
             for p in current
         ]
         notes_valid = all(note is not None for note in notes)
-        states, harnesses, hooks_known = lifecycle(current)
+        states, harnesses, hooks_known = lifecycle(current, processes)
         ids, items = linked_items(
             "\n".join(x for x in notes + titles if x), harnesses, issues
         )
@@ -883,6 +904,8 @@ def join_rows(
             git_clean=git_clean,
             commits_merged=merged,
             drops_clear=drop_clear,
+            board_evidence_complete=not board_gap,
+            coord_evidence_complete=not coord_gap,
             evidence_complete=complete
             and not board_gap
             and not coord_gap
@@ -1414,6 +1437,7 @@ def main(argv=None):
     # An unreadable viewer document may hide a Lead or Today pin on any row: host-wide.
     errors.extend("roster_unavailable:" + failure for failure in failures)
     boards_unavailable, coord_unavailable = [], []
+    uninitialized_board_errors = set()
     try:
         issues, failures = read_boards()
         for pane in panes:
@@ -1433,6 +1457,15 @@ def main(argv=None):
         boards_unavailable.extend(
             failure.split(":", 1)[1].rsplit(":", 1)[0] for failure in failures
         )
+        for failure in failures:
+            root, kind = failure.split(":", 1)[1].rsplit(":", 1)
+            if (
+                kind == "FileNotFoundError"
+                and Path(root).is_dir()
+                and not (Path(root) / ".manna/issues.jsonl").exists()
+                and not (Path(root) / ".manna/issues.jsonl").is_symlink()
+            ):
+                uninitialized_board_errors.add(failure)
     except Exception as error:
         issues = {}
         errors.append("estate_unavailable:" + type(error).__name__)
@@ -1456,7 +1489,7 @@ def main(argv=None):
         + (p.get("@holy_working_directory") or p.get("pane_current_path") or "")
         for p in panes
     )
-    _, harnesses, _ = lifecycle(panes)
+    _, harnesses, _ = lifecycle(panes, processes)
     _, linked = linked_items(texts, harnesses, issues)
     roots = {i["board"] for i in linked}
     unlinked_harness_panes = [
@@ -1578,6 +1611,13 @@ def main(argv=None):
         boards_unavailable=sorted(set(boards_unavailable)),
         coord_unavailable=sorted(set(coord_unavailable)),
     )
+    # Keep scoped diagnostics in the payload. Only an uninitialized directory
+    # unused by every row may be nonfatal; filtering output cannot hide a gap.
+    failed = any(error not in uninitialized_board_errors for error in errors) or any(
+        not row["facts"]["board_evidence_complete"]
+        or not row["facts"]["coord_evidence_complete"]
+        for row in rows
+    )
     if args.reapable_only:
         rows = [r for r in rows if r["reap_verdict"] == POLICY["safe_verdict"]]
     if args.json:
@@ -1612,7 +1652,7 @@ def main(argv=None):
             print(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line))
         for error in errors:
             print("Evidence unavailable: " + error, file=sys.stderr)
-    return 1 if errors else 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
