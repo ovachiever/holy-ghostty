@@ -475,7 +475,15 @@ actor HolyWorktreeManager {
             logger: nil
         )
         guard result.exitCode == 0 else { return false }
-        return result.stdout.holyTrimmed.isEmpty
+        let zpcPath = (path as NSString).appendingPathComponent(".zpc")
+        let hasZpcSymlink = (try? FileManager.default.attributesOfItem(atPath: zpcPath)[.type] as? FileAttributeType) == .typeSymbolicLink
+        let remaining = result.stdout.split(whereSeparator: \.isNewline).filter { rawLine in
+            let line = String(rawLine)
+            guard hasZpcSymlink, line.hasPrefix("?? ") else { return !line.holyTrimmed.isEmpty }
+            let rel = String(line.dropFirst(3)).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+            return !(rel == ".zpc" || rel.hasPrefix(".zpc/"))
+        }
+        return remaining.isEmpty
     }
 
     private nonisolated static func removeGitWorktree(snapshot: HolyWorktreeRecoverySnapshot) -> Bool {

@@ -2133,7 +2133,12 @@ final class HolyWorkspaceStore: ObservableObject {
         return orderedIDs.dropFirst(index + 1).first ?? orderedIDs.prefix(index).last
     }
 
-    func killTmuxSession(_ session: HolySession, inline: Bool = false, verifiedReapEligible: Bool = false) {
+    func killTmuxSession(
+        _ session: HolySession,
+        inline: Bool = false,
+        verifiedReapEligible: Bool = false,
+        silentWorktreeRetention: Bool = false
+    ) {
         let sessionID = session.id
         let sessionTitle = session.displayTitle
         let launchSpec = session.record.launchSpec
@@ -2242,9 +2247,14 @@ final class HolyWorkspaceStore: ObservableObject {
                     try await self.pruneFinishedWorkerWorktree(launchSpec, closedSessionID: sessionID)
                 }
             } catch {
-                // The session is closed, but the checkout is preserved and the
-                // cleanup failure remains visible. Never force through a guard.
-                self.tmuxSessionTerminationError = "Worker closed; worktree retained: \(error.localizedDescription)"
+                // The session is closed, and the checkout is safely preserved.
+                // Background auto-reaping logs quietly without popping a modal alert.
+                AppDelegate.logger.warning(
+                    "Worker \(sessionTitle, privacy: .public) closed; worktree retained: \(error.localizedDescription, privacy: .public)"
+                )
+                if !silentWorktreeRetention, !inline {
+                    self.tmuxSessionTerminationError = "Worker closed; worktree retained: \(error.localizedDescription)"
+                }
             }
             guard let currentSession = self.sessions.first(where: { $0.id == sessionID }) else {
                 return
@@ -5711,7 +5721,12 @@ final class HolyWorkspaceStore: ObservableObject {
             if let bound, let observed = row.tmuxSessionID, bound != observed {
                 continue
             }
-            killTmuxSession(session, inline: true, verifiedReapEligible: true)
+            killTmuxSession(
+                session,
+                inline: true,
+                verifiedReapEligible: true,
+                silentWorktreeRetention: true
+            )
             reaped.append(session.id)
         }
         return reaped

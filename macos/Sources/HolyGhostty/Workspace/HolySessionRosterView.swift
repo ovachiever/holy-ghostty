@@ -536,9 +536,18 @@ struct HolyLeadWorkerDrawerState {
         at now: Date,
         active: Bool,
         needsUser: Bool,
-        nonIdle: Bool = false
+        nonIdle: Bool = false,
+        demandAt: Date? = nil
     ) -> Bool {
-        active || needsUser || nonIdle || expanded.contains(lead) || launchPeeks(worker, under: lead, at: now)
+        if active || expanded.contains(lead) {
+            return true
+        }
+        if launchPeeks(worker, under: lead, at: now) {
+            return true
+        }
+        guard needsUser || nonIdle else { return false }
+        guard let cutoff = collapsedAt[lead], let demandAt else { return true }
+        return demandAt > cutoff
     }
 
     mutating func toggle(_ lead: UUID, isOpen: Bool, at now: Date) {
@@ -662,9 +671,6 @@ struct HolyRosterSections {
         if kind == .needsUser || kind == .conflict {
             return true
         }
-        if !store.coordination(for: worker).overlappingSessionIDs.isEmpty {
-            return true
-        }
         let issues = [
             store.rosterKillErrors[worker.id],
             worker.remoteAttachmentIssue,
@@ -672,21 +678,39 @@ struct HolyRosterSections {
         return issues.contains { !($0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
     }
 
-    /// True whenever a nested worker is actively working/throbbing, running a
-    /// background shell, waiting on human input, or reporting a live issue/conflict.
-    /// Finished/idle workers (including `.unread`, `.usedToday`, `.inactive`, `.sleeping`
-    /// with zero issues) return `false` so only idle workers auto-hide.
+    /// True whenever a nested worker is actively working (within its active
+    /// hook lease), running a live background shell, waiting on human input,
+    /// or reporting a session/attachment error. Multi-day expired `.unverifiedWork`
+    /// and finished/idle states return `false` so only live workers auto-surface.
     func isNonIdleWorker(_ worker: HolySession) -> Bool {
         if workerDemandsUserOrHasIssue(worker) {
             return true
         }
         switch store.attentionPresentation(for: worker).kind {
-        case .working, .unverifiedWork, .needsUser, .conflict:
+        case .working, .needsUser, .conflict:
             return true
-        case .unread, .usedToday, .inactive, .sleeping:
+        case .unverifiedWork, .unread, .usedToday, .inactive, .sleeping:
             break
         }
         return worker.backgroundShellCount > 0
+    }
+
+    private func workerDemandTimestamp(_ worker: HolySession, fallbackBirth: Date?) -> Date {
+        var candidates: [Date] = []
+        if let birth = fallbackBirth {
+            candidates.append(birth)
+        }
+        if let envelope = worker.agentStateEnvelope,
+           [.working, .needsUser, .failed].contains(envelope.lifecycle) {
+            candidates.append(envelope.occurredAt)
+            if let observed = worker.agentStateObservedAt {
+                candidates.append(observed)
+            }
+        }
+        if let available = store.attentionPresentation(for: worker).becameAvailableAt {
+            candidates.append(available)
+        }
+        return candidates.max() ?? .distantPast
     }
 
     private func leadSections(_ ordered: [HolySession]) -> [HolyRosterSection] {
@@ -706,10 +730,27 @@ struct HolyRosterSections {
             guard let matched = parentage.workersByLead[lead.id] else { continue }
             let needsUser = Set(matched.filter(workerDemandsUserOrHasIssue).map(\.id))
             let nonIdle = Set(matched.filter(isNonIdleWorker).map(\.id))
-            let peeking = Set(matched.filter { state.launchPeeks($0.id, under: lead.id, at: clock) }.map(\.id))
+            let demandByID = Dictionary(uniqueKeysWithValues: matched.map {
+                ($0.id, workerDemandTimestamp($0, fallbackBirth: state.firstObservedAt[$0.id]))
+            })
             let expanded = state.expanded.contains(lead.id)
-            drawers[lead.id] = HolyLeadWorkerDrawer(leadID: lead.id, workers: matched,
-                isOpen: expanded || !peeking.isEmpty, needsUser: !needsUser.isEmpty)
+            let drawerRevealed = matched.filter {
+                state.isVisible(
+                    $0.id,
+                    under: lead.id,
+                    at: clock,
+                    active: false,
+                    needsUser: needsUser.contains($0.id),
+                    nonIdle: nonIdle.contains($0.id),
+                    demandAt: demandByID[$0.id]
+                )
+            }
+            drawers[lead.id] = HolyLeadWorkerDrawer(
+                leadID: lead.id,
+                workers: matched,
+                isOpen: expanded || !drawerRevealed.isEmpty,
+                needsUser: !needsUser.isEmpty
+            )
             let visible = matched.filter {
                 state.isVisible(
                     $0.id,
@@ -717,7 +758,8 @@ struct HolyRosterSections {
                     at: clock,
                     active: active.contains($0.id) || revealing == $0.id,
                     needsUser: needsUser.contains($0.id),
-                    nonIdle: nonIdle.contains($0.id)
+                    nonIdle: nonIdle.contains($0.id),
+                    demandAt: demandByID[$0.id]
                 )
             }
             leadRows.append(contentsOf: visible)

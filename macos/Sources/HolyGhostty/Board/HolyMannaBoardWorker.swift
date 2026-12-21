@@ -428,6 +428,37 @@ struct HolyMannaWorkerPlanner {
     }
 }
 
+/// Serializes worktree mutations per `(host, boardRoot)` so concurrent batch
+/// sweeps and auto-reap passes queue cleanly in memory rather than stampeding
+/// `.git/holy-worker-worktrees.lock` and exhausting per-call timeout budgets
+/// while large `node_modules` / build directories delete on disk.
+private actor HolyWorktreeMutationQueue {
+    static let shared = HolyWorktreeMutationQueue()
+    private var tails: [String: Task<Void, Never>] = [:]
+
+    func serialize<T: Sendable>(
+        key: String,
+        operation: @Sendable @escaping () async throws -> T
+    ) async throws -> T {
+        let previous = tails[key]
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let gate = Task<Void, Never> {
+            for await _ in stream { break }
+        }
+        tails[key] = gate
+        defer {
+            continuation.finish()
+            if tails[key] == gate {
+                tails.removeValue(forKey: key)
+            }
+        }
+        if let previous {
+            await previous.value
+        }
+        return try await operation()
+    }
+}
+
 /// Shared host-side implementation also backs scripts/holy-roster.py. No shell
 /// receives repository paths as code, and a failed prepare never yields a launch.
 struct HolyMannaWorkerWorktrees: Sendable {
@@ -444,11 +475,18 @@ struct HolyMannaWorkerWorktrees: Sendable {
     }
 
     static func execute(action: String, root: String, item: String, host: String?, token: String) async throws -> [String: String] {
+        let lockKey = "\(host ?? "local")|\(root)"
+        return try await HolyWorktreeMutationQueue.shared.serialize(key: lockKey) {
+            try await executeSerialized(action: action, root: root, item: item, host: host, token: token)
+        }
+    }
+
+    private static func executeSerialized(action: String, root: String, item: String, host: String?, token: String) async throws -> [String: String] {
         let output: HolyMannaProcessOutput
         if let host {
             let reply = try await HolyHostLinkOperationsAdapter.mutate(route: host, operation: .init(
                 kind: .workerWorktree, arguments: ["directory": root, "item": item, "action": action, "token": token],
-                budgetMilliseconds: 60_000), key: "host_link_worktree_" + host + "_" + root + "_" + item + "_" + action)
+                budgetMilliseconds: 120_000), key: "host_link_worktree_" + host + "_" + root + "_" + item + "_" + action)
             output = .init(stdout: try reply.require("stdout"), stderr: try reply.require("stderr"),
                            exitCode: Int32(try reply.require("exit_code")) ?? 1)
         } else {
@@ -466,7 +504,7 @@ struct HolyMannaWorkerWorktrees: Sendable {
                             script.path, action, root, item, token],
                 currentDirectoryPath: root, environment: ["HOLY_REAP_AGENT_DO": binary], stdin: nil,
                 displayCommand: "worker worktree " + action)
-            output = try await HolyMannaProcessRunner.run(invocation, 60)
+            output = try await HolyMannaProcessRunner.run(invocation, 120)
         }
         guard output.exitCode == 0 else {
             throw HolyMannaAskError.unavailable("Worktree \(action) failed: \(output.stderr.suffix(800))")

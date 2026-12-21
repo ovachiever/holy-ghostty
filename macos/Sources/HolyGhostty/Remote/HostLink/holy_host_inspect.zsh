@@ -356,10 +356,16 @@ git_metadata() {
     fi
   fi
 
+  local has_zpc_symlink=0
+  [[ -L "$repository_root/.zpc" ]] && has_zpc_symlink=1
+
   while IFS= read -r status_line; do
     [[ -z "$status_line" ]] && continue
 
     if [[ "$status_line" == '?? '* ]]; then
+      if (( has_zpc_symlink )) && [[ "$status_line" == '?? .zpc' || "$status_line" == '?? .zpc/'* ]]; then
+        continue
+      fi
       ((untracked_count++))
       continue
     fi

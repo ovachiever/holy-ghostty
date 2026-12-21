@@ -173,6 +173,10 @@ actor HolyGitClient {
         var untrackedCount = 0
         var conflictedCount = 0
         var changedFiles: [HolyGitFileChange] = []
+        let hasProvisionedZpcSymlink: Bool = {
+            let zpcPath = (worktreePath as NSString).appendingPathComponent(".zpc")
+            return (try? FileManager.default.attributesOfItem(atPath: zpcPath)[.type] as? FileAttributeType) == .typeSymbolicLink
+        }()
 
         for line in output.split(whereSeparator: \.isNewline).map(String.init) {
             guard !line.isEmpty else { continue }
@@ -188,10 +192,15 @@ actor HolyGitClient {
             }
 
             if line.hasPrefix("?? ") {
+                let untrackedPath = normalizedPath(from: String(line.dropFirst(3)))
+                if hasProvisionedZpcSymlink,
+                   untrackedPath == ".zpc" || untrackedPath.hasPrefix(".zpc/") {
+                    continue
+                }
                 untrackedCount += 1
                 changedFiles.append(
                     HolyGitFileChange(
-                        path: normalizedPath(from: String(line.dropFirst(3))),
+                        path: untrackedPath,
                         category: .untracked,
                         stagedStatus: "?",
                         unstagedStatus: "?"

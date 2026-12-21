@@ -462,7 +462,15 @@ class RosterTests(unittest.TestCase):
             updated_at_ms=1,
             fresh=False,
         )
+        fresh_studio = dict(
+            document("Studio")["rows"][0],
+            viewer_instance_id=str(uuid.uuid4()),
+            viewer_host_label="Studio",
+            updated_at_ms=1000,
+            fresh=True,
+        )
         with patch.object(cli, "git_evidence", return_value=(True, True)):
+            # When the ONLY registered viewer is stale, fail closed.
             self.assertNotEqual(
                 cli.join_rows(
                     [pane()],
@@ -472,6 +480,29 @@ class RosterTests(unittest.TestCase):
                     {123: (1, "codex", "a" * 24)},
                 )[0]["reap_verdict"],
                 "safe_to_close_done_worker",
+            )
+            # When an active primary viewer (Studio) is fresh while a secondary laptop (MacBook)
+            # is asleep/stale, reaping proceeds while still honoring any pin/lead flag on the stale viewer.
+            self.assertEqual(
+                cli.join_rows(
+                    [pane()],
+                    [member, fresh_studio],
+                    items,
+                    {"/board": []},
+                    {123: (1, "codex", "a" * 24)},
+                )[0]["reap_verdict"],
+                "safe_to_close_done_worker",
+            )
+            pinned_laptop = dict(member, today_pinned=True)
+            self.assertEqual(
+                cli.join_rows(
+                    [pane()],
+                    [pinned_laptop, fresh_studio],
+                    items,
+                    {"/board": []},
+                    {123: (1, "codex", "a" * 24)},
+                )[0]["reap_verdict"],
+                "keep_today_pinned",
             )
             self.assertEqual(
                 cli.join_rows(
@@ -1139,6 +1170,53 @@ class WorkerWorktreeTests(unittest.TestCase):
         self.ticket("done")
         self.assertEqual(self.run_action("prune")["removed"], "true")
         self.assertFalse(self.path.exists())
+
+    def test_umbrella_worktree_with_gitignored_nested_linked_subworktrees(self):
+        # Model an umbrella repo (e.g. multi-package monorepo) whose .gitignore ignores
+        # sub-packages that are themselves linked git worktrees of sibling primary repos.
+        sub_primary = self.home / "sub-package-primary"
+        sub_primary.mkdir()
+        self.git("init", "-b", "main", cwd=sub_primary)
+        self.git("config", "user.name", "Worktree fixture", cwd=sub_primary)
+        self.git("config", "user.email", "fixture@example.invalid", cwd=sub_primary)
+        (sub_primary / "lib.py").write_text("v1\n")
+        self.git("add", "lib.py", cwd=sub_primary)
+        self.git("commit", "-m", "sub init", cwd=sub_primary)
+
+        (self.root / ".gitignore").write_text(".manna/\n.zpc/\nsub-pkg/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-m", "ignore sub-pkg")
+
+        self.run_action("prepare")
+        nested_wt = self.path / "sub-pkg"
+        self.git(
+            "worktree",
+            "add",
+            "-b",
+            "manna/" + self.item,
+            str(nested_wt),
+            cwd=sub_primary,
+        )
+
+        # Uncommitted file inside nested linked worktree blocks git_evidence and prune.
+        (nested_wt / "lib.py").write_text("v2\n")
+        self.assertEqual(cli.git_evidence(str(self.path)), (False, True))
+        self.ticket("done")
+        with self.assertRaisesRegex(ValueError, "uncommitted|clean_and_merged"):
+            self.run_action("prune")
+
+        # Unmerged commit inside nested linked worktree blocks git_evidence and prune.
+        self.git("add", "lib.py", cwd=nested_wt)
+        self.git("commit", "-m", "sub work", cwd=nested_wt)
+        self.assertEqual(cli.git_evidence(str(self.path)), (True, False))
+        with self.assertRaisesRegex(ValueError, "clean_and_merged"):
+            self.run_action("prune")
+
+        # Once nested linked worktree is merged into sub_primary's main, both git_evidence and prune succeed cleanly.
+        self.git("merge", "--ff-only", "manna/" + self.item, cwd=sub_primary)
+        self.assertEqual(cli.git_evidence(str(self.path)), (True, True))
+        self.assertEqual(self.run_action("prune")["removed"], "true")
+        self.assertFalse(self.path.exists())
         self.assertNotIn(str(self.path), bindings.read_text())
 
     def test_prune_without_zpc_in_gitignore_and_merged_to_integration_branch(self):
@@ -1159,6 +1237,53 @@ class WorkerWorktreeTests(unittest.TestCase):
         self.git("checkout", "-b", "int/wave-1", "main")
         self.git("merge", "--no-ff", "manna/" + self.item, "-m", "integrate wave")
         self.git("checkout", "main")
+        self.assertEqual(self.run_action("prune")["removed"], "true")
+        self.assertFalse(self.path.exists())
+
+    def test_umbrella_worktree_with_gitignored_nested_linked_subworktrees(self):
+        # Model an umbrella repo (e.g. multi-package monorepo) whose .gitignore ignores
+        # sub-packages that are themselves linked git worktrees of sibling primary repos.
+        sub_primary = self.home / "sub-package-primary"
+        sub_primary.mkdir()
+        self.git("init", "-b", "main", cwd=sub_primary)
+        self.git("config", "user.name", "Worktree fixture", cwd=sub_primary)
+        self.git("config", "user.email", "fixture@example.invalid", cwd=sub_primary)
+        (sub_primary / "lib.py").write_text("v1\n")
+        self.git("add", "lib.py", cwd=sub_primary)
+        self.git("commit", "-m", "sub init", cwd=sub_primary)
+
+        (self.root / ".gitignore").write_text(".manna/\n.zpc/\nsub-pkg/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-m", "ignore sub-pkg")
+
+        self.run_action("prepare")
+        nested_wt = self.path / "sub-pkg"
+        self.git(
+            "worktree",
+            "add",
+            "-b",
+            "manna/" + self.item,
+            str(nested_wt),
+            cwd=sub_primary,
+        )
+
+        # Uncommitted file inside nested linked worktree blocks git_evidence and prune.
+        (nested_wt / "lib.py").write_text("v2\n")
+        self.assertEqual(cli.git_evidence(str(self.path)), (False, True))
+        self.ticket("done")
+        with self.assertRaisesRegex(ValueError, "uncommitted|clean_and_merged"):
+            self.run_action("prune")
+
+        # Unmerged commit inside nested linked worktree blocks git_evidence and prune.
+        self.git("add", "lib.py", cwd=nested_wt)
+        self.git("commit", "-m", "sub work", cwd=nested_wt)
+        self.assertEqual(cli.git_evidence(str(self.path)), (True, False))
+        with self.assertRaisesRegex(ValueError, "clean_and_merged"):
+            self.run_action("prune")
+
+        # Once nested linked worktree is merged into sub_primary's main, both git_evidence and prune succeed cleanly.
+        self.git("merge", "--ff-only", "manna/" + self.item, cwd=sub_primary)
+        self.assertEqual(cli.git_evidence(str(self.path)), (True, True))
         self.assertEqual(self.run_action("prune")["removed"], "true")
         self.assertFalse(self.path.exists())
 

@@ -212,10 +212,13 @@ struct HolyRosterLeadLayoutTests {
         let quietIdleWorker = make.session("QuietIdle") {
             $0.note = "mn-555555"; $0.workingDirectory = "/repo/.dev/worktrees/manna-mn-555555"
         }
+        let staleUnverifiedWorker = make.session("StaleUnverified") {
+            $0.note = "mn-666666"; $0.workingDirectory = "/repo/.dev/worktrees/manna-mn-666666"
+        }
 
         let standalone = make.session("Solo")
         fixture.apply(
-            [lead, workingWorker, questionWorker, issueWorker, finishedUnreadWorker, quietIdleWorker, standalone],
+            [lead, workingWorker, questionWorker, issueWorker, finishedUnreadWorker, quietIdleWorker, staleUnverifiedWorker, standalone],
             selected: standalone.id
         )
 
@@ -224,34 +227,46 @@ struct HolyRosterLeadLayoutTests {
         issueWorker.remoteAttachmentIssue = "Host Link precondition: identity_changed"
         try finishedUnreadWorker.report(.finished, hoursAgo: 0.2)
         try quietIdleWorker.report(.idle, hoursAgo: 5)
+        try staleUnverifiedWorker.report(.working, hoursAgo: 72)
 
         #expect(await holyHostsWait(until: {
             fixture.store.attentionPresentation(for: workingWorker).kind == .working
                 && fixture.store.attentionPresentation(for: questionWorker).kind == .needsUser
+                && fixture.store.attentionPresentation(for: staleUnverifiedWorker).kind == .unverifiedWork
         }))
 
         // Advance past the 213s launch peek window without expanding the Lead's drawer.
         let afterPeek = Date.now.addingTimeInterval(500)
         let crown = try #require(HolyRosterSections(store: fixture.store, layout: .lead, now: afterPeek).sections.first)
-        #expect(crown.headerCount == 6, "1 Lead + 5 total workers stably counted")
+        #expect(crown.headerCount == 7, "1 Lead + 6 total workers stably counted")
         #expect(Set(crown.childIDs) == [workingWorker.id, questionWorker.id, issueWorker.id],
-                "Actively working, waiting-on-user, and issue workers stay visible; finished/idle workers auto-hide")
+                "Actively working, waiting-on-user, and issue workers stay visible; expired unverifiedWork and finished/idle workers auto-hide")
         #expect(!crown.childIDs.contains(finishedUnreadWorker.id))
         #expect(!crown.childIDs.contains(quietIdleWorker.id))
+        #expect(!crown.childIDs.contains(staleUnverifiedWorker.id))
 
-        // Transitioning a working worker to finished/idle tucks it into the drawer automatically.
-        let revBeforeFinish = fixture.store.rosterGroupingRevision
-        try workingWorker.report(.finished, hoursAgo: 0)
-        #expect(await holyHostsWait(until: { fixture.store.rosterGroupingRevision > revBeforeFinish }))
-        let afterFinish = try #require(HolyRosterSections(store: fixture.store, layout: .lead, now: afterPeek).sections.first)
-        #expect(!afterFinish.childIDs.contains(workingWorker.id))
+        // Explicitly clicking the open chevron collapses even currently non-idle workers until a newer event arrives.
+        let openDrawer = try #require(crown.drawers[lead.id])
+        #expect(openDrawer.isOpen)
+        fixture.store.toggleWorkerDrawer(openDrawer)
+        let manuallyCollapsed = try #require(HolyRosterSections(store: fixture.store, layout: .lead, now: afterPeek).sections.first)
+        #expect(manuallyCollapsed.childIDs.isEmpty, "Manual chevron collapse always tucks current rows away")
+        #expect(manuallyCollapsed.drawers[lead.id]?.isOpen == false)
 
-        // Waking an idle worker back into .working immediately reveals it under its Lead.
+        // A newer event after manual collapse re-surfaces only the worker with new activity.
+        try await Task.sleep(for: .milliseconds(20))
         let revBeforeWake = fixture.store.rosterGroupingRevision
         try quietIdleWorker.report(.working, hoursAgo: 0)
         #expect(await holyHostsWait(until: { fixture.store.rosterGroupingRevision > revBeforeWake }))
         let afterWake = try #require(HolyRosterSections(store: fixture.store, layout: .lead, now: afterPeek).sections.first)
-        #expect(afterWake.childIDs.contains(quietIdleWorker.id))
+        #expect(afterWake.childIDs == [quietIdleWorker.id])
+
+        // Transitioning that working worker to finished/idle tucks it back into the drawer automatically.
+        let revBeforeFinish = fixture.store.rosterGroupingRevision
+        try quietIdleWorker.report(.finished, hoursAgo: 0)
+        #expect(await holyHostsWait(until: { fixture.store.rosterGroupingRevision > revBeforeFinish }))
+        let afterFinish = try #require(HolyRosterSections(store: fixture.store, layout: .lead, now: afterPeek).sections.first)
+        #expect(!afterFinish.childIDs.contains(quietIdleWorker.id))
     }
 
     @Test func rosterAutoFitWidthExpandsToLongestSessionRowWithinBounds() throws {

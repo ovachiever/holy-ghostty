@@ -144,7 +144,7 @@ def evaluate(facts):
     }
 
 
-def command(args, cwd=None, extra_env=None):
+def command(args, cwd=None, extra_env=None, timeout=15):
     # Do not refresh Git's index or inherit an enclosing worktree override.
     env = {
         k: v
@@ -164,7 +164,7 @@ def command(args, cwd=None, extra_env=None):
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=timeout,
     )
     if result.returncode:
         raise RuntimeError("command_failed:" + os.path.basename(args[0]))
@@ -323,6 +323,36 @@ def git_commits_merged(path):
     return False
 
 
+def nested_git_checkouts(path):
+    """Discover gitignored nested git checkouts inside an umbrella worktree."""
+    ignored = command(
+        [
+            "git",
+            "-C",
+            str(path),
+            "status",
+            "--ignored=traditional",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+        ]
+    )
+    nested = []
+    for entry in ignored.split("\0"):
+        if not entry.startswith("!! "):
+            continue
+        rel = entry[3:].rstrip("/")
+        if not rel or rel == ".zpc" or rel.startswith(".zpc/"):
+            continue
+        candidate = path / rel
+        if candidate.is_symlink() or not candidate.is_dir():
+            continue
+        if os.path.lexists(candidate / ".git"):
+            nested.append(candidate)
+    nested.sort(key=lambda p: len(p.parts), reverse=True)
+    return nested
+
+
 def git_evidence(directory):
     if not directory:
         return None, None
@@ -333,6 +363,19 @@ def git_evidence(directory):
     try:
         clean = git_clean_worktree(path)
         merged = git_commits_merged(path)
+        if re.search(r"/\.dev/worktrees/manna-mn-[0-9a-f]{6}(?:/.*)?$", str(path)):
+            for sub in nested_git_checkouts(path):
+                marker = sub / ".git"
+                if marker.is_symlink() or not marker.is_file():
+                    # Standalone embedded repository owns its own .git object store; never prune it.
+                    merged = False
+                    continue
+                sub_clean = git_clean_worktree(sub)
+                sub_merged = git_commits_merged(sub)
+                if sub_clean is not True:
+                    clean = False if (clean is False or sub_clean is False) else None
+                if sub_merged is not True:
+                    merged = False if (merged is False or sub_merged is False) else None
         return clean, merged
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return None, None
@@ -818,11 +861,16 @@ def join_rows(
         # Repo-wide broadcasts (`for: any`, `for: overseer`) address no single worker and are not guards here.
         child_clear = children_clear(current, processes) if current else None
         # A pane created before explicit flag writes carries "" (unset), read as off; malformed values stay unknown.
-        flags_known = bool(viewers) or all(
+        fresh_viewers = [v for v in viewers if v["fresh"]]
+        flags_known = bool(fresh_viewers) or all(
             p.get("@holy_lead_v1") in ("", "0", "1")
             and p.get("@holy_today_pin_v1") in ("", "0", "1")
             for p in current
         )
+        # All viewers (including a sleeping secondary laptop) contribute conservative
+        # Lead/Today/note guards above; require at least one live viewer when any viewer
+        # is registered so a disconnected secondary viewer does not freeze active hosts.
+        viewers_fresh = (not viewers) or bool(fresh_viewers)
         facts = dict(
             not_lead=not lead,
             not_today_pinned=not pinned,
@@ -843,7 +891,7 @@ def join_rows(
             and notes_valid
             and flags_known
             and child_clear is True
-            and all(v["fresh"] for v in viewers),
+            and viewers_fresh,
         )
         indicator = (
             "working"
@@ -1144,10 +1192,42 @@ def worker_worktree(root, item, action, token, inventory=worktree_inventory):
             if git_evidence(str(path)) != (True, True):
                 raise ValueError("worktree_not_clean_and_merged")
         worktree_unoccupied(path, inventory)
+        for sub in nested_git_checkouts(path):
+            sub_marker = sub / ".git"
+            if sub_marker.is_symlink() or not sub_marker.is_file():
+                raise ValueError("unsafe_nested_git_repository")
+            sub_common = Path(
+                command(
+                    [
+                        "git",
+                        "-C",
+                        str(sub),
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-common-dir",
+                    ]
+                ).strip()
+            ).resolve()
+            if sub_common.name != ".git" or not (sub_common.parent / ".git").is_dir():
+                raise ValueError("unsafe_nested_git_repository")
+            sub_zpc = sub / ".zpc"
+            if (
+                sub_zpc.is_symlink()
+                and sub_zpc.resolve() == (sub_common.parent / ".zpc").resolve()
+            ):
+                sub_zpc.unlink()
+            command(
+                ["git", "-C", str(sub_common.parent), "worktree", "remove", str(sub)],
+                timeout=90,
+            )
         zpc_link = path / ".zpc"
         if zpc_link.is_symlink() and zpc_link.resolve() == (primary / ".zpc").resolve():
             zpc_link.unlink()
-        command(["agent-do", "git", "worktree", "remove", str(path)], cwd=root)
+        command(
+            ["agent-do", "git", "worktree", "remove", str(path)],
+            cwd=root,
+            timeout=90,
+        )
         if marker.exists() and not marker.is_symlink():
             marker.unlink()
         return dict(path=str(path), created="false", removed="true")
