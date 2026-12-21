@@ -1204,7 +1204,6 @@ struct HolyFreshLeadFollowUp: Sendable {
     @Sendable static func performRemoteAntigravityReload(
         _ request: Request,
         expectedSession: String,
-        bootstrapBuilder: (HolySessionLaunchSpec) -> String = HolyTmuxCommandBuilder.paneBootstrapCommand,
         remotePerform: RemoteHostLinkPerform = { try await HolyHostLinkHostsAdapter.routes.perform(route: $0, operation: $1) }
     ) async -> HolyFreshLeadWarmup.DeliveryOutcome {
         guard request.launchSpec.transport.isRemote,
@@ -1228,11 +1227,9 @@ struct HolyFreshLeadFollowUp: Sendable {
         ) else {
             return .notSent(reason: "could not construct Antigravity reload command")
         }
-        var localEquivalent = reloadSpec
-        localEquivalent.transport = .init(kind: .local)
-        let bootstrapCommand = bootstrapBuilder(localEquivalent)
-        if bootstrapCommand.contains("Antigravity not started: launch helper or project directory missing.") {
-            return .notSent(reason: "Antigravity launch helper is unavailable")
+        guard let command = reloadSpec.command, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !command.contains("\0"), command.utf8.count <= 32768 else {
+            return .notSent(reason: "Antigravity reload command is invalid")
         }
         let socket = request.launchSpec.tmux?.normalized.socketName?.nilIfBlankFreshLead
             ?? HolySessionTmuxSpec.defaultSocketName
@@ -1245,7 +1242,7 @@ struct HolyFreshLeadFollowUp: Sendable {
                 "expected_session": expectedSession.lowercased(),
                 "round": String(request.round),
                 "request_id": request.requestID,
-                "bootstrap_command": bootstrapCommand,
+                "antigravity_command": command,
             ],
             budgetMilliseconds: Int(HolyCoordWakeHostTransport.budget * 1_000)
         )

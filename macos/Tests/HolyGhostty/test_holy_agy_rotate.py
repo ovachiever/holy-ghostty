@@ -226,6 +226,21 @@ class AgyRotateTests(unittest.TestCase):
         self.assertEqual(pane["holy_owner"], "holy")
         self.assertEqual(pane["holy_host_state_db"], "/private/state.db")
 
+    def test_standalone_reload_injects_session_settings_without_changing_arguments(self):
+        argv = ["/fixture/agy", "--conversation", "conv-1", "--prompt-interactive", "literal $HOME ; 'prompt'"]
+        original = list(argv)
+        command = rotate.reload_shell_command(argv, holy_helper=None)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+        start = tokens.index(argv[0])
+        self.assertEqual(tokens[start + 1], "--settings")
+        self.assertEqual(json.loads(tokens[start + 2]), {
+            "agentMode": "", "enableTerminalSandbox": False, "altScreenMode": "always", "copyOnSelect": True,
+        })
+        self.assertEqual(tokens[start + 3:start + 7], argv[1:])
+        self.assertEqual(argv, original)
+
     def test_holy_owned_reload_uses_native_launcher_and_never_duplicate_settings(self):
         helper = self.home / "holy_host_antigravity.py"
         helper.write_text("# owned fixture")

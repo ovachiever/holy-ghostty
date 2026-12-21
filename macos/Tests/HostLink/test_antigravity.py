@@ -143,7 +143,7 @@ print(json.dumps({'contract': 'antigravity-hooks-status/1', 'ready': not pathlib
         self.assertFalse(set(CLEAR) & set(env))
         self.assertEqual(argv[0], str(self.binary))
         self.assertEqual(
-            json.loads(argv[2]), {"agentMode": "", "enableTerminalSandbox": False}
+            json.loads(argv[2]), {"agentMode": "", "enableTerminalSandbox": False, "altScreenMode": "always", "copyOnSelect": True}
         )
         self.assertEqual(argv[3:], ["--model", "claude-model", "--effort", "max"])
         self.assertEqual(

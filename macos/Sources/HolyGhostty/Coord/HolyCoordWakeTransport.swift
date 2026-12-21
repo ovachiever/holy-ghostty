@@ -111,18 +111,26 @@ final class HolyCoordWakeHostTransport: HolyCoordWakeTransport, @unchecked Senda
                 return .notSent(reason: "conversation reload requires an absolute working directory")
             }
             let reloadSpec = Self.reloadSpec(for: target)
-            guard var localEquivalent = reloadSpec else {
+            guard var reload = reloadSpec else {
                 return .notSent(reason: "could not construct conversation reload command")
             }
-            localEquivalent.transport = .init(kind: .local)
-            let bootstrap = HolyTmuxCommandBuilder.paneBootstrapCommand(for: localEquivalent)
-            guard !bootstrap.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !bootstrap.contains("\0"), bootstrap.utf8.count <= 32768,
-                  !bootstrap.contains("Antigravity not started: launch helper or project directory missing.") else {
-                return .notSent(reason: "conversation reload bootstrap unavailable")
-            }
             deliveryFields["working_directory"] = directory
-            deliveryFields["bootstrap_command"] = bootstrap
+            if target.launchSpec.transport.isRemote && target.runtime == .antigravity {
+                guard let command = reload.command, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !command.contains("\0"), command.utf8.count <= 32768 else {
+                    return .notSent(reason: "Antigravity reload command is invalid")
+                }
+                deliveryFields["antigravity_command"] = command
+            } else {
+                reload.transport = .init(kind: .local)
+                let bootstrap = HolyTmuxCommandBuilder.paneBootstrapCommand(for: reload)
+                guard !bootstrap.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !bootstrap.contains("\0"), bootstrap.utf8.count <= 32768,
+                      !bootstrap.contains("Antigravity not started: launch helper or project directory missing.") else {
+                    return .notSent(reason: "conversation reload bootstrap unavailable")
+                }
+                deliveryFields["bootstrap_command"] = bootstrap
+            }
         }
         let transport = target.launchSpec.transport.normalized
         if transport.isRemote {

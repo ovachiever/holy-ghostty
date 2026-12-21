@@ -210,7 +210,7 @@ def notify_shares_identity(expected, observed):
     return bool(left and right and (left.startswith(right) or right.startswith(left)))
 
 
-def notify_probe(argv, deadline, environment=None):
+def notify_probe(argv, deadline, environment=None, input_data=None):
     """Bounded child command. Never inherits the protocol stdin."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -221,7 +221,8 @@ def notify_probe(argv, deadline, environment=None):
             text=True,
             capture_output=True,
             check=False,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if input_data is None else None,
+            input=input_data,
             timeout=remaining,
             env=environment,
         )
@@ -949,7 +950,7 @@ def notify_receipt(request, store):
 
 
 def notify_execute(
-    request, tmux_prefix, environment, deadline, dispatching=lambda: None
+    request, tmux_prefix, environment, deadline, dispatching=lambda: None, reload_source=None
 ):
     """One typed request. Result statuses: submitted, not_sent, unknown; `ready` for the store identity."""
     request = notify_request(request)
@@ -1024,7 +1025,7 @@ def notify_execute(
             replayed="send record",
         )
     if reload:
-        state, detail = notify_reload(request, tmux_prefix, environment, deadline)
+        state, detail = notify_reload(request, tmux_prefix, environment, deadline, reload_source)
         record.update(state=state, detail=detail, completed_at_ms=notify_now_ms())
     else:
         state, detail = notify_send(facts["socket"], frame, deadline)
@@ -1044,23 +1045,19 @@ def notify_execute(
         )
 
 
-def notify_reload(request, tmux_prefix, environment, deadline):
+def notify_reload(request, tmux_prefix, environment, deadline, source=None):
     """After the exclusive claim, every failed/uncertain respawn stays unknown."""
     try:
-        result = notify_probe(
-            list(tmux_prefix)
-            + [
-                "respawn-pane",
-                "-k",
-                "-t",
-                request["pane"],
-                "-c",
-                request["working_directory"],
-                request["bootstrap_command"],
-            ],
-            deadline,
-            environment,
-        )
+        if source is not None:
+            # HostLink supplies the native tmux source for its embedded program.
+            # Keep it on stdin so it never hits tmux's command-message limit.
+            result = notify_probe(list(tmux_prefix) + ["source-file", "-"], deadline, environment, input_data=source)
+        else:
+            result = notify_probe(
+                list(tmux_prefix) + ["respawn-pane", "-k", "-t", request["pane"],
+                                     "-c", request["working_directory"], request["bootstrap_command"]],
+                deadline, environment,
+            )
     except (NotifyError, OSError) as error:
         return "interrupted", "pane_respawn_interrupted:" + getattr(
             error, "code", type(error).__name__

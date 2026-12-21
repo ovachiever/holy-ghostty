@@ -1638,6 +1638,30 @@ class NotifyReloadTests(unittest.TestCase):
                 )
                 self.assertEqual(len(worker.tmux_calls()), calls)
 
+    def test_host_source_reload_uses_stdin_and_preserves_failure_receipts(self):
+        request = self.request("antigravity")
+        source = 'respawn-pane -k -t "%5" "' + "x" * 20000 + '"\n'
+        for status, expected in ((0, "written"), (1, "interrupted")):
+            with mock.patch.object(agent, "notify_probe", return_value=subprocess.CompletedProcess([], status, "", "")) as probe:
+                result = agent.notify_reload(request, ["/fixture/tmux", "-N", "-L", "private"], {}, time.monotonic() + 5, source)
+                self.assertEqual(result[0], expected)
+                self.assertEqual(probe.call_args_list[0].args[0], ["/fixture/tmux", "-N", "-L", "private", "source-file", "-"])
+                self.assertEqual(probe.call_args_list[0].kwargs["input_data"], source)
+                self.assertEqual(len(probe.call_args_list), 2 if status == 0 else 1)
+
+    def test_host_native_command_admission_is_antigravity_only_and_bounded(self):
+        request = self.request("antigravity")
+        request.pop("bootstrap_command")
+        args = dict(request, antigravity_command="agy --conversation " + request["expected_session"],
+                    socket="holy-fixture", server_epoch="0" * 64, session_id="$1", created="1700000000", uid=str(os.getuid()))
+        operation = dict(op="session.notify", args=args, budget_ms=5000,
+                         operation_id=str(uuid.uuid4()), operation_order="1")
+        agent.Operation.validate(operation)
+        for override in (dict(runtime="codex"), dict(antigravity_command=""), dict(antigravity_command=" "),
+                         dict(antigravity_command="x" * 32769), dict(antigravity_command="a\0b")):
+            with self.assertRaises(agent.LinkError):
+                agent.Operation.validate(dict(operation, args=dict(args, **override)))
+
     def test_reload_request_requires_bounded_bootstrap_and_absolute_directory(self):
         for runtime in self.RUNTIMES:
             request = self.request(runtime)

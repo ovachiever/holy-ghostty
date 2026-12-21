@@ -131,6 +131,104 @@ class TmuxFixture:
             unlink_tmux_socket(self.name, self.env)
 
 
+class AntigravityRemoteReloadTests(unittest.TestCase):
+    """Execute streamed launch source in private tmux with a stand-in provider."""
+
+    def test_both_remote_reload_paths_launch_without_a_bundle_and_preserve_settings(self):
+        from test_antigravity import AntigravityAdmissionTests
+        import shlex
+
+        for kind in ("session.antigravityReload", "session.notify"):
+            with self.subTest(kind=kind):
+                admission = AntigravityAdmissionTests()
+                admission.setUp()
+                os.environ["LC_ALL"] = "en_US.UTF-8"
+                admission.env["LC_ALL"] = "en_US.UTF-8"
+                fixture = None
+                try:
+                    fixture = TmuxFixture()
+                    environment = dict(admission.env, SHELL="/bin/sh", ZDOTDIR=str(admission.root),
+                                       HOLY_HOST_STATE_DATABASE=str(admission.root / "host state.sqlite"))
+                    for key, value in environment.items():
+                        fixture.run("set-environment", "-g", key, value)
+                    for key in agent.CREATION_SESSION_IDENTITY_KEYS:
+                        fixture.run("set-environment", "-g", key, "parent-identity")
+                    saved = admission.root / ".gemini/antigravity-cli/settings.json"
+                    admission.write(saved, '{"altScreenMode":"default","copyOnSelect":false,"toolPermission":"request-review"}\n')
+                    before = saved.read_bytes()
+                    pane, pid = fixture.run("display-message", "-p", "-t", "=test:", "#{pane_id}|#{pane_pid}").decode().strip().split("|")
+                    conversation = "fb3764c3-3308-4e1c-ae86-b69bb5d41cc6"
+                    admission.write(admission.root / ".gemini/antigravity-cli/conversations" / (conversation + ".db"), "fixture")
+                    fixture.run("set-option", "-p", "-t", pane, "@holy_agent_state_v1", "v1|antigravity|idle|1|1|" + conversation + "|turn-finished")
+                    prompt = "literal $HOME ; #{pid} 'quoted' Ω\nsecond line"
+                    command = shlex.join([str(admission.binary), "--conversation", conversation, "--prompt-interactive", prompt])
+                    args = dict(socket=fixture.name, working_directory=str(admission.project),
+                                expected_session=conversation, request_id="wrq-" + uuid.uuid4().hex,
+                                antigravity_command=command)
+                    operation = agent.Operation.__new__(agent.Operation)
+                    operation.deadline = time.monotonic() + 20
+                    operation.dispatched = False
+                    operation.collector = types.SimpleNamespace(tmux=fixture.tmux, environment=environment,
+                        children=types.SimpleNamespace(require_mutation=lambda scope: self.assertEqual(scope, fixture.name)))
+                    calls = []
+
+                    def run(argv, mutation=False, input_data=None):
+                        calls.append((argv, input_data))
+                        if "capture-pane" in argv:
+                            return "────────────\n> \n────────────\n"
+                        return subprocess.check_output(argv, input=input_data, env=environment, timeout=10).decode()
+
+                    operation.command = run
+                    if kind == "session.antigravityReload":
+                        args.update(session_name="test", round="2")
+                        operation.request = dict(op=kind, args=args, budget_ms=20000)
+                        agent.Operation.validate(operation.request)
+                        result = operation.session_antigravity_reload()
+                    else:
+                        args.update(pane=pane, runtime="antigravity", expected_pid=pid,
+                                    expected_pid_start="fixture-start", instruction="read the ledger", mode="deliver")
+                        operation.request = dict(op=kind, args=args, budget_ms=20000)
+                        operation.target_row = lambda: {"session_id": "$0"}
+                        # Readiness itself is exhaustively exercised in test_notify.
+                        # Here execute its journal and real respawn transport.
+                        facts = dict(pid=int(pid), pid_start="fixture-start", lifecycle="idle")
+                        with mock.patch.object(agent, "notify_verify", return_value=facts):
+                            result = operation.session_notify()
+                    self.assertEqual(result["outcome"], "submitted", result)
+                    output = admission.root / "executed.json"
+                    deadline = time.monotonic() + 8
+                    while not output.exists() and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertTrue(output.exists(), fixture.run("capture-pane", "-p", "-t", pane).decode())
+                    launched = json.loads(output.read_text())
+                    self.assertEqual(launched["argv"][1], "--settings")
+                    self.assertEqual(json.loads(launched["argv"][2]), {
+                        "agentMode": "", "enableTerminalSandbox": False, "altScreenMode": "always", "copyOnSelect": True})
+                    self.assertEqual(launched["argv"][3:], ["--conversation", conversation, "--prompt-interactive", prompt])
+                    self.assertFalse(set(agent.CREATION_SESSION_IDENTITY_KEYS) & set(launched["environment"]))
+                    self.assertEqual(saved.read_bytes(), before)
+                    for key, value in (("@holy_agent_state_owner_v1", "holy"), ("@holy_runtime", "antigravity"),
+                                       ("@holy_host_state_db_v1", environment["HOLY_HOST_STATE_DATABASE"])):
+                        self.assertEqual(fixture.run("show-option", "-pv", "-t", pane, key).decode().strip(), value)
+                    self.assertNotIn("/Applications/Holy Ghostty.app", str(calls))
+                finally:
+                    if fixture:
+                        fixture.close()
+                    admission.tearDown()
+
+    def test_fresh_reload_admits_native_command_or_legacy_bootstrap_but_not_empty_commands(self):
+        args = dict(socket="holy", session_name="test", working_directory="/repo", expected_session=str(uuid.uuid4()),
+                    request_id="wrq-a", round="2", antigravity_command="agy --conversation fixture")
+        request = dict(op="session.antigravityReload", args=args, budget_ms=1000)
+        agent.Operation.validate(request)
+        legacy = dict(args)
+        legacy["bootstrap_command"] = legacy.pop("antigravity_command")
+        agent.Operation.validate(dict(request, args=legacy))
+        for command in ("", " ", "x" * 32769):
+            with self.assertRaises(agent.LinkError):
+                agent.Operation.validate(dict(request, args=dict(args, antigravity_command=command, bootstrap_command="legacy")))
+
+
 class TmuxFixtureTests(unittest.TestCase):
     def test_close_leaves_no_socket_file(self):
         fixture = TmuxFixture()

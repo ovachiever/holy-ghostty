@@ -457,7 +457,7 @@ def agy_prepare(
             "The host's final launch environment or compiled agent-do contract did not pass identity preflight.",
         )
     # Session-only settings. Preserve native toolPermission and permission rules.
-    argv[1:1] = ["--settings", '{"agentMode":"","enableTerminalSandbox":false}']
+    argv[1:1] = ["--settings", '{"agentMode":"","enableTerminalSandbox":false,"altScreenMode":"always","copyOnSelect":true}']
     return argv, clean, clear
 
 

@@ -74,10 +74,12 @@ def creation_script(operation, payload, operation_id, digest):
     if payload.get("restore_attempt"):
         lines.append(tmux + ' set-option -pq -t "$TMUX_PANE" @holy_restore_attempt_v1 ' + shlex.quote(payload["restore_attempt"]))
     if args["socket"] == "holy":
-        # -f is only read on a new server. Reapply just the owned status
-        # fields inside this admitted new pane on an existing server too.
+        # -f is only read on a new server. Heal owned interaction and status
+        # options inside this admitted new pane on an existing server too.
         for line in CREATE_MANAGED_CONFIG.splitlines():
-            if line.startswith("set -g status-"):
+            if line.startswith(("set -g status-", "set -g mouse ", "set -g window-size ",
+                                "set -g focus-events ", "set -g terminal-overrides ", "set -g terminal-features ",
+                                "set -g allow-passthrough ", "set -g set-clipboard ", "setw -g aggressive-resize ")):
                 lines.append(tmux + " " + shlex.join(shlex.split(line)))
     metadata = {"@holy_title": payload["title"], "@holy_runtime": payload["runtime"], "@holy_transport": "ssh",
                 "@holy_transport_target": payload["transport_target"], "@holy_session_name": args["name"],

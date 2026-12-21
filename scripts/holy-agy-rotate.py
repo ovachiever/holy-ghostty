@@ -776,6 +776,8 @@ def screen_hold_reason(screen_text, cursor_x=None, cursor_y=None):
 
 
 def reload_shell_command(argv, wait_pid=None, holy_helper=None, cwd=None, host_state_db=""):
+    if not holy_helper:
+        argv = [argv[0], "--settings", '{"agentMode":"","enableTerminalSandbox":false,"altScreenMode":"always","copyOnSelect":true}', *argv[1:]]
     quoted = shlex.join(argv)
     ownership = ""
     if holy_helper:

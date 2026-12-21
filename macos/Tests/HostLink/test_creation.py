@@ -423,7 +423,9 @@ class CreationPayloadTests(unittest.TestCase):
         self.assertEqual(environment, "HOLY_FIXTURE_TEXT=" + self.brief)
         # The normal managed creation path preserves identity as metadata,
         # but reserves no left-hand title block in the footer.
-        for name, expected in (("status-left", ""), ("status-left-length", "0"), ("status-right-length", "512")):
+        for name, expected in (("status-left", ""), ("status-left-length", "0"), ("status-right-length", "512"),
+                               ("mouse", "on"), ("allow-passthrough", "on"), ("set-clipboard", "on"),
+                               ("window-size", "latest"), ("focus-events", "on"), ("aggressive-resize", "on")):
             actual = subprocess.check_output(self.prefix + ["show-option", "-gqv", name],
                 env=self.env, timeout=2).decode().removesuffix("\n")
             self.assertEqual(actual, expected)
@@ -490,6 +492,8 @@ class CreationPayloadTests(unittest.TestCase):
     def test_board_sized_creation_preserves_an_existing_session(self):
         subprocess.check_call([self.tmux, "-L", self.socket, "-f", "/dev/null", "new-session", "-d",
             "-s", "existing-fixture", self.hold], env=self.env)
+        for option in ("mouse", "allow-passthrough", "set-clipboard", "focus-events", "aggressive-resize"):
+            subprocess.check_call(self.prefix + ["set-option", "-g", option, "off"], env=self.env)
         before = subprocess.check_output(self.prefix + ["list-panes", "-a", "-F", "#{pane_id}|#{pane_pid}"], env=self.env)
         args, body = self.payload()
         result = operation_result(self.helper, 2, "session.create", args, operation_id=str(uuid.uuid4()), order=1, body=body)

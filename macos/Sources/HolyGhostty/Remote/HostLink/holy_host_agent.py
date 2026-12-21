@@ -1507,6 +1507,7 @@ class Operation:
         "expected_store",
         "working_directory",
         "bootstrap_command",
+        "antigravity_command",
         "allow_failed_reload",
     }
     # Everything agent-do, coord or manna would read as the caller's own harness
@@ -1769,15 +1770,19 @@ class Operation:
             # The mutation delivers; receipts and the store identity are the read operation's.
             if (
                 set(args) - allowed
-                or not Operation.NOTIFY_KEYS - {"expected_store", "working_directory", "bootstrap_command", "allow_failed_reload"} <= set(args)
+                or not Operation.NOTIFY_KEYS - {"expected_store", "working_directory", "bootstrap_command", "antigravity_command", "allow_failed_reload"} <= set(args)
                 or has_body
                 or args["mode"] != "deliver"
             ):
                 raise LinkError("invalid_notify_arguments", "admission")
             try:
-                notify_request(
-                    {key: args[key] for key in args if key in Operation.NOTIFY_KEYS}
-                )
+                value = {key: args[key] for key in args if key in Operation.NOTIFY_KEYS}
+                if "antigravity_command" in value:
+                    command = value.pop("antigravity_command")
+                    if value["runtime"] != "antigravity" or not command.strip():
+                        raise NotifyError("invalid_notify_request", "admission")
+                    value["bootstrap_command"] = command
+                notify_request(value)
             except NotifyError as error:
                 raise LinkError(error.code, "admission") from error
             return
@@ -1804,7 +1809,7 @@ class Operation:
             return
         if original == "session.antigravityReload":
             if (
-                set(args) != Operation.ANTIGRAVITY_RELOAD_KEYS
+                set(args) - {"antigravity_command", "bootstrap_command"} != Operation.ANTIGRAVITY_RELOAD_KEYS - {"bootstrap_command"}
                 or has_body
                 or request["op"] == "mutation.reconcile"
                 or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", args["socket"])
@@ -1813,7 +1818,8 @@ class Operation:
                 or not os.path.isabs(args["working_directory"])
                 or not re.fullmatch(r"wrq-[0-9a-f]{1,64}", args["request_id"])
                 or args["round"] not in ("2", "3")
-                or not args["bootstrap_command"].strip()
+                or not args.get("antigravity_command", args.get("bootstrap_command", "")).strip()
+                or len(args.get("antigravity_command", args.get("bootstrap_command", "")).encode("utf-8")) > 32768
             ):
                 raise LinkError("invalid_antigravity_reload", "admission")
             return
@@ -3356,6 +3362,9 @@ class Operation:
             if result["status"] == "not_sent":
                 return dict(result, status="not_applied", outcome="not_sent")
             return dict(result, status="unknown")
+        if "antigravity_command" in request:
+            # Validate the bounded caller command; bundled source is host-owned.
+            request["bootstrap_command"] = request.pop("antigravity_command")
         row = self.target_row()
         request["tmux_session_id"] = row["session_id"]
         prefix = [self.collector.tmux, "-N"] + host_socket_arguments(args["socket"])
@@ -3364,8 +3373,14 @@ class Operation:
             self.collector.children.require_mutation(args["socket"])
             self.dispatched = True
 
+        reload_source = None
+        if "antigravity_command" in args:
+            reload_source = " ".join(tmux_source_word(word) for word in [
+                "respawn-pane", "-k", "-t", request["pane"], "-c", request["working_directory"],
+                self.antigravity_reload_bootstrap(request["bootstrap_command"], request["working_directory"]),
+            ]) + "\n"
         result = notify_execute(
-            request, prefix, self.collector.environment, self.deadline, dispatching
+            request, prefix, self.collector.environment, self.deadline, dispatching, reload_source=reload_source
         )
         if result["status"] == "not_sent":
             # A refused precondition, a sealed request or a connection that never opened: nothing was written.
@@ -3693,6 +3708,24 @@ class Operation:
             return "background tasks still running"
         return None
 
+    def antigravity_reload_bootstrap(self, command, directory):
+        """Compose on the execution host; no viewing-Mac bundle paths cross SSH."""
+        tmux = shlex.quote(self.collector.tmux)
+        lines = ["unset " + " ".join(CREATION_SESSION_IDENTITY_KEYS),
+                 tmux + ' set-option -pq -t "$TMUX_PANE" @holy_agent_state_owner_v1 holy',
+                 tmux + ' set-option -pq -t "$TMUX_PANE" @holy_runtime antigravity']
+        database = self.collector.environment.get("HOLY_HOST_STATE_DATABASE", "")
+        if database:
+            lines.append(tmux + ' set-option -pq -t "$TMUX_PANE" @holy_host_state_db_v1 ' + shlex.quote(database))
+        launch = shlex.join([sys.executable, "-c", ANTIGRAVITY_PROGRAM, "launch", "--command", command,
+                             "--directory", directory, "--tmux", self.collector.tmux])
+        # Failed ownership setup must not run the provider under another owner.
+        script = " && ".join(lines + [launch])
+        script += '; holy_status=$?; if [ "$holy_status" -ne 0 ]; then '
+        script += 'printf "\\n[holy] command exited with status %s; keeping shell open in %s\\n" "$holy_status" "$PWD"; '
+        script += 'fi; exec "${SHELL:-/bin/zsh}" -l'
+        return "sh -c " + shlex.quote(script)
+
     def session_antigravity_reload(self):
         args = self.request["args"]
         expected = args["expected_session"].strip().lower()
@@ -3774,18 +3807,13 @@ class Operation:
             return {"outcome": "not_sent", "reason": "could not persist reload send record"}
 
         try:
-            self.command(
-                tmux_prefix
-                + [
-                    "respawn-pane",
-                    "-k",
-                    "-t",
-                    fields[0],
-                    "-c",
-                    args["working_directory"],
-                    args["bootstrap_command"],
-                ]
-            )
+            respawn = ["respawn-pane", "-k", "-t", fields[0], "-c", args["working_directory"]]
+            if "antigravity_command" in args:
+                respawn.append(self.antigravity_reload_bootstrap(args["antigravity_command"], args["working_directory"]))
+                source = " ".join(tmux_source_word(word) for word in respawn) + "\n"
+                self.command(tmux_prefix + ["source-file", "-"], mutation=True, input_data=source.encode("utf-8"))
+            else:
+                self.command(tmux_prefix + respawn + [args["bootstrap_command"]], mutation=True)
             try:
                 self.command(tmux_prefix + ["clear-history", "-t", fields[0]])
             except LinkError:

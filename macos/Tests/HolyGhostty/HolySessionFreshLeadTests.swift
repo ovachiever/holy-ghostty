@@ -517,14 +517,16 @@ struct HolySessionFreshLeadTests {
         )
         let remoteSubmitted = await HolyFreshLeadFollowUp.performRemoteAntigravityReload(
             remoteRequest, expectedSession: conversation,
-            bootstrapBuilder: { built in "sh -lc " + (built.command ?? "") },
             remotePerform: { route, operation in
                 #expect(route == "operator@studio.local")
                 #expect(operation.kind == .sessionAntigravityReload)
                 #expect(operation.arguments["session_name"] == "holy-lead-agy")
                 #expect(operation.arguments["expected_session"] == conversation)
                 #expect(operation.arguments["round"] == "2")
-                #expect(operation.arguments["bootstrap_command"]?.contains("--conversation") == true)
+                #expect(operation.arguments["antigravity_command"]?.contains("--conversation") == true)
+                #expect(operation.arguments["antigravity_command"]?.contains("round 2 prompt") == true)
+                #expect(operation.arguments["bootstrap_command"] == nil)
+                #expect(operation.arguments["antigravity_command"]?.contains("Holy Ghostty.app") == false)
                 return .init(values: ["outcome": "submitted", "evidence": "antigravity reload wrq-b49d108ad0320201 on %44"])
             }
         )

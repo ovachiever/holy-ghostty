@@ -162,7 +162,14 @@ struct HolyCoordWakeTransportTests {
                     #expect(remoteBox.take() == nil)
                 }
                 #expect(fields["working_directory"] == "/repo")
-                let bootstrap = try #require(fields["bootstrap_command"])
+                let remoteAntigravity = remote && runtime == .antigravity
+                let bootstrap = try #require(fields[remoteAntigravity ? "antigravity_command" : "bootstrap_command"])
+                if remoteAntigravity {
+                    #expect(fields["bootstrap_command"] == nil)
+                    #expect(!bootstrap.contains("Holy Ghostty.app"))
+                } else {
+                    #expect(fields["antigravity_command"] == nil)
+                }
                 #expect(bootstrap.contains(try #require(resumes[runtime])) && bootstrap.contains(session))
                 #expect(bootstrap.contains("read the ledger"))
                 #expect(!bootstrap.contains("ssh studio"))
