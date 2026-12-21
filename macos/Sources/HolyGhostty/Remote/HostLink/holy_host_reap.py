@@ -12,6 +12,7 @@ CLI, which executes this file in its own namespace), Holy on the local machine
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import fcntl
 import stat
@@ -72,6 +73,41 @@ CONSUMER_STRIP = (
 # name one root and are scoped to the rows that root can speak for.
 GLOBAL_ERRORS = ("inventory_unavailable", "estate_unavailable", "processes_unavailable")
 LEAD_NOTE_PREFIXES = ("lead ", "lead:", "lead \u00b7", "lead -")
+AUTHORITATIVE_TRUNKS = (
+    "main",
+    "master",
+    "staging",
+    "develop",
+    "trunk",
+    "production",
+    "prod",
+)
+AUTHORITATIVE_INTEGRATION_PREFIXES = (
+    "int/",
+    "integration/",
+    "release/",
+    "rel/",
+)
+AGENT_BINARIES = (
+    "codex",
+    "claude",
+    "claude.exe",
+    "agy",
+    "antigravity",
+    "droid",
+    "cursor-agent",
+    "amp",
+    "opencode",
+    "holy-shoggoth",
+)
+KNOWN_FOREGROUNDS = (
+    "zsh",
+    "bash",
+    "sh",
+    "fish",
+    "agent",
+) + AGENT_BINARIES
+WRAPPER_LAUNCHERS = ("node", "python3", "python")
 
 
 def module(name):
@@ -108,7 +144,7 @@ def evaluate(facts):
     }
 
 
-def command(args, cwd=None):
+def command(args, cwd=None, extra_env=None):
     # Do not refresh Git's index or inherit an enclosing worktree override.
     env = {
         k: v
@@ -116,6 +152,8 @@ def command(args, cwd=None):
         if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE") + CONSUMER_STRIP
     }
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    if extra_env:
+        env.update(extra_env)
     if args[0] == "agent-do" and os.environ.get("HOLY_REAP_AGENT_DO"):
         # The caller resolved agent-do itself; a GUI launch has no login PATH.
         args = [os.environ["HOLY_REAP_AGENT_DO"]] + list(args[1:])
@@ -144,6 +182,147 @@ def under(directory, root):
     )
 
 
+def is_provisioned_zpc_symlink(path):
+    candidate = Path(path) / ".zpc"
+    return candidate.is_symlink()
+
+
+def git_clean_worktree(path):
+    output = command(
+        [
+            "git",
+            "-C",
+            str(path),
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ]
+    )
+    if not output:
+        return True
+    zpc_symlink = is_provisioned_zpc_symlink(path)
+    entries = [entry for entry in output.split("\0") if entry]
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if len(entry) >= 3 and entry[0] in ("R", "C"):
+            index += 1
+            return False
+        # Holy and agent-do bind linked worktrees to the primary .zpc store;
+        # that provisioned root symlink is infrastructure, not uncommitted work.
+        if zpc_symlink and (entry == "?? .zpc" or entry.startswith("?? .zpc/")):
+            continue
+        return False
+    return True
+
+
+def is_authoritative_integration_ref(ref, current_branch):
+    if ref.endswith("/HEAD"):
+        return False
+    if ref.startswith("refs/heads/"):
+        short = ref[len("refs/heads/") :]
+    elif ref.startswith("refs/remotes/"):
+        remainder = ref[len("refs/remotes/") :]
+        if "/" not in remainder:
+            return False
+        _, short = remainder.split("/", 1)
+    else:
+        return False
+    if current_branch and short == current_branch:
+        return False
+    if short in AUTHORITATIVE_TRUNKS:
+        return True
+    return short.startswith(AUTHORITATIVE_INTEGRATION_PREFIXES)
+
+
+def git_commits_merged(path):
+    branch_raw = command(
+        ["git", "-C", str(path), "rev-parse", "--abbrev-ref", "HEAD"]
+    ).strip()
+    current_branch = "" if branch_raw == "HEAD" else branch_raw
+    if current_branch and (
+        current_branch in AUTHORITATIVE_TRUNKS
+        or current_branch.startswith(AUTHORITATIVE_INTEGRATION_PREFIXES)
+    ):
+        return True
+    containing = command(
+        [
+            "git",
+            "-C",
+            str(path),
+            "for-each-ref",
+            "--contains",
+            "HEAD",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ]
+    ).splitlines()
+    if any(is_authoritative_integration_ref(ref, current_branch) for ref in containing):
+        return True
+
+    targets = [
+        line.strip()
+        for line in command(
+            [
+                "git",
+                "-C",
+                str(path),
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/heads/main",
+                "refs/remotes/origin/main",
+                "refs/heads/master",
+                "refs/remotes/origin/master",
+                "refs/heads/staging",
+                "refs/remotes/origin/staging",
+            ]
+        ).splitlines()
+        if line.strip() and line.strip() != current_branch
+    ]
+    common_raw = command(
+        [
+            "git",
+            "-C",
+            str(path),
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ]
+    ).strip()
+    common_dir = Path(common_raw).resolve()
+    if common_dir.name == ".git":
+        primary_root = common_dir.parent
+        if primary_root != path.resolve() and (primary_root / ".git").is_dir():
+            primary_head = command(
+                [
+                    "git",
+                    "-C",
+                    str(primary_root),
+                    "rev-parse",
+                    "--verify",
+                    "HEAD^{commit}",
+                ]
+            ).strip()
+            if primary_head and primary_head not in targets:
+                targets.append(primary_head)
+
+    if not targets:
+        return None
+    for target in targets:
+        merges = command(
+            ["git", "-C", str(path), "rev-list", "--merges", target + "..HEAD"]
+        )
+        if merges.strip():
+            continue
+        cherry = command(["git", "-C", str(path), "cherry", target, "HEAD"])
+        if not any(line.startswith("+") for line in cherry.splitlines()):
+            return True
+    return False
+
+
 def git_evidence(directory):
     if not directory:
         return None, None
@@ -152,49 +331,74 @@ def git_evidence(directory):
         # A removed worktree cannot prove its branch was merged.
         return True, None
     try:
-        clean = not command(
-            [
-                "git",
-                "-C",
-                str(path),
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-            ]
-        )
-        command(["git", "-C", str(path), "rev-parse", "--verify", "main^{commit}"])
-        cherry = command(["git", "-C", str(path), "cherry", "main", "HEAD"])
-        merges = command(["git", "-C", str(path), "rev-list", "--merges", "main..HEAD"])
-        return clean, not merges.strip() and not any(
-            line.startswith("+") for line in cherry.splitlines()
-        )
+        clean = git_clean_worktree(path)
+        merged = git_commits_merged(path)
+        return clean, merged
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return None, None
 
 
-def read_boards():
+def registered_board_roots():
+    binary = os.environ.get("HOLY_REAP_AGENT_DO") or shutil.which("agent-do")
+    if not binary:
+        raise FileNotFoundError("agent_do_missing")
+    agent_do_home = Path(os.environ.get("AGENT_DO_HOME") or (Path.home() / ".agent-do"))
+    registry_path = agent_do_home / "manna/serve/boards.json"
+    if registry_path.is_file():
+        payload = json.loads(registry_path.read_text())
+        entries = payload.get("boards")
+        if isinstance(entries, dict):
+            roots, seen = [], set()
+            for entry in entries.values():
+                raw = entry.get("path") if isinstance(entry, dict) else None
+                if not isinstance(raw, str) or not os.path.isabs(raw):
+                    raise ValueError("invalid_estate")
+                resolved = str(Path(raw).resolve())
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                if (Path(resolved) / ".manna").exists():
+                    roots.append(resolved)
+            return roots
     estate = json.loads(command(["agent-do", "manna", "estate", "--json"]))
     if not isinstance(estate.get("boards"), list):
         raise ValueError("invalid_estate")
-    issues, errors = defaultdict(list), []
-    for board in estate["boards"]:
-        root = board.get("root")
-        if not root or not board.get("exists"):
-            continue
-        try:
-            # Canonical append/rewrite board rows, not derived UI labels such as active/ready.
-            records = {}
-            for line in (Path(root) / ".manna/issues.jsonl").read_text().splitlines():
-                item = json.loads(line)
-                if not isinstance(item.get("id"), str) or not isinstance(
-                    item.get("status"), str
-                ):
-                    raise ValueError("invalid_board_item")
-                records[item["id"]] = item
-            for item in records.values():
+    return [
+        board["root"]
+        for board in estate["boards"]
+        if board.get("root") and board.get("exists")
+    ]
+
+
+def load_board_issues(root, issues, errors):
+    try:
+        # Canonical append/rewrite board rows, not derived UI labels such as active/ready.
+        records = {}
+        for line in (Path(root) / ".manna/issues.jsonl").read_text().splitlines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            if not isinstance(item.get("id"), str) or not isinstance(
+                item.get("status"), str
+            ):
+                raise ValueError("invalid_board_item")
+            records[item["id"]] = item
+        existing_pairs = {
+            (entry["id"], entry["board"])
+            for bucket in issues.values()
+            for entry in bucket
+        }
+        for item in records.values():
+            if (item["id"], root) not in existing_pairs:
                 issues[item["id"]].append(dict(item, board=root))
-        except (OSError, ValueError, TypeError) as error:
-            errors.append("board_unavailable:" + root + ":" + type(error).__name__)
+    except (OSError, ValueError, TypeError) as error:
+        errors.append("board_unavailable:" + root + ":" + type(error).__name__)
+
+
+def read_boards():
+    issues, errors = defaultdict(list), []
+    for root in registered_board_roots():
+        load_board_issues(root, issues, errors)
     return issues, errors
 
 
@@ -240,14 +444,27 @@ def decode_note(value):
 
 def process_evidence():
     rows = {}
-    for line in command(["/bin/ps", "-axo", "pid=,ppid=,lstart=,comm="]).splitlines():
+    output = command(
+        ["/bin/ps", "-axo", "pid=,ppid=,lstart=,comm="],
+        extra_env={"LC_ALL": "C"},
+    )
+    for line in output.splitlines():
         fields = line.strip().split(None, 7)
         if len(fields) == 8:
-            token = hashlib.sha256(" ".join(fields[2:7]).encode()).hexdigest()[:24]
+            lstart_text = " ".join(fields[2:7])
+            token = hashlib.sha256(lstart_text.encode()).hexdigest()[:24]
+            try:
+                start_ms = int(
+                    time.mktime(time.strptime(lstart_text, "%a %b %d %H:%M:%S %Y"))
+                    * 1000
+                )
+            except (ValueError, OverflowError):
+                start_ms = None
             rows[int(fields[0])] = (
                 int(fields[1]),
                 Path(fields[7]).name.lstrip("-"),
                 token,
+                start_ms,
             )
     return rows
 
@@ -272,51 +489,97 @@ def children_clear(panes, processes):
                 if value[0] in frontier and pid not in descendants
             }
             descendants.update(frontier)
-        agents = [
-            pid
-            for pid in descendants
-            if processes[pid][1] in ("codex", "claude", "agy", "antigravity")
-        ]
+        agents = [pid for pid in descendants if processes[pid][1] in AGENT_BINARIES]
+        owner_wire = pane.get("@holy_hook_owner_v1", "")
+        if not agents and owner_wire:
+            owner_parts = owner_wire.split("|")
+            if len(owner_parts) == 8 and owner_parts[0] == "v1":
+                try:
+                    hooked_pid = int(owner_parts[5])
+                    if hooked_pid in descendants:
+                        agents = [hooked_pid]
+                except ValueError:
+                    pass
         # The long-lived pane runtime may be idle; a second/nested runtime is not proved idle by its parent's hook.
         if len(agents) > 1:
             return False
         if agents:
-            try:
-                owner = pane["@holy_hook_owner_v1"].split("|")
-                metadata = json.loads(
-                    base64.b64decode(pane["@holy_harness_metadata_v1"], validate=True)
-                )
-                lifecycle_fields = pane["@holy_agent_state_v1"].split("|")
-                if (
-                    len(owner) != 8
-                    or owner[0] != "v1"
-                    or owner[2:5] != [pane["pid"], pane["start_time"], pane["pane_pid"]]
-                    or int(owner[5]) != agents[0]
-                    or len(processes[agents[0]]) < 3
-                    or owner[6] != processes[agents[0]][2]
-                    or metadata.get("version") != 1
-                    or metadata.get("owner") != pane["@holy_hook_owner_v1"]
-                    or metadata.get("ended") is True
-                    or metadata.get("conversation") != owner[7]
-                    or lifecycle_fields[5] != owner[7]
-                    or lifecycle_fields[1] != owner[1]
+            agent_pid = agents[0]
+            agent_info = processes[agent_pid]
+            metadata_wire = pane.get("@holy_harness_metadata_v1", "")
+            state_wire = pane.get("@holy_agent_state_v1", "")
+            if owner_wire or metadata_wire:
+                try:
+                    owner = owner_wire.split("|")
+                    metadata = json.loads(
+                        base64.b64decode(metadata_wire, validate=True)
+                    )
+                    lifecycle_fields = state_wire.split("|")
+                    conversation_matches = len(lifecycle_fields) > 5 and (
+                        lifecycle_fields[5] == owner[7]
+                        or (
+                            bool(owner[7])
+                            and lifecycle_fields[5].startswith(owner[7] + ":")
+                        )
+                    )
+                    if (
+                        len(owner) != 8
+                        or owner[0] != "v1"
+                        or owner[2:5]
+                        != [pane["pid"], pane["start_time"], pane["pane_pid"]]
+                        or int(owner[5]) != agent_pid
+                        or len(agent_info) < 3
+                        or owner[6] != agent_info[2]
+                        or metadata.get("version") != 1
+                        or metadata.get("owner") != owner_wire
+                        or metadata.get("ended") is True
+                        or metadata.get("conversation") != owner[7]
+                        or not conversation_matches
+                        or lifecycle_fields[1] != owner[1]
+                    ):
+                        return None
+                except (KeyError, ValueError, IndexError, TypeError):
+                    return None
+            else:
+                # Notify-only harnesses (such as Codex config.toml notify) publish
+                # @holy_agent_state_v1 without @holy_hook_owner_v1. Require kernel
+                # process start time to precede the finished event so a newly
+                # launched agent cannot inherit a previous process's finish.
+                if pane.get(
+                    "@holy_agent_state_owner_v1"
+                ) != "holy" or not journal.journal_valid(
+                    "@holy_agent_state_v1", state_wire
                 ):
                     return None
-            except (KeyError, ValueError, IndexError, TypeError):
-                return None
+                lifecycle_fields = state_wire.split("|")
+                agent_start_ms = agent_info[3] if len(agent_info) >= 4 else None
+                root_info = processes[root]
+                root_start_ms = root_info[3] if len(root_info) >= 4 else None
+                try:
+                    occurred_ms = int(lifecycle_fields[3])
+                except (IndexError, ValueError):
+                    return None
+                launched_with_pane = (
+                    agent_start_ms is not None
+                    and root_start_ms is not None
+                    and abs(agent_start_ms - root_start_ms) <= 5000
+                )
+                if (
+                    agent_start_ms is None
+                    or lifecycle_fields[1] != agent_info[1]
+                    or lifecycle_fields[2] not in ("finished", "idle", "ended")
+                    or (agent_start_ms > occurred_ms + 2000 and not launched_with_pane)
+                ):
+                    return None
         foreground = pane.get("pane_current_command", "")
         # tmux names the resolved executable: the native Claude runtime behind `bin/claude` is `claude.exe`.
-        if foreground not in (
-            "zsh",
-            "bash",
-            "sh",
-            "fish",
-            "codex",
-            "claude",
-            "claude.exe",
-            "agy",
-            "antigravity",
-        ):
+        # Node/Python launcher wrappers (`#!/usr/bin/env node`) keep `pane_pid` as the pty foreground leader.
+        wrapper_foreground = (
+            len(agents) == 1
+            and foreground in WRAPPER_LAUNCHERS
+            and processes[root][1] == foreground
+        )
+        if foreground not in KNOWN_FOREGROUNDS and not wrapper_foreground:
             return None
     return True
 
@@ -336,6 +599,8 @@ def lifecycle(panes):
         states.append(fields[2])
         if fields[5]:
             harnesses.add(fields[5])
+            if ":" in fields[5]:
+                harnesses.add(fields[5].split(":", 1)[0])
     return states, harnesses, complete and len(states) == len(panes)
 
 
@@ -378,10 +643,19 @@ def join_rows(
     git_cache = {}
     for key in sorted(groups.keys() | mounted.keys()):
         current, viewers = groups[key], mounted[key]
-        manna_worker = re.fullmatch(r"manna-worker-mn-[0-9a-f]{6}(?:-[0-9a-f]+)?", key[1], re.IGNORECASE) is not None
-        if not viewers and not manna_worker and not any(
-            p.get("@holy_runtime") or p.get("@holy_agent_state_owner_v1") == "holy"
-            for p in current
+        manna_worker = (
+            re.fullmatch(
+                r"manna-worker-mn-[0-9a-f]{6}(?:-[0-9a-f]+)?", key[1], re.IGNORECASE
+            )
+            is not None
+        )
+        if (
+            not viewers
+            and not manna_worker
+            and not any(
+                p.get("@holy_runtime") or p.get("@holy_agent_state_owner_v1") == "holy"
+                for p in current
+            )
         ):
             continue
         first = current[0] if current else {}
@@ -392,8 +666,11 @@ def join_rows(
         if manna_worker:
             for pane in current:
                 if not pane.get("@holy_note_v1"):
-                    match = re.search(r"/\.dev/worktrees/manna-(mn-[0-9a-f]{6})(?:/.*)?$",
-                                      pane.get("@holy_working_directory") or pane.get("pane_current_path", ""))
+                    match = re.search(
+                        r"/\.dev/worktrees/manna-(mn-[0-9a-f]{6})(?:/.*)?$",
+                        pane.get("@holy_working_directory")
+                        or pane.get("pane_current_path", ""),
+                    )
                     if match:
                         notes.append(match.group(1))
         titles = [v["title"] for v in viewers] + [
@@ -418,20 +695,97 @@ def join_rows(
             root in item_boards or any(under(d, root) for d in directories)
             for root in coord_unavailable
         )
-        for directory in directories:
-            if directory not in git_cache:
-                git_cache[directory] = git_evidence(directory)
-        clean_results = [git_cache[directory] for directory in directories]
-        git_clean = (
-            all(x[0] is True for x in clean_results)
-            if clean_results and all(x[0] is not None for x in clean_results)
-            else None
+        lead = (
+            any(v["is_lead"] for v in viewers)
+            or any(p.get("@holy_lead_v1") == "1" for p in current)
+            or key[1].startswith("holy-lead-")
+            or any(is_lead_note(note) for note in notes if note)
         )
-        merged = (
-            all(x[1] is True for x in clean_results)
-            if clean_results and all(x[1] is not None for x in clean_results)
-            else None
+        pinned = any(v["today_pinned"] for v in viewers) or any(
+            p.get("@holy_today_pin_v1") == "1" for p in current
         )
+        needs_git = not lead and not pinned and bool(ids)
+        output.append(
+            (
+                key,
+                current,
+                viewers,
+                first,
+                notes,
+                titles,
+                notes_valid,
+                states,
+                harnesses,
+                hooks_known,
+                ids,
+                items,
+                directories,
+                resolved,
+                item_boards,
+                board_gap,
+                coord_gap,
+                lead,
+                pinned,
+                needs_git,
+            )
+        )
+
+    candidate_dirs = sorted(
+        {
+            d
+            for entry in output
+            if entry[19]
+            for d in entry[12]
+            if d and d not in git_cache
+        }
+    )
+    if len(candidate_dirs) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(candidate_dirs))) as pool:
+            for directory, result in zip(
+                candidate_dirs, pool.map(git_evidence, candidate_dirs)
+            ):
+                git_cache[directory] = result
+    else:
+        for directory in candidate_dirs:
+            git_cache[directory] = git_evidence(directory)
+
+    final_rows = []
+    for (
+        key,
+        current,
+        viewers,
+        first,
+        notes,
+        titles,
+        notes_valid,
+        states,
+        harnesses,
+        hooks_known,
+        ids,
+        items,
+        directories,
+        resolved,
+        item_boards,
+        board_gap,
+        coord_gap,
+        lead,
+        pinned,
+        needs_git,
+    ) in output:
+        if needs_git:
+            clean_results = [git_cache[directory] for directory in directories]
+            git_clean = (
+                all(x[0] is True for x in clean_results)
+                if clean_results and all(x[0] is not None for x in clean_results)
+                else None
+            )
+            merged = (
+                all(x[1] is True for x in clean_results)
+                if clean_results and all(x[1] is not None for x in clean_results)
+                else None
+            )
+        else:
+            git_clean, merged = None, None
         drop_clear = True if items else None
         for item in items:
             drops = drops_by_board.get(item["board"])
@@ -462,15 +816,6 @@ def join_rows(
                 ):
                     drop_clear = False
         # Repo-wide broadcasts (`for: any`, `for: overseer`) address no single worker and are not guards here.
-        lead = (
-            any(v["is_lead"] for v in viewers)
-            or any(p.get("@holy_lead_v1") == "1" for p in current)
-            or key[1].startswith("holy-lead-")
-            or any(is_lead_note(note) for note in notes if note)
-        )
-        pinned = any(v["today_pinned"] for v in viewers) or any(
-            p.get("@holy_today_pin_v1") == "1" for p in current
-        )
         child_clear = children_clear(current, processes) if current else None
         # A pane created before explicit flag writes carries "" (unset), read as off; malformed values stay unknown.
         flags_known = bool(viewers) or all(
@@ -566,8 +911,8 @@ def join_rows(
             facts=facts,
         )
         row.update(evaluate(facts))
-        output.append(row)
-    return output
+        final_rows.append(row)
+    return final_rows
 
 
 def read_inventory(stream):
@@ -744,16 +1089,7 @@ def worker_worktree(root, item, action, token, inventory=worktree_inventory):
                 )
             ):
                 raise ValueError("worktree_identity_mismatch")
-            if command(
-                [
-                    "git",
-                    "-C",
-                    str(path),
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                ]
-            ):
+            if not git_clean_worktree(path):
                 raise ValueError("worktree_has_uncommitted_changes")
         elif action != "prepare":
             return dict(path=str(path), created="false", removed="false")
@@ -808,6 +1144,9 @@ def worker_worktree(root, item, action, token, inventory=worktree_inventory):
             if git_evidence(str(path)) != (True, True):
                 raise ValueError("worktree_not_clean_and_merged")
         worktree_unoccupied(path, inventory)
+        zpc_link = path / ".zpc"
+        if zpc_link.is_symlink() and zpc_link.resolve() == (primary / ".zpc").resolve():
+            zpc_link.unlink()
         command(["agent-do", "git", "worktree", "remove", str(path)], cwd=root)
         if marker.exists() and not marker.is_symlink():
             marker.unlink()
@@ -914,28 +1253,10 @@ def reconcile_worktree(root, item, action, token):
                     return dict(
                         status="applied", stdout=payload, stderr="", exit_code="0"
                     )
-                if not command(
-                    [
-                        "git",
-                        "-C",
-                        str(path),
-                        "status",
-                        "--porcelain=v1",
-                        "--untracked-files=all",
-                    ]
-                ):
+                if git_clean_worktree(path):
                     return dict(status="not_applied")
                 return dict(status="unknown")
-            if not command(
-                [
-                    "git",
-                    "-C",
-                    str(path),
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                ]
-            ):
+            if git_clean_worktree(path):
                 payload = json.dumps(
                     dict(
                         path=str(path),
@@ -1015,6 +1336,19 @@ def main(argv=None):
     boards_unavailable, coord_unavailable = [], []
     try:
         issues, failures = read_boards()
+        for pane in panes:
+            cwd = (
+                pane.get("@holy_working_directory")
+                or pane.get("pane_current_path")
+                or ""
+            )
+            match = re.match(
+                r"^(.+)/\.dev/worktrees/manna-mn-[0-9a-f]{6}(?:/.*)?$", cwd
+            )
+            if match:
+                inferred_root = match.group(1)
+                if (Path(inferred_root) / ".manna/issues.jsonl").is_file():
+                    load_board_issues(inferred_root, issues, failures)
         errors.extend(failures)
         boards_unavailable.extend(
             failure.split(":", 1)[1].rsplit(":", 1)[0] for failure in failures
@@ -1027,74 +1361,136 @@ def main(argv=None):
     except Exception as error:
         processes = None
         errors.append("processes_unavailable:" + type(error).__name__)
+    socket_memberships = [v for v in memberships if v["tmux_socket"] == args.socket]
     # Query only boards actually linked to this inventory, once per board.
-    texts = "\n".join(str(p.get(k, "")) for p in memberships for k in ("note", "title"))
+    texts = "\n".join(
+        str(p.get(k, "")) for p in socket_memberships for k in ("note", "title")
+    )
     texts += "\n" + "\n".join(
         (decode_note(p.get("@holy_note_v1", "")) or "")
         + " "
         + (decode_note(p.get("@holy_title_v1", "")) or p.get("@holy_title", ""))
+        + " "
+        + p.get("session_name", "")
+        + " "
+        + (p.get("@holy_working_directory") or p.get("pane_current_path") or "")
         for p in panes
     )
     _, harnesses, _ = lifecycle(panes)
     _, linked = linked_items(texts, harnesses, issues)
     roots = {i["board"] for i in linked}
-    for candidates in issues.values():
-        for item in candidates:
-            if any(
-                (
-                    p.get("@holy_working_directory") or p.get("pane_current_path") or ""
-                ).startswith(item["board"] + "/")
-                or (p.get("@holy_working_directory") or p.get("pane_current_path"))
-                == item["board"]
-                for p in panes
-            ):
-                roots.add(item["board"])
-    for board in sorted(roots):
-        try:
-            payload = json.loads(
-                command(
-                    ["agent-do", "coord", "peers", "--observe", "--json"], cwd=board
+    unlinked_harness_panes = [
+        p
+        for p in panes
+        if p.get("@holy_lead_v1") != "1"
+        and not p.get("session_name", "").startswith("holy-lead-")
+        and not is_lead_note(decode_note(p.get("@holy_note_v1", "")) or "")
+        and not MANNAMATCH.search(
+            (decode_note(p.get("@holy_note_v1", "")) or "")
+            + " "
+            + p.get("session_name", "")
+            + " "
+            + (p.get("@holy_working_directory") or p.get("pane_current_path") or "")
+        )
+        and len(p.get("@holy_agent_state_v1", "").split("|")) > 5
+        and bool(p.get("@holy_agent_state_v1", "").split("|")[5])
+    ]
+    if unlinked_harness_panes:
+        for candidates in issues.values():
+            for item in candidates:
+                if any(
+                    under(
+                        p.get("@holy_working_directory")
+                        or p.get("pane_current_path")
+                        or "",
+                        item["board"],
+                    )
+                    for p in unlinked_harness_panes
+                ):
+                    roots.add(item["board"])
+
+    def query_coord_peers(board):
+        payload = json.loads(
+            command(["agent-do", "coord", "peers", "--observe", "--json"], cwd=board)
+        )
+        if payload.get("success") is not True or not isinstance(
+            payload.get("peers"), list
+        ):
+            raise ValueError("invalid_coord_peers")
+        return payload["peers"]
+
+    sorted_roots = sorted(roots)
+    peer_results = {}
+    if len(sorted_roots) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(sorted_roots))) as pool:
+            futures = {
+                board: pool.submit(query_coord_peers, board) for board in sorted_roots
+            }
+            for board in sorted_roots:
+                try:
+                    peer_results[board] = futures[board].result()
+                except Exception as error:
+                    errors.append(
+                        "coord_identity_unavailable:"
+                        + board
+                        + ":"
+                        + type(error).__name__
+                    )
+                    coord_unavailable.append(board)
+    else:
+        for board in sorted_roots:
+            try:
+                peer_results[board] = query_coord_peers(board)
+            except Exception as error:
+                errors.append(
+                    "coord_identity_unavailable:" + board + ":" + type(error).__name__
                 )
-            )
-            if payload.get("success") is not True or not isinstance(
-                payload.get("peers"), list
-            ):
-                raise ValueError("invalid_coord_peers")
-            for candidates in issues.values():
-                for item in candidates:
-                    if item["board"] != board:
-                        continue
-                    matches = [
-                        p
-                        for p in payload["peers"]
-                        if item.get("claim_token_hash")
-                        and (p.get("manna") or {}).get("proof")
-                        == item["claim_token_hash"]
-                    ]
-                    item["worker_coord_ids"] = [p["agent_id"] for p in matches]
-                    item["worker_harness_ids"] = [
-                        p["session"] for p in matches if p.get("session")
-                    ]
-        except Exception as error:
-            errors.append(
-                "coord_identity_unavailable:" + board + ":" + type(error).__name__
-            )
-            coord_unavailable.append(board)
+                coord_unavailable.append(board)
+
+    for board, peers_list in peer_results.items():
+        for candidates in issues.values():
+            for item in candidates:
+                if item["board"] != board:
+                    continue
+                matches = [
+                    p
+                    for p in peers_list
+                    if item.get("claim_token_hash")
+                    and (p.get("manna") or {}).get("proof") == item["claim_token_hash"]
+                ]
+                item["worker_coord_ids"] = [p["agent_id"] for p in matches]
+                item["worker_harness_ids"] = [
+                    p["session"] for p in matches if p.get("session")
+                ]
+
     _, linked = linked_items(texts, harnesses, issues)
     drops = {}
-    for board in sorted({i["board"] for i in linked}):
-        try:
-            drops[board] = read_drops(board)
-        except Exception as error:
-            errors.append("coord_unavailable:" + board + ":" + type(error).__name__)
-            coord_unavailable.append(board)
+    linked_boards = sorted({i["board"] for i in linked})
+    if len(linked_boards) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(linked_boards))) as pool:
+            futures = {board: pool.submit(read_drops, board) for board in linked_boards}
+            for board in linked_boards:
+                try:
+                    drops[board] = futures[board].result()
+                except Exception as error:
+                    errors.append(
+                        "coord_unavailable:" + board + ":" + type(error).__name__
+                    )
+                    coord_unavailable.append(board)
+    else:
+        for board in linked_boards:
+            try:
+                drops[board] = read_drops(board)
+            except Exception as error:
+                errors.append("coord_unavailable:" + board + ":" + type(error).__name__)
+                coord_unavailable.append(board)
     complete = not any(
         error.split(":", 1)[0] in GLOBAL_ERRORS + ("roster_unavailable",)
         for error in errors
     )
     rows = join_rows(
         panes,
-        [v for v in memberships if v["tmux_socket"] == args.socket],
+        socket_memberships,
         issues,
         drops,
         processes,

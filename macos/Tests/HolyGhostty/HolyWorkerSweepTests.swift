@@ -122,7 +122,10 @@ struct HolyWorkerSweepTests {
         #expect(model.phase == .ready)
         #expect(model.evaluation.ready.map(\.id) == [done.id])
         #expect(Set(model.evaluation.held.map(\.id)) == [lead.id, dirty.id, active.id])
-        #expect(model.selection.isEmpty, "Nothing is preselected")
+        #expect(model.selection == [done.id], "Ready rows are preselected for one-click confirmation")
+
+        model.deselectAll()
+        #expect(model.selection.isEmpty)
 
         // Held rows cannot be selected, even by id.
         model.toggle(lead.id)
@@ -210,6 +213,66 @@ struct HolyWorkerSweepTests {
         #expect(await calls.values.count == 1)
     }
 
+    @Test func autoReapClosesOnlyIdleOffscreenMergedDoneWorkersAndSkipsWhenNoCandidatesExist() async throws {
+        let fixture = try SweepFixture()
+        defer { fixture.close() }
+        let calls = SweepWorktreeCalls()
+        fixture.store.workerWorktrees = .init { action, root, item, host, _ in
+            await calls.record([action, root, item, host ?? "local"])
+            return ["removed": "true"]
+        }
+        fixture.store.workerSweepFetch = fixture.fetch
+
+        let lead = try fixture.add("Lead", note: "Lead: wave", lead: true)
+        let doneOffscreen = try fixture.add(
+            "Done offscreen",
+            note: "mn-111111",
+            directory: "/fixture/board/.dev/worktrees/manna-mn-111111"
+        )
+        let dirtyOffscreen = try fixture.add(
+            "Dirty offscreen",
+            note: "mn-222222",
+            directory: "/fixture/board/.dev/worktrees/manna-mn-222222"
+        )
+        let doneSelected = try fixture.add(
+            "Done selected",
+            note: "mn-333333",
+            directory: "/fixture/board/.dev/worktrees/manna-mn-333333"
+        )
+        // doneSelected is the most recently added session, so it is currently selected.
+        #expect(fixture.store.selectedSessionID == doneSelected.id)
+
+        fixture.facts[fixture.socket(lead)] = [row("adopted-fixture")]
+        fixture.facts[fixture.socket(doneOffscreen)] = [row("adopted-fixture")]
+        fixture.facts[fixture.socket(dirtyOffscreen)] = [
+            row("adopted-fixture", facts: ["git_clean": false], verdict: "keep_uncommitted_changes")
+        ]
+        fixture.facts[fixture.socket(doneSelected)] = [row("adopted-fixture")]
+
+        // Disabled by default under XCTest until explicitly enabled.
+        #expect(!fixture.store.autoReapDoneWorkers)
+        #expect(await fixture.store.runAutoReapPass().isEmpty)
+        #expect(fixture.fetchCount == 0)
+
+        fixture.store.autoReapDoneWorkers = true
+        let reaped = await fixture.store.runAutoReapPass()
+        #expect(reaped == [doneOffscreen.id])
+        await waitForKills(fixture.store)
+
+        let remaining = Set(fixture.store.sessions.map(\.id))
+        #expect(!remaining.contains(doneOffscreen.id))
+        #expect(remaining.isSuperset(of: [lead.id, dirtyOffscreen.id, doneSelected.id]))
+        #expect(fixture.store.archivedSessions.contains { $0.sourceSessionID == doneOffscreen.id })
+        #expect(await calls.values == [["prune", "/fixture/board", "mn-111111", "local"]])
+
+        // When only a Lead remains (and we close the non-Lead workers), runAutoReapPass short-circuits with 0 fetches.
+        let fetchesBeforeQuiet = fixture.fetchCount
+        fixture.store.close(dirtyOffscreen)
+        fixture.store.close(doneSelected)
+        #expect(await fixture.store.runAutoReapPass().isEmpty)
+        #expect(fixture.fetchCount == fetchesBeforeQuiet, "Zero host probes when no candidate Manna workers exist")
+    }
+
     // MARK: Helpers
 
     private func entry(_ name: String, target: HolyWorkerSweep.Target, host: String = "This Mac", bound: String? = nil,
@@ -269,6 +332,8 @@ private final class SweepFixture {
     let config: TemporaryConfig
     let ghostty: Ghostty.App
     let store: HolyWorkspaceStore
+    let defaultsSuiteName: String
+    let defaults: UserDefaults
     let controller: HolyWorkspaceWindowController
     let archiveURL: URL
     var facts: [String: [[String: Any]]] = [:]
@@ -282,11 +347,17 @@ private final class SweepFixture {
         config = host.config
         ghostty = host.ghostty
         let supervisor = HolySessionSupervisor(ghostty: ghostty, seedDefaultSession: false, saveWorkspace: { _, _, _, _ in })
+        defaultsSuiteName = "holy-sweep-fixture-\(UUID().uuidString.lowercased())"
+        defaults = UserDefaults(suiteName: defaultsSuiteName)!
         weak var weakSelf: SweepFixture?
-        store = HolyWorkspaceStore(sessionSupervisor: supervisor, tmuxSessionKiller: { identity in
-            await MainActor.run { weakSelf?.killed.append(identity.socketName ?? "") }
-            return .success(.killed)
-        })
+        store = HolyWorkspaceStore(
+            sessionSupervisor: supervisor,
+            tmuxSessionKiller: { identity in
+                await MainActor.run { weakSelf?.killed.append(identity.socketName ?? "") }
+                return .success(.killed)
+            },
+            keepAwakeDefaults: defaults
+        )
         archiveURL = config.temporaryFile.deletingLastPathComponent().appendingPathComponent("sweep-fixture-\(UUID()).sqlite3")
         controller = HolyWorkspaceWindowController(
             ghostty: ghostty, seedDefaultSession: false, workspaceStore: store, archiveDatabaseURL: archiveURL)
@@ -323,6 +394,8 @@ private final class SweepFixture {
     }
 
     func close() {
+        store.autoReapDoneWorkers = false
+        defaults.removePersistentDomain(forName: defaultsSuiteName)
         store.detachAllSessions()
         window.close()
         for suffix in ["", "-wal", "-shm"] {

@@ -310,6 +310,8 @@ final class HolyWorkerSweepModel: ObservableObject {
 
     func selectAllReady() { selection = Set(evaluation.ready.map(\.id)) }
 
+    func deselectAll() { selection = [] }
+
     func toggle(_ id: UUID) {
         guard evaluation.ready.contains(where: { $0.id == id }) else { return }
         if selection.contains(id) { selection.remove(id) } else { selection.insert(id) }
@@ -319,7 +321,7 @@ final class HolyWorkerSweepModel: ObservableObject {
         phase = .loading
         do {
             evaluation = try await read()
-            selection.formIntersection(evaluation.ready.map(\.id))
+            selection = Set(evaluation.ready.map(\.id))
             phase = .ready
         } catch {
             phase = .failed(error.localizedDescription)
@@ -346,7 +348,7 @@ final class HolyWorkerSweepModel: ObservableObject {
         phase = .closing
         for row in decision.close {
             guard let session = store.sessions.first(where: { $0.id == row.id }) else { continue }
-            store.killTmuxSession(session, inline: true)
+            store.killTmuxSession(session, inline: true, verifiedReapEligible: true)
         }
     }
 

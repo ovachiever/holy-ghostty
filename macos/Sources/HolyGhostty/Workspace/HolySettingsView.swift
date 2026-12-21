@@ -130,6 +130,15 @@ struct HolySettingsView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Automatically Reap Finished & Merged Manna Workers", isOn: Binding(
+                    get: { store.autoReapDoneWorkers },
+                    set: { store.autoReapDoneWorkers = $0 }
+                ))
+                Text("Quietly closes idle background Manna workers, archives them to Session History, and prunes their linked worktrees once their Manna ticket is done, commits are integrated, the checkout is clean, and no open action drops remain.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             GroupBox("Ghostty Terminal Configuration") {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Configure fonts, colors, terminal behavior, and key bindings in the Ghostty config file.")

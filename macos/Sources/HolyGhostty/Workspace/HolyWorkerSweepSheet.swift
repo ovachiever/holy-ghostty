@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Session ▸ Sweep Done Workers… Nothing is preselected and
-/// Return cancels: closing takes an explicit selection and a click on
+/// Session ▸ Sweep Done Workers… Ready rows are preselected for
+/// one-click confirmation while Return cancels: closing requires clicking
 /// Close Selected, after which every selected row is re-read before its
 /// tmux session is killed through the roster's own verified kill.
 struct HolyWorkerSweepSheet: View {
@@ -242,9 +242,18 @@ struct HolyWorkerSweepSheet: View {
                     .buttonStyle(HolyGhosttyProminentButtonStyle())
                     .keyboardShortcut(.defaultAction)
             } else {
-                Button("Select All Ready (\(model.evaluation.ready.count))") { model.selectAllReady() }
+                let allSelected = !model.evaluation.ready.isEmpty
+                    && model.selection.count == model.evaluation.ready.count
+                Button(allSelected ? "Deselect All" : "Select All Ready (\(model.evaluation.ready.count))") {
+                    if allSelected { model.deselectAll() } else { model.selectAllReady() }
+                }
                     .buttonStyle(HolyGhosttyActionButtonStyle())
                     .disabled(model.phase != .ready || model.evaluation.ready.isEmpty)
+                Toggle("Auto-reap in background", isOn: $store.autoReapDoneWorkers)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                    .padding(.leading, 6)
                 Spacer()
                 Button("Cancel", action: dismiss)
                     .buttonStyle(HolyGhosttyActionButtonStyle())

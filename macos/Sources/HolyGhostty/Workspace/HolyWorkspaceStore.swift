@@ -280,6 +280,17 @@ final class HolyWorkspaceStore: ObservableObject {
             updatePowerAssertion()
         }
     }
+    @Published var autoReapDoneWorkers: Bool {
+        didSet {
+            keepAwakeDefaults.set(autoReapDoneWorkers, forKey: Self.autoReapDoneWorkersDefaultsKey)
+            if autoReapDoneWorkers {
+                scheduleAutoReapIfNeeded(delay: 2.0)
+            } else {
+                autoReapScheduledTask?.cancel()
+                autoReapScheduledTask = nil
+            }
+        }
+    }
 
     private let keepAwakeDefaults: UserDefaults
 
@@ -381,6 +392,9 @@ final class HolyWorkspaceStore: ObservableObject {
     private var localTmuxMetadataRefreshCancellable: AnyCancellable?
     private var remoteWarmCacheSweepCancellable: AnyCancellable?
     private var attentionClockCancellable: AnyCancellable?
+    private var autoReapTimerCancellable: AnyCancellable?
+    private var autoReapScheduledTask: Task<Void, Never>?
+    private var autoReapInFlight = false
     private(set) var monitoredAgentStateEndpoints: Set<HolyTmuxAgentStateEndpoint> = []
     private var agentStateMonitorConfigurationGeneration: UInt64 = 0
     /// Latest producer-process evidence per session from the tmux monitor.
@@ -411,9 +425,20 @@ final class HolyWorkspaceStore: ObservableObject {
     let agentNotificationLedger: HolyAgentNotificationLedger
     private var suppressAutomaticSelectionPersistence = false
     static let keepAwakeDefaultsKey = "HolyKeepAwakeWhileRemoteAttached"
+    static let autoReapDoneWorkersDefaultsKey = "holy.workspace.autoReapDoneWorkers.v1"
 
     nonisolated static func readKeepAwakePreference(from defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: keepAwakeDefaultsKey) as? Bool ?? true
+    }
+
+    nonisolated static func readAutoReapPreference(from defaults: UserDefaults = .standard) -> Bool {
+        if NSClassFromString("XCTestCase") != nil, defaults === UserDefaults.standard {
+            return false
+        }
+        if let stored = defaults.object(forKey: autoReapDoneWorkersDefaultsKey) as? Bool {
+            return stored
+        }
+        return NSClassFromString("XCTestCase") == nil
     }
     typealias LocalDiscovery = @Sendable (HolyRemoteHostRecord, @escaping HolyRemoteTmuxDiscoveryService.HostsProgress) async throws -> [HolyDiscoveredTmuxSession]
     private let localDiscovery: LocalDiscovery
@@ -501,6 +526,7 @@ final class HolyWorkspaceStore: ObservableObject {
         self.restoreEnvironmentProbe = restoreEnvironmentProbe
         self.keepAwakeDefaults = keepAwakeDefaults
         self.keepAwakeWhileRemoteAttached = Self.readKeepAwakePreference(from: keepAwakeDefaults)
+        self.autoReapDoneWorkers = Self.readAutoReapPreference(from: keepAwakeDefaults)
         self.repositories = repositories
         for notification in [
             NSApplication.didResignActiveNotification,
@@ -975,6 +1001,7 @@ final class HolyWorkspaceStore: ObservableObject {
         refreshActiveRemoteTmuxSessionMetadata()
         startActiveTmuxMetadataRefresh()
         startAttentionClock()
+        startAutoReapMonitor()
         persist(pendingEvents: restoration.pendingEvents)
         convergeRoster(reason: .launch)
     }
@@ -2106,7 +2133,7 @@ final class HolyWorkspaceStore: ObservableObject {
         return orderedIDs.dropFirst(index + 1).first ?? orderedIDs.prefix(index).last
     }
 
-    func killTmuxSession(_ session: HolySession, inline: Bool = false) {
+    func killTmuxSession(_ session: HolySession, inline: Bool = false, verifiedReapEligible: Bool = false) {
         let sessionID = session.id
         let sessionTitle = session.displayTitle
         let launchSpec = session.record.launchSpec
@@ -2126,10 +2153,14 @@ final class HolyWorkspaceStore: ObservableObject {
             guard let self else { return }
             defer { self.pendingRosterKills.remove(sessionID) }
 
-            // Closing itself remains the operator's choice. Automatic pruning
-            // additionally requires the complete reap policy while the session
-            // is still observable, including Lead/pin and unresolved-drop guards.
-            let reapVerified = await self.workerWorktreeReapEligible(session)
+            // Closing itself remains the operator's choice (or a verified
+            // auto-reap pass). Automatic pruning requires the complete reap
+            // policy while the session is observable; when Sweep or Auto-Reap
+            // already verified this exact row moments ago, reuse that proof
+            // and let worker_worktree("prune") re-verify ticket + git under LOCK_EX.
+            let reapVerified = verifiedReapEligible
+                ? self.hasWorkerWorktreeCoordinates(session)
+                : await self.workerWorktreeReapEligible(session)
             let identity: HolyTmuxLiveIdentity
             if let exactIdentity = HolyTmuxLiveIdentity(exactLaunchSpec: launchSpec) {
                 identity = exactIdentity
@@ -2229,11 +2260,20 @@ final class HolyWorkspaceStore: ObservableObject {
         }
     }
 
-    private func workerWorktreeReapEligible(_ session: HolySession) async -> Bool {
+    private func hasWorkerWorktreeCoordinates(_ session: HolySession) -> Bool {
         let spec = session.record.launchSpec
-        guard let path = spec.workingDirectory, HolyMannaWorkerWorktrees.coordinates(path) != nil,
-              !session.isLeadSession, spec.isFocused != true, let tmux = spec.tmux?.normalized,
+        guard let path = spec.workingDirectory,
+              HolyMannaWorkerWorktrees.coordinates(path) != nil,
+              !session.isLeadSession,
+              spec.isFocused != true else { return false }
+        return true
+    }
+
+    private func workerWorktreeReapEligible(_ session: HolySession) async -> Bool {
+        guard hasWorkerWorktreeCoordinates(session),
+              let tmux = session.record.launchSpec.tmux?.normalized,
               let name = tmux.sessionName else { return false }
+        let spec = session.record.launchSpec
         do {
             let target = HolyWorkerSweep.Target(route: spec.transport.normalized.sshDestination ?? "",
                                                 socket: tmux.socketName ?? "default")
@@ -5565,6 +5605,118 @@ final class HolyWorkspaceStore: ObservableObject {
         refreshActiveRemoteTmuxSessionMetadata()
     }
 
+    private func startAutoReapMonitor() {
+        guard autoReapTimerCancellable == nil else { return }
+        if autoReapDoneWorkers {
+            scheduleAutoReapIfNeeded(delay: 12.0)
+        }
+        autoReapTimerCancellable = Timer.publish(every: 60.0, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in
+                guard let self, self.autoReapDoneWorkers else { return }
+                Task { @MainActor [weak self] in
+                    _ = await self?.runAutoReapPass()
+                }
+            }
+    }
+
+    func scheduleAutoReapIfNeeded(delay: TimeInterval = 8.0) {
+        guard autoReapDoneWorkers else { return }
+        autoReapScheduledTask?.cancel()
+        autoReapScheduledTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            _ = await self.runAutoReapPass()
+        }
+    }
+
+    private func isAutoReapCandidate(_ session: HolySession, visibleIDs: Set<UUID>) -> Bool {
+        let spec = session.record.launchSpec
+        guard !pendingRosterKills.contains(session.id),
+              !session.isLeadSession,
+              spec.isFocused != true,
+              !visibleIDs.contains(session.id),
+              spec.tmux?.normalized.sessionName != nil else {
+            return false
+        }
+        let isLinkedWorker = HolyLeadParentage.isWorker(session)
+            || (spec.workingDirectory.flatMap { HolyMannaWorkerWorktrees.coordinates($0) } != nil)
+        guard isLinkedWorker else { return false }
+        if let lifecycle = session.agentStateEnvelope?.lifecycle {
+            switch lifecycle {
+            case .working, .needsUser, .failed:
+                return false
+            case .finished, .idle, .ended:
+                break
+            }
+        }
+        return true
+    }
+
+    /// Evaluates idle background Manna workers through the dual host + Swift
+    /// `HolyWorkerReapPolicy` contract and closes only rows proven done, clean,
+    /// merged, and unaddressed by open action drops without touching selected
+    /// or visible split-pane sessions.
+    @discardableResult
+    func runAutoReapPass() async -> [UUID] {
+        guard autoReapDoneWorkers, !workerSweepPresented, !autoReapInFlight else { return [] }
+        let visibleIDs = Set(visiblePaneSlots.compactMap { $0?.id })
+            .union(selectedSessionID.map { [$0] } ?? [])
+        let candidateIDs = Set(sessions.filter { isAutoReapCandidate($0, visibleIDs: visibleIDs) }.map(\.id))
+        guard !candidateIDs.isEmpty else { return [] }
+
+        let entries = HolyWorkerSweepModel.entries(from: self).filter { candidateIDs.contains($0.sessionID) }
+        guard !entries.isEmpty else { return [] }
+        let policy: HolyWorkerReapPolicy.Policy
+        do {
+            policy = try HolyWorkerReapPolicy.bundledPolicy()
+        } catch {
+            return []
+        }
+
+        autoReapInFlight = true
+        defer { autoReapInFlight = false }
+
+        let fetch = workerSweepFetch
+        let targets = Set(entries.map(\.target))
+        var reports: [HolyWorkerSweep.Target: Result<HolyWorkerSweep.Report, any Error>] = [:]
+        await withTaskGroup(of: (HolyWorkerSweep.Target, Result<HolyWorkerSweep.Report, any Error>).self) { group in
+            for target in targets {
+                group.addTask {
+                    do {
+                        return (target, .success(try HolyWorkerSweep.parse(try await fetch(target))))
+                    } catch {
+                        return (target, .failure(error))
+                    }
+                }
+            }
+            for await (target, result) in group { reports[target] = result }
+        }
+
+        guard autoReapDoneWorkers, !workerSweepPresented else { return [] }
+        let evaluation = HolyWorkerSweep.evaluate(entries: entries, reports: reports, policy: policy)
+        guard !evaluation.ready.isEmpty else { return [] }
+
+        let currentVisibleIDs = Set(visiblePaneSlots.compactMap { $0?.id })
+            .union(selectedSessionID.map { [$0] } ?? [])
+        var reaped: [UUID] = []
+        for row in evaluation.ready {
+            guard let session = sessions.first(where: { $0.id == row.id }),
+                  isAutoReapCandidate(session, visibleIDs: currentVisibleIDs) else {
+                continue
+            }
+            let bound = session.record.launchSpec.tmux?.normalized.observedIdentity?.sessionID
+            if let bound, let observed = row.tmuxSessionID, bound != observed {
+                continue
+            }
+            killTmuxSession(session, inline: true, verifiedReapEligible: true)
+            reaped.append(session.id)
+        }
+        return reaped
+    }
+
     private func startAttentionClock() {
         guard attentionClockCancellable == nil else { return }
 
@@ -6481,6 +6633,14 @@ final class HolyWorkspaceStore: ObservableObject {
         let attention = coordinationBySessionID.mapValues(\.attention)
         for session in changedSessions {
             sessionSupervisor.sessionDidMutate(session, in: state, attentionBySessionID: attention)
+        }
+        if autoReapDoneWorkers,
+           changedSessions.contains(where: { session in
+               guard HolyLeadParentage.isWorker(session), !session.isLeadSession,
+                     let lifecycle = session.agentStateEnvelope?.lifecycle else { return false }
+               return lifecycle == .finished || lifecycle == .idle || lifecycle == .ended
+           }) {
+            scheduleAutoReapIfNeeded(delay: 8.0)
         }
         refreshHostsRowStatusesIfShown()
     }

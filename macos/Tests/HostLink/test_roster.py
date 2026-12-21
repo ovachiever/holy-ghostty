@@ -80,22 +80,38 @@ def pane():
 
 
 class RosterTests(unittest.TestCase):
-    def test_manna_worker_without_note_is_linked_on_both_sockets_and_retains_guards(self):
+    def test_manna_worker_without_note_is_linked_on_both_sockets_and_retains_guards(
+        self,
+    ):
         for socket in ("default", "holy"):
-            row = dict(pane(), socket_id=socket, session_name="manna-worker-mn-123abc-12345678",
-                       pane_current_path="/board/.dev/worktrees/manna-mn-123abc")
-            for option in ("@holy_runtime", "@holy_agent_state_owner_v1", "@holy_note_v1"):
+            row = dict(
+                pane(),
+                socket_id=socket,
+                session_name="manna-worker-mn-123abc-12345678",
+                pane_current_path="/board/.dev/worktrees/manna-mn-123abc",
+            )
+            for option in (
+                "@holy_runtime",
+                "@holy_agent_state_owner_v1",
+                "@holy_note_v1",
+            ):
                 row.pop(option)
             items = {"mn-123abc": [dict(id="mn-123abc", board="/board", status="done")]}
             with patch.object(cli, "git_evidence", return_value=(True, True)):
-                result = cli.join_rows([row], [], items, {"/board": []}, {123: (1, "codex", "a" * 24)})
+                result = cli.join_rows(
+                    [row], [], items, {"/board": []}, {123: (1, "codex", "a" * 24)}
+                )
                 self.assertEqual(len(result), 1)
                 self.assertEqual(result[0]["reap_verdict"], "keep_unknown")
                 row["@holy_agent_state_owner_v1"] = "holy"
-                result = cli.join_rows([row], [], items, {"/board": []}, {123: (1, "codex", "a" * 24)})
+                result = cli.join_rows(
+                    [row], [], items, {"/board": []}, {123: (1, "codex", "a" * 24)}
+                )
                 self.assertEqual(result[0]["reap_verdict"], "safe_to_close_done_worker")
                 items["mn-123abc"][0]["status"] = "in_progress"
-                result = cli.join_rows([row], [], items, {"/board": []}, {123: (1, "codex", "a" * 24)})
+                result = cli.join_rows(
+                    [row], [], items, {"/board": []}, {123: (1, "codex", "a" * 24)}
+                )
                 self.assertEqual(result[0]["reap_verdict"], "keep_ticket_active")
 
     def test_clear_preserves_other_viewer_and_stale_retry_cannot_resurrect(self):
@@ -854,6 +870,189 @@ class RosterTests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def test_codex_turn_suffix_node_wrapper_all_harnesses_and_notify_provenance(self):
+        # Codex turn-finished appends :<turn_id> to the thread id in @holy_agent_state_v1,
+        # and npm-installed CLIs run under a `node` wrapper as pane_pid.
+        codex_wrapper_pane = dict(
+            pane(),
+            pane_pid="100",
+            pane_current_command="node",
+            **{
+                "@holy_agent_state_v1": "v1|codex|finished|50000|turn1|conversation1:turn99|turn-finished",
+                "@holy_hook_owner_v1": "v1|codex|10|20|100|123|"
+                + "a" * 24
+                + "|conversation1",
+                "@holy_harness_metadata_v1": base64.b64encode(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "owner": "v1|codex|10|20|100|123|"
+                            + "a" * 24
+                            + "|conversation1",
+                            "conversation": "conversation1",
+                        }
+                    ).encode()
+                ).decode(),
+            },
+        )
+        wrapper_procs = {
+            100: (1, "node", "n" * 24, 10000),
+            123: (100, "codex", "a" * 24, 10050),
+        }
+        self.assertTrue(cli.children_clear([codex_wrapper_pane], wrapper_procs))
+        _, harnesses, complete = cli.lifecycle([codex_wrapper_pane])
+        self.assertTrue(complete)
+        self.assertIn("conversation1", harnesses)
+
+        # Every supported harness binary is recognized when its hook owner matches.
+        for binary in (
+            "codex",
+            "claude",
+            "agy",
+            "antigravity",
+            "droid",
+            "cursor-agent",
+            "amp",
+            "opencode",
+            "holy-shoggoth",
+        ):
+            owner_wire = f"v1|{binary}|10|20|123|123|" + "a" * 24 + "|conv1"
+            harness_pane = dict(
+                pane(),
+                pane_current_command=binary,
+                **{
+                    "@holy_runtime": binary,
+                    "@holy_agent_state_v1": f"v1|{binary}|finished|50000|evt1|conv1|stop",
+                    "@holy_hook_owner_v1": owner_wire,
+                    "@holy_harness_metadata_v1": base64.b64encode(
+                        json.dumps(
+                            {"version": 1, "owner": owner_wire, "conversation": "conv1"}
+                        ).encode()
+                    ).decode(),
+                },
+            )
+            self.assertTrue(
+                cli.children_clear([harness_pane], {123: (1, binary, "a" * 24, 10000)}),
+                binary,
+            )
+
+        # Notify-only / restored panes without @holy_hook_owner_v1 verify kernel start provenance.
+        notify_pane = dict(
+            pane(),
+            pane_pid="200",
+            pane_current_command="bash",
+            **{
+                "@holy_agent_state_v1": "v1|codex|finished|50000|evt1|conv1:turn2|turn-finished",
+                "@holy_hook_owner_v1": "",
+                "@holy_harness_metadata_v1": "",
+            },
+        )
+        # Started before the finished timestamp: clear.
+        self.assertTrue(
+            cli.children_clear(
+                [notify_pane],
+                {200: (1, "sh", "s" * 24, 10000), 201: (200, "codex", "c" * 24, 10000)},
+            )
+        )
+        # Restored together with pane_pid after an earlier finished timestamp: clear.
+        self.assertTrue(
+            cli.children_clear(
+                [notify_pane],
+                {200: (1, "sh", "s" * 24, 90000), 201: (200, "codex", "c" * 24, 91000)},
+            )
+        )
+        # Spawned inside an existing shell long after pane creation and after finish: refused.
+        self.assertIsNone(
+            cli.children_clear(
+                [notify_pane],
+                {200: (1, "sh", "s" * 24, 10000), 201: (200, "codex", "c" * 24, 90000)},
+            )
+        )
+
+    def test_zpc_binding_and_integration_branches_satisfy_git_evidence(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", folder, *args], stderr=subprocess.STDOUT
+                )
+
+            git("init", "-b", "main")
+            git("config", "user.email", "fixture@example.invalid")
+            git("config", "user.name", "Fixture")
+            tracked = Path(folder) / "file.txt"
+            tracked.write_text("base\n")
+            git("add", "file.txt")
+            git("commit", "-m", "base")
+
+            git("checkout", "-b", "manna/mn-111111")
+            primary_zpc = Path(folder).parent / ("zpc-store-" + uuid.uuid4().hex)
+            primary_zpc.mkdir()
+            self.addCleanup(shutil.rmtree, primary_zpc, True)
+            (Path(folder) / ".zpc").symlink_to(primary_zpc)
+            tracked.write_text("feature\n")
+            git("add", "file.txt")
+            git("commit", "-m", "worker delivery")
+
+            # Provisioned .zpc directory does not dirty the worktree, and unmerged commit is detected.
+            self.assertEqual(cli.git_evidence(folder), (True, False))
+
+            # Another worker branching off this worker does NOT count as trunk/integration merge.
+            git("branch", "manna/mn-222222")
+            self.assertEqual(cli.git_evidence(folder), (True, False))
+
+            # Merging into an int/* wave integration branch satisfies commits_merged even before main fast-forwards.
+            git("checkout", "-b", "int/wave-1", "main")
+            git("merge", "--no-ff", "manna/mn-111111", "-m", "merge wave 1")
+            git("checkout", "manna/mn-111111")
+            self.assertEqual(cli.git_evidence(folder), (True, True))
+
+            # Any non-.zpc untracked file still marks the worktree dirty.
+            (Path(folder) / "scratch.txt").write_text("untracked\n")
+            self.assertEqual(cli.git_evidence(folder), (False, True))
+
+    def test_direct_manna_board_registry_avoids_slow_estate_subprocess(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            home = Path(folder)
+            board = home / "repo-a"
+            (board / ".manna").mkdir(parents=True)
+            (board / ".manna/issues.jsonl").write_text(
+                json.dumps({"id": "mn-abcdef", "status": "done"}) + "\n"
+            )
+            retired = home / "retired-repo"
+            retired.mkdir()
+            reg_dir = home / "agent-do/manna/serve"
+            reg_dir.mkdir(parents=True)
+            (reg_dir / "boards.json").write_text(
+                json.dumps(
+                    {
+                        "boards": {
+                            "repo-a": {"path": str(board)},
+                            "repo-a-alias": {"path": str(board)},
+                            "retired": {"path": str(retired)},
+                        }
+                    }
+                )
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "AGENT_DO_HOME": str(home / "agent-do"),
+                        "HOLY_REAP_AGENT_DO": "/usr/bin/true",
+                    },
+                ),
+                patch.object(
+                    cli,
+                    "command",
+                    side_effect=AssertionError("estate CLI should not spawn"),
+                ),
+            ):
+                issues, errors = cli.read_boards()
+            self.assertEqual(errors, [])
+            self.assertEqual(len(issues["mn-abcdef"]), 1)
+            self.assertEqual(issues["mn-abcdef"][0]["status"], "done")
+
     def test_no_terminal_mutation_api_or_transcript_reader_in_cli(self):
         for path in (
             ROOT / "scripts/holy-roster.py",
@@ -941,6 +1140,27 @@ class WorkerWorktreeTests(unittest.TestCase):
         self.assertEqual(self.run_action("prune")["removed"], "true")
         self.assertFalse(self.path.exists())
         self.assertNotIn(str(self.path), bindings.read_text())
+
+    def test_prune_without_zpc_in_gitignore_and_merged_to_integration_branch(self):
+        # Remove .zpc/ from .gitignore so provisioned .zpc appears in git status,
+        # and merge the worker branch into int/wave-1 instead of main.
+        (self.root / ".gitignore").write_text(".manna/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-m", "drop zpc ignore")
+        self.run_action("prepare")
+        if not (self.path / ".zpc").is_symlink():
+            (self.path / ".zpc").symlink_to(self.root / ".zpc")
+        (self.path / "feature.txt").write_text("shipped\n")
+        self.git("add", "feature.txt", cwd=self.path)
+        self.git("commit", "-m", "ship feature", cwd=self.path)
+        self.ticket("done")
+        with self.assertRaisesRegex(ValueError, "merged"):
+            self.run_action("prune")
+        self.git("checkout", "-b", "int/wave-1", "main")
+        self.git("merge", "--no-ff", "manna/" + self.item, "-m", "integrate wave")
+        self.git("checkout", "main")
+        self.assertEqual(self.run_action("prune")["removed"], "true")
+        self.assertFalse(self.path.exists())
 
     def test_dirty_occupied_unmerged_active_and_primary_are_preserved(self):
         self.run_action("prepare")
