@@ -549,6 +549,234 @@ class RosterTests(unittest.TestCase):
         changed = dict(pane(), **{"@holy_hook_owner_v1": ""})
         self.assertIsNone(cli.children_clear([changed], {123: (1, "codex", "a" * 24)}))
 
+    def test_exited_lifecycle_leases_preserve_linkage_and_drop_guards(self):
+        items = {
+            "mn-123abc": [
+                dict(
+                    id="mn-123abc",
+                    board="/board",
+                    status="done",
+                    harness_session_id="conversation1",
+                )
+            ]
+        }
+        for shell in ("bash", "zsh", "sh", "fish"):
+            for state in ("working", "needs-user"):
+                with self.subTest(shell=shell, state=state):
+                    current = dict(
+                        pane(),
+                        pane_current_command=shell,
+                        **{
+                            "@holy_agent_state_v1": f"v1|codex|{state}|100|turn1|conversation1:turn1|start",
+                            "@holy_note_v1": "",
+                            "@holy_hook_owner_v1": "",
+                            "@holy_harness_metadata_v1": "",
+                        },
+                    )
+                    before = copy.deepcopy(current)
+                    processes = {123: (1, shell)}
+                    self.assertEqual(
+                        cli.lifecycle([current], processes),
+                        (["ended"], {"conversation1", "conversation1:turn1"}, True),
+                    )
+                    with patch.object(cli, "git_evidence", return_value=(True, True)):
+                        row = cli.join_rows(
+                            [current],
+                            [],
+                            items,
+                            {"/board": []},
+                            processes,
+                        )[0]
+                        self.assertTrue(row["facts"]["not_working"])
+                        self.assertTrue(row["facts"]["not_needs_user"])
+                        self.assertTrue(row["facts"]["evidence_complete"])
+                        self.assertEqual(
+                            row["reap_verdict"], "safe_to_close_done_worker"
+                        )
+                        self.assertEqual(row["manna_item"][0]["id"], "mn-123abc")
+                        for target in ("conversation1", "conversation1:turn1"):
+                            drops = {
+                                "/board": [
+                                    dict(
+                                        kind="action",
+                                        status="open",
+                                        for_agent_id=target,
+                                    )
+                                ]
+                            }
+                            held = cli.join_rows(
+                                [current],
+                                [],
+                                items,
+                                drops,
+                                processes,
+                            )[0]
+                            self.assertFalse(held["facts"]["drops_clear"])
+                            self.assertEqual(
+                                held["reap_verdict"], "keep_unresolved_drops"
+                            )
+                    self.assertEqual(current, before)
+
+    def test_live_descendants_keep_lifecycle_leases_for_every_child_kind(self):
+        items = {"mn-123abc": [dict(id="mn-123abc", board="/board", status="done")]}
+        for child in (
+            "codex",
+            "claude",
+            "python3",
+            "node",
+            "git",
+            "sleep",
+            "cargo",
+            "xcodebuild",
+        ):
+            for state, verdict in (
+                ("working", "keep_working"),
+                ("needs-user", "keep_needs_user"),
+            ):
+                with self.subTest(child=child, state=state):
+                    current = dict(
+                        pane(),
+                        pane_current_command="bash",
+                        **{
+                            "@holy_agent_state_v1": pane()[
+                                "@holy_agent_state_v1"
+                            ].replace("finished", state),
+                            "@holy_hook_owner_v1": "",
+                        },
+                    )
+                    # Include a grandchild so nested wrappers cannot imply exit.
+                    processes = {
+                        123: (1, "bash"),
+                        124: (123, child),
+                        125: (124, "sleep"),
+                    }
+                    self.assertEqual(cli.lifecycle([current], processes)[0], [state])
+                    with patch.object(cli, "git_evidence", return_value=(True, True)):
+                        row = cli.join_rows(
+                            [current], [], items, {"/board": []}, processes
+                        )[0]
+                    self.assertEqual(row["reap_verdict"], verdict)
+
+    def test_lifecycle_finality_requires_census_root_and_valid_holy_state(self):
+        for state in ("working", "needs-user"):
+            current = dict(
+                pane(),
+                pane_current_command="bash",
+                **{
+                    "@holy_agent_state_v1": pane()["@holy_agent_state_v1"].replace(
+                        "finished", state
+                    ),
+                },
+            )
+            for processes in (None, {}, {999: (1, "bash")}):
+                for dead in ("0", "1"):
+                    with self.subTest(state=state, processes=processes, dead=dead):
+                        self.assertEqual(
+                            cli.lifecycle([dict(current, pane_dead=dead)], processes)[
+                                0
+                            ],
+                            [
+                                (
+                                    "ended"
+                                    if dead == "1" and processes is not None
+                                    else state
+                                )
+                            ],
+                        )
+            for pid in ("", "invalid", None):
+                self.assertEqual(
+                    cli.lifecycle([dict(current, pane_pid=pid)], {123: (1, "bash")})[0],
+                    [state],
+                )
+            missing_pid = dict(current)
+            missing_pid.pop("pane_pid")
+            self.assertEqual(
+                cli.lifecycle([missing_pid], {123: (1, "bash")})[0], [state]
+            )
+            for foreground in ("codex", "python3", "node", "git", "unknown"):
+                self.assertEqual(
+                    cli.lifecycle(
+                        [dict(current, pane_current_command=foreground)],
+                        {123: (1, foreground)},
+                    )[0],
+                    [state],
+                )
+            self.assertEqual(
+                cli.lifecycle(
+                    [dict(current, pane_dead="1", pane_current_command="codex")],
+                    {123: (1, "codex")},
+                )[0],
+                [state],
+            )
+            for pid in ("", None):
+                self.assertEqual(
+                    cli.lifecycle([dict(current, pane_dead="1", pane_pid=pid)], {})[0],
+                    ["ended"],
+                )
+            self.assertEqual(
+                cli.lifecycle([dict(missing_pid, pane_dead="1")], {})[0], ["ended"]
+            )
+            self.assertEqual(
+                cli.lifecycle([dict(current, pane_dead="1", pane_pid="invalid")], {})[
+                    0
+                ],
+                [state],
+            )
+            for invalid in (
+                {"@holy_agent_state_owner_v1": "foreign"},
+                {"@holy_agent_state_v1": "malformed"},
+            ):
+                self.assertEqual(
+                    cli.lifecycle([dict(current, **invalid)], {123: (1, "bash")}),
+                    ([], set(), False),
+                )
+        for state in ("finished", "failed", "idle", "ended"):
+            current = dict(
+                pane(),
+                pane_current_command="bash",
+                **{
+                    "@holy_agent_state_v1": pane()["@holy_agent_state_v1"].replace(
+                        "finished", state
+                    ),
+                },
+            )
+            self.assertEqual(cli.lifecycle([current], {123: (1, "bash")})[0], [state])
+
+    def test_one_exited_pane_cannot_clear_a_second_live_pane(self):
+        exited = dict(
+            pane(),
+            pane_current_command="bash",
+            **{
+                "@holy_agent_state_v1": pane()["@holy_agent_state_v1"].replace(
+                    "finished", "working"
+                ),
+            },
+        )
+        live = dict(exited, pane_pid="124")
+        processes = {123: (1, "bash"), 124: (1, "bash"), 125: (124, "sleep")}
+        self.assertEqual(
+            cli.lifecycle([exited, live], processes)[0], ["ended", "working"]
+        )
+        items = {"mn-123abc": [dict(id="mn-123abc", board="/board", status="done")]}
+        with patch.object(cli, "git_evidence", return_value=(True, True)):
+            row = cli.join_rows([exited, live], [], items, {"/board": []}, processes)[0]
+        self.assertEqual(row["reap_verdict"], "keep_working")
+
+    def test_lifecycle_finality_is_runtime_independent(self):
+        for runtime in (*cli.AGENT_BINARIES, "future-runtime"):
+            for state in ("working", "needs-user"):
+                with self.subTest(runtime=runtime, state=state):
+                    current = dict(
+                        pane(),
+                        pane_current_command="bash",
+                        **{
+                            "@holy_agent_state_v1": f"v1|{runtime}|{state}|100|turn1|conversation1|start",
+                        },
+                    )
+                    self.assertEqual(
+                        cli.lifecycle([current], {123: (1, "bash")})[0], ["ended"]
+                    )
+
     def test_unrelated_missing_board_does_not_poison_healthy_board_rows(self):
         # Studio estate: a federated repo moved away (fritsch-food, the-orient) fails its board read.
         items = {"mn-123abc": [dict(id="mn-123abc", board="/board", status="done")]}
@@ -708,6 +936,7 @@ class RosterTests(unittest.TestCase):
                     ],
                     "keep_unresolved_drops",
                 )
+
             resolved = {
                 "/board": [
                     dict(kind="action", status="resolved", for_agent_id="worker-id")
@@ -718,6 +947,171 @@ class RosterTests(unittest.TestCase):
                     "reap_verdict"
                 ],
                 "safe_to_close_done_worker",
+            )
+
+    def test_cli_uninitialized_registry_board_is_nonfatal_only_without_row_gaps(self):
+        with tempfile.TemporaryDirectory(dir=BASE) as folder:
+            home = Path(folder)
+            healthy = home / "healthy"
+            missing = home / "uninitialized"
+            missing.mkdir()
+            (healthy / ".manna").mkdir(parents=True)
+            (healthy / ".manna/issues.jsonl").write_text(
+                json.dumps(dict(id="mn-123abc", status="done")) + "\n"
+            )
+            registry = home / "agent-do/manna/serve"
+            registry.mkdir(parents=True)
+            (registry / "boards.json").write_text(
+                json.dumps(
+                    {
+                        "boards": {
+                            "healthy": {"path": str(healthy)},
+                            "uninitialized": {"path": str(missing), "total": 0},
+                        }
+                    }
+                )
+            )
+            healthy_pane = dict(pane(), pane_current_path=str(healthy))
+            expected_error = f"board_unavailable:{missing}:FileNotFoundError"
+
+            def run(panes, options=(), unavailable=None):
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "AGENT_DO_HOME": str(home / "agent-do"),
+                            "HOLY_REAP_AGENT_DO": "/usr/bin/true",
+                        },
+                    ),
+                    patch.object(cli, "collect", return_value=panes),
+                    patch.object(roster, "roster_read", return_value=([], [])),
+                    patch.object(
+                        cli,
+                        "process_evidence",
+                        return_value={123: (1, "codex", "a" * 24)},
+                    ),
+                    patch.object(cli, "git_evidence", return_value=(True, True)),
+                    patch.object(
+                        cli,
+                        "command",
+                        return_value=json.dumps({"success": True, "peers": []}),
+                    ),
+                    patch.object(cli, "read_drops", return_value=[]),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                ):
+                    with contextlib.ExitStack() as faults:
+                        if unavailable:
+                            faults.enter_context(
+                                patch.object(
+                                    cli, unavailable, side_effect=OSError("unavailable")
+                                )
+                            )
+                        code = cli.main(["--json", *options])
+                return code, json.loads(output.getvalue())
+
+            for has_manna_directory in (False, True):
+                if has_manna_directory:
+                    (missing / ".manna").mkdir()
+                for panes in ([], [healthy_pane]):
+                    with self.subTest(
+                        manna_directory=has_manna_directory, panes=bool(panes)
+                    ):
+                        code, payload = run(panes)
+                        self.assertEqual(code, 0)
+                        self.assertEqual(payload["errors"], [expected_error])
+                        if panes:
+                            self.assertTrue(
+                                payload["sessions"][0]["facts"]["evidence_complete"]
+                            )
+                            self.assertEqual(
+                                payload["sessions"][0]["reap_verdict"],
+                                "safe_to_close_done_worker",
+                            )
+                # Working is a separate guard, not a dependency on the missing board.
+                working = dict(
+                    healthy_pane,
+                    **{
+                        "@holy_agent_state_v1": pane()["@holy_agent_state_v1"].replace(
+                            "finished", "working"
+                        ),
+                    },
+                )
+                code, payload = run([working])
+                self.assertEqual(code, 0)
+                self.assertEqual(payload["sessions"][0]["reap_verdict"], "keep_working")
+                for affected in (
+                    dict(healthy_pane, pane_current_path=str(missing / "lane")),
+                    dict(
+                        healthy_pane,
+                        **{"@holy_working_directory": str(missing / "lane")},
+                    ),
+                    dict(
+                        healthy_pane,
+                        **{"@holy_note_v1": base64.b64encode(b"mn-fedcba").decode()},
+                    ),
+                ):
+                    code, payload = run([affected])
+                    self.assertEqual(code, 1)
+                    row = payload["sessions"][0]
+                    self.assertFalse(row["facts"]["board_evidence_complete"])
+                    self.assertFalse(row["facts"]["evidence_complete"])
+                    self.assertEqual(
+                        row["reap_verdict"],
+                        (
+                            "keep_unknown"
+                            if row["facts"]["tickets_done"]
+                            else "keep_ticket_active"
+                        ),
+                    )
+                    code, filtered = run([affected], ["--reapable-only"])
+                    self.assertEqual(code, 1)
+                    self.assertEqual(filtered["sessions"], [])
+            for unavailable, error_kind in (
+                ("collect", "inventory_unavailable"),
+                ("read_boards", "estate_unavailable"),
+                ("process_evidence", "processes_unavailable"),
+                ("command", "coord_identity_unavailable"),
+                ("read_drops", "coord_unavailable"),
+            ):
+                code, payload = run([healthy_pane], unavailable=unavailable)
+                self.assertEqual(code, 1)
+                self.assertTrue(
+                    any(
+                        error.startswith(error_kind + ":")
+                        for error in payload["errors"]
+                    )
+                )
+                for row in payload["sessions"]:
+                    self.assertFalse(row["facts"]["evidence_complete"])
+            # Broken links and corrupt files are not uninitialized boards.
+            issues_path = missing / ".manna/issues.jsonl"
+            issues_path.symlink_to(missing / "absent-issues.jsonl")
+            code, payload = run([])
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["errors"], [expected_error])
+            issues_path.unlink()
+            (missing / ".manna/issues.jsonl").write_text("{broken json\n")
+            for panes in ([], [healthy_pane]):
+                code, payload = run(panes)
+                self.assertEqual(code, 1)
+                self.assertEqual(
+                    payload["errors"], [f"board_unavailable:{missing}:JSONDecodeError"]
+                )
+            absent_root = home / "absent-repo"
+            (registry / "boards.json").write_text(
+                json.dumps(
+                    {
+                        "boards": {
+                            "absent": {"path": str(absent_root)},
+                        }
+                    }
+                )
+            )
+            code, payload = run([])
+            self.assertEqual(code, 1)
+            self.assertEqual(
+                payload["errors"],
+                [f"board_unavailable:{absent_root}:FileNotFoundError"],
             )
 
     def test_unset_legacy_flags_read_as_off_but_leads_and_malformed_values_stay_guarded(
@@ -931,7 +1325,7 @@ class RosterTests(unittest.TestCase):
             123: (100, "codex", "a" * 24, 10050),
         }
         self.assertTrue(cli.children_clear([codex_wrapper_pane], wrapper_procs))
-        _, harnesses, complete = cli.lifecycle([codex_wrapper_pane])
+        _, harnesses, complete = cli.lifecycle([codex_wrapper_pane], wrapper_procs)
         self.assertTrue(complete)
         self.assertIn("conversation1", harnesses)
 
@@ -1080,7 +1474,7 @@ class RosterTests(unittest.TestCase):
                 ),
             ):
                 issues, errors = cli.read_boards()
-            self.assertEqual(errors, [])
+            self.assertEqual(errors, [f"board_unavailable:{retired}:FileNotFoundError"])
             self.assertEqual(len(issues["mn-abcdef"]), 1)
             self.assertEqual(issues["mn-abcdef"][0]["status"], "done")
 
