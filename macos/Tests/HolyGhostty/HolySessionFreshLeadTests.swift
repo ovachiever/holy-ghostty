@@ -611,10 +611,96 @@ struct HolySessionFreshLeadTests {
     }
 
     @MainActor
+    @Test(arguments: [true, false])
+    func freshLeadTransfersOnlyOutgoingLeadPartnersAfterSuccessfulOpen(outgoingIsLead: Bool) async throws {
+        let fixture = try FreshLeadFixture()
+        defer { fixture.close() }
+        let outgoing = try fixture.add("Outgoing", claude: true)
+        let sibling = try fixture.add("Sibling", claude: true)
+        fixture.store.setLead(sibling, true)
+        fixture.store.setLead(outgoing, outgoingIsLead)
+        let oldToken = HolyLeadParentage.token(for: outgoing)
+        let siblingToken = HolyLeadParentage.token(for: sibling)
+        let partnered = try fixture.add("Partnered")
+        let legacy = try fixture.add("Legacy")
+        let untagged = try fixture.add("Untagged")
+        let siblingWorker = try fixture.add("Sibling worker")
+        let unassigned = try fixture.add("Unassigned")
+        for worker in [partnered, legacy, untagged, siblingWorker, unassigned] {
+            fixture.store.setNote(worker, to: "mn-123456")
+        }
+        fixture.store.setParentLead(oldToken, for: partnered.id)
+        fixture.store.setParentLead(outgoing.id.uuidString, for: legacy.id)
+        fixture.store.setParentLead(siblingToken, for: siblingWorker.id)
+        fixture.store.setParentLead("none", for: unassigned.id)
+        // Latest agent evidence, rather than focus, owns the untagged worker.
+        #expect(outgoing.applyAgentStateEnvelope(try HolyAgentStateEnvelope(
+            source: "claude", lifecycle: .working, occurredAt: .now,
+            eventToken: "outgoing-working", sessionID: UUID().uuidString.lowercased()
+        )))
+        let expectedPartners = Set([partnered.id, legacy.id, untagged.id])
+        if outgoingIsLead {
+            #expect(Set(HolyLeadParentage(fixture.store.sessions).workersByLead[outgoing.id, default: []].map(\.id))
+                    == expectedPartners)
+        }
+        fixture.store.freshLead.resolveExecutable = { _, _ in "/opt/fixture/bin/antigravity" }
+        fixture.store.freshLead.requireDirectory = { _, _ in }
+        var openedID: UUID?
+        fixture.store.freshLead.openSession = { spec in
+            // No metadata is changed until a replacement actually exists.
+            #expect(partnered.parentLead == oldToken)
+            #expect(legacy.parentLead == outgoing.id.uuidString)
+            #expect(untagged.parentLead == nil)
+            var spec = spec
+            spec.command = "/bin/sleep 60"
+            spec.tmux?.createIfMissing = false
+            let fresh = fixture.store.createSession(with: spec)
+            openedID = fresh?.id
+            return fresh
+        }
+        fixture.store.startFreshLead(replacing: outgoing)
+        for _ in 0..<200 where fixture.store.freshLead.isReplacing(outgoing.id) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!fixture.store.freshLead.isReplacing(outgoing.id))
+        #expect(fixture.store.freshLead.error(for: outgoing.id) == nil)
+        let fresh = try #require(fixture.store.sessions.first { $0.id == openedID })
+        let freshToken = try #require(HolyLeadParentage.stationToken(for: fresh))
+        #expect(HolyLeadParentage.token(for: fresh) == freshToken)
+        #expect(freshToken != oldToken)
+        #expect(fixture.store.sessions.contains { $0 === outgoing })
+        #expect(outgoing.isLeadSession == outgoingIsLead, "The operator retains control of the outgoing Lead role")
+        #expect(!fixture.store.archivedSessions.contains { $0.sourceSessionID == outgoing.id })
+        let ids = fixture.store.sessions.map(\.id)
+        let outgoingIndex = try #require(ids.firstIndex(of: outgoing.id))
+        #expect(ids[outgoingIndex + 1] == fresh.id)
+        if outgoingIsLead {
+            for worker in [partnered, legacy, untagged] {
+                #expect(worker.parentLead == freshToken)
+                #expect(worker.record.launchSpec.parentLeadUpdatedAtMilliseconds != nil)
+            }
+            #expect(Set(HolyLeadParentage(fixture.store.sessions).workersByLead[fresh.id, default: []].map(\.id))
+                    == expectedPartners)
+        } else {
+            #expect(partnered.parentLead == oldToken)
+            #expect(legacy.parentLead == outgoing.id.uuidString)
+            #expect(untagged.parentLead == nil)
+        }
+        #expect(siblingWorker.parentLead == siblingToken)
+        #expect(unassigned.parentLead == "none")
+    }
+
+    @MainActor
     @Test func failedLaunchLeavesCurrentSessionOpenAndReportsInlineError() async throws {
         let fixture = try FreshLeadFixture()
         defer { fixture.close() }
         let lead = try fixture.add("Lead", claude: true)
+        fixture.store.setLead(lead, true)
+        let worker = try fixture.add("Worker")
+        fixture.store.setNote(worker, to: "mn-123456")
+        let parent = HolyLeadParentage.token(for: lead)
+        fixture.store.setParentLead(parent, for: worker.id)
+        let stamp = worker.record.launchSpec.parentLeadUpdatedAtMilliseconds
         fixture.store.freshLead.resolveExecutable = { _, _ in "/opt/fixture/bin/claude" }
         fixture.store.freshLead.requireDirectory = { _, _ in }
         fixture.store.freshLead.openSession = { _ in nil }
@@ -624,6 +710,9 @@ struct HolySessionFreshLeadTests {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(fixture.store.sessions.contains { $0.id == lead.id })
+        #expect(lead.isLeadSession)
+        #expect(worker.parentLead == parent)
+        #expect(worker.record.launchSpec.parentLeadUpdatedAtMilliseconds == stamp)
         #expect(fixture.store.freshLead.error(for: lead.id)?.contains("left untouched") == true)
     }
 

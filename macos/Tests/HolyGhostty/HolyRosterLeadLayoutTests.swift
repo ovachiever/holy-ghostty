@@ -432,6 +432,168 @@ struct HolyRosterLeadLayoutTests {
 
     // MARK: Parent Lead (mn-03fc34)
 
+    @Test(arguments: ["claude", "codex", "gemini", "opencode", "droid", "cursor", "amp"])
+    func stationParentageSurvivesNativeConversationRotation(source: String) throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let make = try SessionMaker(fixture: fixture)
+        let runtimes: [String: HolySessionRuntime] = [
+            "claude": .claude, "codex": .codex, "gemini": .antigravity,
+            "opencode": .opencode, "droid": .droid, "cursor": .cursor, "amp": .amp
+        ]
+        let lead = make.session("Lead", identity: UUID().uuidString.lowercased()) {
+            $0.runtime = runtimes[source]!
+            $0.isLead = true; $0.workingDirectory = "/lead-repo"
+            $0.tmux = .init(socketName: " holy ", sessionName: "holy-lead-station", createIfMissing: false)
+        }
+        let token = HolyLeadParentage.token(for: lead)
+        #expect(token == "tmux:holy:holy-lead-station")
+        let worker = make.session("Worker") {
+            $0.note = "mn-123456"; $0.workingDirectory = "/worker-repo"; $0.parentLead = token
+        }
+        fixture.apply([lead, worker], selected: worker.id)
+        // Cross-repository ownership proves this is a station match, not the
+        // retired-token repository handoff accidentally rescuing the worker.
+        for _ in 0..<4 {
+            let identity = UUID().uuidString.lowercased()
+            #expect(lead.captureHarnessSessionIdentity(from: try HolyAgentStateEnvelope(
+                source: source, lifecycle: .idle, occurredAt: .now,
+                eventToken: UUID().uuidString.lowercased(), sessionID: identity
+            )))
+            #expect(lead.harnessSessionID == identity)
+            #expect(HolyLeadParentage.token(for: lead) == token)
+            #expect(fixture.owner(of: worker) == lead.id)
+            #expect(fixture.unassigned.isEmpty)
+        }
+    }
+
+    @Test func stationTokensValidateWireLimitsAndPreserveCase() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let make = try SessionMaker(fixture: fixture)
+        func lead(socket: String?, name: String?, identity: String? = "claude-aaaaaaaaaaaa1111") -> HolySession {
+            make.session("Lead", identity: identity) {
+                $0.isLead = true
+                $0.tmux = .init(socketName: socket, sessionName: name, createIfMissing: false)
+            }
+        }
+        for socket in [nil, "", "  ", "holy"] as [String?] {
+            #expect(HolyLeadParentage.stationToken(for: lead(socket: socket, name: "lead")) == "tmux:holy:lead")
+        }
+        let named = lead(socket: "holy", name: "Lead-aaaaaaaaaaaa1111")
+        #expect(HolyLeadParentage.matches("tmux:holy:Lead-aaaaaaaaaaaa1111", lead: named))
+        #expect(!HolyLeadParentage.matches("tmux:holy:lead-aaaaaaaaaaaa1111", lead: named))
+        #expect(!HolyLeadParentage.matches("TMUX:holy:Lead-aaaaaaaaaaaa1111", lead: named))
+        #expect(!HolyLeadParentage.matches("tmux:other:Lead-aaaaaaaaaaaa1111", lead: named))
+        #expect(HolyLeadParentage.matches("claude-aaaaaaaaaaaa1111", lead: named))
+        #expect(HolyLeadParentage.matches(named.id.uuidString.uppercased(), lead: named))
+        let atLimit = lead(socket: "holy", name: String(repeating: "s", count: 118))
+        #expect(HolyLeadParentage.stationToken(for: atLimit)?.utf8.count == 128)
+        let invalidStations = [
+            lead(socket: "/tmp/custom.sock", name: "lead"),
+            lead(socket: "holy", name: String(repeating: "s", count: 119)),
+            lead(socket: "holy", name: "invalid/name"),
+            lead(socket: "holy", name: " ")
+        ]
+        for session in invalidStations {
+            #expect(HolyLeadParentage.stationToken(for: session) == nil)
+            #expect(HolyLeadParentage.token(for: session) == session.harnessSessionID)
+            #expect(HolyTmuxSessionMetadataCodec.isValidParentLead(HolyLeadParentage.token(for: session)))
+        }
+        let noIdentity = lead(socket: "/tmp/custom.sock", name: "lead", identity: "invalid identity")
+        #expect(HolyLeadParentage.token(for: noIdentity) == noIdentity.id.uuidString.lowercased())
+        #expect(HolyTmuxSessionMetadataCodec.isValidParentLead(HolyLeadParentage.token(for: noIdentity)))
+    }
+
+    @Test func sharedConversationResolvesRepositoryBeforeHostAndRejectsAmbiguity() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let make = try SessionMaker(fixture: fixture)
+        let identity = "58fbbcdc-545b-4e53-a8ee-b44668ec94b7"
+        func lead(_ root: String, socket: String) -> HolySession {
+            make.session("Lead", identity: identity) {
+                $0.isLead = true; $0.workingDirectory = root
+                $0.tmux = .init(socketName: socket, sessionName: "lead", createIfMissing: false)
+            }
+        }
+        let first = lead("/first", socket: "first")
+        let second = lead("/second", socket: "second")
+        let workers = ["/first", "/second"].map { root in
+            make.session("Worker") {
+                $0.note = "mn-123456"; $0.workingDirectory = root + "/.dev/worktrees/worker"
+                $0.parentLead = identity
+            }
+        }
+        let parentage = HolyLeadParentage([first, second] + workers)
+        #expect(parentage.workersByLead[first.id]?.map(\.id) == [workers[0].id])
+        #expect(parentage.workersByLead[second.id]?.map(\.id) == [workers[1].id])
+        #expect(parentage.launchToken(appointedLead: identity, boardRoot: "/first", remoteHost: nil)
+                == HolyLeadParentage.token(for: first))
+        let twin = lead("/first", socket: "twin")
+        try twin.report(.idle, hoursAgo: 5)
+        let ambiguous = HolyLeadParentage([first, second, twin] + workers)
+        #expect(ambiguous.unassignedWorkers.map(\.id) == [workers[0].id],
+                "An exact but ambiguous live token cannot use retired-token inheritance")
+        #expect(ambiguous.workersByLead[second.id]?.map(\.id) == [workers[1].id])
+    }
+
+    @Test func retiredTokensUseOnlyTheRepositorySoleActiveLead() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let make = try SessionMaker(fixture: fixture)
+        func lead(_ title: String) -> HolySession {
+            make.session(title) { $0.isLead = true; $0.workingDirectory = "/repo" }
+        }
+        func worker(_ token: String, root: String = "/repo") -> HolySession {
+            make.session("Worker") {
+                $0.note = "mn-123456"; $0.parentLead = token; $0.workingDirectory = root
+            }
+        }
+        let active = lead("Active"), quiet = lead("Quiet"), sibling = lead("Sibling")
+        try quiet.report(.idle, hoursAgo: 5)
+        let retired = worker("retired-conversation"), retiredStation = worker("tmux:holy:retired-lead")
+        let explicitNone = worker("NoNe"), elsewhere = worker("retired-conversation", root: "/elsewhere")
+        let workers = [retired, explicitNone, retiredStation, elsewhere]
+        for leads in [[active], [active, quiet], [quiet]] {
+            let result = HolyLeadParentage(workers + leads)
+            #expect(result.workersByLead[leads[0].id]?.map(\.id) == [retired.id, retiredStation.id])
+            #expect(result.unassignedWorkers.map(\.id) == [explicitNone.id, elsewhere.id])
+        }
+        #expect(HolyLeadParentage([active, sibling] + workers).unassignedWorkers.map(\.id) == workers.map(\.id))
+        try sibling.report(.idle, hoursAgo: 4)
+        #expect(HolyLeadParentage([quiet, sibling, retired]).unassignedWorkers.map(\.id) == [retired.id])
+
+        // Existing workers make a quiet sibling active. Resolve them before
+        // retired workers, independent of session order, without stealing.
+        let held = worker(HolyLeadParentage.token(for: quiet))
+        for sessions in [[retired, active, quiet, held], [held, quiet, active, retired]] {
+            let result = HolyLeadParentage(sessions)
+            #expect(result.unassignedWorkers.map(\.id) == [retired.id])
+            #expect(result.workersByLead[quiet.id]?.map(\.id) == [held.id])
+        }
+        try quiet.report(.needsUser, hoursAgo: 4)
+        #expect(HolyLeadParentage([active, quiet, retired]).unassignedWorkers.map(\.id) == [retired.id])
+    }
+
+    @Test func liveAmbiguousParentsElsewhereNeverBecomeRetiredRepositoryHandoffs() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let make = try SessionMaker(fixture: fixture)
+        let local = make.session("Local") { $0.isLead = true; $0.workingDirectory = "/repo" }
+        let remote = ["first", "second"].map { host in
+            make.session("Remote", identity: "same-conversation") {
+                $0.isLead = true; $0.workingDirectory = "/elsewhere"
+                $0.transport = .init(kind: .ssh, hostLabel: host, sshDestination: host)
+            }
+        }
+        let worker = make.session("Worker") {
+            $0.note = "mn-123456"; $0.workingDirectory = "/repo"; $0.parentLead = "same-conversation"
+        }
+        #expect(HolyLeadParentage([local, worker] + remote).unassignedWorkers.map(\.id) == [worker.id])
+        #expect(HolyLeadParentage([local, worker, remote[0]]).workersByLead[remote[0].id]?.map(\.id) == [worker.id])
+        #expect(HolyLeadParentage([local, worker]).workersByLead[local.id]?.map(\.id) == [worker.id])
+    }
+
     @Test func fourLeadsInOneRepositoryEachKeepTheirOwnWorkers() throws {
         let fixture = try HolyHostsStoreFixture()
         defer { fixture.close() }
