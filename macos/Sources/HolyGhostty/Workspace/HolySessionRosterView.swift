@@ -116,11 +116,18 @@ struct HolySessionRosterView: View {
                     // layout is memoized), so eager layout of a few dozen rows is
                     // fine.
                     VStack(spacing: 6) {
-                        ForEach(sections) { section in
+                        ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
                             VStack(alignment: .leading, spacing: 0) {
+                                if let zoneBanner = section.zoneBanner {
+                                    HolyRosterZoneBannerView(
+                                        banner: zoneBanner,
+                                        hasPrecedingZone: index > 0
+                                    )
+                                }
+
                                 HolyRosterSectionHeader(
                                     title: section.title,
-                                    count: section.sessions.count - section.childIDs.count,
+                                    count: section.headerCount,
                                     accent: section.accent
                                 )
 
@@ -465,14 +472,29 @@ enum HolySessionRosterOrdering {
     }
 }
 
+struct HolyRosterZoneBanner: Equatable {
+    let title: String
+    let count: Int
+}
+
 struct HolyRosterSection: Identifiable {
     let id: String
     let title: String
     let sessions: [HolySession]
     var accent: Color?
     var dimmed: Bool = false
+    var zoneBanner: HolyRosterZoneBanner?
     var drawers: [UUID: HolyLeadWorkerDrawer] = [:]
     var childIDs: Set<UUID> = []
+
+    /// Stable count of rows owned by this section: for `Leads & Workers`,
+    /// counts every Lead plus all nested Workers across its drawers whether
+    /// those drawers are currently expanded, peeking, or collapsed.
+    var headerCount: Int {
+        let topLevel = sessions.count - childIDs.count
+        let nestedWorkers = drawers.values.reduce(0) { $0 + $1.workers.count }
+        return topLevel + nestedWorkers
+    }
 }
 
 struct HolyLeadWorkerDrawer {
@@ -658,17 +680,23 @@ struct HolyRosterSections {
             childIDs.formUnion(visible.map(\.id))
         }
         var tiers: [HolyRosterSection] = [
-            HolyRosterSection(id: "lead.leads", title: "Leads", sessions: leadRows, accent: HolyGhosttyTheme.leadAccent,
+            HolyRosterSection(id: "lead.leads", title: "Leads & Workers", sessions: leadRows, accent: HolyGhosttyTheme.leadAccent,
                               drawers: drawers, childIDs: childIDs),
             HolyRosterSection(id: "lead.workers", title: "Unassigned Workers", sessions: parentage.unassignedWorkers, accent: HolyGhosttyTheme.noteAccent),
         ]
+        var addedStandaloneBanner = false
         for runtime in HolySessionRuntime.rosterOrder {
             let matching = standalone.filter { $0.displayRuntime == runtime }
             guard !matching.isEmpty else { continue }
+            let banner: HolyRosterZoneBanner? = addedStandaloneBanner
+                ? nil
+                : HolyRosterZoneBanner(title: "Standalone", count: standalone.count)
+            addedStandaloneBanner = true
             tiers.append(HolyRosterSection(
                 id: "lead.standalone.\(runtime.rawValue)",
                 title: runtime.displayName,
-                sessions: matching
+                sessions: matching,
+                zoneBanner: banner
             ))
         }
         return tiers.filter { !$0.sessions.isEmpty }
@@ -858,6 +886,53 @@ private struct HolyRosterActionButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .stroke(HolyGhosttyTheme.borderActive, lineWidth: 0.5)
             )
+    }
+}
+
+private struct HolyRosterZoneBannerView: View {
+    let banner: HolyRosterZoneBanner
+    let hasPrecedingZone: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if hasPrecedingZone {
+                Rectangle()
+                    .fill(HolyGhosttyTheme.borderActive)
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 6)
+            }
+
+            HStack(spacing: 6) {
+                Text(banner.title.uppercased())
+                    .font(.system(size: 9.5, weight: .bold))
+                    .tracking(1.1)
+                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Text("\(banner.count)")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(HolyGhosttyTheme.textSecondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(HolyGhosttyTheme.bgElevated)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .stroke(HolyGhosttyTheme.borderActive, lineWidth: 0.5)
+            )
+            .padding(.horizontal, 4)
+        }
+        .padding(.top, hasPrecedingZone ? 8 : 2)
+        .padding(.bottom, 3)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(banner.title), \(banner.count)")
     }
 }
 

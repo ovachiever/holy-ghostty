@@ -72,11 +72,15 @@ struct HolyRosterLeadLayoutTests {
             "lead.standalone.codex",
             "lead.standalone.shell",
         ])
-        #expect(sections.map(\.title) == ["Leads", "Unassigned Workers", "Antigravity", "Claude", "Codex", "Shell"])
+        #expect(sections.map(\.title) == ["Leads & Workers", "Unassigned Workers", "Antigravity", "Claude", "Codex", "Shell"])
         #expect(sections[0].accent == HolyGhosttyTheme.leadAccent)
         #expect(sections[1].accent == HolyGhosttyTheme.noteAccent)
         #expect(sections.dropFirst(2).allSatisfy { $0.accent == nil })
         #expect(sections.allSatisfy { !$0.dimmed })
+        #expect(sections[0].zoneBanner == nil)
+        #expect(sections[1].zoneBanner == nil)
+        #expect(sections[2].zoneBanner == HolyRosterZoneBanner(title: "Standalone", count: 5))
+        #expect(sections.dropFirst(3).allSatisfy { $0.zoneBanner == nil })
 
         #expect(Set(sections[0].sessions.map(\.id)) == [explicitLead.id, ticketedLead.id], "Lead wins over a ticket in its note")
         #expect(Set(sections[1].sessions.map(\.id)) == [noteWorker.id, objectiveWorker.id, federatedWorker.id])
@@ -102,9 +106,12 @@ struct HolyRosterLeadLayoutTests {
         let claudeOnly = HolyRosterSections(store: fixture.store, layout: .lead).sections
         #expect(claudeOnly.map(\.id) == ["lead.standalone.claude"])
         #expect(claudeOnly.map(\.title) == ["Claude"])
+        #expect(claudeOnly[0].zoneBanner == HolyRosterZoneBanner(title: "Standalone", count: 2))
         fixture.apply([noteWorker, explicitLead], selected: noteWorker.id)
-        #expect(HolyRosterSections(store: fixture.store, layout: .lead).sections.map(\.id) == ["lead.leads", "lead.workers"])
-        let singleRuntime = HolyRosterSections(store: fixture.store, layout: .lead).sections
+        let withoutStandalone = HolyRosterSections(store: fixture.store, layout: .lead).sections
+        #expect(withoutStandalone.map(\.id) == ["lead.leads", "lead.workers"])
+        #expect(withoutStandalone.allSatisfy { $0.zoneBanner == nil })
+        let singleRuntime = withoutStandalone
         #expect(singleRuntime.allSatisfy { HolyRosterSections.agentGroups(in: $0.sessions).count == 1 })
     }
 
@@ -206,11 +213,13 @@ struct HolyRosterLeadLayoutTests {
         #expect(crown.drawers[old.id] == nil)
         #expect(crown.drawers[lead.id]?.workers.map(\.id) == [worker.id])
         #expect(!crown.sessions.contains { $0.id == worker.id })
+        #expect(crown.headerCount == 3, "Leads & Workers count includes collapsed drawer workers stably")
         #expect(sections[1].title == "Unassigned Workers")
         #expect(sections[1].sessions.map(\.id) == [otherHost.id])
         let drawer = try #require(crown.drawers[lead.id])
         fixture.store.toggleWorkerDrawer(drawer)
         let expanded = HolyRosterSections(store: fixture.store, layout: .lead, now: expired).sections[0]
+        #expect(expanded.headerCount == 3, "Expanding a drawer never jumps the Leads & Workers count")
         let index = try #require(expanded.sessions.firstIndex { $0.id == lead.id })
         #expect(expanded.sessions[index + 1].id == worker.id)
         #expect(expanded.childIDs == [worker.id])
