@@ -6,6 +6,7 @@ struct HolyWorkspaceSplitHandle: NSViewRepresentable {
     let help: String
     let onDrag: (CGFloat) -> Void
     let onEnd: () -> Void
+    var onDoubleClick: (() -> Void)?
 
     func makeNSView(context: Context) -> HolyWorkspaceSplitHandleView {
         HolyWorkspaceSplitHandleView()
@@ -16,12 +17,14 @@ struct HolyWorkspaceSplitHandle: NSViewRepresentable {
         view.setAccessibilityLabel(help)
         view.onDrag = onDrag
         view.onEnd = onEnd
+        view.onDoubleClick = onDoubleClick
     }
 }
 
 final class HolyWorkspaceSplitHandleView: NSView {
     var onDrag: (CGFloat) -> Void = { _ in }
     var onEnd: () -> Void = {}
+    var onDoubleClick: (() -> Void)?
     private var startX: CGFloat?
     private var isHovering = false
     private var hoverTrackingArea: NSTrackingArea?
@@ -58,6 +61,11 @@ final class HolyWorkspaceSplitHandleView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2, let onDoubleClick {
+            startX = nil
+            onDoubleClick()
+            return
+        }
         startX = event.locationInWindow.x
         onDrag(0)
     }

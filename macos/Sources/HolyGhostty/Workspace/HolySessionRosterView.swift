@@ -530,8 +530,15 @@ struct HolyLeadWorkerDrawerState {
         return collapsedAt[lead].map { birth > $0 } ?? true
     }
 
-    func isVisible(_ worker: UUID, under lead: UUID, at now: Date, active: Bool, needsUser: Bool) -> Bool {
-        active || needsUser || expanded.contains(lead) || launchPeeks(worker, under: lead, at: now)
+    func isVisible(
+        _ worker: UUID,
+        under lead: UUID,
+        at now: Date,
+        active: Bool,
+        needsUser: Bool,
+        nonIdle: Bool = false
+    ) -> Bool {
+        active || needsUser || nonIdle || expanded.contains(lead) || launchPeeks(worker, under: lead, at: now)
     }
 
     mutating func toggle(_ lead: UUID, isOpen: Bool, at now: Date) {
@@ -650,6 +657,38 @@ struct HolyRosterSections {
         return root
     }
 
+    private func workerDemandsUserOrHasIssue(_ worker: HolySession) -> Bool {
+        let kind = store.attentionPresentation(for: worker).kind
+        if kind == .needsUser || kind == .conflict {
+            return true
+        }
+        if !store.coordination(for: worker).overlappingSessionIDs.isEmpty {
+            return true
+        }
+        let issues = [
+            store.rosterKillErrors[worker.id],
+            worker.remoteAttachmentIssue,
+        ]
+        return issues.contains { !($0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+    }
+
+    /// True whenever a nested worker is actively working/throbbing, running a
+    /// background shell, waiting on human input, or reporting a live issue/conflict.
+    /// Finished/idle workers (including `.unread`, `.usedToday`, `.inactive`, `.sleeping`
+    /// with zero issues) return `false` so only idle workers auto-hide.
+    func isNonIdleWorker(_ worker: HolySession) -> Bool {
+        if workerDemandsUserOrHasIssue(worker) {
+            return true
+        }
+        switch store.attentionPresentation(for: worker).kind {
+        case .working, .unverifiedWork, .needsUser, .conflict:
+            return true
+        case .unread, .usedToday, .inactive, .sleeping:
+            break
+        }
+        return worker.backgroundShellCount > 0
+    }
+
     private func leadSections(_ ordered: [HolySession]) -> [HolyRosterSection] {
         let parentage = HolyLeadParentage(ordered)
         let standalone = ordered.filter { !$0.isLeadSession && !HolyLeadParentage.isWorker($0) }
@@ -665,16 +704,21 @@ struct HolyRosterSections {
         for lead in parentage.leads {
             leadRows.append(lead)
             guard let matched = parentage.workersByLead[lead.id] else { continue }
-            let needsUser = Set(matched.filter {
-                [.needsUser, .conflict].contains(store.attentionPresentation(for: $0).kind)
-            }.map(\.id))
+            let needsUser = Set(matched.filter(workerDemandsUserOrHasIssue).map(\.id))
+            let nonIdle = Set(matched.filter(isNonIdleWorker).map(\.id))
             let peeking = Set(matched.filter { state.launchPeeks($0.id, under: lead.id, at: clock) }.map(\.id))
             let expanded = state.expanded.contains(lead.id)
             drawers[lead.id] = HolyLeadWorkerDrawer(leadID: lead.id, workers: matched,
                 isOpen: expanded || !peeking.isEmpty, needsUser: !needsUser.isEmpty)
             let visible = matched.filter {
-                state.isVisible($0.id, under: lead.id, at: clock,
-                    active: active.contains($0.id) || revealing == $0.id, needsUser: needsUser.contains($0.id))
+                state.isVisible(
+                    $0.id,
+                    under: lead.id,
+                    at: clock,
+                    active: active.contains($0.id) || revealing == $0.id,
+                    needsUser: needsUser.contains($0.id),
+                    nonIdle: nonIdle.contains($0.id)
+                )
             }
             leadRows.append(contentsOf: visible)
             childIDs.formUnion(visible.map(\.id))
@@ -702,6 +746,72 @@ struct HolyRosterSections {
         return tiers.filter { !$0.sessions.isEmpty }
     }
 
+}
+
+enum HolyRosterWidthEstimator {
+    private static let titleFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+    private static let drawerCountFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
+
+    /// Measures the natural width needed so the longest visible session row
+    /// (including status orb, pin star, LEAD pill, title, age, action menu, and
+    /// Lead worker drawer badge or nested worker indent) renders without `...`
+    /// truncation, bounded between `rosterAutoFitMinWidth` and `rosterAutoFitMaxWidth`.
+    @MainActor
+    static func idealWidth(
+        store: HolyWorkspaceStore,
+        layout: HolyRosterLayout = .lead
+    ) -> CGFloat {
+        let visible = store.sessions.filter { !store.pendingRosterKills.contains($0.id) }
+        guard !visible.isEmpty else { return HolyWorkspaceLayout.rosterAutoFitMinWidth }
+
+        let parentage = layout == .lead ? HolyLeadParentage(visible) : nil
+        let paneSlots = store.paneSlotsBySessionID
+        var widest = HolyWorkspaceLayout.rosterAutoFitMinWidth
+
+        for session in visible {
+            let title = HolySessionRosterOrdering.primaryTitle(for: session)
+            let titleWidth = ceil((title as NSString).size(withAttributes: [.font: titleFont]).width)
+
+            // Outer ScrollView horizontal padding (12) + row horizontal padding (20)
+            // + status orb & spacing (26) + trailing age & menu button (64) + breathing buffer (12)
+            var rowWidth: CGFloat = 12 + 20 + 26 + titleWidth + 30 + 34 + 12
+
+            if session.record.launchSpec.transport.isRemote {
+                rowWidth += 14
+            }
+            if session.isFocused {
+                rowWidth += 13
+            }
+            if paneSlots[session.id] != nil {
+                rowWidth += 30
+            }
+            if session.isLeadSession {
+                rowWidth += 40
+            }
+            if store.watcherFireAt(for: session) != nil {
+                rowWidth += 26
+            }
+            if session.backgroundShellCount > 0 {
+                rowWidth += 26
+            }
+
+            if let parentage {
+                if let workers = parentage.workersByLead[session.id], !workers.isEmpty {
+                    let countText = "\(workers.count)" as NSString
+                    let digitsWidth = ceil(countText.size(withAttributes: [.font: drawerCountFont]).width)
+                    rowWidth += 2 + 10 + 9 + 3 + digitsWidth
+                } else if HolyLeadParentage.isWorker(session) {
+                    rowWidth += 18
+                }
+            }
+
+            if rowWidth > widest {
+                widest = rowWidth
+            }
+        }
+
+        return min(HolyWorkspaceLayout.rosterAutoFitMaxWidth, max(HolyWorkspaceLayout.rosterAutoFitMinWidth, widest))
+    }
 }
 
 enum HolyRosterLayout: String, CaseIterable, Identifiable {

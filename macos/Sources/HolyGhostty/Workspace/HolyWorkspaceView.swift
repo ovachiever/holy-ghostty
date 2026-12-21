@@ -6,12 +6,16 @@ import AppKit
 
 enum HolyWorkspaceLayout {
     static let rosterMinWidth: CGFloat = 180
+    static let rosterInteractiveMinWidth: CGFloat = 248
     static let rosterDefaultWidth: CGFloat = 272
+    static let rosterAutoFitMinWidth: CGFloat = 284
+    static let rosterAutoFitMaxWidth: CGFloat = 460
     static let rosterMaxWidth: CGFloat = 560
     static let rosterCollapsedWidth: CGFloat = 34
     static let detailMinimumVisibleWidth: CGFloat = 420
     static let splitHandleWidth: CGFloat = 8
     static let titlebarControlInset: CGFloat = 42
+    static let rosterCustomWidthDefaultsKey = "holy.workspace.rosterCustomWidth.v1"
 }
 
 /// Dismissal is scoped to the session and the exact issue, so another session
@@ -158,7 +162,8 @@ struct HolyWorkspaceRootView: View {
     @State private var lastFocusedSurface: Weak<Ghostty.SurfaceView>?
     @FocusState private var workspaceFocused: Bool
     @FocusedValue(\.ghosttySurfaceView) private var focusedSurface
-    @AppStorage("holy.workspace.rosterWidth.v3") private var rosterWidthRaw = Double(HolyWorkspaceLayout.rosterDefaultWidth)
+    @AppStorage(HolyWorkspaceLayout.rosterCustomWidthDefaultsKey) private var rosterCustomWidthRaw: Double = 0
+    @AppStorage(HolyRosterLayout.defaultsKey) private var rosterLayoutRaw = HolyRosterLayout.classic.rawValue
     @AppStorage("holy.workspace.rosterCollapsed.v1") private var rosterCollapsed = false
     @AppStorage("holy.workspace.inboxWidth.v1") private var inboxWidthRaw = Double(HolyInboxPanelLayout.defaultWidth)
     @State private var rosterDragStartWidth: CGFloat?
@@ -361,13 +366,20 @@ struct HolyWorkspaceRootView: View {
 
                 if !rosterCollapsed {
                     HolyWorkspaceSplitHandle(
-                        help: "Drag to resize session sidebar",
+                        help: "Drag to resize session sidebar (double-click to auto-fit longest session)",
                         onDrag: { translation in
                             let startWidth = rosterDragStartWidth ?? expandedRosterWidth
                             rosterDragStartWidth = startWidth
+                            // Ignore 0-point clicks and uninitialized window frames so a click or
+                            // layout transition never overwrites auto-fit or clobbers saved width.
+                            guard abs(translation) >= 2.0,
+                                  geometry.size.width >= HolyWorkspaceLayout.rosterInteractiveMinWidth
+                                      + HolyWorkspaceLayout.detailMinimumVisibleWidth
+                            else { return }
                             setRosterWidth(startWidth + translation, availableWidth: geometry.size.width)
                         },
-                        onEnd: { rosterDragStartWidth = nil }
+                        onEnd: { rosterDragStartWidth = nil },
+                        onDoubleClick: { resetRosterWidthToAutoFit() }
                     )
                     .frame(width: HolyWorkspaceLayout.splitHandleWidth)
                     .frame(maxHeight: .infinity)
@@ -807,8 +819,20 @@ struct HolyWorkspaceRootView: View {
         .background(HolyGhosttyTheme.bgElevated)
     }
 
+    private var activeRosterLayout: HolyRosterLayout {
+        HolyRosterLayout(rawValue: rosterLayoutRaw) ?? .classic
+    }
+
     private func clampedRosterWidth(for availableWidth: CGFloat) -> CGFloat {
-        clampedRosterWidth(CGFloat(rosterWidthRaw), availableWidth: availableWidth)
+        let _ = store.rosterGroupingRevision
+        let desiredWidth: CGFloat
+        if rosterCustomWidthRaw > 0 {
+            desiredWidth = max(HolyWorkspaceLayout.rosterInteractiveMinWidth, CGFloat(rosterCustomWidthRaw))
+        } else {
+            desiredWidth = HolyRosterWidthEstimator.idealWidth(store: store, layout: activeRosterLayout)
+        }
+        guard availableWidth > 0 else { return desiredWidth }
+        return clampedRosterWidth(desiredWidth, availableWidth: availableWidth)
     }
 
     private func inboxReservedLeft(rosterWidth: CGFloat) -> CGFloat {
@@ -843,7 +867,14 @@ struct HolyWorkspaceRootView: View {
     }
 
     private func setRosterWidth(_ proposedWidth: CGFloat, availableWidth: CGFloat) {
-        rosterWidthRaw = Double(clampedRosterWidth(proposedWidth, availableWidth: availableWidth))
+        let interactiveFloor = HolyWorkspaceLayout.rosterInteractiveMinWidth
+        let clamped = max(interactiveFloor, clampedRosterWidth(proposedWidth, availableWidth: availableWidth))
+        rosterCustomWidthRaw = Double(clamped)
+    }
+
+    private func resetRosterWidthToAutoFit() {
+        rosterDragStartWidth = nil
+        rosterCustomWidthRaw = 0
     }
 
     private func toggleRosterCollapsed() {

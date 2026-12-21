@@ -54,6 +54,7 @@ private struct HolyRosterGroupingKey: Equatable {
     let leadActivityAt: Date?
     let parentLead: String?
     let leadIdentity: String?
+    let workerRequiresDrawerVisibility: Bool
 
     @MainActor
     init(_ session: HolySession) {
@@ -67,6 +68,20 @@ private struct HolyRosterGroupingKey: Equatable {
         leadActivityAt = session.isLeadSession ? HolyLeadParentage.lastActivity(of: session) : nil
         parentLead = session.parentLead
         leadIdentity = session.isLeadSession ? session.harnessSessionID : nil
+
+        let isWorker = HolyLeadParentage.isWorker(session)
+        let activeLifecycle: Bool = {
+            guard !session.surfaceView.processProvablyExited,
+                  let lifecycle = session.agentStateEnvelope?.lifecycle else { return false }
+            switch lifecycle {
+            case .working, .needsUser, .failed:
+                return true
+            case .finished, .idle, .ended:
+                return false
+            }
+        }()
+        let hasAttachmentIssue = !(session.remoteAttachmentIssue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        workerRequiresDrawerVisibility = isWorker && (activeLifecycle || session.backgroundShellCount > 0 || hasAttachmentIssue)
     }
 }
 
@@ -6449,6 +6464,10 @@ final class HolyWorkspaceStore: ObservableObject {
             guard rosterGroupingKeys[session.id] != key else { continue }
             rosterGroupingKeys[session.id] = key
             rosterGroupingRevision &+= 1
+        }
+        if let latestAgentEvent = changedSessions.compactMap({ $0.agentStateEnvelope?.occurredAt }).max(),
+           latestAgentEvent > attentionClock {
+            attentionClock = max(.now, latestAgentEvent)
         }
         reconcileAttentionMetadata(markSelectedSeen: false)
         for session in changedSessions {

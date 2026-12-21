@@ -182,12 +182,109 @@ struct HolyRosterLeadLayoutTests {
         #expect(!state.launchPeeks(later, under: lead, at: start.addingTimeInterval(218)))
         for active in [false, true] {
             for needsUser in [false, true] {
-                #expect(state.isVisible(old, under: lead, at: start.addingTimeInterval(500),
-                    active: active, needsUser: needsUser) == (active || needsUser))
+                for nonIdle in [false, true] {
+                    #expect(state.isVisible(old, under: lead, at: start.addingTimeInterval(500),
+                        active: active, needsUser: needsUser, nonIdle: nonIdle) == (active || needsUser || nonIdle))
+                }
             }
         }
         #expect(state.firstObservedAt[old] == start, "roster refresh never restarts a peek")
         #expect(state.nextExpiry(after: start.addingTimeInterval(214)) == start.addingTimeInterval(427))
+    }
+
+    @Test func nonIdleWorkersStayVisibleWhileIdleWorkersAutoHide() async throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let make = try SessionMaker(fixture: fixture)
+        let lead = make.session("Lead") { $0.isLead = true; $0.workingDirectory = "/repo" }
+        let workingWorker = make.session("Working") {
+            $0.note = "mn-111111"; $0.workingDirectory = "/repo/.dev/worktrees/manna-mn-111111"
+        }
+        let questionWorker = make.session("Question") {
+            $0.note = "mn-222222"; $0.workingDirectory = "/repo/.dev/worktrees/manna-mn-222222"
+        }
+        let issueWorker = make.session("Issue") {
+            $0.note = "mn-333333"; $0.workingDirectory = "/repo/.dev/worktrees/manna-mn-333333"
+        }
+        let finishedUnreadWorker = make.session("FinishedUnread") {
+            $0.note = "mn-444444"; $0.workingDirectory = "/repo/.dev/worktrees/manna-mn-444444"
+        }
+        let quietIdleWorker = make.session("QuietIdle") {
+            $0.note = "mn-555555"; $0.workingDirectory = "/repo/.dev/worktrees/manna-mn-555555"
+        }
+
+        let standalone = make.session("Solo")
+        fixture.apply(
+            [lead, workingWorker, questionWorker, issueWorker, finishedUnreadWorker, quietIdleWorker, standalone],
+            selected: standalone.id
+        )
+
+        try workingWorker.report(.working, hoursAgo: 0)
+        try questionWorker.report(.needsUser, hoursAgo: 0)
+        issueWorker.remoteAttachmentIssue = "Host Link precondition: identity_changed"
+        try finishedUnreadWorker.report(.finished, hoursAgo: 0.2)
+        try quietIdleWorker.report(.idle, hoursAgo: 5)
+
+        #expect(await holyHostsWait(until: {
+            fixture.store.attentionPresentation(for: workingWorker).kind == .working
+                && fixture.store.attentionPresentation(for: questionWorker).kind == .needsUser
+        }))
+
+        // Advance past the 213s launch peek window without expanding the Lead's drawer.
+        let afterPeek = Date.now.addingTimeInterval(500)
+        let crown = try #require(HolyRosterSections(store: fixture.store, layout: .lead, now: afterPeek).sections.first)
+        #expect(crown.headerCount == 6, "1 Lead + 5 total workers stably counted")
+        #expect(Set(crown.childIDs) == [workingWorker.id, questionWorker.id, issueWorker.id],
+                "Actively working, waiting-on-user, and issue workers stay visible; finished/idle workers auto-hide")
+        #expect(!crown.childIDs.contains(finishedUnreadWorker.id))
+        #expect(!crown.childIDs.contains(quietIdleWorker.id))
+
+        // Transitioning a working worker to finished/idle tucks it into the drawer automatically.
+        let revBeforeFinish = fixture.store.rosterGroupingRevision
+        try workingWorker.report(.finished, hoursAgo: 0)
+        #expect(await holyHostsWait(until: { fixture.store.rosterGroupingRevision > revBeforeFinish }))
+        let afterFinish = try #require(HolyRosterSections(store: fixture.store, layout: .lead, now: afterPeek).sections.first)
+        #expect(!afterFinish.childIDs.contains(workingWorker.id))
+
+        // Waking an idle worker back into .working immediately reveals it under its Lead.
+        let revBeforeWake = fixture.store.rosterGroupingRevision
+        try quietIdleWorker.report(.working, hoursAgo: 0)
+        #expect(await holyHostsWait(until: { fixture.store.rosterGroupingRevision > revBeforeWake }))
+        let afterWake = try #require(HolyRosterSections(store: fixture.store, layout: .lead, now: afterPeek).sections.first)
+        #expect(afterWake.childIDs.contains(quietIdleWorker.id))
+    }
+
+    @Test func rosterAutoFitWidthExpandsToLongestSessionRowWithinBounds() throws {
+        let fixture = try HolyHostsStoreFixture()
+        defer { fixture.close() }
+        let make = try SessionMaker(fixture: fixture)
+
+        let shortShell = make.session("zsh", runtime: .shell)
+        fixture.apply([shortShell], selected: shortShell.id)
+        let shortWidth = HolyRosterWidthEstimator.idealWidth(store: fixture.store, layout: .lead)
+        #expect(shortWidth >= HolyWorkspaceLayout.rosterAutoFitMinWidth)
+
+        let longLead = make.session("Acme Supply Intelligence Hub") {
+            $0.isLead = true
+            $0.isFocused = true
+            $0.workingDirectory = "/repo/acme-supply-intelligence-hub"
+        }
+        let workers = (0..<14).map { idx in
+            make.session("Acme Supply Intelligence Hub") {
+                $0.note = String(format: "mn-%06x", idx + 1)
+                $0.workingDirectory = "/repo/acme-supply-intelligence-hub/.dev/worktrees/w-\(idx)"
+            }
+        }
+        fixture.apply([longLead] + workers, selected: longLead.id)
+        let fittedWidth = HolyRosterWidthEstimator.idealWidth(store: fixture.store, layout: .lead)
+        #expect(fittedWidth > 360, "Fits full 'Acme Supply Intelligence Hub' Lead row + ★ + LEAD + ▾ 14 + age + menu without truncation")
+        #expect(fittedWidth > shortWidth + 70)
+        #expect(fittedWidth <= HolyWorkspaceLayout.rosterAutoFitMaxWidth)
+
+        let huge = make.session(String(repeating: "VeryLongEnterpriseRepositoryName", count: 6))
+        fixture.apply([huge], selected: huge.id)
+        let cappedWidth = HolyRosterWidthEstimator.idealWidth(store: fixture.store, layout: .lead)
+        #expect(cappedWidth == HolyWorkspaceLayout.rosterAutoFitMaxWidth)
     }
 
     @Test func crownNestsWorktreesUnderNewestLeadAndKeepsHostBoundaries() throws {
@@ -757,6 +854,7 @@ private struct SessionMaker {
         configure: (inout HolySessionLaunchSpec) -> Void
     ) -> HolySession {
         var spec = HolySessionLaunchSpec.interactiveTmuxShell(title: title)
+        spec.runtime = .claude
         configure(&spec)
         return HolySession(record: HolySessionRecord(launchSpec: spec, harnessSessionID: identity),
                            app: app, environment: fixture.viewers.environment)
