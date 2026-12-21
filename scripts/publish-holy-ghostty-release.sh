@@ -136,7 +136,6 @@ fi
 #    Inherited pre-fork upstream Ghostty tags (commits lacking macos/Sources/HolyGhostty
 #    with no published GitHub Release on ovachiever/holy-ghostty) are reclaimed onto
 #    manifest git_commit; existing Holy Ghostty tags are immutable.
-RECLAIM_TAG=0
 if "$GIT" -C "$REPO_DIR" rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
   EXISTING_TAG_COMMIT=$("$GIT" -C "$REPO_DIR" rev-list -n 1 "$TAG")
   if [[ "$EXISTING_TAG_COMMIT" != "$GIT_COMMIT" ]]; then
@@ -144,17 +143,26 @@ if "$GIT" -C "$REPO_DIR" rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1;
        || "$GH" release view "$TAG" --repo "$EXPECTED_REPO" >/dev/null 2>&1; then
       fail "existing Holy Ghostty tag $TAG points to $EXISTING_TAG_COMMIT instead of manifest commit $GIT_COMMIT"
     fi
-    RECLAIM_TAG=1
     "$GIT" -C "$REPO_DIR" tag -f -a "$TAG" "$GIT_COMMIT" -m "Holy Ghostty $VERSION"
   fi
 else
   "$GIT" -C "$REPO_DIR" tag -a "$TAG" "$GIT_COMMIT" -m "Holy Ghostty $VERSION"
 fi
-if [[ "$RECLAIM_TAG" == 1 ]]; then
-  "$GIT" -C "$REPO_DIR" push --force "$REMOTE_NAME" "refs/tags/$TAG"
-else
-  "$GIT" -C "$REPO_DIR" push "$REMOTE_NAME" "refs/tags/$TAG"
+
+REMOTE_TAG_COMMIT=$("$GIT" -C "$REPO_DIR" ls-remote --tags "$REMOTE_NAME" "refs/tags/$TAG" "refs/tags/$TAG^{}" 2>/dev/null \
+  | /usr/bin/tail -n 1 | /usr/bin/awk '{ print $1 }')
+if [[ -n "$REMOTE_TAG_COMMIT" && "$REMOTE_TAG_COMMIT" != "$GIT_COMMIT" ]]; then
+  if ( "$GIT" -C "$REPO_DIR" cat-file -e "${REMOTE_TAG_COMMIT}^{commit}" 2>/dev/null \
+       && "$GIT" -C "$REPO_DIR" cat-file -e "${REMOTE_TAG_COMMIT}:macos/Sources/HolyGhostty" 2>/dev/null ) \
+     || "$GH" release view "$TAG" --repo "$EXPECTED_REPO" >/dev/null 2>&1; then
+    fail "remote Holy Ghostty tag $TAG points to $REMOTE_TAG_COMMIT instead of manifest commit $GIT_COMMIT"
+  fi
+  # Delete the pre-fork upstream Ghostty remote tag first so pre-push evaluates
+  # the new tag against remote branches (0 unpushed commits) rather than diffing
+  # years of upstream Ghostty history between the pre-fork tag and HEAD.
+  "$GIT" -C "$REPO_DIR" push "$REMOTE_NAME" ":refs/tags/$TAG"
 fi
+"$GIT" -C "$REPO_DIR" push "$REMOTE_NAME" "refs/tags/$TAG"
 
 # 5. Create or update the GitHub Release and upload DMG + .sha256.
 NOTES_TMP=""
