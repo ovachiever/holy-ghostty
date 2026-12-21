@@ -107,6 +107,44 @@ struct HolyCoordWakeReadinessTests {
         }
     }
 
+    @Test func failedReloadNeedsCapacityOrExplicitContinueAndStillSettles() {
+        for runtime in [HolySessionRuntime.codex, .antigravity, .opencode] {
+            for (reason, explicitContinue) in [("turn-failed-capacity", false), ("turn-failed", true)] {
+                for age: TimeInterval in [0, 4.9, 5, 120] {
+                    let result = HolyCoordWakeReadinessPolicy.evaluate(
+                        evidence(lifecycle: .failed, age: age, reason: reason, runtime: runtime),
+                        recipient: harness(), deliveryHostNames: hosts, now: now, isExplicitContinue: explicitContinue)
+                    if age < 5 {
+                        guard case .waiting(let detail) = result else { Issue.record("failure must settle"); continue }
+                        #expect(detail.hasPrefix("settling:"))
+                    } else {
+                        guard case .ready = result else { Issue.record("authorized failure reload must be ready"); continue }
+                    }
+                }
+            }
+            for reason: String? in ["turn-failed", nil] {
+                #expect(evaluate(evidence(lifecycle: .failed, age: 120, reason: reason, runtime: runtime), harness())
+                    == .waiting(reason: "session failed; conversation reload waits for you rather than respawning over an error"))
+            }
+            let busy = HolyCoordWakeReadinessPolicy.evaluate(evidence(lifecycle: .working, runtime: runtime),
+                recipient: harness(), deliveryHostNames: hosts, now: now, isExplicitContinue: true)
+            guard case .waiting = busy else { Issue.record("continue must not interrupt a working turn"); continue }
+        }
+    }
+
+    @Test func continueDropDecodesAndDeliveryCarriesOnlyExplicitReloadPermission() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let drop = try decoder.decode(HolyCoordWakeDrop.self, from: Data(#"{"id":"drp-fixture","for_work_action":"continue"}"#.utf8))
+        #expect(drop.forWorkAction == "continue")
+        var target = HolyCoordWakeDeliveryTarget(sessionID: UUID(), launchSpec: .localTmuxClientShell(title: "t", workingDirectory: "/"),
+            pane: "%5", runtime: .codex, expectedPID: 4242, expectedPIDStart: "x", expectedSession: "s",
+            instruction: "continue", requestID: "wrq-1")
+        #expect(HolyCoordWakeHostTransport.deliveryFields(target)["allow_failed_reload"] == nil)
+        target.allowFailedReload = true
+        #expect(HolyCoordWakeHostTransport.deliveryFields(target)["allow_failed_reload"] == "1")
+    }
+
     @Test func needsUserIsNeverPermissionToAnswer() {
         let readiness = evaluate(evidence(lifecycle: .needsUser, age: 3, reason: "permission"), harness())
         #expect(readiness == .waiting(reason: "waiting on you (permission); a wake is not an answer to its question"))

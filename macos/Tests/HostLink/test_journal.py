@@ -56,10 +56,10 @@ class JournalFixture:
     def value(self, option):
         return self.tmux.run("display-message", "-p", "-t", "test", "#{" + option + "}").decode().rstrip("\n")
 
-    def producer(self):
+    def producer(self, mode="snapshot"):
         # Exact shared entry point embedded by HolyHostStateMirror in hooks.
         source = AGENT.with_name("holy_host_journal.py").read_text() + "\njournal_main()\n"
-        result = subprocess.run([sys.executable, "-c", source, "snapshot", "", json.dumps([self.tmux.tmux, "-L", self.tmux.name]),
+        result = subprocess.run([sys.executable, "-c", source, mode, "", json.dumps([self.tmux.tmux, "-L", self.tmux.name]),
                                  "5.0", ""], env=self.environment, capture_output=True, timeout=8)
         if result.returncode:
             raise AssertionError(result.stderr.decode())
@@ -98,6 +98,157 @@ class JournalTests(unittest.TestCase):
 
     def tearDown(self):
         self.fixture.close()
+
+    def rollout(self, error=None, following=()):
+        f = self.fixture
+        home = f.root / "codex"
+        f.environment["HOLY_CODEX_HOME"] = str(home)
+        folder = home / "sessions/2026/12/21"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "rollout-fixture-thread.jsonl"
+        event = {"type": "event_msg", "timestamp": "2026-12-21T21:00:00Z", "payload": {
+            "type": "task_complete", "turn_id": "turn-1", "error": error}}
+        path.write_text("".join(json.dumps(row) + "\n" for row in [event, *following]))
+        f.set("@holy_harness_identity_v1", "v1|codex|idle|80|identity|thread|identity")
+        f.set("@holy_agent_state_v1", "v1|codex|working|100|tool|thread|tool-complete")
+        return path
+
+    def test_monitor_reconciles_failures_idempotently_and_snapshot_does_not(self):
+        f = self.fixture
+        for error, reason in [({"codex_error_info": "server_overloaded"}, "turn-failed-capacity"),
+                              ({"message": "Selected model is AT CAPACITY"}, "turn-failed-capacity"),
+                              ({"message": "other failure"}, "turn-failed")]:
+            with self.subTest(reason=reason, error=error):
+                self.rollout(error)
+                f.producer()
+                self.assertIn("|working|", f.value("@holy_agent_state_v1"))
+                f.producer("monitor")
+                wire = f.value("@holy_agent_state_v1")
+                fields = wire.split("|")
+                self.assertEqual(fields[2], "failed")
+                self.assertEqual(fields[4:], ["turn-error-turn-1", "thread:turn-1", reason])
+                self.assertEqual(int(fields[3]) % 2, 1)
+                self.assertGreater(int(fields[3]), 100)
+                f.producer("monitor")
+                self.assertEqual(f.value("@holy_agent_state_v1"), wire)
+                self.assertEqual(f.saved("@holy_agent_state_v1"), wire)
+
+    def test_new_turn_or_success_prevents_failure_reconciliation(self):
+        f = self.fixture
+        for following in [
+            {"type": "response_item", "payload": {"role": "user", "type": "message"}},
+            {"type": "event_msg", "payload": {"type": "UserMessage"}},
+            {"type": "event_msg", "payload": {"type": "turn_started"}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "error": None}},
+        ]:
+            self.rollout({"codex_error_info": "server_overloaded"}, [following])
+            f.producer("monitor")
+            self.assertIn("|working|", f.value("@holy_agent_state_v1"))
+        self.rollout({"codex_error_info": "server_overloaded"})
+        f.set("@holy_agent_last_used_v1", "v1|codex|working|1797886801001|new|thread|user-prompt")
+        f.producer("monitor")
+        self.assertIn("|working|", f.value("@holy_agent_state_v1"))
+
+    def test_monitor_can_publish_failure_when_the_lifecycle_register_is_missing(self):
+        f = self.fixture
+        self.rollout({"codex_error_info": "server_overloaded"})
+        f.set("@holy_agent_state_v1", "")
+        f.producer("monitor")
+        self.assertIn("|failed|", f.value("@holy_agent_state_v1"))
+        self.assertTrue(f.value("@holy_agent_state_v1").endswith("|turn-failed-capacity"))
+
+    def test_remote_worker_sees_rollout_changes_without_register_changes(self):
+        f = self.fixture
+        path = self.rollout(None)
+        helper = f.helper()
+        f.wait(helper, lambda frames: frames[-1]["journal"]["completed"] > 0)
+        event = {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "remote",
+                 "completed_at": 1797886800, "error": {"codex_error_info": "server_overloaded"}}}
+        with path.open("a") as stream:
+            stream.write(json.dumps(event) + "\n")
+        frames = f.wait(helper, lambda frames: "|failed|" in rows(frames)[0]["@holy_agent_state_v1"])
+        self.assertIn("turn-failed-capacity", rows(frames)[0]["@holy_agent_state_v1"])
+        self.assertNotIn("equal_stamp_conflict", frames[-1]["journal"]["error"] or "")
+
+    def test_remote_worker_does_not_consume_an_append_after_reconciliation(self):
+        f = self.fixture
+        path = self.rollout(None)
+        with mock.patch.dict(os.environ, {"HOLY_CODEX_HOME": f.environment["HOLY_CODEX_HOME"]}):
+            collector, snapshot = f.rows()
+            worker = agent.JournalWorker(collector, 5, lambda: None)
+            original = agent.journal_sync
+            def append_during_sync(*args, **kwargs):
+                original(*args, **kwargs)
+                with path.open("a") as stream:
+                    stream.write(json.dumps({"type": "event_msg", "payload": {
+                        "type": "task_complete", "turn_id": "racing-append", "completed_at": 1797886800,
+                        "error": {"codex_error_info": "server_overloaded"}}}) + "\n")
+            def await_pass(count):
+                deadline = time.monotonic() + 3
+                while worker.status()["completed"] < count and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(worker.status()["completed"], count)
+                self.assertEqual(worker.status()["state"], "healthy")
+            try:
+                with mock.patch.object(agent, "journal_sync", side_effect=append_during_sync):
+                    worker.stage(f.tmux.name, snapshot)
+                    await_pass(1)
+                self.assertIn("|working|", f.value("@holy_agent_state_v1"))
+                _, unchanged = f.rows()
+                worker.stage(f.tmux.name, unchanged)
+                await_pass(2)
+                self.assertIn("|failed|", f.value("@holy_agent_state_v1"))
+                self.assertIn("turn-error-racing-append", f.value("@holy_agent_state_v1"))
+            finally:
+                worker.close()
+
+    def test_tail_cache_rejects_partial_rows_and_requires_a_live_bound_codex_pane(self):
+        f = self.fixture
+        path = self.rollout({"codex_error_info": "server_overloaded"})
+        with mock.patch.dict(os.environ, {"HOLY_CODEX_HOME": f.environment["HOLY_CODEX_HOME"]}):
+            _, snapshot = f.rows()
+            row = snapshot[0]
+            for override in [{"pane_dead": "1"}, {"@holy_runtime": "claude"},
+                             {"@holy_harness_identity_v1": "v1|codex|idle|80|identity||identity"}]:
+                self.assertIsNone(agent.journal_codex_rollout(dict(row, **override)))
+            failure_line = path.read_text()
+            path.write_text(json.dumps({"type": "response_item", "payload": {"text": "x" * 300000}})
+                            + "\n" + failure_line)
+            cache = {}
+            self.assertEqual(agent.journal_codex_failure(agent.journal_codex_rollout(row), cache)[2], "turn-failed-capacity")
+            for trailing in ['{"type":"event_msg"', 'not-json\n', '[]\n']:
+                path.write_text(failure_line + trailing)
+                rollout = agent.journal_codex_rollout(row)
+                self.assertIsNone(agent.journal_codex_failure(rollout, cache))
+                with mock.patch.object(agent.json, "loads", side_effect=AssertionError("unchanged tail parsed")):
+                    self.assertIsNone(agent.journal_codex_failure(rollout, cache))
+
+    def test_cached_tail_and_compare_and_set_preserve_a_racing_prompt(self):
+        f = self.fixture
+        self.rollout({"codex_error_info": "server_overloaded"})
+        with mock.patch.dict(os.environ, {"HOLY_CODEX_HOME": f.environment["HOLY_CODEX_HOME"]}):
+            collector, snapshot = f.rows()
+            cache = {}
+            rollout = agent.journal_codex_rollout(snapshot[0])
+            failure = agent.journal_codex_failure(rollout, cache)
+            with mock.patch.object(agent.json, "loads", side_effect=AssertionError("unchanged transcript parsed")):
+                self.assertEqual(agent.journal_codex_failure(rollout, cache), failure)
+            worker = agent.JournalWorker(collector, 5, lambda: None)
+            try:
+                original = collector.children.run
+                newer = "v1|codex|working|1797886802000|new|thread|user-prompt"
+                def raced(argv, *args, **kwargs):
+                    if "if-shell" in argv:
+                        f.set("@holy_agent_last_used_v1", newer)
+                    return original(argv, *args, **kwargs)
+                collector.children.run = raced
+                agent.journal_reconcile_codex(snapshot, lambda row, wire: worker.restore(
+                    row, "@holy_agent_state_v1", wire, agent.journal_failure_condition(row)), cache)
+                self.assertIn("|working|100|tool|", snapshot[0]["@holy_agent_state_v1"])
+                self.assertIn("|working|100|tool|", f.value("@holy_agent_state_v1"))
+                self.assertEqual(f.value("@holy_agent_last_used_v1"), newer)
+            finally:
+                worker.close()
 
     def test_two_helpers_producer_disconnect_and_server_loss_restore_five_registers(self):
         f = self.fixture

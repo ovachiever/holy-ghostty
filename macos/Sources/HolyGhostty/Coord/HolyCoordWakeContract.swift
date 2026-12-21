@@ -105,6 +105,7 @@ struct HolyCoordWakeAssignment: Codable, Equatable, Sendable {
 
 struct HolyCoordWakeDrop: Codable, Equatable, Sendable {
     var id: String
+    var forWorkAction: String?
     var revision: Int?
     var kind: String?
     var status: String?

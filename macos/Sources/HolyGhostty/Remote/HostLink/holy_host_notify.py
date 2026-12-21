@@ -123,6 +123,7 @@ def notify_request(value):
             "expected_store",
             "working_directory",
             "bootstrap_command",
+            "allow_failed_reload",
         },
         "receipt": {"expected_store"},
         "store": set(),
@@ -141,6 +142,8 @@ def notify_request(value):
     ):
         raise NotifyError("invalid_notify_request", "admission")
     if value.get("budget_ms") and not re.fullmatch(r"[0-9]{1,19}", value["budget_ms"]):
+        raise NotifyError("invalid_notify_request", "admission")
+    if "allow_failed_reload" in value and value["allow_failed_reload"] not in ("0", "1"):
         raise NotifyError("invalid_notify_request", "admission")
     if mode != "deliver":
         return value
@@ -595,7 +598,10 @@ def notify_verify(request, tmux_prefix, environment, deadline):
     sources = ("antigravity", "gemini") if runtime == "antigravity" else (runtime,)
     if latest[1] not in sources:
         raise NotifyError("lifecycle_source_mismatch")
-    if latest[2] not in (("finished", "idle") if reload else NOTIFY_LIFECYCLE_READY):
+    ready_states = ("finished", "idle") if reload else NOTIFY_LIFECYCLE_READY
+    if reload and (latest[6] == "turn-failed-capacity" or request.get("allow_failed_reload") == "1"):
+        ready_states = ("finished", "idle", "failed")
+    if latest[2] not in ready_states:
         raise NotifyError("lifecycle_" + latest[2].replace("-", "_"))
     # The pane's own identity register must name the pinned session. A pane
     # that publishes no identity is not proof of anything and is refused.

@@ -314,7 +314,8 @@ final class HolyCoordWakeConsumer: ObservableObject {
     private func handleWanted(_ scope: Scope, status: inout HolyCoordWakeSessionStatus) async {
         let (demand, member, board) = (scope.demand, scope.member, scope.context.board)
         let readiness = HolyCoordWakeReadinessPolicy.evaluate(member.evidence, recipient: demand.recipientHarness,
-                                                              deliveryHostNames: scope.context.hostNames, now: now())
+                                                              deliveryHostNames: scope.context.hostNames, now: now(),
+                                                              isExplicitContinue: demand.drop.forWorkAction == "continue")
         if case let .undeliverable(reason) = readiness {
             status.phase = .pending
             status.reason = reason
@@ -399,7 +400,8 @@ final class HolyCoordWakeConsumer: ObservableObject {
             return
         }
         let readiness = HolyCoordWakeReadinessPolicy.evaluate(member.evidence, recipient: demand.recipientHarness,
-                                                              deliveryHostNames: scope.context.hostNames, now: now())
+                                                              deliveryHostNames: scope.context.hostNames, now: now(),
+                                                              isExplicitContinue: demand.drop.forWorkAction == "continue")
         switch readiness {
         case let .waiting(reason):
             await recordWaiting(reason, board: board, dropID: demand.drop.id, requestID: requestID, status: &status)
@@ -427,11 +429,13 @@ final class HolyCoordWakeConsumer: ObservableObject {
 
     /// The delivery target is the recipient Coord pinned, nothing else.
     static func deliveryTarget(
-        _ recipient: HolyCoordWakeIncarnation, member: HolyCoordWakeSessionFacts, requestID: String, instruction: String, sendStore: String?
+        _ recipient: HolyCoordWakeIncarnation, member: HolyCoordWakeSessionFacts, requestID: String, instruction: String, sendStore: String?,
+        isExplicitContinue: Bool = false
     ) -> HolyCoordWakeDeliveryTarget {
         .init(sessionID: member.sessionID, launchSpec: member.launchSpec, pane: recipient.pane, runtime: member.evidence.runtime,
               expectedPID: recipient.pid, expectedPIDStart: recipient.pidStart, expectedSession: recipient.session,
-              instruction: instruction, requestID: requestID, sendStore: sendStore)
+              instruction: instruction, requestID: requestID, sendStore: sendStore,
+              allowFailedReload: isExplicitContinue || member.evidence.lifecycleReasonCode == "turn-failed-capacity")
     }
 
     private func dispatch(
@@ -526,7 +530,8 @@ final class HolyCoordWakeConsumer: ObservableObject {
         status.phase = .dispatching
         status.reason = nil
         let target = Self.deliveryTarget(pinned, member: member, requestID: requestID,
-                                         instruction: mark.instruction ?? scope.context.instruction, sendStore: entry.sendStore)
+                                         instruction: mark.instruction ?? scope.context.instruction, sendStore: entry.sendStore,
+                                         isExplicitContinue: demand.drop.forWorkAction == "continue")
         let result = await transport.deliver(target)
         await record(result, demand: demand, board: board, requestID: requestID, entry: &entry, status: &status)
     }

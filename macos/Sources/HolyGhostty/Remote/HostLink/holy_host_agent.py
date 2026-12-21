@@ -1033,6 +1033,7 @@ class JournalWorker:
         self.pending, self.active = {}, None
         self.retained = {}
         self.synced = {}
+        self.rollout_cache = {}
         self.last_success, self.errors, self.dropped = None, {}, 0
         self.staged, self.completed, self.failed, self.coalesced = 0, 0, 0, 0
         self.oldest = None
@@ -1116,7 +1117,7 @@ class JournalWorker:
                 unsaved_departed=self.dropped,
             )
 
-    def restore(self, row, option, saved):
+    def restore(self, row, option, saved, condition=None):
         # The journal key intentionally survives a tmux restart; the mutation
         # target must still be the incarnation observed by this helper.
         self.collector.children.require_mutation(row["socket_id"])
@@ -1125,7 +1126,7 @@ class JournalWorker:
         member = tuple(row[key] for key in IDENTITY_FIELDS[4:])
         if epoch != row["server_epoch"] or member not in members:
             raise JournalError("restore_identity_changed")
-        conditions = ["#{!:#{" + option + "}}"]
+        conditions = [condition or "#{!:#{" + option + "}}"]
         for key in ("pid", "start_time", "session_id", "session_created", "pane_id"):
             value = row[key]
             if not re.fullmatch(r"[$%]?[0-9]+", value):
@@ -1195,6 +1196,7 @@ class JournalWorker:
                     row["pane_index"],
                     path,
                     opts,
+                    journal_codex_rollout(row),
                     tuple(row.get("journal_invalid", ())),
                     tuple(row.get("journal_conflicts", ())),
                 )
@@ -1224,8 +1226,12 @@ class JournalWorker:
             try:
                 sig = self.snapshot_signature(rows)
                 if prior_sig is None or sig != prior_sig:
+                    journal_reconcile_codex(rows, lambda row, wire: self.restore(
+                        row, "@holy_agent_state_v1", wire, journal_failure_condition(row)),
+                        self.rollout_cache.setdefault(scope, {}))
                     journal_sync(rows, self.restore, self.timeout, canceled=self.cancel.is_set)
-                    sig = self.snapshot_signature(rows)
+                    # Retain the input signature: an append during this pass
+                    # must trigger another pass, not be marked already read.
             except Exception as caught:
                 sig = None
                 detail = str(caught)
@@ -1501,6 +1507,7 @@ class Operation:
         "expected_store",
         "working_directory",
         "bootstrap_command",
+        "allow_failed_reload",
     }
     # Everything agent-do, coord or manna would read as the caller's own harness
     # identity (agent-do `PROBE_STRIP`, coord `THREAD_CANDIDATES`, `detect_runtime`,
@@ -1762,7 +1769,7 @@ class Operation:
             # The mutation delivers; receipts and the store identity are the read operation's.
             if (
                 set(args) - allowed
-                or not Operation.NOTIFY_KEYS - {"expected_store", "working_directory", "bootstrap_command"} <= set(args)
+                or not Operation.NOTIFY_KEYS - {"expected_store", "working_directory", "bootstrap_command", "allow_failed_reload"} <= set(args)
                 or has_body
                 or args["mode"] != "deliver"
             ):

@@ -16,6 +16,7 @@ struct HolyCoordWakeDeliveryTarget: Equatable, Sendable {
     let requestID: String
     /// Identity of the host's send-record store read before dispatch.
     var sendStore: String?
+    var allowFailedReload: Bool = false
 }
 
 /// What the transport establishes about one request. Three facts stay apart
@@ -81,6 +82,7 @@ final class HolyCoordWakeHostTransport: HolyCoordWakeTransport, @unchecked Senda
             "expected_session": target.expectedSession, "instruction": target.instruction,
             "request_id": target.requestID, "mode": "deliver",
         ]
+        if target.allowFailedReload { fields["allow_failed_reload"] = "1" }
         if let sendStore = target.sendStore { fields["expected_store"] = sendStore }
         return fields
     }

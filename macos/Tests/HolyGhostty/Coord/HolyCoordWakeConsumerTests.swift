@@ -212,6 +212,35 @@ struct HolyCoordWakeConsumerTests {
 
     // MARK: - The delivery itself
 
+    @Test func failedReloadPermissionFlowsThroughWantedAndReservedDemands() async throws {
+        for state in ["wanted", "requested"] {
+            for (reason, action, allowed) in [("turn-failed-capacity", "notice", true),
+                                               ("turn-failed", "continue", true),
+                                               ("turn-failed", "notice", false)] {
+                let ledger = HolyCoordWakeLedgerFixture()
+                var listing = try Self.wantedListing(state: state, consumer: state == "requested" ? Self.mine : nil)
+                listing.demands[0].drop.forWorkAction = action
+                ledger.listings = [listing]
+                let original = Self.facts(lifecycle: .failed, reason: reason)
+                var evidence = original.evidence
+                evidence.runtime = .codex
+                evidence.lifecycleSource = "codex"
+                let facts = HolyCoordWakeSessionFacts(sessionID: original.sessionID, launchSpec: original.launchSpec,
+                    evidence: evidence, boardRoot: original.boardRoot)
+                let transport = HolyCoordWakeTransportFixture()
+                let consumer = Self.consumer(ledger: ledger, transport: transport, facts: facts)
+                await consumer.pollOnce()
+                #expect(transport.frames == (allowed ? 1 : 0))
+                if allowed {
+                    #expect(transport.delivered.first?.allowFailedReload == true)
+                    #expect(ledger.verbs.contains("dispatching"))
+                } else {
+                    #expect(!ledger.verbs.contains("dispatching"))
+                }
+            }
+        }
+    }
+
     @Test func idleWorkerIsWokenOnceAndOnlyTheWorkersOwnAckAdvancesAcknowledgment() async throws {
         let ledger = HolyCoordWakeLedgerFixture()
         ledger.listings = [try Self.wantedListing()]

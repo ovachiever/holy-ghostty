@@ -1137,6 +1137,34 @@ class NotifyReloadTests(unittest.TestCase):
             **extra,
         )
 
+    def test_failed_reload_requires_capacity_or_explicit_continue_and_empty_composer(self):
+        for runtime in self.RUNTIMES:
+            for reason, allow in [("turn-failed-capacity", None), ("turn-failed", "1")]:
+                for draft in ["", "my unsent draft"]:
+                    with self.subTest(runtime=runtime, reason=reason, draft=draft):
+                        self.screen(runtime, draft=draft)
+                        pane = json.loads(Path(self.worker.folder, "panes.json").read_text())[self.worker.pane]
+                        self.worker.row(source=runtime, lifecycle="failed", reason=reason,
+                                        cursor_x=pane["cursor_x"], cursor_y=pane["cursor_y"])
+                        if runtime == "codex":
+                            path = Path(self.worker.folder, "screen.txt")
+                            path.write_text(path.read_text().replace("Done.", "Selected model is at capacity")
+                                            .replace("› \n", "› Ask Codex to do anything\n"))
+                        request = self.request(runtime, **({"allow_failed_reload": allow} if allow else {}))
+                        result = self.worker.execute(request)
+                        if draft:
+                            self.assertEqual(result["reason"], "unsent_draft_or_not_idle")
+                        else:
+                            self.assertEqual(result["status"], "submitted", result)
+
+    def test_failed_reload_flag_is_typed_and_does_not_admit_working(self):
+        for value in ["", "true", "2", 1, True]:
+            with self.assertRaises(agent.NotifyError):
+                agent.notify_request(self.request("codex", allow_failed_reload=value))
+        self.screen("codex")
+        self.worker.row(source="codex", lifecycle="working")
+        self.assertEqual(self.worker.execute(self.request("codex", allow_failed_reload="1"))["reason"], "lifecycle_working")
+
     def test_reload_and_exclusive_replay_and_receipt_for_every_runtime(self):
         worker = self.worker
         for runtime in self.RUNTIMES:
@@ -1574,7 +1602,10 @@ class NotifyReloadTests(unittest.TestCase):
         worker = self.worker
         for runtime in self.RUNTIMES:
             self.screen(runtime)
-            request = self.request(runtime)
+            pane = json.loads(Path(worker.folder, "panes.json").read_text())[worker.pane]
+            worker.row(source=runtime, lifecycle="failed", reason="turn-failed",
+                       cursor_x=pane["cursor_x"], cursor_y=pane["cursor_y"])
+            request = self.request(runtime, allow_failed_reload="1")
             operation = agent.Operation.__new__(agent.Operation)
             operation.request = {
                 "op": "session.notify",

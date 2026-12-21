@@ -74,7 +74,8 @@ enum HolyCoordWakeReadinessPolicy {
         _ evidence: HolyCoordWakeSessionEvidence,
         recipient: HolyCoordWakeHarness?,
         deliveryHostNames: [String],
-        now: Date
+        now: Date,
+        isExplicitContinue: Bool = false
     ) -> HolyCoordWakeReadiness {
         if let host = recipient?.host?.nilIfBlankWake, !deliveryHostNames.isEmpty,
            !deliveryHostNames.contains(where: { $0.caseInsensitiveCompare(host) == .orderedSame }) {
@@ -141,7 +142,8 @@ enum HolyCoordWakeReadinessPolicy {
             return .waiting(reason: "waiting on you\(detail); a wake is not an answer to its question")
         case .finished, .failed, .idle:
             let reload = reloadRuntimes.contains(evidence.runtime)
-            if reload && lifecycle == .failed {
+            if reload && lifecycle == .failed
+                && evidence.lifecycleReasonCode != "turn-failed-capacity" && !isExplicitContinue {
                 return .waiting(reason: "session failed; conversation reload waits for you rather than respawning over an error")
             }
             let interval = reload ? reloadIdleInterval : runtimeIdleInterval
