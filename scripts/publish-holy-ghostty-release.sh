@@ -133,14 +133,28 @@ if [[ "$DRY_RUN" == 1 ]]; then
 fi
 
 # 4. Create or verify git tag v<version> and push to ovachiever/holy-ghostty.
+#    Inherited pre-fork upstream Ghostty tags (commits lacking macos/Sources/HolyGhostty
+#    with no published GitHub Release on ovachiever/holy-ghostty) are reclaimed onto
+#    manifest git_commit; existing Holy Ghostty tags are immutable.
+RECLAIM_TAG=0
 if "$GIT" -C "$REPO_DIR" rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
   EXISTING_TAG_COMMIT=$("$GIT" -C "$REPO_DIR" rev-list -n 1 "$TAG")
-  [[ "$EXISTING_TAG_COMMIT" == "$GIT_COMMIT" ]] \
-    || fail "existing tag $TAG points to $EXISTING_TAG_COMMIT instead of manifest commit $GIT_COMMIT"
+  if [[ "$EXISTING_TAG_COMMIT" != "$GIT_COMMIT" ]]; then
+    if "$GIT" -C "$REPO_DIR" cat-file -e "${EXISTING_TAG_COMMIT}:macos/Sources/HolyGhostty" 2>/dev/null \
+       || "$GH" release view "$TAG" --repo "$EXPECTED_REPO" >/dev/null 2>&1; then
+      fail "existing Holy Ghostty tag $TAG points to $EXISTING_TAG_COMMIT instead of manifest commit $GIT_COMMIT"
+    fi
+    RECLAIM_TAG=1
+    "$GIT" -C "$REPO_DIR" tag -f -a "$TAG" "$GIT_COMMIT" -m "Holy Ghostty $VERSION"
+  fi
 else
   "$GIT" -C "$REPO_DIR" tag -a "$TAG" "$GIT_COMMIT" -m "Holy Ghostty $VERSION"
 fi
-"$GIT" -C "$REPO_DIR" push "$REMOTE_NAME" "refs/tags/$TAG"
+if [[ "$RECLAIM_TAG" == 1 ]]; then
+  "$GIT" -C "$REPO_DIR" push --force "$REMOTE_NAME" "refs/tags/$TAG"
+else
+  "$GIT" -C "$REPO_DIR" push "$REMOTE_NAME" "refs/tags/$TAG"
+fi
 
 # 5. Create or update the GitHub Release and upload DMG + .sha256.
 NOTES_TMP=""
@@ -151,14 +165,22 @@ trap cleanup EXIT
 
 if [[ -z "$NOTES_FILE" ]]; then
   NOTES_TMP=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/holy-release-notes.XXXXXX")
-  PREV_TAG=$("$GIT" -C "$REPO_DIR" tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname \
-    | /usr/bin/grep -vxF "$TAG" | /usr/bin/head -n 1 || true)
+  PREV_COMMIT=""
+  while IFS= read -r candidate_tag; do
+    [[ -n "$candidate_tag" && "$candidate_tag" != "$TAG" ]] || continue
+    cand_sha=$("$GIT" -C "$REPO_DIR" rev-list -n 1 "$candidate_tag" 2>/dev/null || true)
+    if [[ -n "$cand_sha" ]] && "$GIT" -C "$REPO_DIR" cat-file -e "${cand_sha}:macos/Sources/HolyGhostty" 2>/dev/null \
+       && "$GIT" -C "$REPO_DIR" merge-base --is-ancestor "$cand_sha" "$GIT_COMMIT" 2>/dev/null; then
+      PREV_COMMIT="$cand_sha"
+      break
+    fi
+  done < <("$GIT" -C "$REPO_DIR" tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname)
   {
     printf '## Holy Ghostty %s\n\n' "$VERSION"
     printf 'Requires **[agent-do %s+](https://github.com/ovachiever/agent-do)**.\n\n' "$MIN_AGENT_DO"
     printf '### Changes\n\n'
-    if [[ -n "$PREV_TAG" ]]; then
-      "$GIT" -C "$REPO_DIR" log --no-merges --format='- %s (`%h`)' "${PREV_TAG}..${GIT_COMMIT}"
+    if [[ -n "$PREV_COMMIT" ]]; then
+      "$GIT" -C "$REPO_DIR" log --no-merges --format='- %s (`%h`)' "${PREV_COMMIT}..${GIT_COMMIT}"
     else
       "$GIT" -C "$REPO_DIR" log -n 10 --no-merges --format='- %s (`%h`)' "$GIT_COMMIT"
     fi

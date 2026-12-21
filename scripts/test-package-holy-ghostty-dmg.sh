@@ -387,12 +387,22 @@ subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'config', 'user.email', '
 subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'config', 'user.name', 'Test'], check=True)
 (clone_repo / 'README.md').write_text('holy\n')
 subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'add', 'README.md'], check=True)
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'commit', '-m', 'upstream pre-fork commit'],
+               check=True, stdout=subprocess.DEVNULL)
+prefork_sha = subprocess.check_output(['/usr/bin/git', '-C', str(clone_repo), 'rev-parse', 'HEAD'], text=True).strip()
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'tag', '-a', 'v1.2.3', prefork_sha, '-m', 'upstream ghostty 1.2.3'], check=True)
+
+(clone_repo / 'macos' / 'Sources' / 'HolyGhostty').mkdir(parents=True)
+(clone_repo / 'macos' / 'Sources' / 'HolyGhostty' / 'Marker.swift').write_text('// holy\n')
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'add', 'macos/Sources/HolyGhostty/Marker.swift'], check=True)
 subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'commit', '-m', 'feat: initial release'],
                check=True, stdout=subprocess.DEVNULL)
 head_sha = subprocess.check_output(['/usr/bin/git', '-C', str(clone_repo), 'rev-parse', 'HEAD'], text=True).strip()
 subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'remote', 'add', 'upstream', str(bare_remote)], check=True)
 subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'remote', 'add', 'origin', str(wrong_remote)], check=True)
 subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'push', '-u', 'upstream', 'main'],
+               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'push', 'upstream', 'refs/tags/v1.2.3'],
                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 pub_log = pub_ws / 'calls.log'
@@ -466,6 +476,19 @@ assert 'curl -fsSLI https://github.com/ovachiever/holy-ghostty/releases/download
 assert f'cask --version 1.2.3 --sha256 {dmg_sha} --push' in calls, calls
 remote_tags = subprocess.check_output(['/usr/bin/git', '-C', str(bare_remote), 'tag', '--list'], text=True)
 assert 'v1.2.3' in remote_tags.splitlines(), remote_tags
+reclaimed_sha = subprocess.check_output(['/usr/bin/git', '-C', str(bare_remote), 'rev-list', '-n', '1', 'v1.2.3'], text=True).strip()
+assert reclaimed_sha == head_sha, (reclaimed_sha, head_sha)
+
+# 4. Immutable Holy Ghostty tag cannot be moved to a different commit
+(clone_repo / 'README.md').write_text('holy next\n')
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'commit', '-am', 'feat: second commit'],
+               check=True, stdout=subprocess.DEVNULL)
+second_sha = subprocess.check_output(['/usr/bin/git', '-C', str(clone_repo), 'rev-parse', 'HEAD'], text=True).strip()
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'push', 'upstream', 'main'],
+               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+write_manifest(git_commit=second_sha)
+res = subprocess.run(['/bin/bash', str(publisher)], env=pub_env, capture_output=True, text=True)
+assert res.returncode != 0 and 'existing Holy Ghostty tag v1.2.3 points to' in res.stderr, res.stderr
 passed += 1
 print('PASS publish-release-manifest-and-homebrew-contract', flush=True)
 
