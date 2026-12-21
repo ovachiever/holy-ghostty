@@ -55,24 +55,35 @@ struct HolyRosterLeadLayoutTests {
         let noteWorker = make.session("Board worker", runtime: .claude, note: "mn-6db5a4")
         let objectiveWorker = make.session("Claim lane", runtime: .codex, objective: "Claim and build mn-48df72")
         let federatedWorker = make.session("Federated", runtime: .antigravity, note: "agent-do:mn-77b683")
+        let agySolo = make.session("Atlas", runtime: .antigravity)
         let pr = make.session("PR", runtime: .claude, note: "415")
         let rework = make.session("Rework", runtime: .claude, note: "big rework")
         let pattern = make.session("Pattern", runtime: .codex, note: "pattern lane")
         let bare = make.session("Shell", runtime: .shell)
-        let all = [bare, pattern, rework, pr, federatedWorker, objectiveWorker, noteWorker, ticketedLead, explicitLead]
+        let all = [bare, pattern, rework, pr, agySolo, federatedWorker, objectiveWorker, noteWorker, ticketedLead, explicitLead]
         fixture.apply(all, selected: bare.id)
 
         let sections = HolyRosterSections(store: fixture.store, layout: .lead).sections
-        #expect(sections.map(\.id) == ["lead.leads", "lead.workers", "lead.standalone"])
-        #expect(sections.map(\.title) == ["Leads", "Unassigned Workers", "Standalone"])
+        #expect(sections.map(\.id) == [
+            "lead.leads",
+            "lead.workers",
+            "lead.standalone.antigravity",
+            "lead.standalone.claude",
+            "lead.standalone.codex",
+            "lead.standalone.shell",
+        ])
+        #expect(sections.map(\.title) == ["Leads", "Unassigned Workers", "Antigravity", "Claude", "Codex", "Shell"])
         #expect(sections[0].accent == HolyGhosttyTheme.leadAccent)
         #expect(sections[1].accent == HolyGhosttyTheme.noteAccent)
-        #expect(sections[2].accent == nil)
+        #expect(sections.dropFirst(2).allSatisfy { $0.accent == nil })
         #expect(sections.allSatisfy { !$0.dimmed })
 
         #expect(Set(sections[0].sessions.map(\.id)) == [explicitLead.id, ticketedLead.id], "Lead wins over a ticket in its note")
         #expect(Set(sections[1].sessions.map(\.id)) == [noteWorker.id, objectiveWorker.id, federatedWorker.id])
-        #expect(Set(sections[2].sessions.map(\.id)) == [pr.id, rework.id, pattern.id, bare.id])
+        #expect(sections[2].sessions.map(\.id) == [agySolo.id])
+        #expect(Set(sections[3].sessions.map(\.id)) == [pr.id, rework.id])
+        #expect(sections[4].sessions.map(\.id) == [pattern.id])
+        #expect(sections[5].sessions.map(\.id) == [bare.id], "Shell always lands in its own bottom section")
 
         // Every tier keeps the canonical roster order within itself.
         let ordered = HolySessionRosterOrdering.orderedSessions(fixture.store.sessions).map(\.id)
@@ -81,14 +92,16 @@ struct HolyRosterLeadLayoutTests {
             #expect(ids == ordered.filter(ids.contains))
         }
 
-        // Multi-runtime tiers carry runtime subheaders; agentGroups is what renders them.
+        // Multi-runtime tiers carry runtime subheaders; per-harness standalone sections never double-header.
         #expect(HolyRosterSections.agentGroups(in: sections[0].sessions).map(\.runtime) == [.claude, .codex])
         #expect(HolyRosterSections.agentGroups(in: sections[1].sessions).map(\.runtime) == [.antigravity, .claude, .codex])
-        #expect(HolyRosterSections.agentGroups(in: sections[2].sessions).map(\.runtime) == [.claude, .codex, .shell])
+        #expect(sections.dropFirst(2).allSatisfy { HolyRosterSections.agentGroups(in: $0.sessions).count == 1 })
 
-        // Empty tiers vanish.
+        // Empty tiers and unused harnesses vanish, while a single standalone harness keeps its header.
         fixture.apply([pr, rework], selected: pr.id)
-        #expect(HolyRosterSections(store: fixture.store, layout: .lead).sections.map(\.id) == ["lead.standalone"])
+        let claudeOnly = HolyRosterSections(store: fixture.store, layout: .lead).sections
+        #expect(claudeOnly.map(\.id) == ["lead.standalone.claude"])
+        #expect(claudeOnly.map(\.title) == ["Claude"])
         fixture.apply([noteWorker, explicitLead], selected: noteWorker.id)
         #expect(HolyRosterSections(store: fixture.store, layout: .lead).sections.map(\.id) == ["lead.leads", "lead.workers"])
         let singleRuntime = HolyRosterSections(store: fixture.store, layout: .lead).sections
@@ -116,7 +129,7 @@ struct HolyRosterLeadLayoutTests {
         fixture.store.setLead(solo, true)
         #expect(tier(of: solo) == "lead.leads")
         fixture.store.setLead(solo, false)
-        #expect(tier(of: solo) == "lead.standalone")
+        #expect(tier(of: solo) == "lead.standalone.claude")
     }
 
     @Test func closingTheSelectedRowWalksLeadsThenWorkersThenStandalone() throws {
@@ -233,7 +246,7 @@ struct HolyRosterLeadLayoutTests {
         #expect(await holyHostsWait(until: { fixture.store.rosterGroupingRevision > beforeNote }))
         let sections = HolyRosterSections(store: fixture.store, layout: .lead).sections
         #expect(sections[0].drawers.isEmpty)
-        #expect(sections.last?.id == "lead.standalone")
+        #expect(sections.last?.id == "lead.standalone.claude")
         #expect(sections.last?.sessions.map(\.id) == [worker.id])
     }
 
@@ -543,6 +556,7 @@ struct HolyRosterLeadLayoutTests {
         let make = try SessionMaker(fixture: fixture)
         let session = make.session("Original", runtime: .shell)
         fixture.apply([session], selected: nil)
+        #expect(HolyRosterSections(store: fixture.store, layout: .lead).sections.map(\.id) == ["lead.standalone.shell"])
         var revision = fixture.store.rosterGroupingRevision
         session.setFocused(true)
         #expect(await holyHostsWait(until: { fixture.store.rosterGroupingRevision > revision }))
@@ -553,6 +567,7 @@ struct HolyRosterLeadLayoutTests {
         #expect(session.applyDiscoveredLaunchMetadata(from: discovered, refreshGitSnapshot: false))
         #expect(await holyHostsWait(until: { fixture.store.rosterGroupingRevision > revision }))
         #expect(HolyRosterSections(store: fixture.store, layout: .classic).sections[0].id == "runtime.codex")
+        #expect(HolyRosterSections(store: fixture.store, layout: .lead).sections.map(\.id) == ["lead.standalone.codex"])
         revision = fixture.store.rosterGroupingRevision
         session.rename(to: "Renamed")
         #expect(await holyHostsWait(until: { fixture.store.rosterGroupingRevision > revision }))

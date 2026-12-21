@@ -124,7 +124,7 @@ struct HolySessionRosterView: View {
                                     accent: section.accent
                                 )
 
-                                if layout == .lead {
+                                if section.id == "lead.leads" {
                                     ForEach(section.sessions) { session in
                                         HStack(spacing: 2) {
                                             rosterRow(for: session, dimmed: section.dimmed, parentage: parentage)
@@ -657,12 +657,20 @@ struct HolyRosterSections {
             leadRows.append(contentsOf: visible)
             childIDs.formUnion(visible.map(\.id))
         }
-        let tiers = [
+        var tiers: [HolyRosterSection] = [
             HolyRosterSection(id: "lead.leads", title: "Leads", sessions: leadRows, accent: HolyGhosttyTheme.leadAccent,
                               drawers: drawers, childIDs: childIDs),
             HolyRosterSection(id: "lead.workers", title: "Unassigned Workers", sessions: parentage.unassignedWorkers, accent: HolyGhosttyTheme.noteAccent),
-            HolyRosterSection(id: "lead.standalone", title: "Standalone", sessions: standalone),
         ]
+        for runtime in HolySessionRuntime.rosterOrder {
+            let matching = standalone.filter { $0.displayRuntime == runtime }
+            guard !matching.isEmpty else { continue }
+            tiers.append(HolyRosterSection(
+                id: "lead.standalone.\(runtime.rawValue)",
+                title: runtime.displayName,
+                sessions: matching
+            ))
+        }
         return tiers.filter { !$0.sessions.isEmpty }
     }
 

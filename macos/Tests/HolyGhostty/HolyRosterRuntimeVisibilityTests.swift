@@ -10,9 +10,9 @@ struct HolyRosterRuntimeVisibilityTests {
         #expect(order == [.antigravity, .claude, .codex, .droid, .cursor, .amp, .shoggoth, .opencode, .shell])
         #expect(order.count == HolySessionRuntime.allCases.count)
         #expect(Set(order) == Set(HolySessionRuntime.allCases))
-        let agentNames = order.filter { $0 != .shell }.map(\.displayName)
-        #expect(agentNames == agentNames.sorted())
-        #expect(HolySessionRuntime.optionalRosterOrder == [.antigravity, .claude, .codex, .shoggoth, .opencode, .shell, nil])
+        #expect(order.last == .shell)
+        #expect(order.dropLast().allSatisfy { HolyRuntimeRegistry.spec(for: $0).isAgent })
+        #expect(HolySessionRuntime.optionalRosterOrder == [.antigravity, .claude, .codex, .droid, .cursor, .amp, .shoggoth, .opencode, .shell, nil])
     }
 
     @Test func antigravitySessionsAppearInClassicTriageAndFocusRosterLayouts() throws {
@@ -54,11 +54,11 @@ struct HolyRosterRuntimeVisibilityTests {
         let classicAgy = try #require(classic.first(where: { $0.id == "runtime.antigravity" }))
         #expect(classicAgy.sessions.map(\.id) == [agyOne.id, agyPinned.id])
 
-        // Triage layout agentGroups retains Antigravity rows inside multi-runtime lanes.
+        // Triage layout agentGroups retains canonical rosterOrder inside multi-runtime lanes.
         let triage = HolyRosterSections(store: fixture.store, layout: .triage).sections
         for section in triage {
-            let names = HolyRosterSections.agentGroups(in: section.sessions).map { $0.runtime.displayName }
-            #expect(names == names.sorted())
+            let runtimes = HolyRosterSections.agentGroups(in: section.sessions).map(\.runtime)
+            #expect(runtimes == HolySessionRuntime.rosterOrder.filter(runtimes.contains))
         }
         let triageRenderedIDs = triage.flatMap { section in
             HolyRosterSections.agentGroups(in: section.sessions).flatMap { $0.sessions.map(\.id) }
@@ -75,6 +75,18 @@ struct HolyRosterRuntimeVisibilityTests {
         let dimmedAgy = try #require(focus.first(where: { $0.id == "focus.antigravity" }))
         #expect(dimmedAgy.dimmed)
         #expect(dimmedAgy.sessions.map(\.id) == [agyOne.id])
+
+        // Lead layout groups standalone sessions by canonical harness order with Shell last.
+        let lead = HolyRosterSections(store: fixture.store, layout: .lead).sections
+        #expect(lead.map(\.id) == [
+            "lead.standalone.antigravity",
+            "lead.standalone.claude",
+            "lead.standalone.codex",
+            "lead.standalone.opencode",
+            "lead.standalone.shell",
+        ])
+        #expect(lead.map(\.title) == ["Antigravity", "Claude", "Codex", "OpenCode", "Shell"])
+        #expect(lead.allSatisfy { !$0.dimmed })
     }
 
     @Test func hostsSessionListPresentationAndTallyIncludeAntigravity() {
