@@ -535,9 +535,17 @@ extension HolyWorkspaceStore {
                     )
                 }
                 let isRealLaunch = self.freshLead.openSession == nil
+                // Capture current partnerships before the new Lead enters the
+                // roster and changes repository fallback ownership.
+                let partneredWorkers = outgoingIsLead
+                    ? HolyLeadParentage(self.sessions).workersByLead[outgoingID] ?? [] : []
                 let opened = self.freshLead.openSession.map { $0(spec) } ?? self.createSession(with: spec, origin: .directLaunch)
                 guard let fresh = opened else {
                     throw HolyFreshLeadError.launchFailed
+                }
+                let newToken = HolyLeadParentage.token(for: fresh)
+                for worker in partneredWorkers {
+                    self.setParentLead(newToken, for: worker.id)
                 }
                 if outgoingIsFocused {
                     self.setFocus(fresh, true)
