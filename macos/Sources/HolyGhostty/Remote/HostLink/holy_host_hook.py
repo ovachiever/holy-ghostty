@@ -453,12 +453,12 @@ def hook_binding(source, conversation, environment, facts, rows, pid, reason="",
         fields = previous.split("|")
         if len(fields) != 8 or fields[0] != "v1" or not all(hook_identifier(v) for v in fields[1:]):
             raise HookRefused("producer binding is malformed")
-        # Only authoritative root events can rebind the exact live process.
-        # Tool callbacks and nested runtimes never rename the root owner.
+        # Only session-initiating root events can rebind the exact live process.
+        # Completion callbacks may come from unmarked internal subthreads.
         old = rows.get(int(fields[5])) if fields[5].isdigit() else None
         if old is not None and hook_start_token(old) == fields[6]:
-            root_event = reason in ("session-start", "user-prompt", "stop", "turn-complete", "turn-finished") and (
-                metadata is None or metadata.get("hook_event_name") in ("SessionStart", "UserPromptSubmit", "Stop"))
+            root_event = reason in ("session-start", "user-prompt") and (
+                metadata is None or metadata.get("hook_event_name") in ("SessionStart", "UserPromptSubmit"))
             if source == "shoggoth" and reason == "turn-complete" and metadata is None:
                 ended = hook_decode_metadata(facts.get(HOOK_METADATA, ""))
                 root_event = ended.get("owner") == previous and ended.get("ended") is True
