@@ -367,6 +367,108 @@ finally:
 passed += 1
 print('PASS real-hfs-dmg-visual-layout-and-bookmark', flush=True)
 
+# Contract tests for scripts/publish-holy-ghostty-release.sh
+pub_ws = workspace / 'publish-test'
+pub_ws.mkdir()
+publisher = root / 'scripts/publish-holy-ghostty-release.sh'
+bare_remote = pub_ws / 'ovachiever' / 'holy-ghostty.git'
+bare_remote.parent.mkdir(parents=True)
+subprocess.run(['/usr/bin/git', 'init', '--bare', '--initial-branch=main', str(bare_remote)],
+               check=True, stdout=subprocess.DEVNULL)
+wrong_remote = pub_ws / 'ghostty-org' / 'ghostty.git'
+wrong_remote.parent.mkdir(parents=True)
+subprocess.run(['/usr/bin/git', 'init', '--bare', '--initial-branch=main', str(wrong_remote)],
+               check=True, stdout=subprocess.DEVNULL)
+
+clone_repo = pub_ws / 'repo'
+subprocess.run(['/usr/bin/git', 'init', '--initial-branch=main', str(clone_repo)],
+               check=True, stdout=subprocess.DEVNULL)
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'config', 'user.email', 'test@example.com'], check=True)
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'config', 'user.name', 'Test'], check=True)
+(clone_repo / 'README.md').write_text('holy\n')
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'add', 'README.md'], check=True)
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'commit', '-m', 'feat: initial release'],
+               check=True, stdout=subprocess.DEVNULL)
+head_sha = subprocess.check_output(['/usr/bin/git', '-C', str(clone_repo), 'rev-parse', 'HEAD'], text=True).strip()
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'remote', 'add', 'upstream', str(bare_remote)], check=True)
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'remote', 'add', 'origin', str(wrong_remote)], check=True)
+subprocess.run(['/usr/bin/git', '-C', str(clone_repo), 'push', '-u', 'upstream', 'main'],
+               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+pub_log = pub_ws / 'calls.log'
+def make_mock(name, body):
+    p = pub_ws / name
+    p.write_text('#!/bin/bash\nset -euo pipefail\n' + body + '\n')
+    p.chmod(0o755)
+    return p
+
+mock_stapler = make_mock('mock-stapler', f'echo "stapler $*" >> "{pub_log}"')
+mock_spctl = make_mock('mock-spctl', f'echo "spctl $*" >> "{pub_log}"')
+mock_curl = make_mock('mock-curl', f'echo "curl $*" >> "{pub_log}"')
+mock_cask = make_mock('mock-cask', f'echo "cask $*" >> "{pub_log}"')
+mock_gh = make_mock('mock-gh', f'''
+echo "gh $*" >> "{pub_log}"
+if [[ "${{1:-}}" == "release" && "${{2:-}}" == "view" ]]; then
+  exit 1
+fi
+exit 0
+''')
+
+dist_dir = clone_repo / '.dev' / 'dist'
+dist_dir.mkdir(parents=True)
+dmg_file = dist_dir / 'Holy-Ghostty-1.2.3.dmg'
+dmg_file.write_bytes(b'notarized-dmg-payload')
+import hashlib, json
+dmg_sha = hashlib.sha256(b'notarized-dmg-payload').hexdigest()
+(dist_dir / 'Holy-Ghostty-1.2.3.dmg.sha256').write_text(f'{dmg_sha}  Holy-Ghostty-1.2.3.dmg\n')
+
+def write_manifest(**overrides):
+    m = {
+        'version': '1.2.3',
+        'artifact': 'Holy-Ghostty-1.2.3.dmg',
+        'sha256': dmg_sha,
+        'git_commit': head_sha,
+        'minimum_agent_do_ref': 'v2',
+        'release_ready': True,
+        'local_unsigned': False,
+        'testing': False,
+    }
+    m.update(overrides)
+    (dist_dir / 'RELEASE-MANIFEST.json').write_text(json.dumps(m))
+
+pub_env = {
+    **clean_env,
+    'HOLY_PUBLISH_REPO_DIR': str(clone_repo),
+    'HOLY_PUBLISH_STAPLER': str(mock_stapler),
+    'HOLY_PUBLISH_SPCTL': str(mock_spctl),
+    'HOLY_PUBLISH_CURL': str(mock_curl),
+    'HOLY_PUBLISH_CASK_UPDATER': str(mock_cask),
+    'HOLY_PUBLISH_GH': str(mock_gh),
+}
+
+# 1. Refuses local_unsigned / non-release_ready manifests
+write_manifest(release_ready=False, local_unsigned=True)
+res = subprocess.run(['/bin/bash', str(publisher)], env=pub_env, capture_output=True, text=True)
+assert res.returncode != 0 and 'manifest validation failed' in res.stderr, res.stderr
+
+# 2. Refuses wrong git remote (e.g. origin -> ghostty-org/ghostty)
+write_manifest()
+res = subprocess.run(['/bin/bash', str(publisher)], env={**pub_env, 'HOLY_RELEASE_REMOTE': 'origin'},
+                     capture_output=True, text=True)
+assert res.returncode != 0 and 'is not ovachiever/holy-ghostty' in res.stderr, res.stderr
+
+# 3. Happy-path atomic publish tags, creates release, probes URL, and pushes Homebrew cask
+res = subprocess.run(['/bin/bash', str(publisher)], env=pub_env, capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+calls = pub_log.read_text()
+assert 'gh release create v1.2.3' in calls, calls
+assert 'curl -fsSLI https://github.com/ovachiever/holy-ghostty/releases/download/v1.2.3/Holy-Ghostty-1.2.3.dmg' in calls, calls
+assert f'cask --version 1.2.3 --sha256 {dmg_sha} --push' in calls, calls
+remote_tags = subprocess.check_output(['/usr/bin/git', '-C', str(bare_remote), 'tag', '--list'], text=True)
+assert 'v1.2.3' in remote_tags.splitlines(), remote_tags
+passed += 1
+print('PASS publish-release-manifest-and-homebrew-contract', flush=True)
+
 print(f'{passed} packaging contract tests passed; mocks executed, no Apple submissions or desktop launches.')
 print(f'Evidence: {workspace}')
 PY
