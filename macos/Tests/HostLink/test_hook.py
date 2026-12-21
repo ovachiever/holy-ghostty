@@ -307,8 +307,7 @@ class HookOwnershipTests(unittest.TestCase):
             self.rows[300]["name"] = source
             self.facts[hook.HOOK_OWNER] = ""
             previous = self.facts[hook.HOOK_OWNER] = self.bind(source)
-            for reason, event in (("session-start", "SessionStart"), ("user-prompt", "UserPromptSubmit"),
-                                  ("turn-finished", "Stop"), ("turn-complete", "Stop")):
+            for reason, event in (("session-start", "SessionStart"), ("user-prompt", "UserPromptSubmit")):
                 for wire in ("", hook.hook_metadata_wire(previous, source, 200,
                         {"conversation": "root-conversation", "hook_event_name": "UserPromptSubmit"})):
                     self.facts[hook.HOOK_METADATA] = wire
@@ -327,10 +326,60 @@ class HookOwnershipTests(unittest.TestCase):
                     self.admit(source, "child", "user-prompt", {"hook_event_name": "UserPromptSubmit", field: "child"})
                 self.assertEqual(self.transactions, [])
 
+    def test_foreign_completion_cannot_replace_live_root_or_block_its_tool_progress(self):
+        for source in ("claude", "codex"):
+            self.facts["@holy_runtime"] = self.rows[300]["name"] = source
+            self.facts[hook.HOOK_OWNER] = ""
+            owner = self.facts[hook.HOOK_OWNER] = self.bind(source)
+            self.facts["@holy_harness_identity_v1"] = f"v1|{source}|idle|100|100-identity|root-conversation|identity"
+            for wire in ("", hook.hook_metadata_wire(owner, source, 200,
+                    {"conversation": "root-conversation", "hook_event_name": "UserPromptSubmit"})):
+                self.facts[hook.HOOK_METADATA] = wire
+                for reason in ("stop", "turn-complete", "turn-finished"):
+                    for metadata in (None, {"conversation": "subthread", "hook_event_name": "Stop"}):
+                        with self.subTest(source=source, reason=reason, metadata=metadata, wire=bool(wire)):
+                            before = self.facts.copy()
+                            with self.assertRaisesRegex(hook.HookRefused, "different conversation already owns"):
+                                self.admit(source, "subthread", reason, metadata)
+                            self.assertEqual(self.transactions, [])
+                            self.assertEqual(self.facts, before)
+                            condition, rebound, _, _ = self.admit(source, reason="tool-complete",
+                                metadata={"conversation": "root-conversation", "hook_event_name": "PostToolUse"})
+                            self.assertFalse(rebound)
+                            self.assertIn(hook.hook_equal(hook.HOOK_OWNER, owner), condition)
+                            options = self.published_options()
+                            self.assertNotIn(hook.HOOK_OWNER, options)
+                            self.assertNotIn("@holy_harness_identity_v1", options)
+                            published = hook.hook_decode_metadata(options[hook.HOOK_METADATA])
+                            self.assertEqual(published["owner"], owner)
+                            self.assertEqual(published["conversation"], "root-conversation")
+
+    def test_same_root_completion_preserves_live_ownership(self):
+        for source in ("claude", "codex"):
+            self.facts["@holy_runtime"] = self.rows[300]["name"] = source
+            self.facts[hook.HOOK_OWNER] = ""
+            owner = self.facts[hook.HOOK_OWNER] = self.bind(source)
+            for reason in ("stop", "turn-complete", "turn-finished"):
+                for metadata in (None, {"conversation": "root-conversation", "hook_event_name": "Stop"}):
+                    with self.subTest(source=source, reason=reason, metadata=metadata):
+                        condition, rebound, _, _ = self.admit(source, reason=reason, metadata=metadata)
+                        self.assertFalse(rebound)
+                        self.assertIn(hook.hook_equal(hook.HOOK_OWNER, owner), condition)
+                        self.assertNotIn(hook.HOOK_OWNER, self.published_options())
+                        self.assertNotIn("@holy_harness_identity_v1", self.published_options())
+
     def test_mid_session_enablement_can_bind_root_completion_over_legacy_identity(self):
-        self.facts["@holy_harness_identity_v1"] = "v1|claude|idle|100|100-identity|old|identity"
-        self.assertTrue(self.admit(conversation="next", reason="turn-finished",
-            metadata={"conversation": "next", "hook_event_name": "Stop"})[1])
+        for source in ("claude", "codex"):
+            self.facts["@holy_runtime"] = self.rows[300]["name"] = source
+            for legacy in ("", f"v1|{source}|idle|100|100-identity|old|identity"):
+                self.facts["@holy_harness_identity_v1"] = legacy
+                for reason in ("stop", "turn-complete", "turn-finished"):
+                    for metadata in (None, {"conversation": "next", "hook_event_name": "Stop"}):
+                        with self.subTest(source=source, legacy=bool(legacy), reason=reason, metadata=metadata):
+                            self.assertTrue(self.admit(source, "next", reason, metadata)[1])
+                            options = self.published_options()
+                            self.assertTrue(options[hook.HOOK_OWNER].endswith("|next"))
+                            self.assertEqual(options["@holy_harness_identity_v1"].split("|")[5], "next")
 
     def test_ended_handover_rejects_nonroot_and_nonstart_callbacks(self):
         self.end_root()

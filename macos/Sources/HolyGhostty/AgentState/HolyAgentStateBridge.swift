@@ -48,7 +48,8 @@ enum HolyAgentStateBridge {
     /// Generation 19 skips dead OpenCode routing sockets, admits proven shell wrappers, and renews tool progress.
     /// Generation 20 makes admission observational and preserves arbitrary Codex notifiers.
     /// Generation 21 adds observational Droid, Cursor CLI and Amp adapters.
-    static let generationVersion = 21
+    /// Generation 22 preserves live root ownership across unrelated completion callbacks.
+    static let generationVersion = 22
     /// Release-scoped capability input for readiness diagnostics.
     /// These describe evidence paths, not installation/trust or field health.
     static var nativeCapabilities: [[String: Any]] { [
