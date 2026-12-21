@@ -426,11 +426,11 @@ struct HolyWorkspaceRootView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if terminalIntro.isPresented(for: store) {
-            HolyTerminalIntroView(
-                presenter: terminalIntro,
+            HolyWorkspaceIntroHost(
                 owner: store,
                 archiveStore: archiveModeStore
             )
+            .equatable()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .transition(.opacity)
         } else {

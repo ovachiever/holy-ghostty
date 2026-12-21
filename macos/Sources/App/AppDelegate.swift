@@ -539,6 +539,9 @@ class AppDelegate: NSObject,
             applicationHasBecomeActive = true
 
             if Self.isHolyGhosttyBundle {
+                Task.detached(priority: .userInitiated) {
+                    _ = HolyASCIICrestField.shared
+                }
                 undoManager.disableUndoRegistration()
                 discardStandaloneTerminalWindowsForHolyWorkspaceLaunch()
                 if HolyWorkspaceWindowController.all.isEmpty {
@@ -548,8 +551,9 @@ class AppDelegate: NSObject,
                 }
                 undoManager.enableUndoRegistration()
                 // First launch plays the full intro into Welcome & Setup; normal cold
-                // launches play the fast ~1.65s Command Deck boot sequence (when enabled)
-                // and silently check whether local foundations or CLI hooks drifted.
+                // launches play the crisp 3.6s Command Deck boot sequence (when enabled)
+                // and defer heavy SQLite transcript indexing + CLI readiness subprocesses
+                // until the intro dismisses so startup animation runs at native 60-120fps.
                 if let workspace = HolyWorkspaceWindowController.preferred {
                     let store = workspace.workspaceStore
                     let env = ProcessInfo.processInfo.environment
@@ -563,11 +567,18 @@ class AppDelegate: NSObject,
                             HolyWelcomeSetupPresenter.shared.presentIfFirstRun(for: store)
                         }
                     } else if HolyWelcomeSetupGate.shouldRunWarmBootSequence(defaults: defaults, environment: env) {
-                        workspace.archiveModeStore.warmInBackgroundIfNeeded()
+                        let archiveStore = workspace.archiveModeStore
                         if HolyWelcomeSetupGate.isStartupAnimationEnabled(defaults: defaults) {
-                            HolyTerminalIntroPresenter.shared.present(for: store, mode: .warmBoot)
+                            HolyTerminalIntroPresenter.shared.present(for: store, mode: .warmBoot) { [weak self, weak store, weak archiveStore] in
+                                archiveStore?.warmInBackgroundIfNeeded()
+                                if let self, let store {
+                                    self.checkStartupReadinessDriftInBackground(for: store)
+                                }
+                            }
+                        } else {
+                            archiveStore.warmInBackgroundIfNeeded()
+                            checkStartupReadinessDriftInBackground(for: store)
                         }
-                        checkStartupReadinessDriftInBackground(for: store)
                     }
                 }
                 return

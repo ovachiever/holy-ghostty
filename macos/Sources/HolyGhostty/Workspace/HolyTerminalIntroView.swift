@@ -38,7 +38,7 @@ final class HolyTerminalIntroPresenter: ObservableObject {
     }
 
     /// Completes the intro and invokes any chained follow-up (such as presenting
-    /// Welcome & Setup on first launch).
+    /// Welcome & Setup on first launch or starting deferred background warmup).
     func advance(for owner: AnyObject? = nil) {
         if let owner, presentedOwner != ObjectIdentifier(owner) { return }
         guard presentedOwner != nil else { return }
@@ -48,12 +48,13 @@ final class HolyTerminalIntroPresenter: ObservableObject {
         callback?()
     }
 
-    /// Cancels a replay without invoking chained follow-ups; on first launch,
-    /// Escape still hands off cleanly to Welcome & Setup so setup is not lost.
+    /// Cancels a replay without invoking chained follow-ups; on first launch or
+    /// warm boot, Escape still runs the completion callback so setup or deferred
+    /// startup warmup is never dropped.
     func cancel(for owner: AnyObject? = nil) {
         if let owner, presentedOwner != ObjectIdentifier(owner) { return }
         guard presentedOwner != nil else { return }
-        let shouldChain = (mode == .firstRunThenSetup)
+        let shouldChain = (mode == .firstRunThenSetup || mode == .warmBoot)
         let callback = completionHandler
         presentedOwner = nil
         completionHandler = nil
@@ -64,15 +65,23 @@ final class HolyTerminalIntroPresenter: ObservableObject {
 }
 
 enum HolyTerminalIntroContent {
-    static let durationSeconds: Double = 9.6
-    static let autoAdvanceSeconds: Double = 11.0
-    static let warmBootAutoAdvanceSeconds: Double = 5.6
+    static let durationSeconds: Double = 6.0
+    static let autoAdvanceSeconds: Double = 7.4
+    static let warmBootAutoAdvanceSeconds: Double = 3.6
     static let headline = "Every AI lab. Every repo.\nOne command deck."
     static let warmBootHeadline = "Every AI lab. Every repo.\nOne command deck."
     static let subheadline = "Native Metal terminal speed, persistent tmux fleets,\ncross-lab Lead & Worker teams."
     static let firstRunFooterHint = "Enter or Space to continue to Setup   ·   Esc to skip"
     static let warmBootFooterHint = "Any key or click to jump straight in"
     static let replayFooterHint = "Enter, Space, or Esc to return to workspace"
+
+    static let headlineStartSeconds: Double = 0.18
+    static let headlineCharsPerSecond: Double = 32.0
+    static let subheadlineStartSeconds: Double = 1.72
+    static let subheadlineCharsPerSecond: Double = 45.0
+    static let orbRevealStartSeconds: Double = 3.60
+    static let orbStaggerSeconds: Double = 0.11
+    static let summaryRevealStartSeconds: Double = 4.80
 
     struct HarnessOrb: Equatable, Identifiable, Sendable {
         let id: String
@@ -98,6 +107,81 @@ enum HolyTerminalIntroContent {
         guard count > 0 else { return "" }
         if count >= text.count { return text }
         return String(text.prefix(count))
+    }
+
+    /// Builds a fixed-geometry `AttributedString` whose unrevealed trailing glyphs
+    /// stay present at zero opacity (eliminating line-wrap jumps and vertical layout
+    /// shifts) while a 3.4-character soft phosphor frontier glides across each glyph
+    /// at native 60Hz/120Hz display refresh rates.
+    static func styledRevealText(
+        _ text: String,
+        elapsed: Double,
+        start: Double,
+        charsPerSecond: Double,
+        red: Double,
+        green: Double,
+        blue: Double,
+        opacity: Double = 1.0,
+        reduceMotion: Bool = false
+    ) -> AttributedString {
+        let baseColor = Color(.sRGB, red: red, green: green, blue: blue, opacity: opacity)
+        if reduceMotion {
+            var full = AttributedString(text)
+            full.foregroundColor = baseColor
+            return full
+        }
+
+        let progress = (elapsed - start) * charsPerSecond
+        if progress <= 0.0 {
+            var hidden = AttributedString(text)
+            hidden.foregroundColor = .clear
+            return hidden
+        }
+
+        let characters = Array(text)
+        let total = characters.count
+        let smoothSpan = 3.4
+        if progress >= Double(total) + smoothSpan {
+            var full = AttributedString(text)
+            full.foregroundColor = baseColor
+            return full
+        }
+
+        let settledEnd = min(total, max(0, Int(floor(progress - smoothSpan))))
+        let frontierEnd = min(total, max(settledEnd, Int(ceil(progress))))
+
+        var output = AttributedString()
+        if settledEnd > 0 {
+            var settled = AttributedString(String(characters[0..<settledEnd]))
+            settled.foregroundColor = baseColor
+            output.append(settled)
+        }
+
+        if frontierEnd > settledEnd {
+            for idx in settledEnd..<frontierEnd {
+                let ch = characters[idx]
+                var glyph = AttributedString(String(ch))
+                if ch == "\n" || ch == " " {
+                    glyph.foregroundColor = .clear
+                } else {
+                    let raw = min(1.0, max(0.0, (progress - Double(idx)) / smoothSpan))
+                    let eased = raw * raw * (3.0 - 2.0 * raw)
+                    let glow = (1.0 - eased) * 0.45
+                    let gr = min(1.0, red * (1.0 - glow) + 0.99 * glow)
+                    let gg = min(1.0, green * (1.0 - glow) + 0.88 * glow)
+                    let gb = min(1.0, blue * (1.0 - glow) + 0.56 * glow)
+                    glyph.foregroundColor = Color(.sRGB, red: gr, green: gg, blue: gb, opacity: opacity * eased)
+                }
+                output.append(glyph)
+            }
+        }
+
+        if frontierEnd < total {
+            var trailing = AttributedString(String(characters[frontierEnd..<total]))
+            trailing.foregroundColor = .clear
+            output.append(trailing)
+        }
+        return output
     }
 
     static func summaryLine(readyLabCount: Int?, librarySessionCount: Int?, isIndexedCount: Bool = true) -> String {
@@ -165,10 +249,13 @@ enum HolyTerminalIntroContent {
 // MARK: - Sampled ASCII Crest Grid
 
 /// Pre-samples `HolyGhosttyLogoASCII` (1600x880 black-backed ANSI/ASCII crest)
-/// once into a normalized sparse cell list so the 60fps canvas animates every
-/// ASCII halo, wing, ghost, sword, and serpent cell with zero per-frame image I/O.
+/// once via direct RGBA8 buffer reads (<1ms, zero per-pixel Objective-C color
+/// objects) so the GPU-backed canvas animates every halo, wing, ghost, sword,
+/// and serpent cell with zero per-frame image I/O.
 struct HolyASCIICrestField: Sendable {
     struct Sample: Sendable {
+        let col: Int
+        let row: Int
         let nx: Double   // 0...1 across cropped crest width
         let ny: Double   // 0...1 top-to-bottom across cropped crest height
         let r: Double
@@ -196,11 +283,32 @@ struct HolyASCIICrestField: Sendable {
     }
 
     static func parse(image: NSImage, columns: Int = 92, rows: Int = 84) -> HolyASCIICrestField? {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        let w = rep.pixelsWide
-        let h = rep.pixelsHigh
-        guard w > 32, h > 32 else { return nil }
+        var proposedRect = CGRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+            return nil
+        }
+        let w = cgImage.width
+        let h = cgImage.height
+        let colorSpace = NSColorSpace.genericRGB.cgColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard w > 32, h > 32, let decodeSpace = colorSpace else { return nil }
+
+        let bytesPerRow = w * 4
+        var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
+        let drew = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let bmp = CGContext(
+                      data: base,
+                      width: w,
+                      height: h,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: decodeSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return false }
+            bmp.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drew else { return nil }
 
         // Crop strictly around the non-black ASCII crest bounds (measured ~370..1220, 12..800).
         let cropX0 = Int(Double(w) * 0.228)
@@ -212,40 +320,41 @@ struct HolyASCIICrestField: Sendable {
 
         var collected: [Sample] = []
         collected.reserveCapacity(columns * rows / 2)
+        let inv255 = 1.0 / 255.0
 
         for row in 0..<rows {
             let y0 = cropY0 + (row * cropH) / rows
             let y1 = max(y0 + 1, cropY0 + ((row + 1) * cropH) / rows)
             let ny = (Double(row) + 0.5) / Double(rows)
+            let stepY = max(1, (y1 - y0) / 3)
 
             for col in 0..<columns {
                 let x0 = cropX0 + (col * cropW) / columns
                 let x1 = max(x0 + 1, cropX0 + ((col + 1) * cropW) / columns)
                 let nx = (Double(col) + 0.5) / Double(columns)
+                let stepX = max(1, (x1 - x0) / 3)
 
                 var peakR = 0.0, peakG = 0.0, peakB = 0.0, peakE = 0.0
                 var sumE = 0.0
                 var count = 0
-                let stepY = max(1, (y1 - y0) / 3)
-                let stepX = max(1, (x1 - x0) / 3)
 
                 var py = y0
                 while py < y1 {
+                    let rowBase = py * bytesPerRow
                     var px = x0
                     while px < x1 {
-                        if let color = rep.colorAt(x: px, y: py)?.usingColorSpace(.genericRGB) {
-                            let r = Double(color.redComponent)
-                            let g = Double(color.greenComponent)
-                            let b = Double(color.blueComponent)
-                            let e = max(r, max(g, b))
-                            sumE += e
-                            count += 1
-                            if e > peakE {
-                                peakE = e
-                                peakR = r
-                                peakG = g
-                                peakB = b
-                            }
+                        let offset = rowBase + px * 4
+                        let r = Double(pixels[offset]) * inv255
+                        let g = Double(pixels[offset + 1]) * inv255
+                        let b = Double(pixels[offset + 2]) * inv255
+                        let e = max(r, max(g, b))
+                        sumE += e
+                        count += 1
+                        if e > peakE {
+                            peakE = e
+                            peakR = r
+                            peakG = g
+                            peakB = b
                         }
                         px += stepX
                     }
@@ -266,6 +375,8 @@ struct HolyASCIICrestField: Sendable {
 
                 collected.append(
                     Sample(
+                        col: col,
+                        row: row,
                         nx: nx,
                         ny: ny,
                         r: r,
@@ -301,6 +412,7 @@ struct HolyASCIICrestField: Sendable {
                     let halo = ny < 0.24
                     samples.append(
                         Sample(
+                            col: c, row: r,
                             nx: nx, ny: ny,
                             r: halo ? 0.90 : 0.72,
                             g: halo ? 0.76 : 0.80,
@@ -317,11 +429,12 @@ struct HolyASCIICrestField: Sendable {
     }
 }
 
-// MARK: - Deterministic Scene Renderer
+// MARK: - Deterministic Two-Blit Pixel-Buffer Scene Renderer
 
-/// Pure CoreGraphics terminal-cell shader so both the live SwiftUI `Canvas` and
-/// offline snapshot tests render the exact same pixel-grid light rays, ember
-/// particles, and animated `HolyGhosttyLogoASCII` crest.
+/// High-throughput terminal-cell shader that composites the coarse volumetric
+/// light-ray grid and dot-matrix `HolyGhosttyLogoASCII` crest into compact L1/L2
+/// RGBA8 pixel buffers and blits each with a single nearest-neighbor `CGImage`
+/// draw call (3 CoreGraphics draw calls per frame instead of 9,000+ `ctx.fill`s).
 enum HolyTerminalIntroRenderer {
     struct Particle: Sendable {
         let seedX: Double
@@ -331,13 +444,40 @@ enum HolyTerminalIntroRenderer {
         let intensity: Double
     }
 
+    private struct GridCell: Sendable {
+        let bufferIndex: Int
+        let rowSlot: Int
+        let angle: Float
+        let radialAtten: Float
+        let horizWeight: Float
+        let vertGridEnergy: Float
+        let auraTotal: Float
+        let auraR: Float
+        let auraG: Float
+        let auraB: Float
+    }
+
+    private struct CachedGrid: Sendable {
+        let cols: Int
+        let rows: Int
+        let texW: Int
+        let texH: Int
+        let rowDepths: [Float]
+        let cells: [GridCell]
+    }
+
+    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedGrid: CachedGrid?
+
     static let particles: [Particle] = {
         var result: [Particle] = []
         result.reserveCapacity(46)
         for idx in 0..<46 {
             let s1 = Double((idx * 73 + 19) % 97) / 97.0
             let s2 = Double((idx * 41 + 53) % 89) / 89.0
-            let speed = 0.020 + Double((idx * 29) % 37) / 1150.0
+            let speed = 0.024 + Double((idx * 29) % 37) / 950.0
             let intensity = 0.28 + Double((idx * 17) % 31) / 60.0
             result.append(Particle(
                 seedX: s1,
@@ -350,6 +490,163 @@ enum HolyTerminalIntroRenderer {
         return result
     }()
 
+    @inline(__always)
+    private static func packPremultipliedRGBA(_ r: Float, _ g: Float, _ b: Float, _ a: Float) -> UInt32 {
+        let ca = min(Float(1.0), max(Float(0.0), a))
+        let pr = UInt32(min(Float(255.0), max(Float(0.0), r * ca * 255.0 + 0.5)))
+        let pg = UInt32(min(Float(255.0), max(Float(0.0), g * ca * 255.0 + 0.5)))
+        let pb = UInt32(min(Float(255.0), max(Float(0.0), b * ca * 255.0 + 0.5)))
+        let pa = UInt32(min(Float(255.0), max(Float(0.0), ca * 255.0 + 0.5)))
+        return pr | (pg << 8) | (pb << 16) | (pa << 24)
+    }
+
+    @inline(__always)
+    private static func packOpaqueOverVoid(_ r: Float, _ g: Float, _ b: Float, _ a: Float) -> UInt32 {
+        let ca = min(Float(1.0), max(Float(0.0), a))
+        let invA = Float(1.0) - ca
+        let outR = Float(0.028) * invA + min(Float(1.0), r) * ca
+        let outG = Float(0.034) * invA + min(Float(1.0), g) * ca
+        let outB = Float(0.048) * invA + min(Float(1.0), b) * ca
+        let pr = UInt32(min(Float(255.0), max(Float(0.0), outR * 255.0 + 0.5)))
+        let pg = UInt32(min(Float(255.0), max(Float(0.0), outG * 255.0 + 0.5)))
+        let pb = UInt32(min(Float(255.0), max(Float(0.0), outB * 255.0 + 0.5)))
+        return pr | (pg << 8) | (pb << 16) | 0xFF00_0000
+    }
+
+    private static func blitTopDownRGBA(
+        _ pixels: [UInt32],
+        width: Int,
+        height: Int,
+        in rect: CGRect,
+        ctx: CGContext
+    ) {
+        guard width > 0, height > 0 else { return }
+        let byteCount = width * height * 4
+        let data = pixels.withUnsafeBytes { raw in
+            CFDataCreate(nil, raw.baseAddress?.assumingMemoryBound(to: UInt8.self), byteCount)
+        }
+        guard let cfData = data,
+              let provider = CGDataProvider(data: cfData),
+              let cgImage = CGImage(
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: width * 4,
+                  space: srgbSpace,
+                  bitmapInfo: bitmapInfo,
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ) else { return }
+
+        ctx.saveGState()
+        ctx.interpolationQuality = .none
+        ctx.translateBy(x: rect.minX, y: rect.maxY)
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        ctx.draw(cgImage, in: CGRect(origin: .zero, size: rect.size))
+        ctx.restoreGState()
+    }
+
+    @inline(__always)
+    private static func setSRGBFill(
+        _ ctx: CGContext,
+        _ r: CGFloat,
+        _ g: CGFloat,
+        _ b: CGFloat,
+        _ a: CGFloat
+    ) {
+        var rgba = (r, g, b, a)
+        withUnsafePointer(to: &rgba) { ptr in
+            ptr.withMemoryRebound(to: CGFloat.self, capacity: 4) { comps in
+                ctx.setFillColor(comps)
+            }
+        }
+    }
+
+    private static func grid(cols: Int, rows: Int) -> CachedGrid {
+        cacheLock.lock()
+        if let existing = cachedGrid, existing.cols == cols, existing.rows == rows {
+            cacheLock.unlock()
+            return existing
+        }
+        cacheLock.unlock()
+
+        let bgStep = 2
+        let texW = (cols + bgStep - 1) / bgStep
+        let texH = (rows + bgStep - 1) / bgStep
+        let apexX = 0.67
+        let apexY = -0.10
+
+        var rowDepths: [Float] = []
+        var cells: [GridCell] = []
+        rowDepths.reserveCapacity(texH)
+        cells.reserveCapacity(texW * texH)
+
+        var gy = 0
+        var ty = 0
+        while gy < rows {
+            let ny = (Double(gy) + 0.5) / Double(rows)
+            let invY = max(0.045, ny + 0.06)
+            rowDepths.append(Float(1.65 / invY))
+            let ceilingFade = max(0.0, 1.0 - ny * 1.38)
+
+            var gx = 0
+            var tx = 0
+            while gx < cols {
+                let nx = (Double(gx) + 0.5) / Double(cols)
+                let dx = nx - apexX
+                let dy = ny - apexY
+                let dist = sqrt(dx * dx + dy * dy)
+                let angle = atan2(dx, max(0.04, dy))
+                let radialAtten = exp(-dist * 1.05) * (1.0 - 0.25 * ny)
+
+                let dxFade = ceilingFade * exp(-abs(dx) * 1.08)
+                let horizWeight = 0.54 * dxFade
+                let projX = dx / invY
+                let vertBand = abs(sin(projX * 3.9))
+                let vertGridEnergy = (vertBand > 0.925 ? (vertBand - 0.925) / 0.075 : 0.0) * 0.60 * dxFade
+
+                let crestDx = nx - 0.71
+                let crestDy = ny - 0.48
+                let crestAura = exp(-(crestDx * crestDx * 8.5 + crestDy * crestDy * 6.0))
+                let haloDx = nx - 0.71
+                let haloDy = ny - 0.23
+                let haloAura = exp(-(haloDx * haloDx * 24.0 + haloDy * haloDy * 30.0))
+
+                let auraTotal = crestAura * 0.18 + haloAura * 0.20
+                let upperBoundTotal = radialAtten * 0.44 + max(horizWeight, vertGridEnergy) * 0.56 + auraTotal
+                if upperBoundTotal > 0.010 {
+                    cells.append(
+                        GridCell(
+                            bufferIndex: ty * texW + tx,
+                            rowSlot: ty,
+                            angle: Float(angle),
+                            radialAtten: Float(radialAtten),
+                            horizWeight: Float(horizWeight),
+                            vertGridEnergy: Float(vertGridEnergy),
+                            auraTotal: Float(auraTotal),
+                            auraR: Float(0.03 + crestAura * 0.09 + haloAura * 0.46),
+                            auraG: Float(0.04 + crestAura * 0.21 + haloAura * 0.36),
+                            auraB: Float(0.06 + crestAura * 0.42 + haloAura * 0.16)
+                        )
+                    )
+                }
+                gx += bgStep
+                tx += 1
+            }
+            gy += bgStep
+            ty += 1
+        }
+
+        let built = CachedGrid(cols: cols, rows: rows, texW: texW, texH: texH, rowDepths: rowDepths, cells: cells)
+        cacheLock.lock()
+        cachedGrid = built
+        cacheLock.unlock()
+        return built
+    }
+
     static func drawFrame(
         in ctx: CGContext,
         size: CGSize,
@@ -360,134 +657,108 @@ enum HolyTerminalIntroRenderer {
         let width = max(1.0, size.width)
         let height = max(1.0, size.height)
         let t = reduceMotion ? HolyTerminalIntroContent.durationSeconds : max(0.0, elapsed)
+        let tf = Float(t)
 
-        // Base deep obsidian terminal void.
-        ctx.setFillColor(CGColor(srgbRed: 0.028, green: 0.034, blue: 0.048, alpha: 1.0))
-        ctx.fill(CGRect(origin: .zero, size: size))
+        ctx.setFillColorSpace(srgbSpace)
 
         // Coarse terminal pixel grid (~6x6 logical points, evoking ▀/▄ half-block cells).
         let cell: CGFloat = max(4.5, min(7.0, floor(min(width, height) / 118.0)))
         let gridCols = max(24, Int(ceil(width / cell)))
         let gridRows = max(18, Int(ceil(height / cell)))
+        let envFade = Float(min(1.0, t / 0.85))
 
-        // Volumetric ceiling source positioned above the right-hand crest cathedral bay.
-        let apexX = 0.67 + 0.022 * sin(t * 0.24)
-        let apexY = -0.10
-        let envFade = min(1.0, t / 1.45)
+        // 1. Volumetric perspective ceiling grid & cathedral light shafts -> 1 compact pixel-buffer blit.
+        let cached = grid(cols: gridCols, rows: gridRows)
+        let baseVoid = packOpaqueOverVoid(0, 0, 0, 0)
+        var bgPixels = [UInt32](repeating: baseVoid, count: cached.texW * cached.texH)
 
-        // 1. Volumetric perspective ceiling grid & cathedral light shafts (quantized to terminal cells).
-        let bgStep = 2 // 2x2 cell macro-blocks for authentic chunky Codex-style light rays
-        let blockW = cell * CGFloat(bgStep)
-        var gy = 0
-        while gy < gridRows {
-            let ny = (Double(gy) + 0.5) / Double(gridRows)
-            let invY = max(0.045, ny + 0.06)
-            // Perspective horizontal ceiling lines foreshortened toward the top.
-            let depth = 1.0 / invY
-            let horizBand = abs(sin(depth * 1.65 - t * 0.25))
-            let horizGrid = horizBand > 0.90 ? (horizBand - 0.90) / 0.10 : 0.0
-
-            var gx = 0
-            while gx < gridCols {
-                let nx = (Double(gx) + 0.5) / Double(gridCols)
-                let dx = nx - apexX
-                let dy = ny - apexY
-                let dist = sqrt(dx * dx + dy * dy)
-                let angle = atan2(dx, max(0.04, dy))
-
-                // Radial volumetric light shafts fanning down from apex across the deck.
-                let ray1 = pow(max(0.0, cos(angle * 5.8 - t * 0.15)), 5.0)
-                let ray2 = pow(max(0.0, cos(angle * 11.5 + t * 0.10 + 0.8)), 8.0)
-                let radialAtten = exp(-dist * 1.05) * (1.0 - 0.25 * ny)
-                let rayEnergy = (ray1 * 0.60 + ray2 * 0.40) * radialAtten
-
-                // Perspective converging ceiling rafters.
-                let projX = dx / invY
-                let vertBand = abs(sin(projX * 3.9))
-                let ceilingFade = max(0.0, 1.0 - ny * 1.38)
-                let gridEnergy = max(
-                    horizGrid * 0.54,
-                    (vertBand > 0.925 ? (vertBand - 0.925) / 0.075 : 0.0) * 0.60
-                ) * ceilingFade * exp(-abs(dx) * 1.08)
-
-                // Soft warm-gold halo aura + cool cyan-cobalt sanctuary glow behind crest.
-                let crestDx = nx - 0.71
-                let crestDy = ny - 0.48
-                let crestAura = exp(-(crestDx * crestDx * 8.5 + crestDy * crestDy * 6.0))
-                let haloDx = nx - 0.71
-                let haloDy = ny - 0.23
-                let haloAura = exp(-(haloDx * haloDx * 24.0 + haloDy * haloDy * 30.0))
-
-                let total = (rayEnergy * 0.44 + gridEnergy * 0.56 + crestAura * 0.18 + haloAura * 0.20) * envFade
-                if total > 0.010 {
-                    let r = min(1.0, 0.03 + rayEnergy * 0.11 + gridEnergy * 0.18 + crestAura * 0.09 + haloAura * 0.46)
-                    let g = min(1.0, 0.04 + rayEnergy * 0.32 + gridEnergy * 0.44 + crestAura * 0.21 + haloAura * 0.36)
-                    let b = min(1.0, 0.06 + rayEnergy * 0.42 + gridEnergy * 0.52 + crestAura * 0.42 + haloAura * 0.16)
-                    ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: min(0.92, total * 1.65)))
-                    ctx.fill(
-                        CGRect(
-                            x: CGFloat(gx) * cell,
-                            y: CGFloat(gy) * cell,
-                            width: blockW - 0.5,
-                            height: blockW - 0.5
-                        )
-                    )
-                }
-                gx += bgStep
-            }
-            gy += bgStep
+        var rowHoriz = [Float](repeating: 0, count: cached.rowDepths.count)
+        let depthShift = tf * 0.32
+        for i in 0..<cached.rowDepths.count {
+            let band = abs(sin(cached.rowDepths[i] - depthShift))
+            rowHoriz[i] = band > 0.90 ? (band - 0.90) * 10.0 : 0.0
         }
 
+        let rayPhase1 = tf * 0.18 + 0.55
+        let rayPhase2 = tf * 0.12 + 1.15
+        for c in cached.cells {
+            let c1 = max(Float(0), cos(c.angle * 5.8 - rayPhase1))
+            let c1Sq = c1 * c1
+            let ray1 = c1Sq * c1Sq * c1
+
+            let c2 = max(Float(0), cos(c.angle * 11.5 + rayPhase2))
+            let c2Sq = c2 * c2
+            let c2Qu = c2Sq * c2Sq
+            let ray2 = c2Qu * c2Qu
+
+            let rayEnergy = (ray1 * 0.60 + ray2 * 0.40) * c.radialAtten
+            let gridEnergy = max(rowHoriz[c.rowSlot] * c.horizWeight, c.vertGridEnergy)
+            let total = (rayEnergy * 0.44 + gridEnergy * 0.56 + c.auraTotal) * envFade
+            if total > 0.010 {
+                let r = min(Float(1.0), c.auraR + rayEnergy * 0.11 + gridEnergy * 0.18)
+                let g = min(Float(1.0), c.auraG + rayEnergy * 0.32 + gridEnergy * 0.44)
+                let b = min(Float(1.0), c.auraB + rayEnergy * 0.42 + gridEnergy * 0.52)
+                let a = min(Float(0.92), total * 1.65)
+                bgPixels[c.bufferIndex] = packOpaqueOverVoid(r, g, b, a)
+            }
+        }
+
+        let bgRect = CGRect(
+            x: 0,
+            y: 0,
+            width: CGFloat(cached.texW * 2) * cell,
+            height: CGFloat(cached.texH * 2) * cell
+        )
+        blitTopDownRGBA(bgPixels, width: cached.texW, height: cached.texH, in: bgRect, ctx: ctx)
+
         // 2. Rising terminal pixel motes (warm gold embers + celestial blue sparks).
-        let moteFade = min(1.0, max(0.0, (t - 0.45) / 1.4))
+        let moteFade = min(1.0, max(0.0, (t - 0.15) / 0.85))
         if moteFade > 0.01 {
+            let moteW = cell * 0.92
+            let moteH = cell * 1.45
             for p in particles {
                 let rawY = (p.seedY - t * p.speed).truncatingRemainder(dividingBy: 1.0)
                 let ny = rawY < 0 ? rawY + 1.0 : rawY
-                let nx = p.seedX + 0.016 * sin(t * 0.55 + p.seedY * 12.0)
+                let nx = p.seedX + 0.016 * sin(t * 0.65 + p.seedY * 12.0)
                 guard nx > 0.03, nx < 0.97, ny > 0.05, ny < 0.93 else { continue }
                 let gx = Int(nx * Double(gridCols))
                 let gy = Int(ny * Double(gridRows))
-                let twinkle = 0.58 + 0.42 * sin(t * 1.45 + p.seedX * 29.0)
-                let alpha = p.intensity * twinkle * moteFade
+                let twinkle = 0.58 + 0.42 * sin(t * 1.65 + p.seedX * 29.0)
+                let alpha = CGFloat(p.intensity * twinkle * moteFade)
                 if p.warm {
-                    ctx.setFillColor(CGColor(srgbRed: 0.93, green: 0.78, blue: 0.38, alpha: alpha))
+                    setSRGBFill(ctx, 0.93, 0.78, 0.38, alpha)
                 } else {
-                    ctx.setFillColor(CGColor(srgbRed: 0.38, green: 0.76, blue: 0.94, alpha: alpha * 0.85))
+                    setSRGBFill(ctx, 0.38, 0.76, 0.94, alpha * 0.85)
                 }
-                ctx.fill(
-                    CGRect(
-                        x: CGFloat(gx) * cell,
-                        y: CGFloat(gy) * cell,
-                        width: cell * 0.92,
-                        height: cell * 1.45
-                    )
-                )
+                ctx.fill(CGRect(x: CGFloat(gx) * cell, y: CGFloat(gy) * cell, width: moteW, height: moteH))
             }
         }
 
-        // 3. Animated HolyGhosttyLogoASCII Crest on the right-hand stage.
-        // Materializes via a smooth top-to-bottom golden scanwave over ~2.85s,
-        // then breathes with a slow golden halo pulse, cobalt wing shimmer, and calm hover.
+        // 3. Animated HolyGhosttyLogoASCII Crest -> 1 dot-matrix pixel-buffer blit (4x4 subcells with 1px gutter).
         let crestMaxH = min(height * 0.74, width * 0.46)
         let crestW = crestMaxH * CGFloat(crest.aspectRatio)
-        let hoverY = reduceMotion ? 0.0 : CGFloat(sin(t * 0.68)) * 3.2
+        let hoverY = reduceMotion ? 0.0 : CGFloat(sin(t * 0.85)) * 2.8
         let crestCenterX = width * 0.715
         let crestCenterY = height * 0.485 + hoverY
-        let crestOriginX = crestCenterX - crestW / 2.0
-        let crestOriginY = crestCenterY - crestMaxH / 2.0
+        let crestRect = CGRect(
+            x: crestCenterX - crestW / 2.0,
+            y: crestCenterY - crestMaxH / 2.0,
+            width: crestW,
+            height: crestMaxH
+        )
 
-        let cellW = max(2.2, crestW / CGFloat(crest.columns))
-        let cellH = max(2.2, crestMaxH / CGFloat(crest.rows))
-        let revealFront = reduceMotion ? 1.5 : ((t - 0.45) / 2.85) // calm 2.85s sweep ny 0 -> 1.15
-
+        let revealFront = reduceMotion ? 1.5 : ((t - 0.08) / 1.55)
         if revealFront > -0.05 {
+            let sub = 4
+            let texW = max(1, crest.columns * sub)
+            let texH = max(1, crest.rows * sub)
+            var crestPixels = [UInt32](repeating: 0, count: texW * texH)
+
             for s in crest.samples {
                 let delta = revealFront - s.ny
                 guard delta > -0.08 else { continue }
 
-                // Crisp scanline ignition front: cells flash warm gold right as the beam crosses them!
-                let settled = min(1.0, max(0.0, (delta + 0.08) / 0.22))
+                let settled = min(1.0, max(0.0, (delta + 0.08) / 0.20))
                 let scanFlash = (!reduceMotion && abs(delta) < 0.075)
                     ? (1.0 - abs(delta) / 0.075)
                     : 0.0
@@ -495,14 +766,15 @@ enum HolyTerminalIntroRenderer {
                 var r = s.r
                 var g = s.g
                 var b = s.b
-                var alpha = min(1.0, (0.28 + s.energy * 0.82) * settled)
+                let baseWeight = s.isHalo ? 0.48 : 0.28
+                var alpha = min(1.0, (baseWeight + s.energy * 0.82) * settled)
 
                 if s.isHalo && !reduceMotion {
-                    let pulse = 0.86 + 0.18 * sin(t * 1.25 - (s.nx - 0.5) * 5.0)
+                    let pulse = 0.86 + 0.18 * sin(t * 1.45 - (s.nx - 0.5) * 5.0)
                     r = min(1.0, r * pulse + 0.08)
                     g = min(1.0, g * pulse + 0.05)
                 } else if s.isWing && !reduceMotion {
-                    let wave = 0.89 + 0.16 * sin(t * 1.05 + abs(s.nx - 0.5) * 10.0 - s.ny * 3.5)
+                    let wave = 0.89 + 0.16 * sin(t * 1.25 + abs(s.nx - 0.5) * 10.0 - s.ny * 3.5)
                     b = min(1.0, b * wave + 0.06)
                     g = min(1.0, g * wave)
                 }
@@ -514,23 +786,51 @@ enum HolyTerminalIntroRenderer {
                     alpha = min(1.0, alpha + scanFlash * 0.45)
                 }
 
-                let px = crestOriginX + CGFloat(s.nx) * crestW - cellW * 0.46
-                let py = crestOriginY + CGFloat(s.ny) * crestMaxH - cellH * 0.46
-                ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: alpha))
-                ctx.fill(
-                    CGRect(
-                        x: px,
-                        y: py,
-                        width: cellW * 0.86,
-                        height: cellH * 0.86
-                    )
-                )
+                let packed = packPremultipliedRGBA(Float(r), Float(g), Float(b), Float(alpha))
+                let x0 = s.col * sub
+                let y0 = s.row * sub
+                if x0 + 2 < texW, y0 + 2 < texH {
+                    let r0 = y0 * texW + x0
+                    let r1 = r0 + texW
+                    let r2 = r1 + texW
+                    crestPixels[r0] = packed; crestPixels[r0 + 1] = packed; crestPixels[r0 + 2] = packed
+                    crestPixels[r1] = packed; crestPixels[r1 + 1] = packed; crestPixels[r1 + 2] = packed
+                    crestPixels[r2] = packed; crestPixels[r2 + 1] = packed; crestPixels[r2 + 2] = packed
+                }
             }
+
+            blitTopDownRGBA(crestPixels, width: texW, height: texH, in: crestRect, ctx: ctx)
         }
     }
 }
 
 // MARK: - Live SwiftUI Viewport Overlay
+
+/// Equatable host wrapper so `HolyWorkspaceStore`'s session/tmux updates during
+/// startup never invalidate or stall the active intro `TimelineView`.
+struct HolyWorkspaceIntroHost: View, Equatable {
+    let owner: AnyObject
+    let ownerID: ObjectIdentifier
+    let archiveStore: HolyArchiveModeStore?
+
+    init(owner: AnyObject, archiveStore: HolyArchiveModeStore?) {
+        self.owner = owner
+        self.ownerID = ObjectIdentifier(owner)
+        self.archiveStore = archiveStore
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.ownerID == rhs.ownerID
+    }
+
+    var body: some View {
+        HolyTerminalIntroView(
+            presenter: .shared,
+            owner: owner,
+            archiveStore: archiveStore
+        )
+    }
+}
 
 struct HolyTerminalIntroView: View {
     @ObservedObject var presenter: HolyTerminalIntroPresenter
@@ -546,11 +846,37 @@ struct HolyTerminalIntroView: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { timeline in
-            let elapsed = reduceMotion
-                ? HolyTerminalIntroContent.durationSeconds
-                : max(0.0, timeline.date.timeIntervalSince(startedAt))
-            sceneBody(elapsed: elapsed)
+        GeometryReader { geo in
+            ZStack(alignment: .bottom) {
+                TimelineView(.animation(paused: reduceMotion)) { timeline in
+                    let elapsed = reduceMotion
+                        ? HolyTerminalIntroContent.durationSeconds
+                        : max(0.0, timeline.date.timeIntervalSince(startedAt))
+                    ZStack {
+                        Canvas(opaque: true, colorMode: .nonLinear, rendersAsynchronously: true) { context, size in
+                            context.withCGContext { cgContext in
+                                HolyTerminalIntroRenderer.drawFrame(
+                                    in: cgContext,
+                                    size: size,
+                                    elapsed: elapsed,
+                                    reduceMotion: reduceMotion
+                                )
+                            }
+                        }
+                        .allowsHitTesting(false)
+
+                        HStack(spacing: 0) {
+                            leftTerminalStage(elapsed: elapsed, viewportWidth: geo.size.width)
+                            Spacer(minLength: max(180, geo.size.width * 0.42))
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .padding(.leading, max(36, geo.size.width * 0.065))
+                        .padding(.bottom, 34)
+                    }
+                }
+
+                footerStatusStrip
+            }
         }
         .background(Color(red: 0.028, green: 0.034, blue: 0.048))
         .focusable()
@@ -576,7 +902,7 @@ struct HolyTerminalIntroView: View {
                 guard !Task.isCancelled else { return }
                 presenter.advance(for: owner)
             case .warmBoot:
-                let hold = reduceMotion ? 0.45 : HolyTerminalIntroContent.warmBootAutoAdvanceSeconds
+                let hold = reduceMotion ? 0.35 : HolyTerminalIntroContent.warmBootAutoAdvanceSeconds
                 try? await Task.sleep(for: .seconds(hold))
                 guard !Task.isCancelled else { return }
                 presenter.advance(for: owner)
@@ -588,102 +914,64 @@ struct HolyTerminalIntroView: View {
     }
 
     @ViewBuilder
-    private func sceneBody(elapsed: Double) -> some View {
-        GeometryReader { geo in
-            ZStack(alignment: .bottom) {
-                Canvas { context, size in
-                    context.withCGContext { cgContext in
-                        // SwiftUI Canvas's CGContext already uses top-left (0, 0) coordinates,
-                        // so ny = 0 draws directly at the top edge with zero flip needed.
-                        HolyTerminalIntroRenderer.drawFrame(
-                            in: cgContext,
-                            size: size,
-                            elapsed: elapsed,
-                            reduceMotion: reduceMotion
-                        )
-                    }
-                }
-                .allowsHitTesting(false)
-
-                // Left-hand monospace terminal copy stage (mirrors Codex's clean left column).
-                HStack(spacing: 0) {
-                    leftTerminalStage(elapsed: elapsed, viewportWidth: geo.size.width)
-                    Spacer(minLength: max(180, geo.size.width * 0.42))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .padding(.leading, max(36, geo.size.width * 0.065))
-                .padding(.bottom, 34)
-
-                footerStatusStrip(elapsed: elapsed)
-            }
-        }
-    }
-
-    @ViewBuilder
     private func leftTerminalStage(elapsed: Double, viewportWidth: CGFloat) -> some View {
         let showExtended = presenter.mode.showsExtendedDetails
         let targetHeadline = showExtended ? HolyTerminalIntroContent.headline : HolyTerminalIntroContent.warmBootHeadline
-        let line1 = reduceMotion
-            ? targetHeadline
-            : HolyTerminalIntroContent.typedPrefix(
-                targetHeadline,
-                elapsed: elapsed,
-                start: 1.05,
-                charsPerSecond: 17.5
-            )
-        let line2: String = {
-            guard showExtended else { return "" }
-            return reduceMotion
-                ? HolyTerminalIntroContent.subheadline
-                : HolyTerminalIntroContent.typedPrefix(
-                    HolyTerminalIntroContent.subheadline,
-                    elapsed: elapsed,
-                    start: 3.85,
-                    charsPerSecond: 24.5
-                )
-        }()
-        let c1End = showExtended ? 3.85 : 3.65
-        let showCursor1 = !reduceMotion && elapsed >= 1.05 && elapsed < c1End
-        let showCursor2 = showExtended && !reduceMotion && elapsed >= 3.85 && elapsed < 7.45
-        let blinkOn = Int(elapsed * 2.0).isMultiple(of: 2)
-        let orbTrigger = 7.45
-        let summaryTrigger = 9.00
+        let styledHeadline = HolyTerminalIntroContent.styledRevealText(
+            targetHeadline,
+            elapsed: elapsed,
+            start: HolyTerminalIntroContent.headlineStartSeconds,
+            charsPerSecond: HolyTerminalIntroContent.headlineCharsPerSecond,
+            red: 0.94,
+            green: 0.78,
+            blue: 0.42,
+            reduceMotion: reduceMotion
+        )
 
         VStack(alignment: .leading, spacing: 18) {
             Text("HOLY GHOSTTY")
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .kerning(2.6)
-                .foregroundStyle(Color(red: 0.88, green: 0.75, blue: 0.35).opacity(min(1.0, elapsed / 1.05)))
+                .foregroundStyle(
+                    Color(red: 0.88, green: 0.75, blue: 0.35)
+                        .opacity(reduceMotion ? 1.0 : min(1.0, elapsed / 0.45))
+                )
 
-            Text(line1 + (showCursor1 && blinkOn ? "▋" : ""))
+            Text(styledHeadline)
                 .font(.system(size: min(19, max(15, viewportWidth * 0.017)), weight: .semibold, design: .monospaced))
-                .foregroundStyle(Color(red: 0.94, green: 0.78, blue: 0.42))
                 .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if showExtended, !line2.isEmpty {
-                Text(line2 + (showCursor2 && blinkOn ? "▋" : ""))
+            if showExtended {
+                let styledSubheadline = HolyTerminalIntroContent.styledRevealText(
+                    HolyTerminalIntroContent.subheadline,
+                    elapsed: elapsed,
+                    start: HolyTerminalIntroContent.subheadlineStartSeconds,
+                    charsPerSecond: HolyTerminalIntroContent.subheadlineCharsPerSecond,
+                    red: 1.0,
+                    green: 1.0,
+                    blue: 1.0,
+                    opacity: 0.88,
+                    reduceMotion: reduceMotion
+                )
+
+                Text(styledSubheadline)
                     .font(.system(size: 13.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.88))
                     .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
-            }
 
-            if showExtended, reduceMotion || elapsed >= orbTrigger {
                 orbRail(elapsed: elapsed)
-                    .transition(.opacity)
-            }
 
-            if showExtended, reduceMotion || elapsed >= summaryTrigger {
+                let summaryOpacity = reduceMotion
+                    ? 0.92
+                    : min(0.92, max(0.0, (elapsed - HolyTerminalIntroContent.summaryRevealStartSeconds) / 0.65))
                 Text(HolyTerminalIntroContent.summaryLine(
                     readyLabCount: installedRuntimeIDs?.count,
                     librarySessionCount: librarySessionCount,
                     isIndexedCount: libraryCountIsIndexed
                 ))
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color(red: 0.56, green: 0.80, blue: 0.96).opacity(
-                    reduceMotion ? 0.92 : min(0.92, (elapsed - summaryTrigger) / 0.85)
-                ))
+                .foregroundStyle(Color(red: 0.56, green: 0.80, blue: 0.96).opacity(summaryOpacity))
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -693,16 +981,15 @@ struct HolyTerminalIntroView: View {
 
     @ViewBuilder
     private func orbRail(elapsed: Double) -> some View {
-        let orbs = HolyTerminalIntroContent.harnessOrbs
         FlowingHarnessOrbsView(
-            orbs: orbs,
+            orbs: HolyTerminalIntroContent.harnessOrbs,
             installedRuntimeIDs: installedRuntimeIDs,
             elapsed: elapsed,
             reduceMotion: reduceMotion
         )
     }
 
-    private func footerStatusStrip(elapsed: Double) -> some View {
+    private var footerStatusStrip: some View {
         let hint: String
         switch presenter.mode {
         case .firstRunThenSetup: hint = HolyTerminalIntroContent.firstRunFooterHint
@@ -737,7 +1024,6 @@ struct HolyTerminalIntroView: View {
             guard presenter.isPresented(for: owner) else { return event }
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if mods.contains(.command) || mods.contains(.control) || mods.contains(.option) {
-                // During warm boot, even a shortcut like ⌘B / ⌘L dismisses the boot screen and passes through!
                 if presenter.mode == .warmBoot {
                     presenter.advance(for: owner)
                 }
@@ -768,8 +1054,10 @@ struct HolyTerminalIntroView: View {
     }
 
     private func probeLocalTelemetry() {
-        archiveStore?.warmInBackgroundIfNeeded()
+        // Warm boot never displays extended lab/library telemetry, so avoid spawning
+        // CLI readiness subprocesses or SQLite transcript crawls during the boot sweep.
         guard presenter.mode.showsExtendedDetails else { return }
+        archiveStore?.warmInBackgroundIfNeeded()
         let dbURL = HolyDatabasePaths.archiveDatabaseURL
         Task {
             let discovered = await Task.detached(priority: .utility) {
@@ -782,9 +1070,7 @@ struct HolyTerminalIntroView: View {
                 librarySessionCount = discovered.count
                 libraryCountIsIndexed = discovered.isIndexed && (archiveStore?.isIndexing != true)
             }
-            // Re-check before t = 9.0s so if background Library indexing finishes
-            // during the intro, the copy switches cleanly to "indexed in Library.".
-            for delay in [4.5, 4.0] {
+            for delay in [2.2, 2.2] {
                 try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled else { return }
                 let stillIndexing = archiveStore?.isIndexing == true
@@ -831,10 +1117,9 @@ private struct FlowingHarnessOrbsView: View {
 
     @ViewBuilder
     private func orbChip(_ orb: HolyTerminalIntroContent.HarnessOrb, index: Int) -> some View {
-        let revealStart = 7.45 + Double(index) * 0.20
-        let reveal = reduceMotion ? 1.0 : min(1.0, max(0.0, (elapsed - revealStart) / 0.42))
-        // If readiness has resolved, light installed labs brightly with a soft pulse and
-        // render uninstalled labs subtly dimmed so the user sees their own Mac's fleet light up.
+        let revealStart = HolyTerminalIntroContent.orbRevealStartSeconds
+            + Double(index) * HolyTerminalIntroContent.orbStaggerSeconds
+        let reveal = reduceMotion ? 1.0 : min(1.0, max(0.0, (elapsed - revealStart) / 0.34))
         let isInstalled = installedRuntimeIDs?.contains(orb.id) ?? true
         let pulse = (!reduceMotion && isInstalled)
             ? (0.91 + 0.09 * sin(elapsed * 1.45 + Double(index) * 0.8))

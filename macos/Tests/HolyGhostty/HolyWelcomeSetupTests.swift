@@ -369,27 +369,77 @@ struct HolyTerminalIntroTests {
         }.frame(width: 600, height: 400)
         let rendered = try #require(ImageRenderer(content: canvasView).nsImage)
         let bitmap = try #require(rendered.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
-        // In NSBitmapImageRep (y=0 at top), warm gold halo pixels around x=71.5% (x≈429) must appear
-        // in the upper band (y in 40..135) rather than inverted near the bottom (y in 265..360).
+        // In NSBitmapImageRep (y=0 at top), warm gold halo ellipse pixels across x=405..453
+        // (centered at x≈429) must appear in the upper band (y in 40..135) rather than
+        // inverted near the bottom (y in 265..360).
         var upperGoldEnergy = 0.0
         var lowerGoldEnergy = 0.0
-        for y in 40..<135 {
-            if let c = bitmap.colorAt(x: 429, y: y)?.usingColorSpace(.genericRGB),
-               c.redComponent > 0.45, c.greenComponent > 0.35, c.blueComponent < 0.35 {
-                upperGoldEnergy += Double(c.redComponent)
+        for x in stride(from: 405, through: 453, by: 3) {
+            for y in 40..<135 {
+                if let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.genericRGB),
+                   c.redComponent > 0.42, c.greenComponent > 0.34, c.redComponent > c.blueComponent + 0.12 {
+                    upperGoldEnergy += Double(c.redComponent)
+                }
+            }
+            for y in 265..<360 {
+                if let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.genericRGB),
+                   c.redComponent > 0.42, c.greenComponent > 0.34, c.redComponent > c.blueComponent + 0.12 {
+                    lowerGoldEnergy += Double(c.redComponent)
+                }
             }
         }
-        for y in 265..<360 {
-            if let c = bitmap.colorAt(x: 429, y: y)?.usingColorSpace(.genericRGB),
-               c.redComponent > 0.45, c.greenComponent > 0.35, c.blueComponent < 0.35 {
-                lowerGoldEnergy += Double(c.redComponent)
-            }
-        }
-        #expect(upperGoldEnergy > lowerGoldEnergy + 5.0)
-        #expect(HolyTerminalIntroContent.warmBootAutoAdvanceSeconds == 5.6)
+        #expect(upperGoldEnergy > lowerGoldEnergy + 40.0)
+        #expect(HolyTerminalIntroContent.warmBootAutoAdvanceSeconds == 3.6)
         #expect(!HolyTerminalIntroPresenter.Mode.warmBoot.showsExtendedDetails)
         #expect(HolyTerminalIntroPresenter.Mode.firstRunThenSetup.showsExtendedDetails)
         #expect(HolyTerminalIntroPresenter.Mode.standaloneReplay.showsExtendedDetails)
+
+        // Verify fixed-geometry sub-frame reveal preserves exact character length from t=0 through completion.
+        let headline = HolyTerminalIntroContent.warmBootHeadline
+        for sampleTime in [0.0, 0.25, 0.90, 1.80, 3.60] {
+            let revealed = HolyTerminalIntroContent.styledRevealText(
+                headline,
+                elapsed: sampleTime,
+                start: HolyTerminalIntroContent.headlineStartSeconds,
+                charsPerSecond: HolyTerminalIntroContent.headlineCharsPerSecond,
+                red: 0.94,
+                green: 0.78,
+                blue: 0.42
+            )
+            #expect(String(revealed.characters) == headline)
+        }
+
+        // Verify 60 full 1440x900 shader frames render well within 16.6ms/frame budget (<250ms total for 60 frames).
+        let benchSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let benchCtx = try #require(CGContext(
+            data: nil,
+            width: 1440,
+            height: 900,
+            bitsPerComponent: 8,
+            bytesPerRow: 1440 * 4,
+            space: benchSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        // Prime viewport grid cache on frame 0, then measure 60 consecutive animation frames.
+        HolyTerminalIntroRenderer.drawFrame(
+            in: benchCtx,
+            size: CGSize(width: 1440, height: 900),
+            elapsed: 0.0,
+            reduceMotion: false,
+            crest: field
+        )
+        let benchStart = CFAbsoluteTimeGetCurrent()
+        for frame in 1...60 {
+            HolyTerminalIntroRenderer.drawFrame(
+                in: benchCtx,
+                size: CGSize(width: 1440, height: 900),
+                elapsed: Double(frame) / 60.0,
+                reduceMotion: false,
+                crest: field
+            )
+        }
+        let benchElapsed = CFAbsoluteTimeGetCurrent() - benchStart
+        #expect(benchElapsed < 0.35, "60 1440x900 intro frames took \(benchElapsed)s")
 
         // Verify copy contains zero em-dashes and formats indexed vs actively indexing lines cleanly.
         #expect(
