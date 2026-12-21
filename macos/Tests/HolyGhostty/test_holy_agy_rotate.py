@@ -8,6 +8,8 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import textwrap
+import types
 import unittest
 from unittest.mock import patch
 
@@ -17,11 +19,14 @@ SPEC = importlib.util.spec_from_file_location("agy_rotate", SCRIPT)
 rotate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rotate)
 
+IDLE_COMPOSER = "─" * 40 + "\n> \n" + "─" * 40 + "\n? for shortcuts\n"
+
 
 class AgyRotateTests(unittest.TestCase):
     def setUp(self):
         environment = patch.dict(rotate.os.environ, {
             "PATH": "/usr/bin:/bin", "HOLY_HOST_ANTIGRAVITY_HELPER": "",
+            "HOLY_GEMINI_KEYCHAIN_STATE": "unavailable",
         }, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
@@ -64,7 +69,7 @@ class AgyRotateTests(unittest.TestCase):
             calls.append(cmd)
             if "capture-pane" in cmd:
                 pane = cmd[cmd.index("-t") + 1]
-                return subprocess.CompletedProcess(cmd, 0, (screens or {}).get(pane, "> ready"), "")
+                return subprocess.CompletedProcess(cmd, 0, (screens or {}).get(pane, IDLE_COMPOSER), "")
             if "respawn-pane" in cmd or "copy-mode" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             raise AssertionError(cmd)
@@ -83,6 +88,76 @@ class AgyRotateTests(unittest.TestCase):
     def pane(self, number, **extra):
         return dict(pane_id="%" + str(number), pane_pid=number, pane_dead="0", pane_in_mode="0",
                     pane_cwd=str(self.home), lifecycle="finished", visible=False, **extra)
+
+
+    def test_warm_holy_pane_reloads_exact_conversation_but_raw_visible_pane_holds(self):
+        rows = []
+        for pid, owner in ((1, "holy"), (2, "")):
+            rows.append("\x1f".join(["%" + str(pid), str(pid), "0", "0", str(self.home),
+                                   "v1|gemini|finished", "1", "1", "1", "1", owner, "", "2", "1"]))
+        with patch.object(rotate.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "\n".join(rows), "")):
+            panes = rotate.discover_tmux_panes(["tmux"], {})
+        self.assertFalse(panes[1]["visible"])
+        self.assertTrue(panes[2]["visible"])
+        self.assertEqual((panes[1]["cursor_x"], panes[1]["cursor_y"]), (2, 1))
+        conversation = "12345678-1234-4234-8234-123456789abc"
+        sessions = [{"pid": 101, "conversation_id": conversation}, {"pid": 102, "conversation_id": "conv-2"}]
+        with (
+            self.reload_fixture(panes) as calls,
+            patch.object(rotate, "live_sessions", return_value=sessions),
+            patch.object(rotate, "resolve_holy_antigravity_helper", return_value="/fixture/holy_host_antigravity.py"),
+            patch.dict(rotate.os.environ, {"HOLY_GEMINI_KEYCHAIN_STATE": "cdat:created:modified@1000"}),
+            patch.object(rotate, "gemini_process_start_epoch", return_value=900),
+        ):
+            _, report = self.invoke("reload", "--no-notify")
+        self.assertEqual([r["pane"] for r in report["reloaded"]], ["%1"])
+        self.assertEqual(report["reloaded"][0]["argv"][-2:], ["--conversation", conversation])
+        self.assertEqual(report["skipped"][0]["reason"], "visible_pane")
+        self.assertEqual(sum("respawn-pane" in c for c in calls), 1)
+
+    def test_kernel_birth_fence_drains_current_panes_without_disk_generation_map(self):
+        state_path = self.usage / "antigravity-last-account.json"
+        for only in ([], ["--only-pane", "%1"]):
+            for birth in (998, 1000, 1200):
+                with self.subTest(only=only, birth=birth):
+                    state_path.write_text(json.dumps({"active_email": "new@example.com", "pending_panes": ["%1", "%2"], "last_straggler_attempt_at": {"%1": 10}}))
+                    with self.reload_fixture({1: self.pane(1)}) as calls, patch.dict(rotate.os.environ, {"HOLY_GEMINI_KEYCHAIN_STATE": "cdat:created:modified@1000"}), patch.object(rotate, "gemini_process_start_epoch", return_value=birth):
+                        _, report = self.invoke("reload", *only, "--no-notify")
+                    self.assertEqual(report["reloaded"], [])
+                    self.assertEqual(report["stragglers"], [])
+                    self.assertEqual(report["skipped"][0]["reason"], "already_current_generation")
+                    self.assertFalse(calls)
+                    self.assertEqual(json.loads(state_path.read_text()), {"active_email": "new@example.com", "pending_panes": ["%2"], "last_straggler_attempt_at": {}})
+
+    def test_unknown_birth_holds_and_old_birth_reloads(self):
+        for birth, reason in ((None, "process_start_unavailable"), (997, None)):
+            with self.subTest(birth=birth), self.reload_fixture({1: self.pane(1)}), patch.dict(rotate.os.environ, {"HOLY_GEMINI_KEYCHAIN_STATE": "cdat:created:modified@1000"}), patch.object(rotate, "gemini_process_start_epoch", return_value=birth):
+                _, report = self.invoke("reload", "--no-notify")
+            self.assertEqual(report["skipped"][0]["reason"] if report["skipped"] else None, reason)
+            self.assertEqual(len(report["reloaded"]), int(reason is None))
+
+    def test_completed_tray_reloads_while_active_tray_draft_focus_and_copy_mode_hold(self):
+        border = "─" * 40
+        passive = f"{border}\n> \n{border}\n✓ Swarm completed\n● Review · done\n{border}\n? for shortcuts\n"
+        for screen, x, y, mode, reason in (
+            (passive, 2, 1, "0", None),
+            (passive.replace("✓ Swarm completed", "● Agent(build)"), 2, 1, "0", "background_tasks"),
+            (passive.replace("· done", "· running"), 2, 1, "0", "background_tasks"),
+            (passive.replace("> ", "> unsent draft"), 2, 1, "0", "draft_input"),
+            (passive, 2, 4, "0", "draft_input"),
+            (passive, 2, 1, "1", "copy_mode"),
+            (passive + "2 subagents", 2, 1, "0", "background_tasks"),
+            (passive + "esc to cancel", 2, 1, "0", "turn_running"),
+            (passive + "Paste authorization code", 2, 1, "0", "sign_in_prompt"),
+            (passive.replace("> ", "> Auto mode (shift+tab to cycle)"), 2, 1, "0", None),
+            (passive.replace("> ", "> Auto mode (shift+tab to cycle)"), 10, 1, "0", "draft_input"),
+        ):
+            pane = self.pane(1, cursor_x=x, cursor_y=y)
+            pane["pane_in_mode"] = mode
+            with self.subTest(reason=reason, screen=screen), self.reload_fixture({1: pane}, {"%1": screen}) as calls:
+                _, report = self.invoke("reload", "--only-pane", "%1", "--no-notify")
+            self.assertEqual(report["skipped"][0]["reason"] if report["skipped"] else None, reason)
+            self.assertEqual(any("respawn-pane" in c for c in calls), reason is None)
 
     def test_only_pane_reloads_one_and_preserves_credits_and_other_pending(self):
         self.settings.write_text('{"useG1Credits":true,"keep":42}')
@@ -147,7 +222,7 @@ class AgyRotateTests(unittest.TestCase):
             output = "\x1f".join(fields) + "\n"
             with patch.object(rotate.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")):
                 pane = rotate.discover_tmux_panes(["tmux"], {})[1]
-            self.assertTrue(pane["visible"])
+            self.assertFalse(pane["visible"])
         self.assertEqual(pane["holy_owner"], "holy")
         self.assertEqual(pane["holy_host_state_db"], "/private/state.db")
 
@@ -518,7 +593,7 @@ class AgyRotateTests(unittest.TestCase):
                 text = (
                     "Thinking... esc to cancel\n"
                     if target == "%15"
-                    else "> prompt ready\n"
+                    else IDLE_COMPOSER
                 )
                 return subprocess.CompletedProcess(cmd, 0, text, "")
             if prog == "tmux" and "respawn-pane" in cmd:
@@ -538,8 +613,8 @@ class AgyRotateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(report["useG1Credits"])
         self.assertFalse(json.loads(self.settings.read_text())["useG1Credits"])
-        self.assertEqual([r["pane"] for r in report["reloaded"]], ["%11", "%13"])
-        self.assertEqual(len(copy_mode_exits), 1)
+        self.assertEqual([r["pane"] for r in report["reloaded"]], ["%11"])
+        self.assertEqual(len(copy_mode_exits), 0)
         self.assertEqual(
             report["reloaded"][0]["argv"],
             [
@@ -557,6 +632,7 @@ class AgyRotateTests(unittest.TestCase):
             reasons,
             {
                 "%12": "agent_working",
+                "%13": "copy_mode",
                 "%14": "excluded_pane",
                 "%15": "turn_running",
             },
@@ -567,12 +643,12 @@ class AgyRotateTests(unittest.TestCase):
             {s["pane"]: s["reason"] for s in keep_report["skipped"]}["%13"],
             "copy_mode",
         )
-        self.assertEqual(len(respawn_calls), 3)
+        self.assertEqual(len(respawn_calls), 2)
         self.assertIn("respawn-pane", respawn_calls[0])
 
     def test_visible_panes_and_unsent_draft_inputs_are_never_reloaded(self):
         border = "─" * 40
-        empty_box = f"reply above\n{border}\n> Auto mode: edits & safe commands auto-approved\n{border}\n? for shortcuts\n"
+        empty_box = f"reply above\n{border}\n> \n{border}\n? for shortcuts\n"
         draft_box = f"reply above\n{border}\n> half-typed user message\n{border}\n? for shortcuts\n"
         self.assertIsNone(rotate.screen_hold_reason(empty_box))
         self.assertEqual(rotate.screen_hold_reason(draft_box), "draft_input")
@@ -803,7 +879,7 @@ class AgyRotateTests(unittest.TestCase):
                     "",
                 )
             if prog == "tmux" and "capture-pane" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, "> prompt ready\n", "")
+                return subprocess.CompletedProcess(cmd, 0, IDLE_COMPOSER, "")
             if prog == "tmux" and "respawn-pane" in cmd:
                 respawn_cmds.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -841,11 +917,11 @@ class AgyRotateTests(unittest.TestCase):
         )
         self.assertEqual(respawn_cmds[1][:2], ["tmux", "respawn-pane"])
 
-    def test_logout_login_method_panes_reload_while_active_oauth_code_paste_holds(self):
+    def test_logout_login_method_and_active_oauth_code_paste_hold(self):
         logout_menu = "Signed out.\nSelect your login method:\n❯ Google OAuth\n"
         active_paste = "Google OAuth\nPaste authorization code here:\n"
         enter_code = "Enter authorization code:\n"
-        self.assertIsNone(rotate.screen_hold_reason(logout_menu))
+        self.assertEqual(rotate.screen_hold_reason(logout_menu), "screen_unreadable")
         self.assertEqual(rotate.screen_hold_reason(active_paste), "sign_in_prompt")
         self.assertEqual(rotate.screen_hold_reason(enter_code), "sign_in_prompt")
 
@@ -908,10 +984,10 @@ class AgyRotateTests(unittest.TestCase):
                     code, report = self.invoke("reload", "--include-visible")
 
         self.assertEqual(code, 0)
-        self.assertEqual([r["pane"] for r in report["reloaded"]], ["%41"])
+        self.assertEqual(report["reloaded"], [])
         self.assertEqual(
             {s["pane"]: s["reason"] for s in report["skipped"]},
-            {"%42": "sign_in_prompt"},
+            {"%41": "screen_unreadable", "%42": "sign_in_prompt"},
         )
 
     def test_reaps_headless_ppid1_orphan_agy_without_touching_real_tty_or_daemon_invocations(
@@ -1017,6 +1093,97 @@ class AgyRotateTests(unittest.TestCase):
         self.assertIn("[reaped-orphan] PID 49510", human_buf.getvalue())
         self.assertIn("[reaped-orphan] PID 55906", human_buf.getvalue())
 
+
+
+class GeminiBirthAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        env = patch.dict(rotate.os.environ, {"HOME": str(self.root), "HOLY_ANTIGRAVITY_HOME": str(self.root / "agy"), "HOLY_GEMINI_KEYCHAIN_STATE": "cdat:created:modified@1000", "TMUX_PANE": "%1"}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        source = SCRIPT.parents[1] / "macos/Sources/HolyGhostty/Claude/HolyClaudeUsageBridge.swift"
+        script = textwrap.dedent(source.read_text().split('static let probeScript = #"""\n', 1)[1].split('    """#', 1)[0])
+        self.m = {"__name__": "probe_fixture"}
+        exec(compile(script, str(source), "exec"), self.m)
+        self.reloads = []
+        self.m["spawn_agy_rotate_reload"] = lambda panes=(): self.reloads.append(list(panes))
+
+    def capture(self, email, birth, now=2000):
+        self.m["calling_agy_start_epoch"] = lambda: birth
+        payload = {"product": "antigravity", "email": email, "quota": {}}
+        with patch.object(self.m["sys"], "stdin", types.SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode()))):
+            self.assertEqual(self.m["capture_gemini_status"](str(self.root), now), 0)
+
+    def test_fresh_process_corrects_generation_latched_to_stale_account_and_never_requeues(self):
+        for birth in (998, 1000, 1100):
+            with self.subTest(birth=birth):
+                self.reloads.clear()
+                self.m["write_gemini_account_state"](str(self.root), {"active_email": "old@example.com", "keychain_gen": "created:modified", "pending_panes": ["%1", "%2"], "last_straggler_attempt_at": {"%1": 1}, "logout_armed": False})
+                for name in ("antigravity-cli.json", "antigravity-credits.json"):
+                    (self.root / name).write_text("{}")
+                for now in (2000, 2015, 2030):
+                    self.capture("new@example.com", birth, now)
+                state = json.loads((self.root / "antigravity-last-account.json").read_text())
+                self.assertEqual(state["active_email"], "new@example.com")
+                self.assertEqual(state["account_email"], "new@example.com")
+                self.assertEqual(state["keychain_gen"], "created:modified")
+                self.assertEqual(state["pending_panes"], ["%2"])
+                self.assertNotIn("%1", state["last_straggler_attempt_at"])
+                self.assertNotIn("reloaded_generations", state)
+                self.assertEqual(self.reloads, [[]])
+                self.assertFalse((self.root / "antigravity-cli.json").exists())
+                self.assertFalse((self.root / "antigravity-credits.json").exists())
+
+    def test_old_callback_cannot_latch_new_generation_before_fresh_process(self):
+        self.m["write_gemini_account_state"](str(self.root), {"active_email": "old@example.com", "keychain_gen": "previous"})
+        self.capture("old@example.com", 900)
+        self.assertEqual(self.m["read_gemini_account_state"](str(self.root))["keychain_gen"], "previous")
+        self.capture("new@example.com", 1000)
+        self.capture("old@example.com", 900, 2015)
+        self.assertEqual(self.m["read_gemini_account_state"](str(self.root))["active_email"], "new@example.com")
+        self.assertEqual(self.reloads, [[], ["%1"]])
+
+    def test_metadata_epoch_parsing_is_identical_at_both_owners_and_never_reads_password(self):
+        timestamp = "20261221185425Z"
+        epoch = rotate.gemini_metadata_timestamp(timestamp)
+        self.assertEqual(epoch, 1797879265)
+        for probe in (rotate.read_gemini_keychain_generation, self.m["read_gemini_keychain_generation"]):
+            with patch.dict(rotate.os.environ, {}, clear=True):
+                for encoded in ('"' + timestamp + r'\000"', '0x' + (timestamp + '\0').encode().hex(), '0x' + timestamp.encode().hex() + ' "' + timestamp + '"'):
+                    output = '"cdat"<timedate>="20261220000000Z"\n"mdat"<timedate>=' + encoded
+                    with patch.object(rotate.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")) as run:
+                        self.assertEqual(probe()[2], epoch)
+                        self.assertEqual(run.call_args.args[0], ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity-unified"])
+            for value, expected in (("cdat:a:b@1000", 1000), ("cdat:a:" + timestamp, epoch), ("cdat:a:b@nan", None), ("cdat:a:b@-1", None)):
+                with patch.dict(rotate.os.environ, {"HOLY_GEMINI_KEYCHAIN_STATE": value}):
+                    self.assertEqual(probe()[2], expected)
+
+    def test_kernel_birth_uses_utc_locale_and_fails_closed(self):
+        for probe in (rotate.gemini_process_start_epoch, self.m["gemini_process_start_epoch"]):
+            for output, expected in (("Mon Dec 21 18:54:25 2026\n", 1797879265), ("bad", None)):
+                with patch.object(rotate.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")) as run:
+                    self.assertEqual(probe(123), expected)
+                    self.assertEqual(run.call_args.kwargs["env"]["TZ"], "UTC")
+                    self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+
+    def test_callback_ancestry_and_unique_pane_descendant(self):
+        table = "10 1 /bin/zsh\n20 10 /bin/agy\n30 20 /bin/sh\n40 30 /usr/bin/python3\n"
+        def run(cmd, **kwargs):
+            if "-axo" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, table, "")
+            if "display-message" in cmd:
+                self.assertEqual(cmd[:3], ["tmux", "-S", "/fixture/socket"])
+                return subprocess.CompletedProcess(cmd, 0, "10\n", "")
+            self.assertEqual(cmd, ["/bin/ps", "-p", "20", "-o", "lstart="])
+            return subprocess.CompletedProcess(cmd, 0, "Mon Dec 21 18:54:25 2026", "")
+        with patch.object(rotate.subprocess, "run", side_effect=run), patch.object(rotate.os, "getppid", return_value=30):
+            self.assertEqual(self.m["calling_agy_start_epoch"](), 1797879265)
+        with patch.dict(rotate.os.environ, {"TMUX": "/fixture/socket,1,0"}), patch.object(rotate.subprocess, "run", side_effect=run), patch.object(rotate.os, "getppid", return_value=999):
+            self.assertEqual(self.m["calling_agy_start_epoch"](), 1797879265)
+            table += "21 10 /bin/agy\n"
+            self.assertIsNone(self.m["calling_agy_start_epoch"]())
 
 if __name__ == "__main__":
     unittest.main()

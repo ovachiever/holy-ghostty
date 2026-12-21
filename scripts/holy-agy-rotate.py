@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import datetime as _datetime
 import fcntl
 import json
 import math
@@ -16,6 +17,80 @@ import sys
 import tempfile
 import time
 from urllib.parse import unquote, urlparse
+
+
+
+def gemini_metadata_timestamp(value):
+    try:
+        if value.startswith("0x"):
+            value = bytes.fromhex(value[2:]).decode("ascii").rstrip("\x00")
+        value = re.sub(r"\\000$", "", value)
+        return _datetime.datetime.strptime(value, "%Y%m%d%H%M%SZ").replace(tzinfo=_datetime.timezone.utc).timestamp()
+    except (ValueError, UnicodeError):
+        return None
+
+
+def read_gemini_keychain_generation():
+    """Return generation, status and UTC mdat using metadata only."""
+    override = os.environ.get("HOLY_GEMINI_KEYCHAIN_STATE")
+    if override is not None:
+        if override in ("missing", "signed_out"):
+            return None, "signed_out", None
+        generation, sep, epoch = override[5:].partition("@") if override.startswith("cdat:") else ("", "", "")
+        if re.fullmatch(r"[A-Za-z0-9:._-]{1,128}", generation):
+            try:
+                mdat = float(epoch) if sep else gemini_metadata_timestamp(generation.split(":", 1)[1]) if ":" in generation else None
+                if mdat is not None and (not math.isfinite(mdat) or mdat < 0):
+                    raise ValueError()
+                return generation, "signed_in", mdat
+            except ValueError:
+                pass
+        return None, "unavailable", None
+    if os.environ.get("HOLY_ANTIGRAVITY_HOME") or os.environ.get("XCTestConfigurationFilePath"):
+        return None, "disabled", None
+    if not os.path.exists("/usr/bin/security"):
+        return None, "unavailable", None
+    try:
+        probe = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity-unified"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=2,
+        )
+        if probe.returncode == 44:
+            return None, "signed_out", None
+        if probe.returncode != 0 or len(probe.stdout) > 16384:
+            return None, "unavailable", None
+        attributes = {}
+        for line in probe.stdout.splitlines():
+            match = re.fullmatch(r'\s*"(cdat|mdat)"<timedate>=(?:0x[0-9A-Fa-f]+\s+)?"([A-Za-z0-9:._-]{1,64})(?:\\000)?"\s*', line)
+            if not match:
+                match = re.fullmatch(r'\s*"(cdat|mdat)"<timedate>=(0x[0-9A-Fa-f]{1,62})\s*', line)
+            if match:
+                attributes[match[1]] = match[2]
+        cdat, mdat = attributes.get("cdat"), attributes.get("mdat")
+        generation = (cdat + ":" + mdat) if cdat and mdat else cdat
+        if generation and len(generation) <= 128:
+            return generation, "signed_in", gemini_metadata_timestamp(mdat) if mdat else None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass
+    return None, "unavailable", None
+
+
+def gemini_process_start_epoch(pid):
+    """Kernel birth time, rendered in a fixed locale and UTC by ps."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        probe = subprocess.run(
+            ["/bin/ps", "-p", str(pid), "-o", "lstart="],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=2, env=dict(os.environ, LC_ALL="C", TZ="UTC"),
+        )
+        if probe.returncode == 0:
+            return _datetime.datetime.strptime(probe.stdout.strip(), "%a %b %d %H:%M:%S %Y").replace(tzinfo=_datetime.timezone.utc).timestamp()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
 
 
 def read_object(path):
@@ -377,7 +452,7 @@ def discover_tmux_panes(tmux_cmd, tmux_env):
         "#{pane_id}\x1f#{pane_pid}\x1f#{pane_dead}\x1f"
         "#{pane_in_mode}\x1f#{pane_current_path}\x1f#{@holy_agent_state_v1}\x1f"
         "#{session_attached}\x1f#{window_active}\x1f#{pane_active}\x1f#{session_activity}\x1f"
-        "#{@holy_agent_state_owner_v1}\x1f#{@holy_host_state_db_v1}"
+        "#{@holy_agent_state_owner_v1}\x1f#{@holy_host_state_db_v1}\x1f#{cursor_x}\x1f#{cursor_y}"
     )
     result = subprocess.run(
         [*tmux_cmd, "list-panes", "-a", "-F", fmt],
@@ -404,7 +479,7 @@ def discover_tmux_panes(tmux_cmd, tmux_env):
     panes = {}
     for line in result.stdout.splitlines():
         fields = line.split("\x1f")
-        if len(fields) not in (6, 9, 10, 12) or not re.fullmatch(r"%[0-9]+", fields[0]):
+        if len(fields) not in (6, 9, 10, 12, 14) or not re.fullmatch(r"%[0-9]+", fields[0]):
             continue
         try:
             pane_pid = int(fields[1])
@@ -414,6 +489,7 @@ def discover_tmux_panes(tmux_cmd, tmux_env):
         lifecycle = (
             state_parts[2] if len(state_parts) >= 3 and state_parts[0] == "v1" else ""
         )
+        holy_owner = fields[10] if len(fields) >= 12 else ""
         visible = False
         if len(fields) >= 9:
             try:
@@ -421,7 +497,7 @@ def discover_tmux_panes(tmux_cmd, tmux_env):
                     int(fields[6] or "0") > 0 and fields[7] == "1"
                 )
                 # Reading a visible pane does not generate input activity.
-                visible = attached_active
+                visible = attached_active and holy_owner != "holy"
             except ValueError:
                 visible = False
         panes[pane_pid] = {
@@ -432,8 +508,10 @@ def discover_tmux_panes(tmux_cmd, tmux_env):
             "pane_cwd": fields[4],
             "lifecycle": lifecycle,
             "visible": visible,
-            "holy_owner": fields[10] if len(fields) == 12 else "",
-            "holy_host_state_db": fields[11] if len(fields) == 12 else "",
+            "holy_owner": holy_owner,
+            "holy_host_state_db": fields[11] if len(fields) >= 12 else "",
+            "cursor_x": int(fields[12]) if len(fields) == 14 and fields[12].isdigit() else None,
+            "cursor_y": int(fields[13]) if len(fields) == 14 and fields[13].isdigit() else None,
         }
     return panes
 
@@ -653,46 +731,47 @@ def build_reload_argv(raw_args, default_binary, conversation_id):
     return kept
 
 
-def has_draft_input(screen_text):
-    raw_lines = screen_text.splitlines()
-    borders = [
-        i for i, ln in enumerate(raw_lines) if re.fullmatch(r"[─━-]{20,}", ln.strip())
-    ]
-    if len(borders) >= 2:
-        box = raw_lines[borders[-2] + 1 : borders[-1]]
-        for ln in box:
-            stripped = ln.strip()
-            if not stripped:
-                continue
-            cleaned = re.sub(r"^[>❯]\s*", "", stripped)
-            if not cleaned:
-                continue
-            if re.match(r"^(Auto|Plan|Default|Accept[- ]edits)\s+mode:", cleaned, re.I):
-                continue
-            return True
-    return False
-
-
-def screen_hold_reason(screen_text):
-    if any(
-        marker in screen_text
-        for marker in (
-            "Paste authorization code",
-            "Enter authorization code",
-        )
-    ):
+def screen_hold_reason(screen_text, cursor_x=None, cursor_y=None):
+    """Recognize the focused, empty bordered composer and passive status tray."""
+    lines = screen_text.replace("\r\n", "\n").splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if re.search(r"(?i)(?:Paste|Enter) authorization code", screen_text):
         return "sign_in_prompt"
-    if has_draft_input(screen_text):
-        return "draft_input"
-    lines = [ln for ln in screen_text.splitlines() if ln.strip()]
-    footer = "\n".join(lines[-10:])
-    if re.search(r"(?i)\besc\s+to\s+cancel\b", footer):
+    window = "\n".join(lines[-24:])
+    if re.search(r"(?i)\besc\s+to\s+cancel\b", window):
         return "turn_running"
-    if (
-        re.search(r"(?i)\b[1-9][0-9]*\s+tasks?(?:\(s\))?\b", footer)
-        or "/tasks" in footer
-    ):
+    if re.search(r"(?i)\b[1-9][0-9]*\s+(?:tasks?|subagents?)(?:\(s\))?\b", window) or "/tasks" in window:
         return "background_tasks"
+    borders = [i for i in range(max(0, len(lines) - 24), len(lines))
+               if re.fullmatch(r"[─━-]{10,}", lines[i].strip())]
+    pair = None
+    for idx in range(len(borders) - 2, -1, -1):
+        candidate = lines[borders[idx] + 1:borders[idx + 1]]
+        if candidate and candidate[0].strip().startswith((">", "❯")):
+            pair = (idx, borders[idx], borders[idx + 1])
+            break
+    if pair is None:
+        return "screen_unreadable"
+    idx, top, bottom = pair
+    if cursor_y is not None and not top < cursor_y < bottom:
+        return "draft_input"
+    prompt = lines[top + 1:bottom]
+    after = " ".join(part for part in [prompt[0].strip()[1:].strip()] + [line.strip() for line in prompt[1:]] if part)
+    placeholder = cursor_x is not None and cursor_x <= 4 and re.search(r"(?i)\(shift\+tab\s+to\s+cycle\)$", after)
+    if (after or len(prompt) > 1) and not placeholder:
+        return "draft_input"
+    if idx + 1 < len(borders) - 1:
+        if idx + 2 != len(borders) - 1:
+            return "screen_unreadable"
+        tray = [line.strip() for line in lines[bottom + 1:borders[-1]] if line.strip()]
+        if not tray:
+            return "screen_unreadable"
+        for line in tray:
+            if re.match(r"^[●•◦]\s+Agent\(", line) or re.search(r"(?i)(?:^|[·\s])(?:running|working|generating|in[_\s-]progress)\b", line):
+                return "background_tasks"
+            if not re.match(r"^[●•◦✓✔]\s+\S", line):
+                return "screen_unreadable"
     return None
 
 
@@ -757,6 +836,8 @@ def extract_conversation_arg(raw_args):
 
 STRAGGLER_REASONS = {
     "draft_input",
+    "sign_in_prompt",
+    "process_start_unavailable",
     "background_tasks",
     "turn_running",
     "agent_working",
@@ -819,7 +900,7 @@ def notify_stragglers(stragglers, reloaded_count):
         return False
 
 
-def update_pending_panes(usage_root, stragglers, only_panes, retained_panes, reloaded):
+def update_pending_panes(usage_root, stragglers, only_panes, retained_panes, reloaded, current_panes=()):
     """Merge with callbacks under their same short account-state lock."""
     with (usage_root / ".antigravity-account.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -829,6 +910,7 @@ def update_pending_panes(usage_root, stragglers, only_panes, retained_panes, rel
         pending = {p for p in pending if isinstance(p, str) and re.fullmatch(r"%[0-9]+", p)}
         if only_panes:
             pending.difference_update(set(only_panes) - retained_panes)
+        pending.difference_update(current_panes)
         pending.difference_update(r["pane"] for r in reloaded)
         pending.update(s["pane"] for s in stragglers if re.fullmatch(r"%[0-9]+", s.get("pane", "")))
         state["pending_panes"] = sorted(pending)[:64]
@@ -889,6 +971,7 @@ def reload_panes(
             verify_signed_in(binary)
         sessions = live_sessions(agy_root)
         procs = process_table()
+        _, _, kc_mdat_epoch = read_gemini_keychain_generation()
         known_pids = {s["pid"] for s in sessions}
         for pid, proc_entry in sorted(procs.items()):
             if pid in known_pids:
@@ -1012,6 +1095,14 @@ def reload_panes(
             if is_caller_excluded or is_explicit_excluded:
                 skipped.append(dict(entry, reason="excluded_pane"))
                 continue
+            if kc_mdat_epoch is not None:
+                proc_start_epoch = gemini_process_start_epoch(pid)
+                if proc_start_epoch is None:
+                    skipped.append(dict(entry, reason="process_start_unavailable"))
+                    continue
+                if proc_start_epoch >= kc_mdat_epoch - 2.0:
+                    skipped.append(dict(entry, reason="already_current_generation"))
+                    continue
             if matched_pane.get("visible") and not include_visible:
                 skipped.append(dict(entry, reason="visible_pane"))
                 continue
@@ -1022,19 +1113,8 @@ def reload_panes(
                 skipped.append(dict(entry, reason="agent_" + matched_pane["lifecycle"]))
                 continue
             if matched_pane["pane_in_mode"] != "0":
-                if keep_copy_mode:
-                    skipped.append(dict(entry, reason="copy_mode"))
-                    continue
-                if not dry_run:
-                    subprocess.run(
-                        [*pane_tmux_cmd, "copy-mode", "-q", "-t", pane_id],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        check=False,
-                        env=tmux_env,
-                    )
+                skipped.append(dict(entry, reason="copy_mode"))
+                continue
             cap = subprocess.run(
                 [*pane_tmux_cmd, "capture-pane", "-p", "-t", pane_id],
                 stdin=subprocess.DEVNULL,
@@ -1047,7 +1127,7 @@ def reload_panes(
             if cap.returncode != 0:
                 skipped.append(dict(entry, reason="screen_unreadable"))
                 continue
-            hold = screen_hold_reason(cap.stdout)
+            hold = screen_hold_reason(cap.stdout, matched_pane.get("cursor_x"), matched_pane.get("cursor_y"))
             if hold:
                 skipped.append(dict(entry, reason=hold))
                 continue
@@ -1105,7 +1185,8 @@ def reload_panes(
         }
         if not dry_run:
             retained = {s["pane"] for s in skipped if "pane" in s and s.get("reason") != "duplicate_pane"}
-            update_pending_panes(usage_root, stragglers, only_panes, retained, reloaded)
+            update_pending_panes(usage_root, stragglers, only_panes, retained, reloaded,
+                                 {s["pane"] for s in skipped if s.get("reason") == "already_current_generation"})
             target_credits = (
                 (credits_override == "on")
                 if credits_override is not None
@@ -1247,7 +1328,7 @@ def main(argv=None):
     parser.add_argument(
         "--keep-copy-mode",
         action="store_true",
-        help="For reload: skip panes currently in tmux scroll/copy mode instead of exiting copy-mode",
+        help="For reload: preserve scroll/copy mode (always enforced)",
     )
     parser.add_argument(
         "--include-visible",

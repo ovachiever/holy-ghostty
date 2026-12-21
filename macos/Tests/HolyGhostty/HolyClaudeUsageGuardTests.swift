@@ -475,20 +475,20 @@ struct HolyClaudeUsageGuardTests {
         from unittest.mock import patch
         probe = m["read_gemini_keychain_generation"]
         with patch.object(m["subprocess"], "run", side_effect=AssertionError("unexpected Keychain access")):
-            assert probe() == (None, "disabled")
+            assert probe()[:2] == (None, "disabled")
             for value, expected in (("missing", (None, "signed_out")), ("signed_out", (None, "signed_out")),
                                     ("unavailable", (None, "unavailable")), ("cdat:20261216003007Z", ("20261216003007Z", "signed_in")),
                                     ("cdat:", (None, "unavailable")), ("cdat:" + "x" * 129, (None, "unavailable")),
                                     ("cdat:bad token", (None, "unavailable"))):
                 os.environ["HOLY_GEMINI_KEYCHAIN_STATE"] = value
-                assert probe() == expected, value
+                assert probe()[:2] == expected, value
             del os.environ["HOLY_GEMINI_KEYCHAIN_STATE"]
             del os.environ["HOLY_ANTIGRAVITY_HOME"]
             os.environ["XCTestConfigurationFilePath"] = "isolated-test"
-            assert probe() == (None, "disabled")
+            assert probe()[:2] == (None, "disabled")
             del os.environ["XCTestConfigurationFilePath"]
         with patch.object(os.path, "exists", return_value=False), patch.object(m["subprocess"], "run") as run:
-            assert probe() == (None, "unavailable")
+            assert probe()[:2] == (None, "unavailable")
             run.assert_not_called()
         cases = [
             (44, "", (None, "signed_out")), (1, "", (None, "unavailable")),
@@ -504,14 +504,18 @@ struct HolyClaudeUsageGuardTests {
         with patch.object(os.path, "exists", return_value=True):
             for rc, output, expected in cases:
                 with patch.object(m["subprocess"], "run", return_value=types.SimpleNamespace(returncode=rc, stdout=output)) as run:
-                    assert probe() == expected, output
+                    assert probe()[:2] == expected, output
                     run.assert_called_once_with(
                         ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity-unified"],
                         stdin=m["subprocess"].DEVNULL, stdout=m["subprocess"].PIPE, stderr=m["subprocess"].DEVNULL,
                         text=True, timeout=2)
             for error in (OSError("fixture"), m["subprocess"].TimeoutExpired("security", 2)):
                 with patch.object(m["subprocess"], "run", side_effect=error):
-                    assert probe() == (None, "unavailable")
+                    assert probe()[:2] == (None, "unavailable")
+        os.environ["HOLY_GEMINI_KEYCHAIN_STATE"] = "cdat:created:modified@1000"
+        assert probe() == ("created:modified", "signed_in", 1000.0)
+        os.environ["HOLY_GEMINI_KEYCHAIN_STATE"] = "cdat:20261220000000Z:20261221185425Z"
+        assert probe()[2] == 1797879265
         print("metadata only and isolated")
         """#)
         #expect(lines.first == "metadata only and isolated")

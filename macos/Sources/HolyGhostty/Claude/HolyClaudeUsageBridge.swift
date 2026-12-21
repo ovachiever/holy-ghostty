@@ -323,6 +323,7 @@ enum HolyClaudeUsageBridge {
     # from `security` over a pipe and sent only as a request header, never placed
     # in a command line.
     import contextlib
+    import datetime as _datetime
     import fcntl
     import glob
     import json
@@ -690,19 +691,36 @@ enum HolyClaudeUsageBridge {
         return None, "unavailable"
 
 
+    def gemini_metadata_timestamp(value):
+        try:
+            if value.startswith("0x"):
+                value = bytes.fromhex(value[2:]).decode("ascii").rstrip("\x00")
+            value = re.sub(r"\\000$", "", value)
+            return _datetime.datetime.strptime(value, "%Y%m%d%H%M%SZ").replace(tzinfo=_datetime.timezone.utc).timestamp()
+        except (ValueError, UnicodeError):
+            return None
+
+
     def read_gemini_keychain_generation():
-        """Read login-generation metadata only; never request password data."""
+        """Return generation, status and UTC mdat using metadata only."""
         override = os.environ.get("HOLY_GEMINI_KEYCHAIN_STATE")
         if override is not None:
             if override in ("missing", "signed_out"):
-                return None, "signed_out"
-            if override.startswith("cdat:") and re.fullmatch(r"[A-Za-z0-9:._-]{1,128}", override[5:]):
-                return override[5:], "signed_in"
-            return None, "unavailable"
+                return None, "signed_out", None
+            generation, sep, epoch = override[5:].partition("@") if override.startswith("cdat:") else ("", "", "")
+            if re.fullmatch(r"[A-Za-z0-9:._-]{1,128}", generation):
+                try:
+                    mdat = float(epoch) if sep else gemini_metadata_timestamp(generation.split(":", 1)[1]) if ":" in generation else None
+                    if mdat is not None and (not math.isfinite(mdat) or mdat < 0):
+                        raise ValueError()
+                    return generation, "signed_in", mdat
+                except ValueError:
+                    pass
+            return None, "unavailable", None
         if os.environ.get("HOLY_ANTIGRAVITY_HOME") or os.environ.get("XCTestConfigurationFilePath"):
-            return None, "disabled"
+            return None, "disabled", None
         if not os.path.exists("/usr/bin/security"):
-            return None, "unavailable"
+            return None, "unavailable", None
         try:
             probe = subprocess.run(
                 ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity-unified"],
@@ -710,12 +728,12 @@ enum HolyClaudeUsageBridge {
                 text=True, timeout=2,
             )
             if probe.returncode == 44:
-                return None, "signed_out"
+                return None, "signed_out", None
             if probe.returncode != 0 or len(probe.stdout) > 16384:
-                return None, "unavailable"
+                return None, "unavailable", None
             attributes = {}
             for line in probe.stdout.splitlines():
-                match = re.fullmatch(r'\s*"(cdat|mdat)"<timedate>=(?:0x[0-9A-Fa-f]+\s+)?"([A-Za-z0-9:._-]{1,64})"\s*', line)
+                match = re.fullmatch(r'\s*"(cdat|mdat)"<timedate>=(?:0x[0-9A-Fa-f]+\s+)?"([A-Za-z0-9:._-]{1,64})(?:\\000)?"\s*', line)
                 if not match:
                     match = re.fullmatch(r'\s*"(cdat|mdat)"<timedate>=(0x[0-9A-Fa-f]{1,62})\s*', line)
                 if match:
@@ -723,10 +741,68 @@ enum HolyClaudeUsageBridge {
             cdat, mdat = attributes.get("cdat"), attributes.get("mdat")
             generation = (cdat + ":" + mdat) if cdat and mdat else cdat
             if generation and len(generation) <= 128:
-                return generation, "signed_in"
+                return generation, "signed_in", gemini_metadata_timestamp(mdat) if mdat else None
         except (OSError, subprocess.SubprocessError, UnicodeError):
             pass
-        return None, "unavailable"
+        return None, "unavailable", None
+
+
+    def gemini_process_start_epoch(pid):
+        """Kernel birth time, rendered in a fixed locale and UTC by ps."""
+        if not isinstance(pid, int) or pid <= 0:
+            return None
+        try:
+            probe = subprocess.run(
+                ["/bin/ps", "-p", str(pid), "-o", "lstart="],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=2, env=dict(os.environ, LC_ALL="C", TZ="UTC"),
+            )
+            if probe.returncode == 0:
+                return _datetime.datetime.strptime(probe.stdout.strip(), "%a %b %d %H:%M:%S %Y").replace(tzinfo=_datetime.timezone.utc).timestamp()
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return None
+
+
+    def calling_agy_start_epoch():
+        """Prefer the actual callback ancestor; accept only one pane descendant."""
+        try:
+            probe = subprocess.run(
+                ["/bin/ps", "-axo", "pid=,ppid=,comm="], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2,
+            )
+            if probe.returncode != 0:
+                return None
+            procs = {}
+            for line in probe.stdout.splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                    procs[int(parts[0])] = (int(parts[1]), os.path.basename(parts[2]))
+            def ancestors(pid):
+                seen = set()
+                while pid in procs and pid not in seen:
+                    seen.add(pid)
+                    yield pid
+                    pid = procs[pid][0]
+            for pid in ancestors(os.getppid()):
+                if procs[pid][1] == "agy":
+                    return gemini_process_start_epoch(pid)
+            pane = os.environ.get("TMUX_PANE", "")
+            socket = os.environ.get("TMUX", "").split(",", 1)[0]
+            if not re.fullmatch(r"%[0-9]+", pane) or not socket:
+                return None
+            probe = subprocess.run(
+                ["tmux", "-S", socket, "display-message", "-p", "-t", pane, "#{pane_pid}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=2,
+            )
+            if probe.returncode != 0 or not probe.stdout.strip().isdigit():
+                return None
+            pane_pid = int(probe.stdout.strip())
+            candidates = [pid for pid, (_, name) in procs.items() if name == "agy" and pane_pid in ancestors(pid)]
+            return gemini_process_start_epoch(candidates[0]) if len(candidates) == 1 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
 
 
     @contextlib.contextmanager
@@ -841,7 +917,7 @@ enum HolyClaudeUsageBridge {
             # Keychain metadata proves login generations, never account email.
             # Pair it with the callback identity without letting stale RAM
             # consume the logout latch during browser OAuth.
-            kc_gen, kc_status = read_gemini_keychain_generation()
+            kc_gen, kc_status, kc_mdat_epoch = read_gemini_keychain_generation()
             pane = os.environ.get("TMUX_PANE", "")
             caller_pane = pane if re.fullmatch(r"%[0-9]+", pane) else None
             previous = read_gemini_status(root)
@@ -861,6 +937,26 @@ enum HolyClaudeUsageBridge {
                 else:
                     state.pop("logout_pane", None)
                 write_gemini_account_state(root, state)
+                return 0
+            if kc_status == "signed_in" and kc_mdat_epoch is not None:
+                proc_start_epoch = calling_agy_start_epoch()
+                if new_email and proc_start_epoch is not None and proc_start_epoch >= kc_mdat_epoch - 2.0:
+                    # Birth after mdat proves this callback read the current credential.
+                    state["keychain_gen"] = kc_gen
+                    state.pop("logout_pane", None)
+                    state["pending_panes"] = [p for p in state.get("pending_panes", []) if p != caller_pane]
+                    state.get("last_straggler_attempt_at", {}).pop(caller_pane, None)
+                    sync_authoritative_gemini_account(root, state, new_email, now)
+                    write_atomic(status_path, json.dumps(result) + "\n")
+                    return 0
+                # Old or unverified processes cannot bind a generation or define its account.
+                if new_email and active_email and new_email != active_email and caller_pane:
+                    state["pending_panes"] = valid_gemini_panes(state.get("pending_panes", []) + [caller_pane])
+                    write_gemini_account_state(root, state)
+                    retry_gemini_stragglers(root, state, now, [caller_pane])
+                if new_email != active_email or bound_gen != kc_gen or logout_armed:
+                    return 0
+                write_atomic(status_path, json.dumps(result) + "\n")
                 return 0
             generation_changed = bool(kc_status == "signed_in" and kc_gen and bound_gen and kc_gen != bound_gen)
             if generation_changed and new_email:
