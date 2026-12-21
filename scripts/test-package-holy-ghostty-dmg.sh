@@ -471,12 +471,12 @@ assert res.returncode != 0 and 'is not ovachiever/holy-ghostty' in res.stderr, r
 res = subprocess.run(['/bin/bash', str(publisher)], env=pub_env, capture_output=True, text=True)
 assert res.returncode == 0, res.stderr
 calls = pub_log.read_text()
-assert 'gh release create v1.2.3' in calls, calls
+assert 'gh release create v1.2.3' in calls and f'--target {head_sha}' in calls, calls
 assert 'curl -fsSLI https://github.com/ovachiever/holy-ghostty/releases/download/v1.2.3/Holy-Ghostty-1.2.3.dmg' in calls, calls
 assert f'cask --version 1.2.3 --sha256 {dmg_sha} --push' in calls, calls
 remote_tags = subprocess.check_output(['/usr/bin/git', '-C', str(bare_remote), 'tag', '--list'], text=True)
-assert 'v1.2.3' in remote_tags.splitlines(), remote_tags
-reclaimed_sha = subprocess.check_output(['/usr/bin/git', '-C', str(bare_remote), 'rev-list', '-n', '1', 'v1.2.3'], text=True).strip()
+assert 'v1.2.3' not in remote_tags.splitlines(), f'pre-fork remote tag should be deleted before gh release create: {remote_tags}'
+reclaimed_sha = subprocess.check_output(['/usr/bin/git', '-C', str(clone_repo), 'rev-list', '-n', '1', 'v1.2.3'], text=True).strip()
 assert reclaimed_sha == head_sha, (reclaimed_sha, head_sha)
 
 # 4. Immutable Holy Ghostty tag cannot be moved to a different commit
