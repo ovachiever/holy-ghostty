@@ -431,6 +431,59 @@ def notify_opencode_prompt_idle(lines, window, cursor_x, cursor_y):
     )
 
 
+def notify_antigravity_prompt_idle(lines, cursor_x, cursor_y):
+    """Antigravity's composer, empty or placeholder and holding focus, above any passive status tray and idle footer."""
+    start = max(0, len(lines) - 24)
+    borders = [
+        i for i in range(start, len(lines)) if re.fullmatch("─{10,}", lines[i].strip())
+    ]
+    if len(borders) < 2:
+        return False
+    composer_pair = None
+    for idx in range(len(borders) - 2, -1, -1):
+        candidate = lines[borders[idx] + 1 : borders[idx + 1]]
+        if candidate and candidate[0].strip().startswith((">", "❯")):
+            composer_pair = (idx, borders[idx], borders[idx + 1])
+            break
+    if composer_pair is None:
+        return False
+    pair_idx, top, bottom = composer_pair
+    if cursor_y is not None and not (top < cursor_y < bottom):
+        return False
+    prompt = lines[top + 1 : bottom]
+    fragments = [prompt[0].strip()[1:].strip()] + [line.strip() for line in prompt[1:]]
+    after = " ".join(fragment for fragment in fragments if fragment)
+    placeholder = (
+        cursor_x is not None
+        and cursor_x <= 4
+        and re.search(r"(?i)\(shift\+tab\s+to\s+cycle\)$", after)
+    )
+    if after and not placeholder or len(prompt) > 1 and not placeholder:
+        return False
+    if pair_idx + 1 < len(borders) - 1:
+        if pair_idx + 2 != len(borders) - 1:
+            return False
+        tray = [
+            line.strip() for line in lines[bottom + 1 : borders[-1]] if line.strip()
+        ]
+        if not tray:
+            return False
+        for line in tray:
+            if not re.match(r"^[●•◦✓✔]\s+\S", line):
+                return False
+            if re.match(r"^[●•◦]\s+Agent\(", line) or re.search(
+                r"(?i)(?:^|[·\s])(?:running|working|generating|in[_\s-]progress)\b",
+                line,
+            ):
+                return False
+    footer = "\n".join(lines[borders[-1] + 1 :])
+    return not (
+        re.search(r"(?i)\besc\s+to\s+cancel\b", footer)
+        or re.search(r"(?i)\b[1-9][0-9]*\s+(?:tasks?|subagents?)(?:\(s\))?\b", footer)
+        or "/tasks" in footer
+    )
+
+
 def notify_reload_prompt_idle(runtime, screen, cursor_x, cursor_y=None):
     """Fail closed on unrecognized composers, drafts, and active turns."""
     lines = screen.replace("\r\n", "\n").splitlines()
@@ -440,53 +493,7 @@ def notify_reload_prompt_idle(runtime, screen, cursor_x, cursor_y=None):
     if runtime == "opencode":
         return notify_opencode_prompt_idle(lines, window, cursor_x, cursor_y)
     if runtime == "antigravity":
-        borders = [
-            i for i, line in enumerate(window) if re.fullmatch("─{10,}", line.strip())
-        ]
-        if len(borders) < 2:
-            return False
-        composer_pair = None
-        for idx in range(len(borders) - 2, -1, -1):
-            candidate = window[borders[idx] + 1 : borders[idx + 1]]
-            if candidate and candidate[0].strip().startswith((">", "❯")):
-                composer_pair = (idx, borders[idx], borders[idx + 1])
-                break
-        if composer_pair is None:
-            return False
-        pair_idx, top, bottom = composer_pair
-        prompt = window[top + 1 : bottom]
-        fragments = [prompt[0].strip()[1:].strip()] + [
-            line.strip() for line in prompt[1:]
-        ]
-        after = " ".join(fragment for fragment in fragments if fragment)
-        placeholder = (
-            cursor_x is not None
-            and cursor_x <= 4
-            and re.search(r"(?i)\(shift\+tab\s+to\s+cycle\)$", after)
-        )
-        if after and not placeholder or len(prompt) > 1 and not placeholder:
-            return False
-        if pair_idx + 1 < len(borders) - 1:
-            if pair_idx + 2 != len(borders) - 1:
-                return False
-            tray = [
-                line.strip()
-                for line in window[bottom + 1 : borders[-1]]
-                if line.strip()
-            ]
-            if not tray or not all(
-                re.fullmatch(r"[●•]\s+Swarm(?:\(.+\))?\s+Done\b.*", line)
-                for line in tray
-            ):
-                return False
-        footer = "\n".join(window[borders[-1] + 1 :])
-        return not (
-            re.search(r"(?i)\besc\s+to\s+cancel\b", footer)
-            or re.search(
-                r"(?i)\b[1-9][0-9]*\s+(?:tasks?|subagents?)(?:\(s\))?\b", footer
-            )
-            or "/tasks" in footer
-        )
+        return notify_antigravity_prompt_idle(lines, cursor_x, cursor_y)
     if re.search(r"(?i)\besc\s+to\s+interrupt\b", "\n".join(window)):
         return False
     prompts = [

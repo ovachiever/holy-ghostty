@@ -1112,7 +1112,11 @@ class NotifyReloadTests(unittest.TestCase):
             )
             Path(worker.folder, "screen.txt").write_text(text)
             return
-        worker.row(source=runtime, cursor_x=cursor)
+        worker.row(
+            source=runtime,
+            cursor_x=cursor,
+            **({"cursor_y": "1"} if runtime == "antigravity" else {}),
+        )
         text = (
             ("─" * 20 + "\n> " + draft + "\n" + "─" * 20 + "\n" + footer)
             if runtime == "antigravity"
@@ -1319,41 +1323,58 @@ class NotifyReloadTests(unittest.TestCase):
                 "unsent_draft_or_not_idle",
             )
         self.screen("antigravity")
-        self.worker.row(source="gemini")
+        self.worker.row(source="gemini", cursor_y="1")
         self.assertEqual(
             self.worker.execute(self.request("antigravity"))["status"], "submitted"
         )
 
-    def test_antigravity_completed_swarm_tray_is_idle_while_active_subagents_or_drafts_fail_closed(
+    def test_antigravity_passive_status_trays_and_cursor_focus_physics(
         self,
     ):
         bar = "─" * 40
-        swarm_done = "  ● Swarm($30M production scrub & first-principles remediation)  Done · 139 posts · alt+s board · alt+x dismiss"
         footer = (
             "? for shortcuts                                  Gemini 4 Carbon · medium"
         )
         idle = agent.notify_reload_prompt_idle
-        self.assertTrue(
-            idle("antigravity", "\n".join((bar, ">", bar, swarm_done, bar, footer)), 2)
-        )
-        self.assertTrue(
-            idle(
-                "antigravity",
-                "\n".join(
-                    (
-                        bar,
-                        "> Try something (shift+tab to cycle)",
-                        bar,
-                        swarm_done,
-                        bar,
-                        footer,
-                    )
-                ),
-                2,
+        above = ["transcript line %d" % i for i in range(36)]
+        # Any passive/completed status bullet(s) in the tray pass when the composer is empty/placeholder and holds cursor_y.
+        for tray_rows in (
+            (
+                "  ● Swarm($30M production scrub & first-principles remediation)  Done · 139 posts · alt+s board · alt+x dismiss",
+            ),
+            ("  ● Workflow(release-audit)  Done · 6 steps · alt+x dismiss",),
+            (
+                "  ✓ MCP workspace bridge ready",
+                "  ● [19:20:00] test suite exited 0 · completed",
+            ),
+        ):
+            full = "\n".join((*above, bar, ">", bar, *tray_rows, bar, footer))
+            composer_y = len(above) + 1
+            self.assertTrue(idle("antigravity", full, 2, composer_y), tray_rows)
+            # Moving cursor_y outside the composer (scrollback, border, tray/board overlay, footer) fails closed.
+            for unfocused_y in (
+                0,
+                len(above),
+                len(above) + 2,
+                len(above) + 3,
+                len(above) + 5,
+            ):
+                self.assertFalse(idle("antigravity", full, 2, unfocused_y), unfocused_y)
+        placeholder_screen = "\n".join(
+            (
+                bar,
+                "> Try something (shift+tab to cycle)",
+                bar,
+                "  ● Workflow(sync)  Done",
+                bar,
+                footer,
             )
         )
+        self.assertTrue(idle("antigravity", placeholder_screen, 2, 1))
         for refused in (
-            "\n".join((bar, "> it still looks idle", bar, swarm_done, bar, footer)),
+            "\n".join(
+                (bar, "> it still looks idle", bar, "  ● Swarm(x)  Done", bar, footer)
+            ),
             "\n".join(
                 (
                     bar,
@@ -1369,16 +1390,36 @@ class NotifyReloadTests(unittest.TestCase):
                     bar,
                     ">",
                     bar,
+                    "  ● [19:23:03] set -e TMP_GLASS=... running",
+                    bar,
+                    footer,
+                )
+            ),
+            "\n".join(
+                (bar, ">", bar, "  Allow once   Always allow   Reject", bar, footer)
+            ),
+            "\n".join(
+                (
+                    bar,
+                    ">",
+                    bar,
                     "  ● Agent(self: Contracts Builder) · Gemini 4 Carbon  Editing files · 27m",
                     bar,
                     "esc to cancel                                Gemini 4 Carbon · medium · 3 subagent(s)",
                 )
             ),
             "\n".join(
-                (bar, ">", bar, swarm_done, bar, "? for shortcuts · 1 subagent(s)")
+                (
+                    bar,
+                    ">",
+                    bar,
+                    "  ● Workflow(x)  Done",
+                    bar,
+                    "? for shortcuts · 1 subagent(s)",
+                )
             ),
         ):
-            self.assertFalse(idle("antigravity", refused, 2), refused)
+            self.assertFalse(idle("antigravity", refused, 2, 1), refused)
 
     def test_opencode_reload_pins_the_exact_session(self):
         worker, session = self.worker, "ses_d8613e73effe43hu5aPKhDjRe5"
@@ -2077,6 +2118,8 @@ class WrapperDeliveryTests(unittest.TestCase):
         extra, (opencode, x, y) = {}, opencode_screen()
         if runtime == "opencode":
             row = dict({"cursor_x": str(x), "cursor_y": str(y)}, **row)
+        elif runtime == "antigravity":
+            row = dict({"cursor_y": "1"}, **row)
         worker.row(
             source=runtime,
             pane_pid=str(worker.process.pid),
