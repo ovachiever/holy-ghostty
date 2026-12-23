@@ -3,6 +3,30 @@ import Darwin
 import GhosttyKit
 
 enum HolyTmuxCommandBuilder {
+    /// Keep embedded programs on one physical config line, including indentation.
+    static func tmuxSourceWord(_ value: String) -> String {
+        var bytes: [UInt8] = [34]
+        for byte in value.utf8 {
+            switch byte {
+            case 92, 34, 36, 126: bytes += [92, byte]
+            case 10: bytes += [92, 110]
+            case 9: bytes += [92, 116]
+            case 13: bytes += [92, 114]
+            case 0..<32, 127:
+                bytes += [92, 48 + byte / 64, 48 + (byte / 8) % 8, 48 + byte % 8]
+            default: bytes.append(byte)
+            }
+        }
+        bytes.append(34)
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func tmuxSourceCommand(tmuxPrefix: [String], startServer: Bool = false, command: [String]) -> String {
+        let sourceLine = command.map(tmuxSourceWord).joined(separator: " ")
+        let client = tmuxPrefix + (startServer ? ["start-server", ";", "source-file", "-"] : ["source-file", "-"])
+        return "printf '%s\\n' \(posixQuote(sourceLine)) | \(shellCommand(client))"
+    }
+
     /// A saved launch describes the worker, but does not authorize recreating
     /// it or resubmitting its prompt. Only explicit creation/Restore uses the
     /// original creation spec. Reconnect and workspace loading use this copy.
@@ -177,7 +201,7 @@ enum HolyTmuxCommandBuilder {
                 lines.append(contentsOf: managedServerConfigurationCommands(tmuxPrefix: tmuxPrefix))
             }
 
-            var createArguments = tmuxPrefix + ["new-session", "-d", "-s", sessionName]
+            var createArguments = ["new-session", "-d", "-s", sessionName]
             if let workingDirectory = launchSpec.workingDirectory?.holyTrimmed.nilIfEmpty {
                 createArguments += ["-c", workingDirectory]
             }
@@ -187,7 +211,7 @@ enum HolyTmuxCommandBuilder {
             createArguments.append(bootstrapCommand)
 
             let hasSessionArguments = tmuxPrefix + ["has-session", "-t", sessionTarget]
-            var createCommands = [shellCommand(createArguments)]
+            var createCommands = [tmuxSourceCommand(tmuxPrefix: tmuxPrefix, startServer: true, command: createArguments)]
             var ensureServerCommand = ""
             if let serverPlistPath {
                 ensureServerCommand = HolyManagedTmuxServer.ensureServerRunningCommand(
@@ -198,6 +222,8 @@ enum HolyTmuxCommandBuilder {
             createCommands += initialNoteCommands(
                 for: launchSpec, tmuxPrefix: tmuxPrefix, target: paneTarget
             )
+            lines.append("holy_created_session=0")
+            createCommands.append("holy_created_session=1")
             let ensureSessionCommand = "\(shellCommand(hasSessionArguments)) 2>/dev/null || { "
                 + ensureServerCommand + "ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true; "
                 + createCommands.joined(separator: " && ") + "; }"
@@ -227,9 +253,14 @@ enum HolyTmuxCommandBuilder {
         // its own cadence. A journal failure (a held writer lock during the
         // 96-row Restore All of 2026-10-15) must never abort the session it
         // describes: the python reports to stderr and the launch goes on.
-        lines.append(HolyHostStateMirror.command(
+        let mirrorCommand = HolyHostStateMirror.command(
             tmuxPrefix: tmuxPrefix, target: paneTarget, databasePath: databasePath
-        ) + " || true")
+        ) + " || true"
+        // A new pane hydrates before its runtime starts. Only existing sessions
+        // need the outer sync; do not run the journal twice at birth.
+        lines.append(tmux.createIfMissing
+            ? "if [ \"$holy_created_session\" = 0 ]; then \(mirrorCommand); fi"
+            : mirrorCommand)
         if attach {
             lines.append("exec \(shellCommand(tmuxPrefix + ["attach", "-t", sessionTarget]))")
         }

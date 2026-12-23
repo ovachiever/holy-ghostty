@@ -170,7 +170,7 @@ def notify_request(value):
         if (
             not value.get("working_directory", "").startswith("/")
             or not value.get("bootstrap_command", "").strip()
-            or len(value["bootstrap_command"].encode("utf-8")) > 32768
+            or len(value["bootstrap_command"].encode("utf-8")) > 131072
         ):
             raise NotifyError("invalid_notify_request", "admission")
     prefix = value.get("tmux_prefix", ["tmux"])
@@ -1045,19 +1045,35 @@ def notify_execute(
         )
 
 
+def notify_tmux_source_word(value):
+    """One argument as a single-line double-quoted tmux configuration word."""
+    out = ['"']
+    for character in value:
+        if character in '\\"$~':
+            out.append("\\" + character)
+        elif character == "\n":
+            out.append("\\n")
+        elif character == "\t":
+            out.append("\\t")
+        elif character == "\r":
+            out.append("\\r")
+        elif ord(character) < 0x20 or ord(character) == 0x7F:
+            out.append("\\%03o" % ord(character))
+        else:
+            out.append(character)
+    out.append('"')
+    return "".join(out)
+
+
 def notify_reload(request, tmux_prefix, environment, deadline, source=None):
     """After the exclusive claim, every failed/uncertain respawn stays unknown."""
     try:
-        if source is not None:
-            # HostLink supplies the native tmux source for its embedded program.
-            # Keep it on stdin so it never hits tmux's command-message limit.
-            result = notify_probe(list(tmux_prefix) + ["source-file", "-"], deadline, environment, input_data=source)
-        else:
-            result = notify_probe(
-                list(tmux_prefix) + ["respawn-pane", "-k", "-t", request["pane"],
-                                     "-c", request["working_directory"], request["bootstrap_command"]],
-                deadline, environment,
-            )
+        if source is None:
+            source = " ".join(notify_tmux_source_word(part) for part in [
+                "respawn-pane", "-k", "-t", request["pane"], "-c",
+                request["working_directory"], request["bootstrap_command"],
+            ]) + "\n"
+        result = notify_probe(list(tmux_prefix) + ["source-file", "-"], deadline, environment, input_data=source)
     except (NotifyError, OSError) as error:
         return "interrupted", "pane_respawn_interrupted:" + getattr(
             error, "code", type(error).__name__

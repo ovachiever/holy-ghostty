@@ -125,7 +125,7 @@ final class HolyCoordWakeHostTransport: HolyCoordWakeTransport, @unchecked Senda
                 reload.transport = .init(kind: .local)
                 let bootstrap = HolyTmuxCommandBuilder.paneBootstrapCommand(for: reload)
                 guard !bootstrap.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      !bootstrap.contains("\0"), bootstrap.utf8.count <= 32768,
+                      !bootstrap.contains("\0"), bootstrap.utf8.count <= 131072,
                       !bootstrap.contains("Antigravity not started: launch helper or project directory missing.") else {
                     return .notSent(reason: "conversation reload bootstrap unavailable")
                 }

@@ -303,6 +303,30 @@ class OwnedRecoveryFixture:
 
 
 class RecoveryHostLinkTests(unittest.TestCase):
+    def test_standalone_rekey_streams_large_multiline_bootstrap(self):
+        fixture = OwnedRecoveryFixture(native=True)
+        try:
+            old_pid = fixture.native_identity("wrong-conversation")
+            prefix = [fixture.tmux, "-L", fixture.socket]
+            target = agent.restore_live_target(prefix, "=recovery:")
+            marker = fixture.home / "standalone-rekey.txt"
+            program = "#" + "padding" * 4000 + "\nif True:\n    from pathlib import Path\n    Path(%r).write_text('indentation preserved')\n" % str(marker)
+            bootstrap = "python3 -c " + agent.hook_quote(program) + " && exec /bin/sleep 300"
+            self.assertGreater(len(bootstrap.encode()), 20000)
+            result = agent.restore_rekey(prefix, "=recovery:", target["rekey_token"], str(uuid.uuid4()),
+                "codex", "saved-conversation", str(fixture.home), bootstrap)
+            self.assertEqual(result["status"], "applied")
+            deadline = time.monotonic() + 5
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(marker.read_text(), "indentation preserved")
+            self.assertNotEqual(int(fixture.command("display-message", "-p", "-t", "=recovery:", "#{pane_pid}")), old_pid)
+            capture = fixture.command("capture-pane", "-p", "-t", "=recovery:")
+            self.assertNotIn("command too long", capture)
+            self.assertNotIn("IndentationError", capture)
+        finally:
+            fixture.close()
+
     def test_same_conversation_and_unknown_reconciliation_never_replace_the_pane(self):
         fixture = OwnedRecoveryFixture(native=True)
         helper = AgentProcess(environment=fixture.env)
@@ -337,14 +361,26 @@ class RecoveryHostLinkTests(unittest.TestCase):
             args.update(token=target["rekey_token"], attempt=attempt, runtime="codex",
                         conversation="saved-conversation", directory=str(fixture.home),
                         bootstrap="exec " + agent.hook_quote(str(fixture.native_executable)) + " 300")
+            marker = fixture.home / "large-rekey.txt"
+            payload = "spaces ' \" $HOME ~ \\ café λ\n    indentation\tkept"
+            program = "#" + "padding" * 4000 + "\nif True:\n    from pathlib import Path\n    Path(%r).write_text(%r)\n" % (str(marker), payload)
+            args["bootstrap"] = "python3 -c " + agent.hook_quote(program) + " && " + args["bootstrap"]
+            self.assertGreater(len(args["bootstrap"].encode()), 20000)
             operation_id = str(uuid.uuid4())
             value = fixture.request(helper, 2, "session.restoreRekey", args, operation_id=operation_id, order=1)
             self.assertEqual(value["status"], "applied")
+            deadline = time.monotonic() + 5
+            while fixture.command("display-message", "-p", "-t", "=recovery:", "#{pane_current_command}").strip() != "codex":
+                if time.monotonic() >= deadline:
+                    self.fail("Large re-key bootstrap did not reach the native fixture")
+                time.sleep(.01)
+            self.assertEqual(marker.read_text(), payload)
             observation = {key: args[key] for key in agent.Operation.TARGET_KEYS | {"attempt", "runtime", "conversation", "directory"}}
             value = fixture.request(helper, 3, "session.restoreObserve", observation)
             self.assertNotEqual(value["outcome"], "confirmed")
             new_pid = fixture.native_identity("saved-conversation")
             self.assertNotEqual(new_pid, old_pid)
+            self.assertEqual(marker.read_text(), payload)
             value = fixture.request(helper, 4, "session.restoreObserve", observation)
             self.assertEqual(value["outcome"], "confirmed")
             # Replay and reconnect reconciliation are read-only after dispatch.
@@ -384,9 +420,9 @@ class RecoveryHostLinkTests(unittest.TestCase):
             prefix = [fixture.tmux, "-L", fixture.socket]
             run = lambda argv: subprocess.check_output(argv, text=True, env=fixture.env, timeout=5)
             target = agent.restore_live_target(prefix, "=recovery:", command=run)
-            def race(argv):
+            def race(argv, input_data=None):
                 fixture.command("set-option", "-p", "-t", "=recovery:", agent.HOOK_METADATA, "changed")
-                return run(argv)
+                return subprocess.check_output(argv, input=input_data, env=fixture.env, timeout=5).decode()
             value = agent.restore_rekey(prefix, "=recovery:", target["rekey_token"], str(uuid.uuid4()),
                 "codex", "saved-conversation", str(fixture.home), "exec /bin/sleep 300", command=run, mutate=race)
             self.assertNotEqual(value["status"], "applied")

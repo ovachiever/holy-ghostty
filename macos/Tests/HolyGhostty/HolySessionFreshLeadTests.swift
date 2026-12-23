@@ -495,7 +495,7 @@ struct HolySessionFreshLeadTests {
         #expect(submitted == .submitted(evidence: "antigravity reload wrq-a49d108ad0320201 on %32"))
         let commands = await recorder.commands
         #expect(commands.count == 3)
-        #expect(commands[2].contains("respawn-pane -k -t '%32' -c '/tmp/repo'"))
+        #expect(commands[2].contains("\"respawn-pane\" \"-k\" \"-t\" \"%32\" \"-c\" \"/tmp/repo\""))
         #expect(commands[2].contains("--conversation"))
         #expect(commands[2].contains("round 2 prompt"))
 

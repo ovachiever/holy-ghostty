@@ -1359,8 +1359,12 @@ struct HolyFreshLeadFollowUp: Sendable {
                 : .notSent(reason: "could not persist reload send record")
         }
 
-        let respawnScript = "unset TMUX TMUX_PANE TMUX_TMPDIR; tmux \(socket)respawn-pane -k"
-            + " -t \(quote(paneState.pane)) -c \(quote(workingDirectory)) \(quote(bootstrapCommand));"
+        let tmuxPrefix = ["tmux"] + (request.launchSpec.tmux?.normalized.socketName?.nilIfBlankFreshLead
+            .map { ["-L", $0] } ?? [])
+        let respawnScript = "unset TMUX TMUX_PANE TMUX_TMPDIR; "
+            + HolyTmuxCommandBuilder.tmuxSourceCommand(tmuxPrefix: tmuxPrefix, command: [
+                "respawn-pane", "-k", "-t", paneState.pane, "-c", workingDirectory, bootstrapCommand,
+            ]) + " || exit $?;"
             + " tmux \(socket)clear-history -t \(quote(paneState.pane)) 2>/dev/null || true"
         let respawnInvocation = localShellInvocation(
             script: respawnScript,

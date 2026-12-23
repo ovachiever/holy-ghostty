@@ -86,13 +86,34 @@ def restore_live_target(prefix, target, command=None):
         return {"identity_failure": str(error)}
 
 
+def restore_tmux_source_word(value):
+    """One argument as a single-line double-quoted tmux configuration word."""
+    out = ['"']
+    for character in value:
+        if character in '\\"$~':
+            out.append("\\" + character)
+        elif character == "\n":
+            out.append("\\n")
+        elif character == "\t":
+            out.append("\\t")
+        elif character == "\r":
+            out.append("\\r")
+        elif ord(character) < 0x20 or ord(character) == 0x7F:
+            out.append("\\%03o" % ord(character))
+        else:
+            out.append(character)
+    out.append('"')
+    return "".join(out)
+
+
 def restore_rekey(prefix, target, token, attempt, runtime, conversation, directory, bootstrap,
                   command=None, mutate=None, reconcile=False):
     """Compare-and-respawn in one tmux queue. Unknown outcomes are never retried."""
     restore_request(attempt, runtime, conversation, directory)
     if runtime == "shell" or not re.fullmatch(r"[a-f0-9]{64}", token) or not bootstrap.strip():
         raise ValueError("Invalid re-key request.")
-    run = command or (lambda argv: subprocess.check_output(argv, text=True, stderr=subprocess.PIPE, timeout=4))
+    run = command or (lambda argv, input_data=None: subprocess.check_output(
+        argv, input=input_data, stderr=subprocess.PIPE, timeout=4).decode("utf-8"))
     before = restore_live_facts(prefix, target, run)
     if before.get("@holy_restore_attempt_v1") == attempt:
         return {"status": "applied", "reason": "This re-key attempt was already dispatched; check native confirmation."}
@@ -119,10 +140,16 @@ def restore_rekey(prefix, target, token, attempt, runtime, conversation, directo
     # a second kill. The persisted viewer attempt is the matching durable intent.
     action = "set-option -p -t " + pane + " @holy_restore_attempt_v1 " + hook_quote(attempt)
     action += " ; set-option -pu -t " + pane + " @holy_restore_exit_v1"
-    action += " ; respawn-pane -k -t " + pane + " -c " + hook_quote(directory) + " " + hook_quote(bootstrap)
+    # if-shell parses its action as another tmux source command. Encode this
+    # layer too, so embedded newlines cannot lose Python indentation there.
+    action += " ; " + " ".join(restore_tmux_source_word(part) for part in [
+        "respawn-pane", "-k", "-t", pane, "-c", directory, bootstrap,
+    ])
     action += " ; display-message -p " + hook_quote("rekey:" + attempt)
-    output = (mutate or run)(prefix + ["if-shell", "-F", "-t", pane, condition, action,
-                                      "display-message -p rekey-refused"])
+    source = " ".join(restore_tmux_source_word(part) for part in [
+        "if-shell", "-F", "-t", pane, condition, action, "display-message -p rekey-refused",
+    ]) + "\n"
+    output = (mutate or run)(prefix + ["source-file", "-"], input_data=source.encode("utf-8"))
     if output.strip() == "rekey-refused":
         return {"status": "not_applied", "reason": "The pane changed before the guarded replacement. No process was stopped."}
     if output.strip() != "rekey:" + attempt:

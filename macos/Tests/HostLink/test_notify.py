@@ -1,10 +1,11 @@
 """session.notify, session.notifyReceipt and coord.wake: inbox-socket delivery, the host's send record and coord-wake/1 verbs.
 
-No tmux server is started, killed or contacted anywhere in this file. A stub
+Most tests use a stub
 `tmux` answers the single pane read the delivery program makes, and a fixture
 process stands in for the harness by binding its own inbox socket exactly like
 the runtime does. No Holy app, no live session, no real inbox, no real board:
-every store lives under a private HOME.
+every store lives under a private HOME. The streaming regression alone uses
+an owned, isolated tmux socket with no application or provider launch.
 """
 
 import json
@@ -71,7 +72,9 @@ args = sys.argv[1:]
 if "capture-pane" in args:
     sys.stdout.write(open(os.path.join(here, "screen.txt")).read())
     sys.exit(0)
-if "respawn-pane" in args:
+if "source-file" in args:
+    with open(os.path.join(here, "tmux-source.log"), "a") as log:
+        log.write(json.dumps(sys.stdin.read()) + "\n")
     path = os.path.join(here, "respawn-exit")
     sys.exit(int(open(path).read()) if os.path.exists(path) else 0)
 if "clear-history" in args:
@@ -1189,18 +1192,12 @@ class NotifyReloadTests(unittest.TestCase):
                     ("reload", runtime, "written", "pane_respawned"),
                 )
                 self.assertNotIn("socket", record)
-                self.assertIn(
-                    [
-                        "respawn-pane",
-                        "-k",
-                        "-t",
-                        "%5",
-                        "-c",
-                        worker.folder,
-                        request["bootstrap_command"],
-                    ],
-                    worker.tmux_calls(),
-                )
+                self.assertIn(["source-file", "-"], worker.tmux_calls())
+                sources = Path(worker.folder, "tmux-source.log").read_text().splitlines()
+                expected = " ".join(agent.notify_tmux_source_word(word) for word in [
+                    "respawn-pane", "-k", "-t", "%5", "-c", worker.folder, request["bootstrap_command"],
+                ]) + "\n"
+                self.assertIn(expected, [json.loads(line) for line in sources])
                 calls = len(worker.tmux_calls())
                 self.assertEqual(worker.execute(request)["replayed"], "send record")
                 self.assertEqual(
@@ -1273,7 +1270,7 @@ class NotifyReloadTests(unittest.TestCase):
                     worker.execute(self.request(runtime))["reason"],
                     "unsent_draft_or_not_idle",
                 )
-        self.assertFalse(any("respawn-pane" in call for call in worker.tmux_calls()))
+        self.assertFalse(any("source-file" in call for call in worker.tmux_calls()))
 
     def test_codex_01571_two_line_footer_is_idle_and_delivers(self):
         status = "  GPT-6-Astra high · ~/Custom-Coding/holy-ghostty · Claim and build mn-f4b3a7"
@@ -1327,7 +1324,7 @@ class NotifyReloadTests(unittest.TestCase):
                     "unsent_draft_or_not_idle",
                 )
         self.assertFalse(
-            any("respawn-pane" in call for call in self.worker.tmux_calls())
+            any("source-file" in call for call in self.worker.tmux_calls())
         )
 
     def test_placeholder_cursor_and_multiline_draft_guards(self):
@@ -1586,10 +1583,10 @@ class NotifyReloadTests(unittest.TestCase):
             self.assertEqual(len(worker.tmux_calls()), calls)
             original = agent.notify_probe
 
-            def timeout(argv, *args):
-                if "respawn-pane" in argv:
+            def timeout(argv, *args, **kwargs):
+                if "source-file" in argv:
                     raise agent.NotifyError("verification_timed_out")
-                return original(argv, *args)
+                return original(argv, *args, **kwargs)
 
             with mock.patch.object(agent, "notify_probe", side_effect=timeout):
                 request = self.request(runtime)
@@ -1665,12 +1662,14 @@ class NotifyReloadTests(unittest.TestCase):
     def test_reload_request_requires_bounded_bootstrap_and_absolute_directory(self):
         for runtime in self.RUNTIMES:
             request = self.request(runtime)
+            agent.notify_request(dict(request, bootstrap_command="é" * 65536))
             for invalid in (
                 {k: v for k, v in request.items() if k != "working_directory"},
                 {k: v for k, v in request.items() if k != "bootstrap_command"},
                 dict(request, working_directory="relative"),
                 dict(request, bootstrap_command=""),
-                dict(request, bootstrap_command="x" * 32769),
+                dict(request, bootstrap_command="x" * 131073),
+                dict(request, bootstrap_command="é" * 65537),
                 dict(request, bootstrap_command="x\0y"),
             ):
                 with self.assertRaises(agent.NotifyError):
@@ -2200,7 +2199,7 @@ class WrapperDeliveryTests(unittest.TestCase):
         self.assertEqual((result["status"], result["reason"]), ("not_sent", reason))
         self.assertIsNone(worker.record(request["request_id"]))
         self.assertEqual(worker.frames(), [])
-        self.assertFalse(any("respawn-pane" in call for call in worker.tmux_calls()))
+        self.assertFalse(any("source-file" in call for call in worker.tmux_calls()))
 
     def test_active_wrapper_delivers_to_the_owned_inbox(self):
         for count, shell in enumerate(("sh", "bash"), 1):
@@ -2225,18 +2224,12 @@ class WrapperDeliveryTests(unittest.TestCase):
                         (record["delivery"], record["state"], record["detail"]),
                         ("reload", "written", "pane_respawned"),
                     )
-                    self.assertIn(
-                        [
-                            "respawn-pane",
-                            "-k",
-                            "-t",
-                            "%5",
-                            "-c",
-                            self.worker.folder,
-                            request["bootstrap_command"],
-                        ],
-                        self.worker.tmux_calls(),
-                    )
+                    self.assertIn(["source-file", "-"], self.worker.tmux_calls())
+                    sources = Path(self.worker.folder, "tmux-source.log").read_text().splitlines()
+                    expected = " ".join(agent.notify_tmux_source_word(word) for word in [
+                        "respawn-pane", "-k", "-t", "%5", "-c", self.worker.folder, request["bootstrap_command"],
+                    ]) + "\n"
+                    self.assertIn(expected, [json.loads(line) for line in sources])
 
     def test_stopped_harness_and_wrapper_are_refused_before_dispatch(self):
         import signal
@@ -2363,3 +2356,47 @@ class CodexPreviousNotifyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotifySourceStreamingTests(unittest.TestCase):
+    def test_encoder_matches_creation_for_every_control_byte_and_unicode(self):
+        values = [chr(c) for c in range(128)] + ["café λ 🐚", "\n    indented\n\tblock", ""]
+        for value in values:
+            self.assertEqual(agent.notify_tmux_source_word(value), agent.tmux_source_word(value))
+            self.assertEqual(agent.restore_tmux_source_word(value), agent.tmux_source_word(value))
+            self.assertNotIn("\n", agent.notify_tmux_source_word(value))
+
+    def test_standalone_large_reload_executes_on_owned_socket(self):
+        from test_restore import OwnedRecoveryFixture
+        module = types.ModuleType("standalone_notify")
+        exec(compile(AGENT.with_name("holy_host_notify.py").read_text(), "holy_host_notify.py", "exec"), module.__dict__)
+        fixture = OwnedRecoveryFixture()
+        try:
+            marker = fixture.home / "large-notify.txt"
+            payload = "literal ' \" $HOME ~ \\ café λ\n    indentation\tkept"
+            program = "#" + "padding" * 8000 + "\nif True:\n    from pathlib import Path\n    Path(%r).write_text(%r)\n" % (str(marker), payload)
+            bootstrap = "python3 -c " + agent.hook_quote(program) + " && exec /bin/sleep 300"
+            self.assertGreater(len(bootstrap.encode()), 32768)
+            pane = fixture.identity.split("|")[-1]
+            request = {"pane": pane, "working_directory": str(fixture.home), "bootstrap_command": bootstrap}
+            calls = []
+            original = module.notify_probe
+            def probe(argv, *args, **kwargs):
+                result = original(argv, *args, **kwargs)
+                calls.append((argv, kwargs, result))
+                return result
+            with mock.patch.object(module, "notify_probe", side_effect=probe):
+                self.assertEqual(module.notify_reload(request, [fixture.tmux, "-L", fixture.socket],
+                    fixture.env, time.monotonic() + 10), ("written", "pane_respawned"))
+            argv, kwargs, result = calls[0]
+            self.assertEqual(argv[-2:], ["source-file", "-"])
+            self.assertEqual(result.returncode, 0)
+            self.assertNotIn("command too long", str(result.stderr))
+            self.assertEqual(kwargs["input_data"].count("\n"), 1)
+            deadline = time.monotonic() + 5
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(marker.read_text(), payload)
+            self.assertEqual(fixture.command("display-message", "-p", "-t", pane, "#{pane_dead}").strip(), "0")
+        finally:
+            fixture.close()

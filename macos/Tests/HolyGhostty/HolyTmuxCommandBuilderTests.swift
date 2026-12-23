@@ -31,9 +31,10 @@ struct HolyTmuxCommandBuilderTests {
         for key in HolyRuntimeRegistry.sessionIdentityEnvironmentKeys { #expect(config.environmentVariables[key] == "") }
         for key in ["FACTORY_API_KEY", "CURSOR_API_KEY", "AMP_API_KEY"] { #expect(config.environmentVariables[key] == "fixture-api-value") }
         let commands = Self.allCommands(in: try #require(config.command))
-        let creation = try #require(commands.first { $0.contains("new-session") })
-        for key in HolyRuntimeRegistry.sessionIdentityEnvironmentKeys { #expect(creation.contains("\(key)=")) }
-        #expect(commands.contains(["unset"] + HolyRuntimeRegistry.sessionIdentityEnvironmentKeys))
+        let creation = try #require(commands.first { $0.contains(where: { $0.hasPrefix("\"new-session\"") }) })
+        for key in HolyRuntimeRegistry.sessionIdentityEnvironmentKeys { #expect(creation.joined().contains("\(key)=")) }
+        #expect(Self.allCommands(in: HolyTmuxCommandBuilder.paneBootstrapCommand(for: spec))
+            .contains(["unset"] + HolyRuntimeRegistry.sessionIdentityEnvironmentKeys))
     }
 
     @Test func managedServerFollowsTheLatestFocusedClient() {
@@ -220,7 +221,7 @@ struct HolyTmuxCommandBuilderTests {
             try #require(HolyTmuxCommandBuilder.command(for: spec))
         }
         let busy = HolyHostStateMirror.quote(HolyHostStateMirror.busyTimeoutSecondsArgument)
-        let scripts = Self.allScripts(in: script)
+        let scripts = Self.allScripts(in: script) + Self.allScripts(in: HolyTmuxCommandBuilder.paneBootstrapCommand(for: spec))
         // Every argv element is quoted by the builder: `'python3' '-c' …`.
         let mirrorLines = scripts.flatMap { $0.components(separatedBy: "'python3' '-c'").dropFirst() }
         #expect(mirrorLines.count >= 2, "launch script and bootstrap each carry one mirror")
@@ -276,7 +277,7 @@ struct HolyTmuxCommandBuilderTests {
             "launchctl kickstart \"$holy_domain/org.holyghostty.tmux\"",
             "'display-message' '-p' '#{pid}' >/dev/null 2>&1 && break",
             "ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true; ",
-            "'new-session' '-d' '-s' 'lane'",
+            "\"new-session\" \"-d\" \"-s\" \"lane\"",
             "'set-option' '-s' 'exit-empty' 'on'",
         ] {
             let match = try #require(rest.range(of: step), "missing or out of order: \(step)")
@@ -331,7 +332,7 @@ struct HolyTmuxCommandBuilderTests {
             for: Self.spec(socketName: socketName, createIfMissing: true, ssh: false), isTesting: isTesting
         )?.arguments.last)
         let guardRange = try #require(script.range(of: "ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true; "))
-        let createRange = try #require(script.range(of: "'new-session'"))
+        let createRange = try #require(script.range(of: "\"new-session\""))
         #expect(guardRange.upperBound <= createRange.lowerBound)
         #expect(!script.contains("launchctl"))
         #expect(!script.contains("exit-empty"))
@@ -390,6 +391,8 @@ struct HolyTmuxCommandBuilderTests {
         spec.command = nil
         spec.runtime = .shell
         spec.workingDirectory = root.path
+        #expect(HolyTmuxCommandBuilder.paneBootstrapCommand(for: spec).utf8.count > 18_500,
+                "fixture must include the real bundled journal above tmux's argv ceiling")
         let create = try #require(HolyTmuxCommandBuilder.detachedCreateCommand(for: spec))
         let script = try #require(create.arguments.last)
         // The lexer keeps shell keywords (`if`) in argv; run from tmux on.
@@ -409,6 +412,7 @@ struct HolyTmuxCommandBuilderTests {
 
         let created = run(create.executablePath, create.arguments)
         #expect(created.status == 0, "\(created.output)")
+        #expect(!created.output.contains("command too long"))
         #expect(tmux(["has-session", "-t", Self.sessionTarget]).status == 0, "lane was never created")
         let sessions = tmux(["list-sessions", "-F", "#{session_name}"]).output
             .split(separator: "\n").map(String.init).sorted()

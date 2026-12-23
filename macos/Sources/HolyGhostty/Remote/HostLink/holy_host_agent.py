@@ -1779,7 +1779,7 @@ class Operation:
                 value = {key: args[key] for key in args if key in Operation.NOTIFY_KEYS}
                 if "antigravity_command" in value:
                     command = value.pop("antigravity_command")
-                    if value["runtime"] != "antigravity" or not command.strip():
+                    if value["runtime"] != "antigravity" or not command.strip() or len(command.encode("utf-8")) > 32768:
                         raise NotifyError("invalid_notify_request", "admission")
                     value["bootstrap_command"] = command
                 notify_request(value)
@@ -1819,7 +1819,8 @@ class Operation:
                 or not re.fullmatch(r"wrq-[0-9a-f]{1,64}", args["request_id"])
                 or args["round"] not in ("2", "3")
                 or not args.get("antigravity_command", args.get("bootstrap_command", "")).strip()
-                or len(args.get("antigravity_command", args.get("bootstrap_command", "")).encode("utf-8")) > 32768
+                or len(args.get("antigravity_command", args.get("bootstrap_command", "")).encode("utf-8"))
+                    > (32768 if "antigravity_command" in args else 131072)
             ):
                 raise LinkError("invalid_antigravity_reload", "admission")
             return
@@ -4314,7 +4315,8 @@ class Operation:
                         [self.collector.tmux, "-N"] + host_socket_arguments(args["socket"]),
                         args["session_id"] + ":", args["token"], args["attempt"], args["runtime"],
                         args["conversation"], args["directory"], args["bootstrap"], command=self.command,
-                        mutate=lambda argv: self.command(argv, mutation=True), reconcile=op == "mutation.reconcile",
+                        mutate=lambda argv, input_data=None: self.command(argv, mutation=True, input_data=input_data),
+                        reconcile=op == "mutation.reconcile",
                     )
                 if (
                     op == "session.create"
